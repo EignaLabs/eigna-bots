@@ -1,0 +1,39 @@
+{
+  "name": "eigna-bots-mobile",
+  "version": "0.4.1",
+  "private": true,
+  "packageManager": "pnpm@11.22.0",
+  "main": "index.ts",
+  "scripts": {
+    "start": "expo start",
+    "ios": "expo start --ios",
+    "android": "expo start --android",
+    "web": "expo start --web",
+    "export:web": "expo export --platform web",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@expo/metro-runtime": "~55.0.0",
+    "expo": "~55.0.0",
+    "expo-constants": "~55.0.7",
+    "expo-crypto": "~55.0.8",
+    "expo-font": "~55.0.4",
+    "expo-linking": "~55.0.7",
+    "expo-secure-store": "~55.0.8",
+    "expo-status-bar": "~55.0.0",
+    "expo-web-browser": "~55.0.9",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "react-native": "0.83.10",
+    "react-native-safe-area-context": "~5.6.2",
+    "react-native-svg": "^15.15.3",
+    "react-native-web": "~0.21.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/react": "~19.2.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.0.0"
+  }
+}

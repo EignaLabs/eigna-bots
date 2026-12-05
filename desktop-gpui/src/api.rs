@@ -1,0 +1,1695 @@
+use crate::engines::{
+    AgentEngineBinding, CreateEngineAccountPayload, CreateEngineAccountResponse,
+    DeleteEngineAccountResponse, DetectedLocalEngine, EngineAccount, EngineAccountsResponse,
+    LocalEnginesDetectResponse, ReasoningEffort, SetCoworkerEnginePayload,
+    SetCoworkerEngineResponse,
+};
+use crate::imports::{ImportLocalSessionPayload, ImportResult, LocalSessionsResponse};
+use crate::plugins::PagedPluginsResponse;
+use crate::routines::{
+    CreateRoutinePayload, CreateRoutineResponse, ReadRoutineSentencePayload, RoutineReading,
+    RoutineSummary, RoutinesListResponse,
+};
+use crate::turns::{default_capabilities_header_value, CAPABILITIES_HEADER};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use eigna_protocol::EignaUri;
+use eigna_sandboxd::{CloudVmPowerState, SandboxRuntimeMode};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::time::Duration;
+
+pub const DEFAULT_EIGNA_GATEWAY_URL: &str = "https://api.eigna.ai";
+pub const DEFAULT_EIGNA_MODEL_ID: &str = "eigna-base";
+pub const EIGNA_HANDOFF_APP_ID: &str = "corpo_web";
+pub const EIGNA_HANDOFF_RETURN_ID: &str = "main";
+pub const EIGNA_ORIGIN_HEADER_VALUE: &str = "https://app.eigna.ai";
+pub const EIGNA_PROTOCOL_HEADER: &str = eigna_protocol::HEADER_PROTOCOL;
+pub const EIGNA_PROTOCOL_HEADER_VALUE: &str = "eigna/1";
+pub const EIGNA_URI_HEADER: &str = "X-Eigna-Uri";
+
+/// Organization membership returned in `session.memberships` by the Eigna gateway.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EignaMembership {
+    #[serde(alias = "org_id")]
+    pub org_id: String,
+    #[serde(default, alias = "org_slug")]
+    pub org_slug: String,
+    #[serde(alias = "org_display_name")]
+    pub org_display_name: String,
+    #[serde(default, alias = "org_sector")]
+    pub org_sector: String,
+    #[serde(default)]
+    pub role: String,
+}
+
+/// Signed-in Eigna account metadata persisted in `state.json` (zero secrets).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EignaAccount {
+    pub user_id: String,
+    pub email: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub role: String,
+    pub org_id: String,
+    #[serde(default)]
+    pub org_slug: String,
+    pub org_name: String,
+    #[serde(default)]
+    pub company_id: Option<String>,
+    #[serde(default)]
+    pub approved: bool,
+    #[serde(default)]
+    pub memberships: Vec<EignaMembership>,
+}
+
+impl EignaAccount {
+    pub fn display_name(&self) -> String {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.email.clone())
+    }
+}
+
+/// Model tier grouping surfaced across Models, Forge, Home, and Chat.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EignaModelTier {
+    Base,
+    #[default]
+    Company,
+    Custom,
+}
+
+impl EignaModelTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Base => "Base",
+            Self::Company => "Company",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+fn normalize_eigna_uri_segment(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.trim().to_ascii_lowercase().chars() {
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+        } else if ch.is_whitespace() {
+            out.push('-');
+        }
+    }
+    while out.contains("..") {
+        out = out.replace("..", ".");
+    }
+    let trimmed = out
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_string();
+    if trimmed.is_empty() || trimmed.len() > eigna_protocol::uri::MAX_SEGMENT_LEN {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Formats a canonical `eigna://` URI for an Eigna Base, Company, or Custom model.
+pub fn eigna_model_uri(
+    org_slug_or_id: Option<&str>,
+    model_id: &str,
+    tier: EignaModelTier,
+) -> Option<EignaUri> {
+    let clean_model = normalize_eigna_uri_segment(model_id)?;
+    let uri = if tier == EignaModelTier::Base || clean_model == DEFAULT_EIGNA_MODEL_ID {
+        EignaUri::BaseModel {
+            model_id: clean_model,
+        }
+    } else if let Some(org) = org_slug_or_id.and_then(normalize_eigna_uri_segment) {
+        EignaUri::OrgModel {
+            org_id: org,
+            model_id: clean_model,
+        }
+    } else {
+        EignaUri::BaseModel {
+            model_id: clean_model,
+        }
+    };
+    uri.validate().ok()?;
+    Some(uri)
+}
+
+/// Formats a canonical `eigna://bot/<coworker_id>` URI.
+pub fn eigna_bot_uri(coworker_id: &str) -> Option<EignaUri> {
+    let clean = normalize_eigna_uri_segment(coworker_id)?;
+    let uri = EignaUri::Bot { coworker_id: clean };
+    uri.validate().ok()?;
+    Some(uri)
+}
+
+/// Formats the canonical `eigna://vm/shared` URI for the reusable shared VM.
+pub fn eigna_shared_vm_uri() -> EignaUri {
+    EignaUri::Vm {
+        vm_id: "shared".into(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PkcePair {
+    pub verifier: String,
+    pub challenge: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HandoffStartResponse {
+    pub object: String,
+    pub handoff_id: String,
+    #[serde(default)]
+    pub status: String,
+    pub authorization_url: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+struct HandoffPendingPayload {
+    object: String,
+    handoff_id: String,
+    status: String,
+    expires_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+struct HandoffSessionUser {
+    id: String,
+    email: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    role: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+struct HandoffSessionIdentity {
+    org_id: String,
+    #[serde(default)]
+    org_slug: String,
+    org_display_name: String,
+    #[serde(default)]
+    org_sector: String,
+    user: HandoffSessionUser,
+    #[serde(default)]
+    memberships: Vec<EignaMembership>,
+}
+
+impl HandoffSessionIdentity {
+    fn into_account(self, company_id: Option<String>, approved: bool) -> EignaAccount {
+        let mut memberships = self.memberships;
+        if memberships.is_empty() {
+            memberships.push(EignaMembership {
+                org_id: self.org_id.clone(),
+                org_slug: self.org_slug.clone(),
+                org_display_name: self.org_display_name.clone(),
+                org_sector: self.org_sector.clone(),
+                role: self.user.role.clone(),
+            });
+        }
+        EignaAccount {
+            user_id: self.user.id,
+            email: self.user.email,
+            name: self.user.name,
+            role: self.user.role,
+            org_id: self.org_id,
+            org_slug: self.org_slug,
+            org_name: self.org_display_name,
+            company_id,
+            approved,
+            memberships,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+struct HandoffOnboardingPayload {
+    #[serde(default)]
+    org_id: String,
+    #[serde(default)]
+    company_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+struct HandoffSessionEnvelope {
+    object: String,
+    session: HandoffSessionIdentity,
+    #[serde(default)]
+    onboarding: Option<HandoffOnboardingPayload>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+struct HandoffRefusedInner {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+struct HandoffRefusedEnvelope {
+    error: HandoffRefusedInner,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandoffExchangeOutcome {
+    Pending {
+        status: String,
+        expires_at: String,
+    },
+    Complete {
+        account: EignaAccount,
+        session_cookie: Option<String>,
+    },
+    Refused {
+        code: String,
+        message: String,
+    },
+}
+
+/// Resolves the Eigna gateway URL (`EIGNA_API_URL` env override -> configured base -> `https://api.eigna.ai`).
+pub fn resolve_eigna_gateway_url(configured: Option<&str>) -> String {
+    resolve_eigna_gateway_url_from(std::env::var("EIGNA_API_URL").ok().as_deref(), configured)
+}
+
+pub fn resolve_eigna_gateway_url_from(
+    env_override: Option<&str>,
+    configured: Option<&str>,
+) -> String {
+    let raw = env_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| configured.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or(DEFAULT_EIGNA_GATEWAY_URL);
+    raw.trim_end_matches('/').to_string()
+}
+
+/// Computes `base64url_nopad(sha256(verifier))` for PKCE `S256`.
+pub fn pkce_s256_challenge(verifier: &str) -> String {
+    let digest = Sha256::digest(verifier.as_bytes());
+    URL_SAFE_NO_PAD.encode(digest)
+}
+
+/// Generates a fresh 64-character URL-safe PKCE verifier and matching `S256` challenge.
+pub fn generate_pkce_s256() -> Result<PkcePair, String> {
+    let rng = SystemRandom::new();
+    let mut raw = [0u8; 48];
+    rng.fill(&mut raw)
+        .map_err(|_| "OS CSPRNG failed generating PKCE verifier".to_string())?;
+    let verifier = URL_SAFE_NO_PAD.encode(raw);
+    let challenge = pkce_s256_challenge(&verifier);
+    Ok(PkcePair {
+        verifier,
+        challenge,
+    })
+}
+
+/// Extracts the gateway session cookie pair (`name=value`) from HTTP `Set-Cookie` headers.
+pub fn extract_session_cookie(set_cookie_headers: &[&str]) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for raw in set_cookie_headers {
+        let pair = raw.split(';').next().map(str::trim).unwrap_or("");
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if name.trim().is_empty() || value.trim().is_empty() {
+            continue;
+        }
+        if name == "__Host-eigna" || name == "eigna-local" {
+            return Some(pair.to_string());
+        }
+        if fallback.is_none() {
+            fallback = Some(pair.to_string());
+        }
+    }
+    fallback
+}
+
+/// Parses a `201 Created` JSON body from `POST /auth/handoffs/start`.
+pub fn parse_handoff_start_response(raw: &str) -> Result<HandoffStartResponse, String> {
+    let parsed: HandoffStartResponse =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid sign-in handoff response: {e}"))?;
+    if parsed.object != "auth.handoff" {
+        return Err(format!("Unexpected handoff object: {}", parsed.object));
+    }
+    if parsed.handoff_id.trim().is_empty() || parsed.authorization_url.trim().is_empty() {
+        return Err("Sign-in handoff response missed handoff_id or authorization_url.".into());
+    }
+    let url = parsed.authorization_url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://127.0.0.1")) {
+        return Err("Sign-in authorization URL must use HTTPS.".into());
+    }
+    Ok(parsed)
+}
+
+/// Parses an HTTP response from `POST /auth/handoffs/exchange` (`202`, `200`, or `403`).
+pub fn parse_handoff_exchange_response(
+    status: u16,
+    raw: &str,
+    set_cookies: &[&str],
+) -> Result<HandoffExchangeOutcome, String> {
+    match status {
+        202 => {
+            let pending: HandoffPendingPayload = serde_json::from_str(raw)
+                .map_err(|e| format!("Invalid pending sign-in payload: {e}"))?;
+            if pending.object != "auth.handoff.pending" {
+                return Err(format!(
+                    "Unexpected pending handoff object: {}",
+                    pending.object
+                ));
+            }
+            if pending.handoff_id.trim().is_empty() {
+                return Err("Pending handoff response missed handoff_id.".into());
+            }
+            Ok(HandoffExchangeOutcome::Pending {
+                status: pending.status,
+                expires_at: pending.expires_at,
+            })
+        }
+        200 => {
+            let env: HandoffSessionEnvelope = serde_json::from_str(raw)
+                .map_err(|e| format!("Invalid sign-in session payload: {e}"))?;
+            if env.object != "auth.handoff.session" {
+                return Err(format!("Unexpected session object: {}", env.object));
+            }
+            let company_id = env.onboarding.as_ref().and_then(|o| o.company_id.clone());
+            if let Some(onb) = &env.onboarding {
+                if !onb.org_id.is_empty() && onb.org_id != env.session.org_id {
+                    return Err("Gateway onboarding organization did not match session.".into());
+                }
+            }
+            let account = env.session.into_account(company_id, true);
+            let session_cookie = extract_session_cookie(set_cookies);
+            Ok(HandoffExchangeOutcome::Complete {
+                account,
+                session_cookie,
+            })
+        }
+        403 => {
+            let parsed = serde_json::from_str::<HandoffRefusedEnvelope>(raw).ok();
+            let code = parsed
+                .as_ref()
+                .map(|e| e.error.code.clone())
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| "refused".into());
+            let message = match code.as_str() {
+                "expired" => {
+                    "Browser sign-in expired. Click Sign in with Eigna to try again.".into()
+                }
+                "already_used" => {
+                    "That sign-in link was already used. Start a fresh sign-in.".into()
+                }
+                "company_not_approved" | "denied" => {
+                    "Your account is not approved in HQ yet. Request access at app.eigna.ai.".into()
+                }
+                _ => parsed
+                    .map(|e| e.error.message)
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| {
+                        "Your account is not approved in HQ yet. Request access at app.eigna.ai."
+                            .into()
+                    }),
+            };
+            Ok(HandoffExchangeOutcome::Refused { code, message })
+        }
+        other => Err(format!(
+            "Sign-in check returned HTTP {other}. Try again in a moment."
+        )),
+    }
+}
+
+/// Parses a `200 OK` JSON body from `GET /auth/session` or `POST /auth/switch-org`.
+pub fn parse_session_response(raw: &str) -> Result<EignaAccount, String> {
+    let session: HandoffSessionIdentity =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid Eigna session payload: {e}"))?;
+    if session.org_id.trim().is_empty() || session.user.email.trim().is_empty() {
+        return Err("Session payload missed org_id or user email.".into());
+    }
+    Ok(session.into_account(None, true))
+}
+
+/// Starts a PKCE `S256` browser sign-in handoff via `POST <gateway>/auth/handoffs/start`.
+pub fn start_eigna_handoff(
+    gateway_url: &str,
+    code_challenge: &str,
+) -> Result<HandoffStartResponse, String> {
+    crate::pq_vault::install_pq_tls_provider();
+    let base = gateway_url.trim_end_matches('/');
+    let url = format!("{base}/auth/handoffs/start");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let payload = serde_json::json!({
+        "app_id": EIGNA_HANDOFF_APP_ID,
+        "return_id": EIGNA_HANDOFF_RETURN_ID,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+    });
+    let resp = client
+        .post(&url)
+        .header("Accept", "application/json")
+        .header(EIGNA_PROTOCOL_HEADER, EIGNA_PROTOCOL_HEADER_VALUE)
+        .json(&payload)
+        .send()
+        .map_err(|e| format!("Could not reach {url}: {e}"))?;
+    let status = resp.status().as_u16();
+    let body = resp
+        .text()
+        .map_err(|e| format!("Failed reading handoff start response: {e}"))?;
+    if status != 201 {
+        return Err(format!(
+            "Eigna sign-in is unavailable right now (HTTP {status})."
+        ));
+    }
+    parse_handoff_start_response(&body)
+}
+
+/// Polls `POST <gateway>/auth/handoffs/exchange` once and returns pending, complete, or refused.
+pub fn exchange_eigna_handoff(
+    gateway_url: &str,
+    handoff_id: &str,
+    code_verifier: &str,
+) -> Result<HandoffExchangeOutcome, String> {
+    crate::pq_vault::install_pq_tls_provider();
+    let base = gateway_url.trim_end_matches('/');
+    let url = format!("{base}/auth/handoffs/exchange");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let payload = serde_json::json!({
+        "handoff_id": handoff_id,
+        "app_id": EIGNA_HANDOFF_APP_ID,
+        "code_verifier": code_verifier,
+    });
+    let resp = client
+        .post(&url)
+        .header("Accept", "application/json")
+        .header(EIGNA_PROTOCOL_HEADER, EIGNA_PROTOCOL_HEADER_VALUE)
+        .json(&payload)
+        .send()
+        .map_err(|e| format!("Could not reach {url}: {e}"))?;
+    let status = resp.status().as_u16();
+    let set_cookies: Vec<String> = resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_string))
+        .collect();
+    let cookie_refs: Vec<&str> = set_cookies.iter().map(String::as_str).collect();
+    let body = resp
+        .text()
+        .map_err(|e| format!("Failed reading handoff exchange response: {e}"))?;
+    parse_handoff_exchange_response(status, &body, &cookie_refs)
+}
+
+/// Fetches the current session profile and `memberships` via `GET <gateway>/auth/session`.
+pub fn fetch_eigna_session(
+    gateway_url: &str,
+    session_cookie: &str,
+) -> Result<EignaAccount, String> {
+    crate::pq_vault::install_pq_tls_provider();
+    let base = gateway_url.trim_end_matches('/');
+    let url = format!("{base}/auth/session");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .header("Cookie", session_cookie)
+        .header("Origin", EIGNA_ORIGIN_HEADER_VALUE)
+        .header(EIGNA_PROTOCOL_HEADER, EIGNA_PROTOCOL_HEADER_VALUE)
+        .send()
+        .map_err(|e| format!("Could not reach {url}: {e}"))?;
+    let status = resp.status().as_u16();
+    let body = resp
+        .text()
+        .map_err(|e| format!("Failed reading session response: {e}"))?;
+    if status != 200 {
+        return Err(format!("Eigna session returned HTTP {status}."));
+    }
+    parse_session_response(&body)
+}
+
+/// Switches the active company workspace via `POST <gateway>/auth/switch-org`, returning
+/// the updated `EignaAccount` and rotated `Set-Cookie` pair.
+pub fn switch_eigna_org(
+    gateway_url: &str,
+    session_cookie: &str,
+    org_slug: &str,
+) -> Result<(EignaAccount, Option<String>), String> {
+    crate::pq_vault::install_pq_tls_provider();
+    let slug = org_slug.trim();
+    if slug.is_empty() {
+        return Err("Organization slug cannot be empty.".into());
+    }
+    let base = gateway_url.trim_end_matches('/');
+    let url = format!("{base}/auth/switch-org");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+    let payload = serde_json::json!({ "org_slug": slug });
+    let resp = client
+        .post(&url)
+        .header("Accept", "application/json")
+        .header("Cookie", session_cookie)
+        .header("Origin", EIGNA_ORIGIN_HEADER_VALUE)
+        .header(EIGNA_PROTOCOL_HEADER, EIGNA_PROTOCOL_HEADER_VALUE)
+        .json(&payload)
+        .send()
+        .map_err(|e| format!("Could not reach {url}: {e}"))?;
+    let status = resp.status().as_u16();
+    let set_cookies: Vec<String> = resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_string))
+        .collect();
+    let cookie_refs: Vec<&str> = set_cookies.iter().map(String::as_str).collect();
+    let body = resp
+        .text()
+        .map_err(|e| format!("Failed reading switch-org response: {e}"))?;
+    if status != 200 {
+        return Err(format!(
+            "Could not switch company workspace (HTTP {status})."
+        ));
+    }
+    let account = parse_session_response(&body)?;
+    let rotated_cookie = extract_session_cookie(&cookie_refs);
+    Ok((account, rotated_cookie))
+}
+
+/// Requests a short-lived gateway delegation bearer token using the member session cookie.
+pub fn issue_eigna_delegation(gateway_url: &str, session_cookie: &str) -> Option<String> {
+    crate::pq_vault::install_pq_tls_provider();
+    let base = gateway_url.trim_end_matches('/');
+    let url = format!("{base}/auth/delegations");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let payload = serde_json::json!({
+        "models": [],
+        "scopes": ["models:read", "chat:invoke", "mcp:list_models", "mcp:chat"],
+        "ttl_seconds": 900,
+    });
+    let resp = client
+        .post(&url)
+        .header("Cookie", session_cookie)
+        .header("Origin", EIGNA_ORIGIN_HEADER_VALUE)
+        .header(EIGNA_PROTOCOL_HEADER, EIGNA_PROTOCOL_HEADER_VALUE)
+        .json(&payload)
+        .send()
+        .ok()?;
+    if resp.status().as_u16() != 201 {
+        return None;
+    }
+    let val: serde_json::Value = resp.json().ok()?;
+    val.get("token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Fetches the signed-in user's full Eigna Base + Company + Custom models directly via
+/// `GET <gateway>/v1/models` using the verified session cookie (zero stale delegation
+/// filtering out `eigna-base`).
+pub fn fetch_eigna_models_with_session(
+    gateway_url: &str,
+    session_cookie: &str,
+    _existing_delegation: Option<&str>,
+) -> Result<(Vec<ModelItem>, Option<String>), String> {
+    crate::pq_vault::install_pq_tls_provider();
+    let base = gateway_url.trim_end_matches('/');
+    let url = if base.ends_with("/v1") {
+        format!("{base}/models")
+    } else {
+        format!("{base}/v1/models")
+    };
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| format!("HTTP client error: {e}"))?;
+
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .header("Cookie", session_cookie)
+        .header("Origin", EIGNA_ORIGIN_HEADER_VALUE)
+        .header(EIGNA_PROTOCOL_HEADER, EIGNA_PROTOCOL_HEADER_VALUE)
+        .send()
+        .map_err(|e| format!("Could not reach {url}: {e}"))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .map_err(|e| format!("Could not read response from {url}: {e}"))?;
+    if !status.is_success() {
+        return Err(format!(
+            "Eigna models returned HTTP {}: {}",
+            status.as_u16(),
+            body.chars().take(200).collect::<String>()
+        ));
+    }
+    let models = crate::executor::parse_eigna_models_response(&body)?;
+    Ok((models, None))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HealthStatus {
+    pub ok: bool,
+    pub server_url: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CoWorker {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub status: String, // "idle" | "working" | "listening" | "sleeping"
+    pub responsibilities: Vec<String>,
+    #[serde(default)]
+    pub ownerless: bool,
+    #[serde(default)]
+    pub outfit_id: Option<String>,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub harness_id: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: ReasoningEffort,
+    #[serde(default)]
+    pub runtime_mode: SandboxRuntimeMode,
+    #[serde(default)]
+    pub cloud_vm_state: CloudVmPowerState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConversationSummary {
+    pub id: String,
+    pub title: String,
+    pub coworker_id: String,
+    pub preview: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub has_unread: bool,
+    #[serde(default)]
+    pub engine_account_id: Option<String>,
+    #[serde(default)]
+    pub model_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChatMessage {
+    pub id: String,
+    pub role: String, // "user" | "assistant" | "tool"
+    pub content: String,
+    pub timestamp: String,
+    #[serde(default)]
+    pub engine_label: Option<String>,
+    #[serde(default)]
+    pub routing_receipt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovalItem {
+    pub id: String,
+    pub coworker_id: String,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    pub title: String,
+    pub detail: String,
+    pub status: String, // "pending" | "approved" | "denied"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginItem {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub enabled: bool,
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelItem {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub status: String, // "ready" | "warming" | "learning" | "asleep"
+    pub version: String,
+    pub auto_learning_units: u32,
+    pub auto_learning_target: u32,
+    #[serde(default)]
+    pub tier: EignaModelTier,
+    #[serde(default)]
+    pub business: Option<String>,
+    #[serde(default)]
+    pub variant: Option<String>,
+    #[serde(default)]
+    pub pack_kind: Option<String>,
+    #[serde(default)]
+    pub readiness: Option<String>,
+    #[serde(default)]
+    pub missing: Vec<String>,
+    #[serde(default)]
+    pub serving_state: Option<String>,
+    #[serde(default)]
+    pub protocol_uri: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ComputerState {
+    pub status: String, // "awake" | "asleep" | "starting"
+    pub active_coworker: String,
+    pub uptime_label: String,
+    pub recent_events: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApprovalDecisionPayload {
+    pub approve: bool,
+    pub decision: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginTogglePayload {
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct EignaBotsClient {
+    pub base_url: String,
+    http: reqwest::blocking::Client,
+}
+
+impl EignaBotsClient {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        crate::pq_vault::install_pq_tls_provider();
+        let base_url = base_url.into().trim_end_matches('/').to_string();
+        let mut default_headers = HeaderMap::new();
+        let cap_name = HeaderName::from_static("eigna-bots-capabilities");
+        let cap_value = HeaderValue::from_str(&default_capabilities_header_value())
+            .expect("valid Eigna-Bots-Capabilities header value");
+        default_headers.insert(cap_name, cap_value);
+        let http = reqwest::blocking::Client::builder()
+            .default_headers(default_headers)
+            .timeout(Duration::from_secs(4))
+            .build()
+            .expect("build reqwest blocking client");
+        Self { base_url, http }
+    }
+
+    pub fn capabilities_header(&self) -> (&'static str, String) {
+        (CAPABILITIES_HEADER, default_capabilities_header_value())
+    }
+
+    pub fn from_env() -> Self {
+        let url = std::env::var("EIGNA_BOTS_SERVER_URL")
+            .or_else(|_| std::env::var("CORPO_SERVER_URL"))
+            .unwrap_or_else(|_| "http://127.0.0.1:3021".to_string());
+        Self::new(url)
+    }
+
+    pub fn check_health(&self) -> HealthStatus {
+        let url = self.endpoint_url("/health");
+        match self.http.get(&url).send() {
+            Ok(resp) if resp.status().is_success() => HealthStatus {
+                ok: true,
+                server_url: self.base_url.clone(),
+                detail: format!("Connected ({})", resp.status().as_u16()),
+            },
+            Ok(resp) => HealthStatus {
+                ok: false,
+                server_url: self.base_url.clone(),
+                detail: format!("Server returned {}", resp.status().as_u16()),
+            },
+            Err(err) => HealthStatus {
+                ok: false,
+                server_url: self.base_url.clone(),
+                detail: format!("Offline: {}", err),
+            },
+        }
+    }
+
+    pub fn fetch_coworkers(&self) -> Result<Vec<CoWorker>, String> {
+        let url = self.endpoint_url("/api/coworkers");
+        let body = self.get_text(&url)?;
+        Self::parse_coworkers_json(&body)
+            .map_err(|err| format!("Failed to parse coworkers from {}: {}", url, err))
+    }
+
+    pub fn fetch_approvals(&self) -> Result<Vec<ApprovalItem>, String> {
+        let url = self.endpoint_url("/api/approvals");
+        let body = self.get_text(&url)?;
+        Self::parse_approvals_json(&body)
+            .map_err(|err| format!("Failed to parse approvals from {}: {}", url, err))
+    }
+
+    pub fn fetch_plugins(&self) -> Result<Vec<PluginItem>, String> {
+        let url = self.endpoint_url("/api/plugins");
+        let body = self.get_text(&url)?;
+        Self::parse_plugins_json(&body)
+            .map_err(|err| format!("Failed to parse plugins from {}: {}", url, err))
+    }
+
+    pub fn fetch_models(&self) -> Result<Vec<ModelItem>, String> {
+        let url = self.endpoint_url("/api/models");
+        let body = self.get_text(&url)?;
+        Self::parse_models_json(&body)
+            .map_err(|err| format!("Failed to parse models from {}: {}", url, err))
+    }
+
+    pub fn decide_approval(&self, id: &str, approve: bool) -> Result<ApprovalItem, String> {
+        let clean_id = validate_resource_id(id)?;
+        let url = self.endpoint_url(&format!("/api/approvals/{}/decide", clean_id));
+        let payload = ApprovalDecisionPayload {
+            approve,
+            decision: if approve {
+                "approved".to_string()
+            } else {
+                "denied".to_string()
+            },
+        };
+        self.send_json(self.http.post(&url).json(&payload), &url)
+    }
+
+    pub fn toggle_plugin(&self, id: &str, enabled: bool) -> Result<PluginItem, String> {
+        let clean_id = validate_resource_id(id)?;
+        let url = self.endpoint_url(&format!("/api/plugins/{}", clean_id));
+        let payload = PluginTogglePayload { enabled };
+        self.send_json(self.http.patch(&url).json(&payload), &url)
+    }
+
+    /// Stops a server-carried turn for `agent_id` in `thread_id`.
+    pub fn stop_carried_turn(&self, agent_id: &str, thread_id: &str) -> Result<(), String> {
+        let clean_agent = validate_resource_id(agent_id)?;
+        let clean_thread = validate_resource_id(thread_id)?;
+        let url = self.endpoint_url(&format!(
+            "/api/copilotkit/agent/{}/stop/{}",
+            clean_agent, clean_thread
+        ));
+        self.send_empty(self.http.post(&url), &url)
+    }
+
+    /// Detects locally installed CLI and HTTP AI engines (`GET /api/engines/local/detect`).
+    pub fn detect_local_engines(&self) -> Result<Vec<DetectedLocalEngine>, String> {
+        let url = self.endpoint_url("/api/engines/local/detect");
+        let resp: LocalEnginesDetectResponse = self.send_json(self.http.get(&url), &url)?;
+        Ok(resp.engines)
+    }
+
+    /// Lists connected engine accounts and per-Bot bindings (`GET /api/engines/accounts`).
+    pub fn list_engine_accounts(&self) -> Result<EngineAccountsResponse, String> {
+        let url = self.endpoint_url("/api/engines/accounts");
+        self.send_json(self.http.get(&url), &url)
+    }
+
+    /// Creates a new engine account (`POST /api/engines/accounts`).
+    pub fn create_engine_account(
+        &self,
+        payload: &CreateEngineAccountPayload,
+    ) -> Result<EngineAccount, String> {
+        let url = self.endpoint_url("/api/engines/accounts");
+        let resp: CreateEngineAccountResponse =
+            self.send_json(self.http.post(&url).json(payload), &url)?;
+        Ok(resp.account)
+    }
+
+    /// Deletes a connected engine account (`DELETE /api/engines/accounts/:id`).
+    pub fn delete_engine_account(&self, id: &str) -> Result<DeleteEngineAccountResponse, String> {
+        let clean_id = validate_resource_id(id)?;
+        let url = self.endpoint_url(&format!("/api/engines/accounts/{}", clean_id));
+        self.send_json(self.http.delete(&url), &url)
+    }
+
+    /// Assigns or clears an engine account binding for a Bot (`PUT /api/engines/bindings/:agentId`).
+    pub fn set_coworker_engine(
+        &self,
+        agent_id: &str,
+        binding: &SetCoworkerEnginePayload,
+    ) -> Result<AgentEngineBinding, String> {
+        let clean_agent = validate_resource_id(agent_id)?;
+        let url = self.endpoint_url(&format!("/api/engines/bindings/{}", clean_agent));
+        let resp: SetCoworkerEngineResponse =
+            self.send_json(self.http.put(&url).json(binding), &url)?;
+        Ok(resp.binding)
+    }
+
+    /// Lists discovered local sessions for 1-click import (`GET /api/imports/local-sessions`).
+    pub fn list_local_sessions(&self) -> Result<LocalSessionsResponse, String> {
+        let url = self.endpoint_url("/api/imports/local-sessions");
+        self.send_json(self.http.get(&url), &url)
+    }
+
+    /// Imports a discovered local session into a Bot (`POST /api/imports/local-sessions/import`).
+    pub fn import_local_session(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+    ) -> Result<ImportResult, String> {
+        let clean_session = session_id.trim();
+        if clean_session.is_empty() {
+            return Err("Session id cannot be empty.".to_string());
+        }
+        let clean_agent = match agent_id {
+            Some(id) => Some(validate_resource_id(id)?.to_string()),
+            None => None,
+        };
+        let url = self.endpoint_url("/api/imports/local-sessions/import");
+        let payload = ImportLocalSessionPayload {
+            session_id: clean_session.to_string(),
+            agent_id: clean_agent,
+        };
+        self.send_json(self.http.post(&url).json(&payload), &url)
+    }
+
+    /// Reads a natural-language routine sentence (`POST /api/routines/read`).
+    pub fn read_routine_sentence(
+        &self,
+        sentence: &str,
+        timezone: Option<&str>,
+    ) -> Result<RoutineReading, String> {
+        let trimmed = sentence.trim();
+        if trimmed.is_empty() {
+            return Err("Routine sentence cannot be empty.".to_string());
+        }
+        let url = self.endpoint_url("/api/routines/read");
+        let payload = ReadRoutineSentencePayload {
+            sentence: trimmed.to_string(),
+            timezone: timezone
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty()),
+        };
+        self.send_json(self.http.post(&url).json(&payload), &url)
+    }
+
+    /// Lists the caller's routines (`GET /api/routines`).
+    pub fn list_routines(&self) -> Result<RoutinesListResponse, String> {
+        let url = self.endpoint_url("/api/routines");
+        self.send_json(self.http.get(&url), &url)
+    }
+
+    /// Creates a routine (`POST /api/routines`).
+    pub fn create_routine(&self, payload: &CreateRoutinePayload) -> Result<RoutineSummary, String> {
+        let url = self.endpoint_url("/api/routines");
+        let resp: CreateRoutineResponse =
+            self.send_json(self.http.post(&url).json(payload), &url)?;
+        Ok(resp.routine)
+    }
+
+    /// Deletes a routine (`DELETE /api/routines/:id`).
+    pub fn delete_routine(&self, id: &str) -> Result<(), String> {
+        let clean_id = validate_resource_id(id)?;
+        let url = self.endpoint_url(&format!("/api/routines/{}", clean_id));
+        self.send_empty(self.http.delete(&url), &url)
+    }
+
+    /// Builds the paged plugin directory URL (`GET /composio/apps?limit=...&cursor=...&q=...`).
+    pub fn plugins_page_url(
+        &self,
+        limit: usize,
+        cursor: Option<&str>,
+        query: Option<&str>,
+    ) -> String {
+        let mut params = vec![format!("limit={}", limit.clamp(1, 200))];
+        if let Some(c) = cursor.map(str::trim).filter(|c| !c.is_empty()) {
+            params.push(format!("cursor={}", encode_query_component(c)));
+        }
+        if let Some(q) = query.map(str::trim).filter(|q| !q.is_empty()) {
+            params.push(format!("q={}", encode_query_component(q)));
+        }
+        self.endpoint_url(&format!("/composio/apps?{}", params.join("&")))
+    }
+
+    /// Fetches a page of directory plugins (`GET /composio/apps?limit=...&cursor=...&q=...`).
+    pub fn list_plugins_page(
+        &self,
+        limit: usize,
+        cursor: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<PagedPluginsResponse, String> {
+        let url = self.plugins_page_url(limit, cursor, query);
+        self.send_json(self.http.get(&url), &url)
+    }
+
+    pub fn parse_coworkers_json(raw: &str) -> Result<Vec<CoWorker>, serde_json::Error> {
+        serde_json::from_str(raw)
+    }
+
+    pub fn parse_approvals_json(raw: &str) -> Result<Vec<ApprovalItem>, serde_json::Error> {
+        serde_json::from_str(raw)
+    }
+
+    pub fn parse_approval_json(raw: &str) -> Result<ApprovalItem, serde_json::Error> {
+        serde_json::from_str(raw)
+    }
+
+    pub fn parse_plugins_json(raw: &str) -> Result<Vec<PluginItem>, serde_json::Error> {
+        serde_json::from_str(raw)
+    }
+
+    pub fn parse_plugin_json(raw: &str) -> Result<PluginItem, serde_json::Error> {
+        serde_json::from_str(raw)
+    }
+
+    pub fn parse_models_json(raw: &str) -> Result<Vec<ModelItem>, serde_json::Error> {
+        serde_json::from_str(raw)
+    }
+
+    fn endpoint_url(&self, path: &str) -> String {
+        format!("{}{}", self.base_url, path)
+    }
+
+    fn get_text(&self, url: &str) -> Result<String, String> {
+        let resp = self
+            .http
+            .get(url)
+            .send()
+            .map_err(|err| format!("Request to {} failed: {}", url, err))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!(
+                "Server returned HTTP {} for {}",
+                status.as_u16(),
+                url
+            ));
+        }
+        resp.text()
+            .map_err(|err| format!("Failed to read response body from {}: {}", url, err))
+    }
+
+    fn send_json<T: DeserializeOwned>(
+        &self,
+        req: reqwest::blocking::RequestBuilder,
+        url: &str,
+    ) -> Result<T, String> {
+        let resp = req
+            .send()
+            .map_err(|err| format!("Request to {} failed: {}", url, err))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!(
+                "Server returned HTTP {} for {}",
+                status.as_u16(),
+                url
+            ));
+        }
+        let body = resp
+            .text()
+            .map_err(|err| format!("Failed to read response body from {}: {}", url, err))?;
+        serde_json::from_str(&body)
+            .map_err(|err| format!("Failed to parse JSON response from {}: {}", url, err))
+    }
+
+    fn send_empty(&self, req: reqwest::blocking::RequestBuilder, url: &str) -> Result<(), String> {
+        let resp = req
+            .send()
+            .map_err(|err| format!("Request to {} failed: {}", url, err))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!(
+                "Server returned HTTP {} for {}",
+                status.as_u16(),
+                url
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+fn validate_resource_id(id: &str) -> Result<&str, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return Err(format!("Invalid resource id: {:?}", id));
+    }
+    Ok(trimmed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MOCK_COWORKERS_JSON: &str = r#"[
+        {
+            "id": "cw-finance",
+            "name": "Finance Ops",
+            "role": "Finance",
+            "status": "working",
+            "responsibilities": ["Reconcile invoices", "Flag anomalies"]
+        },
+        {
+            "id": "cw-engineering",
+            "name": "Code Reviewer",
+            "role": "Engineering",
+            "status": "idle",
+            "responsibilities": ["Pull request triage", "Release verification"]
+        }
+    ]"#;
+
+    const MOCK_APPROVALS_JSON: &str = r#"[
+        {
+            "id": "apr-1",
+            "coworker_id": "cw-finance",
+            "title": "Send Q4 summary",
+            "detail": "Post to #finance",
+            "status": "pending"
+        },
+        {
+            "id": "apr-2",
+            "coworker_id": "cw-engineering",
+            "title": "Tag release v2.1.0",
+            "detail": "Create signed tag on main",
+            "status": "approved"
+        }
+    ]"#;
+
+    const MOCK_PLUGINS_JSON: &str = r#"[
+        {
+            "id": "plg-github",
+            "name": "GitHub",
+            "description": "Read repos and pull requests",
+            "enabled": true,
+            "scope": "company"
+        },
+        {
+            "id": "plg-slack",
+            "name": "Slack",
+            "description": "Team channels and status updates",
+            "enabled": false,
+            "scope": "company"
+        }
+    ]"#;
+
+    const MOCK_MODELS_JSON: &str = r#"[
+        {
+            "id": "mod-code",
+            "name": "Eigna Coding",
+            "kind": "coding",
+            "status": "ready",
+            "version": "v2.0.0",
+            "auto_learning_units": 64,
+            "auto_learning_target": 100
+        },
+        {
+            "id": "mod-business",
+            "name": "Eigna Business",
+            "kind": "business",
+            "status": "learning",
+            "version": "v1.1.0",
+            "auto_learning_units": 45,
+            "auto_learning_target": 100
+        }
+    ]"#;
+
+    #[test]
+    fn parses_recorded_coworkers_and_approvals() {
+        let cws = EignaBotsClient::parse_coworkers_json(MOCK_COWORKERS_JSON).unwrap();
+        assert_eq!(cws.len(), 2);
+        assert_eq!(cws[0].id, "cw-finance");
+        assert_eq!(cws[0].responsibilities.len(), 2);
+        assert_eq!(cws[1].status, "idle");
+
+        let approvals = EignaBotsClient::parse_approvals_json(MOCK_APPROVALS_JSON).unwrap();
+        assert_eq!(approvals.len(), 2);
+        assert_eq!(approvals[0].status, "pending");
+        assert_eq!(approvals[1].status, "approved");
+    }
+
+    #[test]
+    fn parses_recorded_plugins_and_models() {
+        let plugins = EignaBotsClient::parse_plugins_json(MOCK_PLUGINS_JSON).unwrap();
+        assert_eq!(plugins.len(), 2);
+        assert!(plugins[0].enabled);
+        assert!(!plugins[1].enabled);
+
+        let models = EignaBotsClient::parse_models_json(MOCK_MODELS_JSON).unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].kind, "coding");
+        assert_eq!(models[0].auto_learning_units, 64);
+        assert_eq!(models[1].status, "learning");
+    }
+
+    #[test]
+    fn parses_recorded_single_approval_and_plugin_mutations() {
+        let approved_json = r#"{
+            "id": "apr-1",
+            "coworker_id": "cw-finance",
+            "title": "Send Q4 summary",
+            "detail": "Post to #finance",
+            "status": "approved"
+        }"#;
+        let denied_json = r#"{
+            "id": "apr-1",
+            "coworker_id": "cw-finance",
+            "title": "Send Q4 summary",
+            "detail": "Post to #finance",
+            "status": "denied"
+        }"#;
+        assert_eq!(
+            EignaBotsClient::parse_approval_json(approved_json)
+                .unwrap()
+                .status,
+            "approved"
+        );
+        assert_eq!(
+            EignaBotsClient::parse_approval_json(denied_json)
+                .unwrap()
+                .status,
+            "denied"
+        );
+
+        let toggled_plugin_json = r#"{
+            "id": "plg-slack",
+            "name": "Slack",
+            "description": "Team channels and status updates",
+            "enabled": true,
+            "scope": "company"
+        }"#;
+        let plugin = EignaBotsClient::parse_plugin_json(toggled_plugin_json).unwrap();
+        assert_eq!(plugin.id, "plg-slack");
+        assert!(plugin.enabled);
+    }
+
+    #[test]
+    fn handles_empty_lists_and_malformed_json() {
+        assert!(EignaBotsClient::parse_coworkers_json("[]")
+            .unwrap()
+            .is_empty());
+        assert!(EignaBotsClient::parse_approvals_json("[]")
+            .unwrap()
+            .is_empty());
+        assert!(EignaBotsClient::parse_plugins_json("[]")
+            .unwrap()
+            .is_empty());
+        assert!(EignaBotsClient::parse_models_json("[]").unwrap().is_empty());
+
+        assert!(EignaBotsClient::parse_coworkers_json("{not valid").is_err());
+        assert!(EignaBotsClient::parse_approvals_json(r#"[{"id": 123}]"#).is_err());
+        assert!(EignaBotsClient::parse_plugins_json(r#"{"id":"plg-1"}"#).is_err());
+        assert!(EignaBotsClient::parse_models_json(r#"[{"id":"m-1"}]"#).is_err());
+    }
+
+    #[test]
+    fn normalizes_base_url_and_builds_api_endpoints() {
+        let client = EignaBotsClient::new("http://127.0.0.1:3021///");
+        assert_eq!(client.base_url, "http://127.0.0.1:3021");
+        assert_eq!(
+            client.endpoint_url("/api/coworkers"),
+            "http://127.0.0.1:3021/api/coworkers"
+        );
+        assert_eq!(
+            client.endpoint_url("/api/approvals"),
+            "http://127.0.0.1:3021/api/approvals"
+        );
+        assert_eq!(
+            client.endpoint_url("/api/plugins"),
+            "http://127.0.0.1:3021/api/plugins"
+        );
+        assert_eq!(
+            client.endpoint_url("/api/models"),
+            "http://127.0.0.1:3021/api/models"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_resource_ids_before_network_call() {
+        let client = EignaBotsClient::new("http://127.0.0.1:3021");
+        assert!(client.decide_approval("", true).is_err());
+        assert!(client.decide_approval("   ", false).is_err());
+        assert!(client.decide_approval("../admin", true).is_err());
+        assert!(client.decide_approval("apr/1", true).is_err());
+        assert!(client.toggle_plugin("", true).is_err());
+        assert!(client.toggle_plugin("plg?force=1", false).is_err());
+        assert!(client.toggle_plugin("plg#frag", true).is_err());
+    }
+
+    #[test]
+    fn serializes_mutation_payloads_consistently() {
+        let approve_payload = ApprovalDecisionPayload {
+            approve: true,
+            decision: "approved".into(),
+        };
+        let encoded = serde_json::to_string(&approve_payload).unwrap();
+        let decoded: ApprovalDecisionPayload = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, approve_payload);
+
+        let toggle_payload = PluginTogglePayload { enabled: false };
+        let encoded = serde_json::to_string(&toggle_payload).unwrap();
+        let decoded: PluginTogglePayload = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, toggle_payload);
+    }
+
+    #[test]
+    fn configures_eigna_bots_capabilities_header_and_builds_paged_plugin_urls() {
+        let client = EignaBotsClient::new("http://127.0.0.1:3021/");
+        let (header_name, header_value) = client.capabilities_header();
+        assert_eq!(header_name, "Eigna-Bots-Capabilities");
+        assert_eq!(header_value, "computer-step-taken conversation-work-turn");
+
+        assert_eq!(
+            client.plugins_page_url(25, None, None),
+            "http://127.0.0.1:3021/composio/apps?limit=25"
+        );
+        assert_eq!(
+            client.plugins_page_url(50, Some("50"), Some("google drive")),
+            "http://127.0.0.1:3021/composio/apps?limit=50&cursor=50&q=google%20drive"
+        );
+        // Limit is clamped to server bounds (1..=200).
+        assert_eq!(
+            client.plugins_page_url(999, None, None),
+            "http://127.0.0.1:3021/composio/apps?limit=200"
+        );
+    }
+
+    #[test]
+    fn validates_v2_mutation_ids_and_parses_ownerless_coworker() {
+        let client = EignaBotsClient::new("http://127.0.0.1:3021");
+        assert!(client.stop_carried_turn("../bad", "th-1").is_err());
+        assert!(client.stop_carried_turn("cw-1", "th/bad").is_err());
+        assert!(client.delete_engine_account("eng?drop=1").is_err());
+        assert!(client.delete_routine("").is_err());
+        assert!(client.read_routine_sentence("   ", None).is_err());
+        assert!(client.import_local_session("   ", None).is_err());
+        assert!(client
+            .import_local_session("claude-code:1234", Some("../bad"))
+            .is_err());
+
+        let ownerless_json = r#"[{
+            "id": "cw-shared",
+            "name": "Company Desk",
+            "role": "Shared",
+            "status": "idle",
+            "responsibilities": ["Triage"],
+            "ownerless": true
+        }]"#;
+        let parsed = EignaBotsClient::parse_coworkers_json(ownerless_json).unwrap();
+        assert!(parsed[0].ownerless);
+    }
+
+    #[test]
+    fn generates_rfc7636_pkce_s256_challenge_and_resolves_gateway_url() {
+        // RFC 7636 Appendix B test vector.
+        let rfc_verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert_eq!(
+            pkce_s256_challenge(rfc_verifier),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+
+        let pair = generate_pkce_s256().unwrap();
+        assert_eq!(pair.verifier.len(), 64);
+        assert!(pair
+            .verifier
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')));
+        assert_eq!(pair.challenge, pkce_s256_challenge(&pair.verifier));
+        assert!(!pair.challenge.contains('='));
+
+        assert_eq!(
+            resolve_eigna_gateway_url_from(None, None),
+            "https://api.eigna.ai"
+        );
+        assert_eq!(
+            resolve_eigna_gateway_url_from(
+                Some("https://staging.api.eigna.ai/"),
+                Some("https://api.eigna.ai")
+            ),
+            "https://staging.api.eigna.ai"
+        );
+        assert_eq!(
+            resolve_eigna_gateway_url_from(Some("  "), Some("https://custom.eigna.ai///")),
+            "https://custom.eigna.ai"
+        );
+    }
+
+    #[test]
+    fn parses_recorded_eigna_handoff_start_pending_complete_and_refused_responses() {
+        // Recorded live shape from POST https://api.eigna.ai/auth/handoffs/start (HTTP 201).
+        let start_json = r#"{
+            "authorization_url": "https://app.eigna.ai/app?handoff_id=fa9fec78-6529-4762-afa3-708481f3c6fa",
+            "expires_at": "2026-12-03T13:50:56Z",
+            "handoff_id": "fa9fec78-6529-4762-afa3-708481f3c6fa",
+            "object": "auth.handoff",
+            "status": "waiting"
+        }"#;
+        let started = parse_handoff_start_response(start_json).unwrap();
+        assert_eq!(started.handoff_id, "fa9fec78-6529-4762-afa3-708481f3c6fa");
+        assert_eq!(
+            started.authorization_url,
+            "https://app.eigna.ai/app?handoff_id=fa9fec78-6529-4762-afa3-708481f3c6fa"
+        );
+
+        // Recorded live shape from POST https://api.eigna.ai/auth/handoffs/exchange (HTTP 202).
+        let pending_json = r#"{
+            "expires_at": "2026-12-03T13:50:56Z",
+            "handoff_id": "fa9fec78-6529-4762-afa3-708481f3c6fa",
+            "object": "auth.handoff.pending",
+            "status": "waiting"
+        }"#;
+        let pending = parse_handoff_exchange_response(202, pending_json, &[]).unwrap();
+        assert_eq!(
+            pending,
+            HandoffExchangeOutcome::Pending {
+                status: "waiting".into(),
+                expires_at: "2026-12-03T13:50:56Z".into(),
+            }
+        );
+
+        // Recorded shape for HTTP 200 completed handoff + memberships + Set-Cookie header.
+        let complete_json = r#"{
+            "object": "auth.handoff.session",
+            "session": {
+                "org_id": "org_eigna_labs",
+                "org_slug": "eigna-labs",
+                "org_display_name": "Eigna Labs",
+                "org_sector": "technology",
+                "user": {
+                    "id": "usr_owner_1",
+                    "email": "founder@eigna.ai",
+                    "name": "Omar",
+                    "role": "admin"
+                },
+                "memberships": [
+                    {
+                        "org_id": "org_eigna_labs",
+                        "org_slug": "eigna-labs",
+                        "org_display_name": "Eigna Labs",
+                        "org_sector": "technology",
+                        "role": "admin"
+                    },
+                    {
+                        "org_id": "org_acme_fin",
+                        "org_slug": "acme-fin",
+                        "org_display_name": "Acme Capital",
+                        "org_sector": "finance",
+                        "role": "member"
+                    }
+                ]
+            },
+            "onboarding": {
+                "object": "auth.onboarding",
+                "org_id": "org_eigna_labs",
+                "company_id": "11111111-2222-3333-4444-555555555555",
+                "company_setup": "complete",
+                "member_setup": "complete"
+            }
+        }"#;
+        let cookies = [
+            "theme=light; Path=/",
+            "__Host-eigna=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789; Path=/; HttpOnly; Secure; SameSite=Strict",
+        ];
+        let completed = parse_handoff_exchange_response(200, complete_json, &cookies).unwrap();
+        match completed {
+            HandoffExchangeOutcome::Complete {
+                account,
+                session_cookie,
+            } => {
+                assert!(account.approved);
+                assert_eq!(account.email, "founder@eigna.ai");
+                assert_eq!(account.display_name(), "Omar");
+                assert_eq!(account.org_id, "org_eigna_labs");
+                assert_eq!(account.org_name, "Eigna Labs");
+                assert_eq!(account.memberships.len(), 2);
+                assert_eq!(account.memberships[1].org_slug, "acme-fin");
+                assert_eq!(
+                    account.company_id.as_deref(),
+                    Some("11111111-2222-3333-4444-555555555555")
+                );
+                assert_eq!(
+                    session_cookie.as_deref(),
+                    Some("__Host-eigna=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+                );
+            }
+            other => panic!("expected Complete, got {other:?}"),
+        }
+
+        // Recorded shape for HTTP 403 company_not_approved refusal.
+        let unapproved_json = r#"{
+            "error": {
+                "type": "gateway_error",
+                "message": "Sign-in hand-off refused.",
+                "code": "company_not_approved"
+            }
+        }"#;
+        let unapproved = parse_handoff_exchange_response(403, unapproved_json, &[]).unwrap();
+        assert!(matches!(
+            unapproved,
+            HandoffExchangeOutcome::Refused { code, message }
+                if code == "company_not_approved" && message.contains("not approved in HQ")
+        ));
+
+        // Recorded shape for GET /auth/session and POST /auth/switch-org.
+        let session_json = r#"{
+            "org_id": "org_acme_fin",
+            "org_slug": "acme-fin",
+            "org_display_name": "Acme Capital",
+            "org_sector": "finance",
+            "user": {
+                "id": "usr_owner_2",
+                "name": null,
+                "email": "founder@eigna.ai",
+                "role": "member"
+            },
+            "memberships": [
+                {
+                    "org_id": "org_eigna_labs",
+                    "org_slug": "eigna-labs",
+                    "org_display_name": "Eigna Labs",
+                    "org_sector": "technology",
+                    "role": "admin"
+                },
+                {
+                    "org_id": "org_acme_fin",
+                    "org_slug": "acme-fin",
+                    "org_display_name": "Acme Capital",
+                    "org_sector": "finance",
+                    "role": "member"
+                }
+            ]
+        }"#;
+        let switched = parse_session_response(session_json).unwrap();
+        assert!(switched.approved);
+        assert_eq!(switched.org_slug, "acme-fin");
+        assert_eq!(switched.memberships.len(), 2);
+
+        // Canonical eigna:// URI helpers.
+        assert_eq!(
+            eigna_model_uri(Some("eigna-labs"), "eigna-base", EignaModelTier::Base)
+                .unwrap()
+                .canonical(),
+            "eigna://base/eigna-base"
+        );
+        assert_eq!(
+            eigna_model_uri(Some("eigna-labs"), "coding-v2", EignaModelTier::Company)
+                .unwrap()
+                .canonical(),
+            "eigna://org/eigna-labs/model/coding-v2"
+        );
+        assert_eq!(
+            eigna_bot_uri("cw-coding").unwrap().canonical(),
+            "eigna://bot/cw-coding"
+        );
+        assert_eq!(eigna_shared_vm_uri().canonical(), "eigna://vm/shared");
+
+        // Recorded shape for HTTP 403 refused handoff.
+        let refused_json = r#"{
+            "error": {
+                "type": "gateway_error",
+                "message": "Sign-in hand-off refused.",
+                "code": "expired"
+            }
+        }"#;
+        let refused = parse_handoff_exchange_response(403, refused_json, &[]).unwrap();
+        assert!(matches!(
+            refused,
+            HandoffExchangeOutcome::Refused { code, .. } if code == "expired"
+        ));
+    }
+
+    #[test]
+    fn handoff_exchange_200_completes_immediately_even_when_onboarding_flags_are_incomplete() {
+        let complete_with_incomplete_onboarding = r#"{
+            "object": "auth.handoff.session",
+            "session": {
+                "org_id": "org_eigna_labs",
+                "org_slug": "eigna-labs",
+                "org_display_name": "Eigna Labs",
+                "org_sector": "technology",
+                "user": {
+                    "id": "usr_owner_1",
+                    "email": "founder@eigna.ai",
+                    "name": "Omar",
+                    "role": "admin"
+                },
+                "memberships": []
+            },
+            "onboarding": {
+                "object": "auth.onboarding",
+                "org_id": "org_eigna_labs",
+                "company_id": "11111111-2222-3333-4444-555555555555",
+                "company_setup": "in_progress",
+                "member_setup": "pending"
+            }
+        }"#;
+        let cookies = [
+            "__Host-eigna=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef; Path=/; HttpOnly; Secure",
+        ];
+        let outcome =
+            parse_handoff_exchange_response(200, complete_with_incomplete_onboarding, &cookies)
+                .unwrap();
+        match outcome {
+            HandoffExchangeOutcome::Complete {
+                account,
+                session_cookie,
+            } => {
+                assert!(account.approved);
+                assert_eq!(account.email, "founder@eigna.ai");
+                assert_eq!(
+                    session_cookie.as_deref(),
+                    Some("__Host-eigna=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                );
+            }
+            other => panic!("200 OK handoff must complete immediately, got {other:?}"),
+        }
+    }
+}

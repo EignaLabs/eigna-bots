@@ -1,0 +1,259 @@
+#cloud-config
+# Production turnkey Ubuntu 24.04 LTS bare-metal / nested-virt KVM + Firecracker + OpenZFS
+# provisioning manifest for `eigna-sandboxd` (Eigna Cloud Bots: 1 isolated microVM per Bot).
+#
+# Invariants enforced at boot:
+# - Hardware virtualization via /dev/kvm and virtio-vsock (vhost_vsock), SMT disabled per VM.
+# - Pinned Firecracker v1.18.0 release verified by SHA-256 before installing /usr/bin/firecracker
+#   and /usr/bin/jailer.
+# - OpenZFS `eigna-pool` with AES-256-GCM native dataset encryption (keys in volatile tmpfs
+#   /run/eigna-sandboxd/keys, wrapped at rest under post-quantum X25519+ML-KEM-1024 envelopes)
+#   and golden Copy-on-Write base snapshot `eigna-pool/base@golden`.
+# - Zero open inbound ports: host firewall denies all unsolicited inbound traffic; control plane
+#   listens strictly on 127.0.0.1:7443 and Bots connect outbound via iroh QUIC / eigna:// PQ relay.
+
+package_update: true
+package_upgrade: true
+
+packages:
+  - ca-certificates
+  - curl
+  - jq
+  - iproute2
+  - nftables
+  - qemu-kvm
+  - tar
+  - ufw
+  - zfsutils-linux
+
+groups:
+  - eigna-jailer
+
+users:
+  - name: eigna-jailer
+    uid: "10000"
+    primary_group: eigna-jailer
+    shell: /usr/sbin/nologin
+    system: true
+    no_create_home: true
+
+write_files:
+  - path: /etc/modules-load.d/eigna-sandboxd.conf
+    permissions: "0644"
+    content: |
+      kvm
+      vhost_vsock
+      tun
+      zfs
+
+  - path: /etc/sysctl.d/99-eigna-sandboxd.conf
+    permissions: "0644"
+    content: |
+      net.ipv4.ip_forward = 1
+      net.ipv4.conf.all.rp_filter = 1
+      net.ipv4.conf.default.rp_filter = 1
+      kernel.unprivileged_bpf_disabled = 1
+      vm.max_map_count = 262144
+
+  - path: /etc/eigna-sandboxd/config.json
+    permissions: "0640"
+    content: |
+      {
+        "poolName": "eigna-pool",
+        "baseSnapshot": "base@golden",
+        "volsRoot": "/var/lib/eigna-sandboxd/vols",
+        "keyRoot": "/run/eigna-sandboxd/keys",
+        "runRoot": "/run/eigna-sandboxd",
+        "kernelImagePath": "/var/lib/eigna-sandboxd/images/vmlinux-6.1",
+        "readonlyRootfsPath": "/var/lib/eigna-sandboxd/images/rootfs-golden.ext4",
+        "relayUrl": "https://relay.eigna.ai",
+        "bindAddr": "127.0.0.1:7443",
+        "defaultVcpuCount": 2,
+        "defaultMemSizeMib": 1024,
+        "jailerUid": 10000,
+        "jailerGid": 10000
+      }
+
+  - path: /etc/systemd/system/eigna-sandboxd.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Eigna Sandbox Daemon (Firecracker microVMs + ZFS CoW + PQ ACP)
+      Documentation=https://docs.eigna.ai
+      After=network-online.target zfs-mount.service local-fs.target
+      Wants=network-online.target zfs-mount.service
+
+      [Service]
+      Type=simple
+      ExecStartPre=/usr/bin/install -d -m 0750 /run/eigna-sandboxd /run/eigna-sandboxd/vms /run/eigna-sandboxd/jailer
+      ExecStartPre=/usr/bin/install -d -m 0700 /run/eigna-sandboxd/keys
+      ExecStartPre=/usr/local/bin/eigna-sandboxd --config /etc/eigna-sandboxd/config.json --check
+      ExecStart=/usr/local/bin/eigna-sandboxd --config /etc/eigna-sandboxd/config.json
+      Restart=on-failure
+      RestartSec=2s
+      LimitNOFILE=65536
+      LimitMEMLOCK=infinity
+      RuntimeDirectory=eigna-sandboxd
+      RuntimeDirectoryMode=0750
+      StateDirectory=eigna-sandboxd
+      StateDirectoryMode=0750
+      ProtectSystem=strict
+      ReadWritePaths=/var/lib/eigna-sandboxd /run/eigna-sandboxd /dev/kvm /dev/zfs /dev/vhost-vsock /dev/net/tun
+      ProtectHome=yes
+      ProtectKernelLogs=yes
+      ProtectClock=yes
+      PrivateTmp=yes
+      RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_VSOCK
+      CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SYS_CHROOT CAP_SETUID CAP_SETGID CAP_MKNOD CAP_DAC_OVERRIDE CAP_FOWNER
+      DevicePolicy=closed
+      DeviceAllow=/dev/kvm rw
+      DeviceAllow=/dev/zfs rw
+      DeviceAllow=/dev/vhost-vsock rw
+      DeviceAllow=/dev/net/tun rw
+      DeviceAllow=/dev/null rw
+      DeviceAllow=/dev/zero rw
+      DeviceAllow=/dev/urandom r
+      DeviceAllow=block-zvol rw
+      StandardOutput=journal
+      StandardError=journal
+      SyslogIdentifier=eigna-sandboxd
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/eigna-sandboxd-sweep.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Eigna Sandbox Idle Auto-Pause Sweep (5-minute scale-to-zero)
+      After=eigna-sandboxd.service
+      Requires=eigna-sandboxd.service
+
+      [Service]
+      Type=oneshot
+      ExecStart=/usr/bin/curl -fsS -X POST http://127.0.0.1:7443/v1/bots/sweep-idle
+
+  - path: /etc/systemd/system/eigna-sandboxd-sweep.timer
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=Run Eigna Sandbox 5-minute idle auto-pause sweep every 60s
+
+      [Timer]
+      OnBootSec=60s
+      OnUnitActiveSec=60s
+      AccuracySec=5s
+
+      [Install]
+      WantedBy=timers.target
+
+  - path: /usr/local/sbin/eigna-sandboxd-bootstrap.sh
+    permissions: "0750"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      FC_VERSION="v1.18.0"
+      ARCH="$(uname -m)"
+      case "${ARCH}" in
+        x86_64)
+          FC_SHA256="1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd"
+          ;;
+        aarch64)
+          FC_SHA256="2a6130ff0338901ff9d7fbd73ce046c6b1c6123889dc84a34d678aa53bd0c0c2"
+          ;;
+        *)
+          echo "Unsupported architecture: ${ARCH}" >&2
+          exit 1
+          ;;
+      esac
+
+      # 1. Load KVM, vsock, TUN, and ZFS kernel modules.
+      modprobe kvm || true
+      modprobe vhost_vsock || true
+      modprobe tun || true
+      modprobe zfs
+      sysctl --system
+
+      # 2. Install pinned Firecracker + Jailer with strict SHA-256 verification.
+      if [ ! -x /usr/bin/firecracker ] || ! /usr/bin/firecracker --version 2>/dev/null | grep -q "${FC_VERSION#v}"; then
+        TMPDIR="$(mktemp -d)"
+        trap 'rm -rf "${TMPDIR}"' EXIT
+        TARBALL="firecracker-${FC_VERSION}-${ARCH}.tgz"
+        URL="https://github.com/firecracker-microvm/firecracker/releases/download/${FC_VERSION}/${TARBALL}"
+        curl -fsSL "${URL}" -o "${TMPDIR}/${TARBALL}"
+        echo "${FC_SHA256}  ${TMPDIR}/${TARBALL}" | sha256sum -c -
+        tar -xzf "${TMPDIR}/${TARBALL}" -C "${TMPDIR}"
+        REL_DIR="${TMPDIR}/release-${FC_VERSION}-${ARCH}"
+        install -m 0755 "${REL_DIR}/firecracker-${FC_VERSION}-${ARCH}" /usr/bin/firecracker
+        install -m 0755 "${REL_DIR}/jailer-${FC_VERSION}-${ARCH}" /usr/bin/jailer
+      fi
+
+      # 3. Prepare host directories and volatile tmpfs key root (keys never stored plaintext on disk).
+      install -d -m 0750 /etc/eigna-sandboxd /var/lib/eigna-sandboxd /var/lib/eigna-sandboxd/images /var/lib/eigna-sandboxd/vols
+      install -d -m 0750 /run/eigna-sandboxd /run/eigna-sandboxd/vms /run/eigna-sandboxd/jailer
+      install -d -m 0700 /run/eigna-sandboxd/keys
+      if ! mountpoint -q /run/eigna-sandboxd/keys; then
+        mount -t tmpfs -o mode=0700,size=64M,noexec,nosuid,nodev tmpfs /run/eigna-sandboxd/keys
+      fi
+
+      # 4. Provision OpenZFS `eigna-pool` with native AES-256-GCM encrypted base + golden CoW snapshot.
+      #    Uses dedicated NVMe device EIGNA_ZFS_DEV (default /dev/nvme1n1 if present), or falls back
+      #    to a sparse loopback image for single-disk nested-virt VMs.
+      if ! zpool list -H -o name eigna-pool >/dev/null 2>&1; then
+        ZFS_DEV="${EIGNA_ZFS_DEV:-/dev/nvme1n1}"
+        if [ -b "${ZFS_DEV}" ] && ! lsblk -no MOUNTPOINT "${ZFS_DEV}" | grep -q '[^[:space:]]'; then
+          BACKING="${ZFS_DEV}"
+        else
+          BACKING="/var/lib/eigna-sandboxd/eigna-pool.img"
+          truncate -s "${EIGNA_ZFS_SPARSE_SIZE:-64G}" "${BACKING}"
+        fi
+        zpool create -f \
+          -o ashift=12 \
+          -o autotrim=on \
+          -O compression=zstd \
+          -O atime=off \
+          -O xattr=sa \
+          -O acltype=posixacl \
+          -O mountpoint=none \
+          eigna-pool "${BACKING}"
+      fi
+
+      if [ ! -f /run/eigna-sandboxd/keys/pool-base.key ]; then
+        head -c 32 /dev/urandom > /run/eigna-sandboxd/keys/pool-base.key
+        chmod 0400 /run/eigna-sandboxd/keys/pool-base.key
+      fi
+
+      if ! zfs list -H -o name eigna-pool/base >/dev/null 2>&1; then
+        zfs create \
+          -o encryption=aes-256-gcm \
+          -o keyformat=raw \
+          -o keylocation=file:///run/eigna-sandboxd/keys/pool-base.key \
+          -o mountpoint=/var/lib/eigna-sandboxd/vols/_base \
+          eigna-pool/base
+      fi
+      if ! zfs list -H -o name eigna-pool/orgs >/dev/null 2>&1; then
+        zfs create -o mountpoint=none eigna-pool/orgs
+      fi
+      if ! zfs list -t snapshot -H -o name eigna-pool/base@golden >/dev/null 2>&1; then
+        zfs snapshot eigna-pool/base@golden
+      fi
+
+      # 5. Enforce zero open inbound ports (outbound iroh QUIC / eigna:// PQ relay only).
+      ufw --force reset
+      ufw default deny incoming
+      ufw default allow outgoing
+      ufw --force enable
+
+      # 6. Enable systemd units once /usr/local/bin/eigna-sandboxd is installed.
+      systemctl daemon-reload
+      if [ -x /usr/local/bin/eigna-sandboxd ]; then
+        /usr/local/bin/eigna-sandboxd --config /etc/eigna-sandboxd/config.json --check
+        systemctl enable --now eigna-sandboxd.service
+        systemctl enable --now eigna-sandboxd-sweep.timer
+      else
+        echo "eigna-sandboxd binary not yet installed at /usr/local/bin/eigna-sandboxd; install binary and run: systemctl enable --now eigna-sandboxd.service eigna-sandboxd-sweep.timer"
+      fi
+
+runcmd:
+  - /usr/local/sbin/eigna-sandboxd-bootstrap.sh

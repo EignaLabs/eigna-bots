@@ -1,0 +1,88 @@
+{
+  "version": "graphite-figure-v1",
+  "webBasePath": "/characters/eigna-bots",
+  "repoAssetDir": "mobile/assets/avatars",
+  "defaultId": "b01",
+  "outfits": [
+    {
+      "id": "b01",
+      "name": "Figure",
+      "role": "Lead",
+      "outfit": "Seven machined graphite lenses stacked in subtle glance",
+      "file": "b01.webp",
+      "faceFile": "b01.webp"
+    },
+    {
+      "id": "b02",
+      "name": "Monolith",
+      "role": "Engineering",
+      "outfit": "Machined obsidian monolith with glowing seven-crossing visor",
+      "file": "b02.webp",
+      "faceFile": "b02.webp"
+    },
+    {
+      "id": "b03",
+      "name": "Orbit",
+      "role": "Markets",
+      "outfit": "Machined watch-bezel gimbal ring and filaments around the Figure",
+      "file": "b03.webp",
+      "faceFile": "b03.webp"
+    },
+    {
+      "id": "b04",
+      "name": "Spindle",
+      "role": "Research",
+      "outfit": "Mirror-cut faceted graphite spindle with twin orbiting micro-lenses",
+      "file": "b04.webp",
+      "faceFile": "b04.webp"
+    },
+    {
+      "id": "b05",
+      "name": "Plate",
+      "role": "Builder",
+      "outfit": "Three offset beveled satin-ceramic and brushed-graphite plates",
+      "file": "b05.webp",
+      "faceFile": "b05.webp"
+    },
+    {
+      "id": "b06",
+      "name": "Prism",
+      "role": "Strategy",
+      "outfit": "Brushed graphite rhombus prism suspended above a glowing crossing plane",
+      "file": "b06.webp",
+      "faceFile": "b06.webp"
+    },
+    {
+      "id": "b07",
+      "name": "Shield",
+      "role": "Security",
+      "outfit": "Five-lens graphite core encased in twin curved brushed-titanium arcs",
+      "file": "b07.webp",
+      "faceFile": "b07.webp"
+    },
+    {
+      "id": "b08",
+      "name": "Blade",
+      "role": "Pentesting",
+      "outfit": "Twin matte-carbon faceted wedges split by a vertical crimson crossing",
+      "file": "b08.webp",
+      "faceFile": "b08.webp"
+    },
+    {
+      "id": "b09",
+      "name": "Halo",
+      "role": "Medicine",
+      "outfit": "Satin clinical white-ceramic three-lens core inside a dark graphite ring",
+      "file": "b09.webp",
+      "faceFile": "b09.webp"
+    },
+    {
+      "id": "b10",
+      "name": "Twin",
+      "role": "Support",
+      "outfit": "Two mirrored graphite lenses linked by a warm champagne-sand light arc",
+      "file": "b10.webp",
+      "faceFile": "b10.webp"
+    }
+  ]
+}

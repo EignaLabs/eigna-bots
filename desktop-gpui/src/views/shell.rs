@@ -1,0 +1,4901 @@
+use crate::acp::plugin_mcp_servers_from_enabled;
+use crate::api::{
+    exchange_eigna_handoff, fetch_eigna_models_with_session, fetch_eigna_session,
+    generate_pkce_s256, resolve_eigna_gateway_url, start_eigna_handoff, switch_eigna_org,
+    ChatMessage, HandoffExchangeOutcome,
+};
+use crate::avatar::derive_coworker_bot_dna;
+use crate::bot_spawner::{
+    build_bot_spawn_proposal, submit_specialist_model_creation, ReqwestSpecialistTransport,
+    SpecialistModelCreationOutcome, SpecialistModelCreationRequest,
+};
+use crate::cross_harness_learning::{
+    append_observation_jsonl, capture_external_harness_turn, clear_observations_jsonl,
+    default_learning_queue_path, save_observations_jsonl, sync_observations_to_bucket,
+    CaptureTurnInput, ReqwestBucketTransport,
+};
+use crate::engines::{discover_provider_models, AuthMode, EngineAccount, EngineKind};
+use crate::executor::{
+    execute_chat, resolve_execution_target, sync_eigna_models, test_engine_target,
+    ChatExecutionRequest, ExecutionTarget,
+};
+use crate::handoff_callback::{
+    plan_a_initial_wait_ms, wait_for_callback_or_cancel, CallbackWaitOutcome,
+    LoopbackCallbackListener, DEFAULT_CALLBACK_ADDR, PLAN_B_POLL_INTERVAL_MS,
+};
+use crate::harness_icons::render_harness_avatar_badge;
+use crate::local_detect::detect_all_local_engines;
+use crate::local_sessions::scan_local_sessions;
+use crate::permissions::open_target;
+#[cfg(target_os = "macos")]
+use crate::permissions::{prompt_accessibility_access, PermissionKind, PermissionStatus};
+use crate::router::{route_turn, RouteRequest};
+use crate::state::{
+    initials_for_name, sidebar_profile_lines, AppState, CloudVmPowerState, EignaSignInState, Route,
+    SandboxRuntimeMode, SettingsTab,
+};
+use crate::storage::{
+    default_config_dir, export_encrypted_backup, issue_and_store_hq_entitlement,
+    load_secrets_with_status, save_secrets_to_dir, verify_stored_hq_entitlement, SecretStore,
+};
+use crate::text_input::{TextInput, TextInputEvent};
+use crate::theme::{EignaBotsTheme, ThemeMode};
+use crate::updater::{
+    check_for_updates, download_and_stage_update, resolve_current_macos_app_bundle,
+    resolve_manifest_url, spawn_swap_and_relaunch_helper, UpdateState, CURRENT_APP_VERSION,
+};
+use crate::vault_sync::{
+    sanitize_vault_record_id, sync_encrypted_record_to_gateway, sync_local_public_key_to_gateway,
+};
+use crate::views::{
+    approvals, chat, coworkers, forge, home, models, onboarding, routines, settings,
+};
+use crate::vm_runtime::{
+    exec_in_shared_vm, inspect_shared_vm, reset_shared_vm, sleep_shared_vm,
+    validate_remote_ssh_host, wake_shared_vm, VmPowerState,
+};
+use crate::zk_data::{
+    reveal_recovery_secret_from_dir, SystemPasskeyVerifier, ZkRecordKind, REVEALED_SECRET_TTL_SECS,
+};
+use gpui::{
+    div, img, prelude::*, px, rgba, ClipboardItem, Context, Entity, FocusHandle, Focusable,
+    FontWeight, IntoElement, KeyDownEvent, ObjectFit, PathPromptOptions, Render, SharedString,
+    Subscription, Window,
+};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+pub struct EignaBotsShell {
+    pub state: AppState,
+    pub secrets: SecretStore,
+    pub root_focus: FocusHandle,
+    // Reusable real TextInput entities across every view
+    pub search_input: Entity<TextInput>,
+    pub chat_composer: Entity<TextInput>,
+    pub home_composer: Entity<TextInput>,
+    pub engine_endpoint_input: Entity<TextInput>,
+    pub engine_key_input: Entity<TextInput>,
+    pub forge_name_input: Entity<TextInput>,
+    pub forge_role_input: Entity<TextInput>,
+    pub forge_instructions_input: Entity<TextInput>,
+    pub forge_api_key_input: Entity<TextInput>,
+    pub routine_input: Entity<TextInput>,
+    pub settings_user_input: Entity<TextInput>,
+    pub settings_company_input: Entity<TextInput>,
+    pub settings_eigna_url_input: Entity<TextInput>,
+    pub settings_eigna_key_input: Entity<TextInput>,
+    pub settings_markets_mcp_input: Entity<TextInput>,
+    pub vm_ssh_host_input: Entity<TextInput>,
+    // Active execution, auto-updater & browser sign-in cancellation tracking
+    active_run_cancel: Option<Arc<AtomicBool>>,
+    active_run_id: u64,
+    sign_in_cancel: Option<Arc<AtomicBool>>,
+    sign_in_run_id: u64,
+    update_download_cancel: Option<Arc<AtomicBool>>,
+    update_download_run_id: u64,
+    revealed_secret_run_id: u64,
+    _subscriptions: Vec<Subscription>,
+}
+
+pub const SIGN_IN_INITIAL_STATUS_DETAIL: &str =
+    "Click Allow Eigna Bots in the browser tab at app.eigna.ai.";
+/// 15 * 200ms = 3s interval (max 20 req/min, safely under the gateway's 30 req/min limit).
+pub const SIGN_IN_POLL_TICKS_200MS: usize = 15;
+/// Extra 3s backoff when the gateway returns HTTP 429.
+pub const SIGN_IN_RATE_LIMIT_BACKOFF_TICKS_200MS: usize = 15;
+
+/// Decides backoff ticks (in 200ms increments) and optional `WaitingForBrowser.status_detail`
+/// update when a sign-in handoff exchange poll fails.
+pub fn handoff_poll_error_decision(err: &str, consecutive_errors: u32) -> (usize, Option<String>) {
+    let trimmed = err.trim();
+    if trimmed.contains("HTTP 429") || trimmed.to_ascii_lowercase().contains("too many requests") {
+        return (
+            SIGN_IN_RATE_LIMIT_BACKOFF_TICKS_200MS,
+            Some("Checking sign-in again in a few seconds…".to_string()),
+        );
+    }
+    if consecutive_errors >= 2 {
+        let detail = if trimmed.is_empty() {
+            "Sign-in check failed. Click Open again or retry.".to_string()
+        } else {
+            format!("Sign-in check error: {trimmed}")
+        };
+        return (0, Some(detail));
+    }
+    (0, None)
+}
+
+fn copy_to_system_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("/usr/bin/pbcopy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|err| format!("Could not launch pbcopy: {err}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .map_err(|err| format!("Could not write to pbcopy: {err}"))?;
+        }
+        let status = child
+            .wait()
+            .map_err(|err| format!("pbcopy wait failed: {err}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("pbcopy exited with a non-zero status.".into())
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = text;
+        Ok(())
+    }
+}
+
+fn parse_start_route() -> Option<(Route, Option<SettingsTab>)> {
+    let raw = std::env::var("EIGNA_BOTS_START_ROUTE").ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "home" => Some((Route::Home, None)),
+        "chat" => Some((Route::Chat, None)),
+        "bots" | "coworkers" => Some((Route::CoWorkers, None)),
+        "approvals" => Some((Route::Approvals, None)),
+        "routines" => Some((Route::Routines, None)),
+        "computer" | "vm" | "shared-vm" | "settings:shared-vm" => {
+            Some((Route::Settings, Some(SettingsTab::SharedVm)))
+        }
+        "plugins" | "settings:plugins" => Some((Route::Settings, Some(SettingsTab::Plugins))),
+        "engines" | "harnesses" | "settings:harnesses" | "settings:security" | "settings" => {
+            Some((Route::Settings, Some(SettingsTab::General)))
+        }
+        "imports" | "settings:imports" => Some((Route::Settings, Some(SettingsTab::Imports))),
+        "models" => Some((Route::Models, None)),
+        "forge" => Some((Route::Forge, None)),
+        "onboarding" => Some((Route::Onboarding, None)),
+        _ => None,
+    }
+}
+
+fn parse_start_theme() -> Option<ThemeMode> {
+    let raw = std::env::var("EIGNA_BOTS_START_THEME").ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "light" => Some(ThemeMode::Light),
+        "dark" => Some(ThemeMode::Dark),
+        _ => None,
+    }
+}
+
+impl EignaBotsShell {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        crate::pq_vault::install_pq_tls_provider();
+        let config_dir = default_config_dir();
+        let mut state = AppState::load_or_bootstrap_from(&config_dir);
+        let (secrets, vault_status) = load_secrets_with_status(&config_dir);
+        if vault_status.migrated_from_plaintext {
+            state.status_banner = Some("Moved saved keys to encrypted vault.".into());
+        }
+        state.pq_vault_status = vault_status;
+        if let Some(ref account) = state.eigna_account {
+            state.hq_entitlement_verified =
+                verify_stored_hq_entitlement(&config_dir, &secrets, account);
+        }
+        // Strict HQ Whitelist / Approval Gate: lock the app until HQ-approved.
+        if !state.is_hq_approved() {
+            state.route = Route::Onboarding;
+        } else if let Some((route, settings_tab)) = parse_start_route() {
+            state.route = route;
+            if let Some(tab) = settings_tab {
+                state.settings_tab = tab;
+            }
+        }
+        if let Some(theme) = parse_start_theme() {
+            state.theme_mode = theme;
+        }
+        state.refresh_permissions();
+        cx.set_global(state.theme_mode);
+
+        let root_focus = cx.focus_handle();
+
+        let search_input = cx.new(|cx| {
+            TextInput::new("sidebar-search-input", "Search", cx)
+                .borderless(true)
+                .compact(true)
+                .min_height(22.0)
+        });
+
+        let active_cw_name = state
+            .coworker_by_id(&state.selected_coworker_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Bot".into());
+
+        let chat_composer = cx.new(|cx| {
+            TextInput::new(
+                "chat-composer-input",
+                format!("Message {active_cw_name}..."),
+                cx,
+            )
+            .multiline(true)
+            .borderless(true)
+            .min_height(32.0)
+        });
+
+        let home_composer = cx.new(|cx| {
+            TextInput::new("home-composer-text", "Message...", cx)
+                .multiline(true)
+                .borderless(true)
+                .min_height(40.0)
+        });
+
+        let default_kind = state.engine_form_kind;
+        let engine_endpoint_input = cx.new(|cx| {
+            TextInput::new(
+                "engine-endpoint-input",
+                default_kind.base_url_placeholder(),
+                cx,
+            )
+            .with_initial(default_kind.default_endpoint().unwrap_or(""))
+            .compact(true)
+        });
+        let engine_key_input = cx.new(|cx| {
+            TextInput::new("engine-key-input", default_kind.api_key_placeholder(), cx)
+                .masked(true)
+                .compact(true)
+        });
+
+        let forge_name_input =
+            cx.new(|cx| TextInput::new("forge-name-input", "Release Engineer", cx).compact(true));
+        let forge_role_input =
+            cx.new(|cx| TextInput::new("forge-role-input", "Code review", cx).compact(true));
+        let forge_instructions_input = cx.new(|cx| {
+            TextInput::new("forge-instructions-input", "Be concise and direct", cx)
+                .multiline(true)
+                .compact(true)
+                .min_height(36.0)
+        });
+        let forge_api_key_input = cx.new(|cx| {
+            TextInput::new("forge-api-key-input", "Paste API key", cx)
+                .masked(true)
+                .compact(true)
+        });
+
+        let routine_input = cx.new(|cx| {
+            TextInput::new(
+                "routine-sentence-input",
+                "Every weekday at 9am summarize open PRs",
+                cx,
+            )
+            .compact(false)
+        });
+
+        let initial_user = state.user_name.clone();
+        let initial_company = state.company.clone();
+        let initial_eigna_url = state.eigna_api_base.clone();
+        let initial_eigna_key = secrets.eigna_key().unwrap_or("").to_string();
+        let initial_markets_mcp = state.markets_mcp_url.clone();
+        let initial_vm_ssh_host = state
+            .shared_vm_config
+            .remote_ssh_host
+            .clone()
+            .unwrap_or_default();
+
+        let settings_user_input = cx.new(|cx| {
+            TextInput::new("settings-user-input", "Your name", cx)
+                .with_initial(initial_user)
+                .compact(true)
+        });
+        let settings_company_input = cx.new(|cx| {
+            TextInput::new("settings-company-input", "Workspace", cx)
+                .with_initial(initial_company)
+                .compact(true)
+        });
+        let settings_eigna_url_input = cx.new(|cx| {
+            TextInput::new("settings-eigna-url-input", "https://api.eigna.ai", cx)
+                .with_initial(initial_eigna_url)
+                .compact(true)
+        });
+        let settings_eigna_key_input = cx.new(|cx| {
+            TextInput::new("settings-eigna-key-input", "eigna_sk_...", cx)
+                .with_initial(initial_eigna_key)
+                .masked(true)
+                .compact(true)
+        });
+        let settings_markets_mcp_input = cx.new(|cx| {
+            TextInput::new(
+                "settings-markets-mcp-input",
+                "http://127.0.0.1:8765/mcp",
+                cx,
+            )
+            .with_initial(initial_markets_mcp)
+            .compact(true)
+        });
+        let vm_ssh_host_input = cx.new(|cx| {
+            TextInput::new("vm-ssh-host-input", "omardgx@100.125.204.119", cx)
+                .with_initial(initial_vm_ssh_host)
+                .compact(true)
+        });
+
+        let mut subscriptions = Vec::new();
+
+        subscriptions.push(cx.subscribe(&search_input, |this, _, event, cx| {
+            if let TextInputEvent::Changed(query) = event {
+                this.state.sidebar_search_query = query.clone();
+                cx.notify();
+            }
+        }));
+
+        subscriptions.push(
+            cx.subscribe(&chat_composer, |this, _, event, cx| match event {
+                TextInputEvent::Changed(text) => {
+                    this.state.composer_draft = text.clone();
+                    cx.notify();
+                }
+                TextInputEvent::Submit(text) => {
+                    this.send_chat_message(text.clone(), cx);
+                }
+                TextInputEvent::Blur => {}
+            }),
+        );
+
+        subscriptions.push(
+            cx.subscribe(&home_composer, |this, _, event, cx| match event {
+                TextInputEvent::Changed(text) => {
+                    this.state.composer_draft = text.clone();
+                    cx.notify();
+                }
+                TextInputEvent::Submit(text) => {
+                    this.submit_from_home(text.clone(), cx);
+                }
+                TextInputEvent::Blur => {}
+            }),
+        );
+
+        subscriptions.push(
+            cx.subscribe(&routine_input, |this, _, event, cx| match event {
+                TextInputEvent::Changed(text) => {
+                    this.state.routine_draft_input = text.clone();
+                    cx.notify();
+                }
+                TextInputEvent::Submit(text) => {
+                    this.state.routine_draft_input = text.clone();
+                    routines::evaluate_routine_input(&mut this.state);
+                    cx.notify();
+                }
+                TextInputEvent::Blur => {}
+            }),
+        );
+
+        subscriptions.push(cx.subscribe(&engine_key_input, |this, _, event, cx| {
+            if let TextInputEvent::Submit(_) = event {
+                this.trigger_connect_provider(cx);
+            }
+        }));
+
+        let mut shell = Self {
+            state,
+            secrets,
+            root_focus,
+            search_input,
+            chat_composer,
+            home_composer,
+            engine_endpoint_input,
+            engine_key_input,
+            forge_name_input,
+            forge_role_input,
+            forge_instructions_input,
+            forge_api_key_input,
+            routine_input,
+            settings_user_input,
+            settings_company_input,
+            settings_eigna_url_input,
+            settings_eigna_key_input,
+            settings_markets_mcp_input,
+            vm_ssh_host_input,
+            active_run_cancel: None,
+            active_run_id: 0,
+            sign_in_cancel: None,
+            sign_in_run_id: 0,
+            update_download_cancel: None,
+            update_download_run_id: 0,
+            revealed_secret_run_id: 0,
+            _subscriptions: subscriptions,
+        };
+
+        // Kick off real background discovery and silent update check on launch.
+        shell.trigger_local_engine_scan(cx);
+        shell.trigger_local_session_scan(cx);
+        shell.trigger_server_health_check(cx);
+        shell.trigger_check_for_updates(false, cx);
+        if shell.state.is_hq_approved() {
+            shell.trigger_inspect_shared_vm(cx);
+            shell.trigger_register_zk_public_key(cx);
+        }
+
+        shell
+    }
+
+    pub fn persist_state(&self) {
+        self.state.save_to_disk();
+    }
+
+    pub fn persist_secrets(&self) {
+        let dir = default_config_dir();
+        let _ = save_secrets_to_dir(&dir, &self.secrets);
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.state.theme_mode = mode;
+        cx.set_global(mode);
+        self.persist_state();
+        cx.notify();
+    }
+
+    pub fn toggle_eigna_only_mode(&mut self, cx: &mut Context<Self>) {
+        self.state.eigna_only_mode = !self.state.eigna_only_mode;
+        self.persist_state();
+        self.state.status_banner = Some(if self.state.eigna_only_mode {
+            "Private mode on. Only your Eigna models run.".into()
+        } else {
+            "Hybrid mode on. Sensitive data is masked automatically.".into()
+        });
+        self.state.record_event(if self.state.eigna_only_mode {
+            "Private mode enabled"
+        } else {
+            "Hybrid mode enabled"
+        });
+        cx.notify();
+    }
+
+    pub fn set_auto_router_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.state.auto_router_enabled = enabled;
+        self.persist_state();
+        self.state.status_banner = Some(if enabled {
+            "Auto routing on.".into()
+        } else {
+            "Manual model selection on.".into()
+        });
+        cx.notify();
+    }
+
+    pub fn trigger_export_pq_backup(&mut self, cx: &mut Context<Self>) {
+        let dir = default_config_dir();
+        match export_encrypted_backup(&dir, &self.secrets) {
+            Ok(path) => {
+                self.state.status_banner = Some(format!("Saved backup to {}.", path.display()));
+                self.state
+                    .record_event(format!("Exported backup {}", path.display()));
+            }
+            Err(err) => {
+                self.state.status_banner = Some(format!("Backup failed: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn hide_revealed_pq_secret(&mut self, cx: &mut Context<Self>) {
+        self.revealed_secret_run_id = self.revealed_secret_run_id.wrapping_add(1);
+        self.state.clear_revealed_pq_secret();
+        cx.notify();
+    }
+
+    pub fn trigger_reveal_pq_secret_with_passkey(&mut self, cx: &mut Context<Self>) {
+        if self.state.revealed_pq_secret.is_some() {
+            self.hide_revealed_pq_secret(cx);
+            return;
+        }
+        if self.state.revealing_pq_secret {
+            return;
+        }
+        self.revealed_secret_run_id = self.revealed_secret_run_id.wrapping_add(1);
+        let run_id = self.revealed_secret_run_id;
+        self.state.revealing_pq_secret = true;
+        self.state.status_banner = Some("Waiting for OS passkey verification…".into());
+        cx.notify();
+
+        let dir = default_config_dir();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let verifier = SystemPasskeyVerifier;
+                    reveal_recovery_secret_from_dir(&dir, &verifier)
+                })
+                .await;
+
+            let revealed_ok = this
+                .update(cx, |shell, cx| {
+                    if shell.revealed_secret_run_id != run_id {
+                        return false;
+                    }
+                    shell.state.revealing_pq_secret = false;
+                    match outcome {
+                        Ok(secret) => {
+                            shell.state.revealed_pq_secret = Some(secret);
+                            shell.state.revealed_pq_secret_secs_left = REVEALED_SECRET_TTL_SECS;
+                            shell.state.status_banner = Some(format!(
+                                "Passkey verified. Recovery secret auto-hides in {REVEALED_SECRET_TTL_SECS}s."
+                            ));
+                            shell
+                                .state
+                                .record_event("Verified passkey for local recovery secret");
+                            cx.notify();
+                            true
+                        }
+                        Err(err) => {
+                            shell.state.clear_revealed_pq_secret();
+                            shell.state.status_banner = Some(err);
+                            cx.notify();
+                            false
+                        }
+                    }
+                })
+                .unwrap_or(false);
+
+            if !revealed_ok {
+                return;
+            }
+
+            // Auto-clear revealed recovery secret after 30 seconds (or immediately on hide / nav).
+            for remaining in (0..REVEALED_SECRET_TTL_SECS).rev() {
+                cx.background_executor()
+                    .spawn(async move {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    })
+                    .await;
+                let keep_going = this
+                    .update(cx, |shell, cx| {
+                        if shell.revealed_secret_run_id != run_id
+                            || shell.state.revealed_pq_secret.is_none()
+                            || shell.state.route != Route::Settings
+                            || shell.state.settings_tab != SettingsTab::General
+                        {
+                            shell.state.clear_revealed_pq_secret();
+                            cx.notify();
+                            return false;
+                        }
+                        if remaining == 0 {
+                            shell.state.clear_revealed_pq_secret();
+                            shell.state.status_banner =
+                                Some("Recovery secret hidden automatically.".into());
+                            cx.notify();
+                            return false;
+                        }
+                        shell.state.revealed_pq_secret_secs_left = remaining;
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn trigger_test_markets_mcp(&mut self, cx: &mut Context<Self>) {
+        let raw = self
+            .settings_markets_mcp_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        if !raw.is_empty() {
+            self.state.markets_mcp_url = raw;
+            self.persist_state();
+        }
+        let endpoint = self.state.markets_mcp_url.clone();
+        self.state.status_banner = Some(format!("Checking {endpoint}…"));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let target = ExecutionTarget::MarketsMcp {
+                endpoint: endpoint.clone(),
+            };
+            let res = cx
+                .background_executor()
+                .spawn(async move { test_engine_target(&target) })
+                .await;
+            this.update(cx, |shell, cx| {
+                match res {
+                    Ok(msg) => {
+                        shell.state.markets_mcp_status = Some("Online".into());
+                        shell.state.status_banner = Some(msg);
+                    }
+                    Err(err) => {
+                        shell.state.markets_mcp_status = Some("Offline".into());
+                        shell.state.status_banner =
+                            Some(format!("Markets MCP offline at {endpoint}: {err}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn recheck_permissions_with_prompt(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            let needs_ax = self.state.permissions.items.iter().any(|item| {
+                item.kind == PermissionKind::Accessibility
+                    && item.status == PermissionStatus::ActionNeeded
+            });
+            if needs_ax {
+                let _ = prompt_accessibility_access();
+            }
+        }
+        self.state.refresh_permissions();
+        self.state.status_banner = Some(if self.state.permissions.all_required_granted() {
+            "Permissions all set.".into()
+        } else {
+            self.state.permissions.summary_label()
+        });
+        cx.notify();
+    }
+
+    pub fn cancel_eigna_sign_in(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.sign_in_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.sign_in_run_id = self.sign_in_run_id.wrapping_add(1);
+        self.state.eigna_sign_in_state = EignaSignInState::Idle;
+        self.state.status_banner = Some("Sign-in cancelled.".into());
+        cx.notify();
+    }
+
+    pub fn sign_out_eigna_account(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.sign_in_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.sign_in_run_id = self.sign_in_run_id.wrapping_add(1);
+        self.secrets.clear_eigna_session();
+        let keep_manual_models = self.secrets.eigna_key().is_some();
+        self.state.clear_eigna_sign_in(keep_manual_models);
+        let new_user = self.state.user_name.clone();
+        let new_company = self.state.company.clone();
+        self.settings_user_input
+            .update(cx, |i, cx| i.set_text(new_user, cx));
+        self.settings_company_input
+            .update(cx, |i, cx| i.set_text(new_company, cx));
+        self.persist_secrets();
+        self.persist_state();
+        self.state.status_banner = Some("Signed out.".into());
+        cx.notify();
+    }
+
+    pub fn trigger_eigna_browser_sign_in(&mut self, cx: &mut Context<Self>) {
+        if let Some(prev) = self.sign_in_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.sign_in_cancel = Some(Arc::clone(&cancel));
+        self.sign_in_run_id = self.sign_in_run_id.wrapping_add(1);
+        let run_id = self.sign_in_run_id;
+
+        let pkce = match generate_pkce_s256() {
+            Ok(p) => p,
+            Err(err) => {
+                self.state.eigna_sign_in_state = EignaSignInState::Error(err.clone());
+                self.state.status_banner = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        self.state.eigna_sign_in_state = EignaSignInState::Starting;
+        self.state.status_banner = Some("Opening sign-in…".into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            struct CancelOnDrop(Arc<AtomicBool>);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+            let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+
+            let gw_start = gateway_url.clone();
+            let challenge = pkce.challenge.clone();
+            let started = cx
+                .background_executor()
+                .spawn(async move { start_eigna_handoff(&gw_start, &challenge) })
+                .await;
+
+            let started = match started {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        if shell.sign_in_run_id != run_id {
+                            return;
+                        }
+                        shell.sign_in_cancel = None;
+                        shell.state.eigna_sign_in_state = EignaSignInState::Error(err.clone());
+                        shell.state.status_banner = Some(err);
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let handoff_id = started.handoff_id.clone();
+            let auth_url = started.authorization_url.clone();
+
+            // Plan A: start instant loopback callback listener BEFORE opening the browser.
+            // If port 4950 is already in use, gracefully returns None so Plan B takes over.
+            let mut callback_rx = LoopbackCallbackListener::bind(
+                DEFAULT_CALLBACK_ADDR,
+                handoff_id.clone(),
+                Arc::clone(&cancel),
+            );
+            let listener_bound = callback_rx.is_some();
+
+            let open_err = open_target(&started.authorization_url).err();
+
+            let still_active = this
+                .update(cx, |shell, cx| {
+                    if shell.sign_in_run_id != run_id || cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    shell.state.eigna_sign_in_state = EignaSignInState::WaitingForBrowser {
+                        handoff_id: handoff_id.clone(),
+                        authorization_url: auth_url.clone(),
+                        status_detail: SIGN_IN_INITIAL_STATUS_DETAIL.into(),
+                    };
+                    if let Some(err) = open_err {
+                        shell.state.status_banner = Some(format!("Could not open browser: {err}"));
+                    } else {
+                        shell.state.status_banner =
+                            Some("Opened app.eigna.ai in your browser.".into());
+                    }
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+
+            if !still_active {
+                return;
+            }
+
+            // Phase 1 (Plan A, first 10 seconds): wait for instant loopback webhook with zero polling.
+            let plan_a_ms = plan_a_initial_wait_ms(listener_bound);
+            if plan_a_ms > 0 {
+                let cancel_wait = Arc::clone(&cancel);
+                let rx_in = callback_rx.take();
+                let (wait_outcome, rx_out) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let outcome =
+                            wait_for_callback_or_cancel(&cancel_wait, rx_in.as_ref(), plan_a_ms);
+                        (outcome, rx_in)
+                    })
+                    .await;
+                callback_rx = rx_out;
+                if wait_outcome == CallbackWaitOutcome::Cancelled {
+                    return;
+                }
+            }
+
+            // Phase 2 (Plan B fallback polling every 3s, up to 10 min; max 20 req/min < 30 req/min).
+            // When Plan A already waited (or received an instant callback), iter 0 exchanges right away.
+            // Late callbacks still wake any 3s sleep immediately (< 100ms).
+            let mut consecutive_errors: u32 = 0;
+            for iter in 0..200 {
+                let should_wait_before_poll = iter > 0 || !listener_bound;
+                if should_wait_before_poll {
+                    let cancel_sleep = Arc::clone(&cancel);
+                    let rx_in = callback_rx.take();
+                    let (wait_outcome, rx_out) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let outcome = wait_for_callback_or_cancel(
+                                &cancel_sleep,
+                                rx_in.as_ref(),
+                                PLAN_B_POLL_INTERVAL_MS,
+                            );
+                            (outcome, rx_in)
+                        })
+                        .await;
+                    callback_rx = rx_out;
+                    if wait_outcome == CallbackWaitOutcome::Cancelled {
+                        return;
+                    }
+                }
+
+                let gw_poll = gateway_url.clone();
+                let hid = handoff_id.clone();
+                let verifier = pkce.verifier.clone();
+                let outcome = cx
+                    .background_executor()
+                    .spawn(async move { exchange_eigna_handoff(&gw_poll, &hid, &verifier) })
+                    .await;
+
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+
+                match outcome {
+                    Ok(HandoffExchangeOutcome::Pending { status, .. }) => {
+                        consecutive_errors = 0;
+                        let detail = match status.as_str() {
+                            "onboarding_required" => {
+                                "Complete web onboarding at app.eigna.ai to finish signing in."
+                                    .to_string()
+                            }
+                            "company_preparing" => {
+                                "Your company workspace is preparing at app.eigna.ai...".to_string()
+                            }
+                            _ => SIGN_IN_INITIAL_STATUS_DETAIL.to_string(),
+                        };
+                        let keep_going = this
+                            .update(cx, |shell, cx| {
+                                if shell.sign_in_run_id != run_id {
+                                    return false;
+                                }
+                                if let EignaSignInState::WaitingForBrowser {
+                                    status_detail, ..
+                                } = &mut shell.state.eigna_sign_in_state
+                                {
+                                    *status_detail = detail;
+                                    cx.notify();
+                                }
+                                true
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            return;
+                        }
+                    }
+                    Ok(HandoffExchangeOutcome::Refused { code, message }) => {
+                        let _ = this.update(cx, |shell, cx| {
+                            if shell.sign_in_run_id != run_id {
+                                return;
+                            }
+                            shell.sign_in_cancel = None;
+                            if matches!(code.as_str(), "company_not_approved" | "denied") {
+                                shell.state.eigna_sign_in_state =
+                                    EignaSignInState::NotApproved(message.clone());
+                            } else {
+                                shell.state.eigna_sign_in_state =
+                                    EignaSignInState::Error(message.clone());
+                            }
+                            shell.state.status_banner = Some(message);
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    Ok(HandoffExchangeOutcome::Complete {
+                        mut account,
+                        session_cookie,
+                    }) => {
+                        let (models, delegation_token) = if let Some(ref cookie) = session_cookie {
+                            let gw_session = gateway_url.clone();
+                            let cookie_session = cookie.clone();
+                            if account.memberships.len() <= 1 {
+                                if let Ok(full_sess) = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        fetch_eigna_session(&gw_session, &cookie_session)
+                                    })
+                                    .await
+                                {
+                                    if !full_sess.memberships.is_empty() {
+                                        account.memberships = full_sess.memberships;
+                                    }
+                                    if account.org_slug.is_empty() {
+                                        account.org_slug = full_sess.org_slug;
+                                    }
+                                }
+                            }
+                            let gw_models = gateway_url.clone();
+                            let cookie_clone = cookie.clone();
+                            cx.background_executor()
+                                .spawn(async move {
+                                    fetch_eigna_models_with_session(&gw_models, &cookie_clone, None)
+                                        .unwrap_or_else(|_| (Vec::new(), None))
+                                })
+                                .await
+                        } else {
+                            (Vec::new(), None)
+                        };
+
+                        let _ = this.update(cx, |shell, cx| {
+                            if shell.sign_in_run_id != run_id {
+                                return;
+                            }
+                            shell.sign_in_cancel = None;
+                            if let Some(cookie) = session_cookie {
+                                shell.secrets.set_eigna_session_cookie(Some(cookie));
+                            }
+                            shell.secrets.set_eigna_delegation_token(delegation_token);
+                            let dir = default_config_dir();
+                            let _ =
+                                issue_and_store_hq_entitlement(&dir, &mut shell.secrets, &account);
+                            let model_count = models.len();
+                            let email = account.email.clone();
+                            let org = account.org_name.clone();
+                            shell.state.apply_eigna_sign_in(account, models);
+                            let user_display = shell.state.user_name.clone();
+                            let org_display = shell.state.company.clone();
+                            shell
+                                .settings_user_input
+                                .update(cx, |i, cx| i.set_text(user_display, cx));
+                            shell
+                                .settings_company_input
+                                .update(cx, |i, cx| i.set_text(org_display, cx));
+                            shell.persist_secrets();
+                            shell.persist_state();
+                            shell
+                                .state
+                                .record_event(format!("Signed in to Eigna as {email} ({org})"));
+                            shell.state.status_banner = Some(format!(
+                                "Signed in as {email} ({model_count} {}).",
+                                if model_count == 1 { "model" } else { "models" }
+                            ));
+                            if shell.state.route == Route::Onboarding {
+                                shell.state.route = Route::Home;
+                            }
+                            shell.trigger_inspect_shared_vm(cx);
+                            shell.trigger_register_zk_public_key(cx);
+                            cx.activate(true);
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    Err(err) => {
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        let (extra_backoff_ticks, next_detail) =
+                            handoff_poll_error_decision(&err, consecutive_errors);
+                        if let Some(detail) = next_detail {
+                            let keep_going = this
+                                .update(cx, |shell, cx| {
+                                    if shell.sign_in_run_id != run_id {
+                                        return false;
+                                    }
+                                    if let EignaSignInState::WaitingForBrowser {
+                                        status_detail,
+                                        ..
+                                    } = &mut shell.state.eigna_sign_in_state
+                                    {
+                                        *status_detail = detail;
+                                        cx.notify();
+                                    }
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !keep_going {
+                                return;
+                            }
+                        }
+                        if extra_backoff_ticks > 0 {
+                            let cancel_backoff = Arc::clone(&cancel);
+                            let rx_in = callback_rx.take();
+                            let backoff_ms = (extra_backoff_ticks as u64) * 200;
+                            let (wait_outcome, rx_out) = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let outcome = wait_for_callback_or_cancel(
+                                        &cancel_backoff,
+                                        rx_in.as_ref(),
+                                        backoff_ms,
+                                    );
+                                    (outcome, rx_in)
+                                })
+                                .await;
+                            callback_rx = rx_out;
+                            if wait_outcome == CallbackWaitOutcome::Cancelled {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let _ = this.update(cx, |shell, cx| {
+                if shell.sign_in_run_id != run_id {
+                    return;
+                }
+                shell.sign_in_cancel = None;
+                let msg =
+                    "Browser sign-in timed out. Click Sign in with Eigna to try again.".to_string();
+                shell.state.eigna_sign_in_state = EignaSignInState::Error(msg.clone());
+                shell.state.status_banner = Some(msg);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_switch_eigna_org(&mut self, org_slug: String, cx: &mut Context<Self>) {
+        let Some(cookie) = self.secrets.eigna_session_cookie().map(str::to_string) else {
+            self.state.status_banner = Some("Sign in with Eigna to switch companies.".into());
+            cx.notify();
+            return;
+        };
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        self.state.company_switcher_open = false;
+        self.state.status_banner = Some(format!("Switching to {org_slug}…"));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let gw = gateway_url.clone();
+            let slug = org_slug.clone();
+            let switched = cx
+                .background_executor()
+                .spawn(async move { switch_eigna_org(&gw, &cookie, &slug) })
+                .await;
+
+            match switched {
+                Ok((account, rotated_cookie)) => {
+                    let models = if let Some(ref c) = rotated_cookie {
+                        let gw2 = gateway_url.clone();
+                        let c2 = c.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                fetch_eigna_models_with_session(&gw2, &c2, None)
+                                    .map(|(m, _)| m)
+                                    .unwrap_or_default()
+                            })
+                            .await
+                    } else {
+                        Vec::new()
+                    };
+
+                    let _ = this.update(cx, |shell, cx| {
+                        if let Some(c) = rotated_cookie {
+                            shell.secrets.set_eigna_session_cookie(Some(c));
+                        }
+                        shell.secrets.set_eigna_delegation_token(None);
+                        let dir = default_config_dir();
+                        let _ = issue_and_store_hq_entitlement(&dir, &mut shell.secrets, &account);
+                        let org_name = account.org_name.clone();
+                        let model_count = models.len();
+                        shell.state.selected_model_id = None;
+                        shell.state.apply_eigna_sign_in(account, models);
+                        let company_display = shell.state.company.clone();
+                        shell
+                            .settings_company_input
+                            .update(cx, |i, cx| i.set_text(company_display, cx));
+                        shell.persist_secrets();
+                        shell.persist_state();
+                        shell.state.status_banner = Some(format!(
+                            "Switched to {org_name} ({model_count} {}).",
+                            if model_count == 1 { "model" } else { "models" }
+                        ));
+                        shell.trigger_register_zk_public_key(cx);
+                        cx.notify();
+                    });
+                }
+                Err(err) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell.state.status_banner = Some(err);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn trigger_inspect_shared_vm(&mut self, cx: &mut Context<Self>) {
+        let cfg = self.state.shared_vm_config.clone();
+        self.state.shared_vm_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let status = cx
+                .background_executor()
+                .spawn(async move { inspect_shared_vm(&cfg) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                let prev_check = shell.state.shared_vm_status.last_check_output.clone();
+                shell.state.shared_vm_status = status;
+                if shell.state.shared_vm_status.last_check_output.is_none() {
+                    shell.state.shared_vm_status.last_check_output = prev_check;
+                }
+                shell.state.computer.status = match shell.state.shared_vm_status.power_state {
+                    VmPowerState::Running => "awake".into(),
+                    _ => "asleep".into(),
+                };
+                shell.state.shared_vm_busy = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_wake_shared_vm(&mut self, cx: &mut Context<Self>) {
+        let cfg = self.state.shared_vm_config.clone();
+        let cw_ids: Vec<String> = self.state.coworkers.iter().map(|c| c.id.clone()).collect();
+        self.state.shared_vm_busy = true;
+        self.state.status_banner = Some("Waking shared VM…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { wake_shared_vm(&cfg, &cw_ids) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.shared_vm_busy = false;
+                match res {
+                    Ok(status) => {
+                        let cid = status
+                            .container_id
+                            .clone()
+                            .unwrap_or_else(|| "shared".into());
+                        shell.state.shared_vm_status = status;
+                        shell.state.computer.status = "awake".into();
+                        shell
+                            .state
+                            .record_event(format!("Shared VM running ({cid})"));
+                        shell.state.status_banner =
+                            Some(format!("Shared VM ready ({cid}) for all Bots."));
+                    }
+                    Err(err) => {
+                        shell.state.status_banner = Some(format!("Shared VM wake failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_sleep_shared_vm(&mut self, cx: &mut Context<Self>) {
+        let cfg = self.state.shared_vm_config.clone();
+        self.state.shared_vm_busy = true;
+        self.state.status_banner = Some("Stopping shared VM…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { sleep_shared_vm(&cfg) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.shared_vm_busy = false;
+                match res {
+                    Ok(status) => {
+                        shell.state.shared_vm_status = status;
+                        shell.state.computer.status = "asleep".into();
+                        shell.state.record_event("Shared VM put to sleep");
+                        shell.state.status_banner = Some("Shared VM stopped.".into());
+                    }
+                    Err(err) => {
+                        shell.state.status_banner = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_reset_shared_vm(&mut self, cx: &mut Context<Self>) {
+        let cfg = self.state.shared_vm_config.clone();
+        self.state.shared_vm_busy = true;
+        self.state.status_banner = Some("Resetting shared VM…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { reset_shared_vm(&cfg) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.shared_vm_busy = false;
+                match res {
+                    Ok(status) => {
+                        shell.state.shared_vm_status = status;
+                        shell.state.computer.status = "asleep".into();
+                        shell.state.record_event("Shared VM reset");
+                        shell.state.status_banner = Some("Shared VM container removed.".into());
+                    }
+                    Err(err) => {
+                        shell.state.status_banner = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_shared_vm_check(&mut self, cx: &mut Context<Self>) {
+        let cfg = self.state.shared_vm_config.clone();
+        let cw_id = self.state.selected_coworker_id.clone();
+        let cw_ids: Vec<String> = self.state.coworkers.iter().map(|c| c.id.clone()).collect();
+        self.state.shared_vm_busy = true;
+        self.state.status_banner = Some("Running shared VM check…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut st = wake_shared_vm(&cfg, &cw_ids)?;
+                    let out = exec_in_shared_vm(&cfg, &cw_id, "uname -a && ls -la /workspace")?;
+                    st.last_check_output = Some(out);
+                    Ok::<_, String>(st)
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.shared_vm_busy = false;
+                match res {
+                    Ok(status) => {
+                        shell.state.shared_vm_status = status;
+                        shell.state.computer.status = "awake".into();
+                        shell.state.record_event("Shared VM health check succeeded");
+                        shell.state.status_banner = Some("Shared VM check passed.".into());
+                    }
+                    Err(err) => {
+                        shell.state.status_banner = Some(format!("Shared VM check failed: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn save_shared_vm_host(&mut self, cx: &mut Context<Self>) {
+        let raw = self.vm_ssh_host_input.read(cx).text().trim().to_string();
+        if raw.is_empty() {
+            self.clear_shared_vm_host(cx);
+            return;
+        }
+        match validate_remote_ssh_host(&raw) {
+            Ok(valid) => {
+                self.state.shared_vm_config.remote_ssh_host = Some(valid.clone());
+                self.persist_state();
+                self.state.status_banner = Some(format!("Shared VM host set to {valid}."));
+                self.trigger_inspect_shared_vm(cx);
+            }
+            Err(err) => {
+                self.state.status_banner = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn clear_shared_vm_host(&mut self, cx: &mut Context<Self>) {
+        self.state.shared_vm_config.remote_ssh_host = None;
+        self.vm_ssh_host_input.update(cx, |i, cx| i.clear(cx));
+        self.persist_state();
+        self.state.status_banner = Some("Switched Shared VM to local container runtime.".into());
+        self.trigger_inspect_shared_vm(cx);
+    }
+
+    pub fn set_coworker_runtime_mode(
+        &mut self,
+        coworker_id: &str,
+        mode: SandboxRuntimeMode,
+        cx: &mut Context<Self>,
+    ) {
+        let cw_name = self
+            .state
+            .coworker_by_id(coworker_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Bot".into());
+        match self.state.set_coworker_runtime_mode(coworker_id, mode) {
+            Ok(()) => {
+                self.persist_state();
+                self.state.status_banner = Some(format!(
+                    "{cw_name} runtime set to {}.",
+                    mode.segmented_label()
+                ));
+            }
+            Err(err) => {
+                self.state.status_banner = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn effective_engine_account(&self, agent_id: &str) -> Option<&EngineAccount> {
+        if let Some(bound) = self.state.resolved_engine_account_for(agent_id) {
+            return Some(bound);
+        }
+        if !self.secrets.has_eigna_auth() {
+            return self.state.engine_accounts.first();
+        }
+        None
+    }
+
+    pub fn effective_engine_label(&self, agent_id: &str) -> String {
+        self.state.display_coworker_binding_label(
+            agent_id,
+            self.secrets.has_eigna_auth() || self.state.eigna_account.is_some(),
+        )
+    }
+
+    pub fn effective_engine_account_for_conversation(
+        &self,
+        conv_id: &str,
+    ) -> Option<&EngineAccount> {
+        let (bound_acc_id, bound_model) = self.state.effective_binding_for_conversation(conv_id);
+        if let Some(acc_id) = bound_acc_id.as_deref() {
+            if let Some(bound) = self.state.engine_accounts.iter().find(|a| a.id == acc_id) {
+                return Some(bound);
+            }
+        }
+        if bound_model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+            return None;
+        }
+        if !self.secrets.has_eigna_auth() {
+            return self.state.engine_accounts.first();
+        }
+        None
+    }
+
+    pub fn effective_engine_label_for_conversation(&self, conv_id: &str) -> String {
+        self.state.display_conversation_binding_label(
+            conv_id,
+            self.secrets.has_eigna_auth() || self.state.eigna_account.is_some(),
+        )
+    }
+
+    pub fn update_composer_placeholder(&mut self, cx: &mut Context<Self>) {
+        let cw_name = self
+            .state
+            .coworker_by_id(&self.state.selected_coworker_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Bot".into());
+        self.chat_composer.update(cx, |input, cx| {
+            input.set_placeholder(format!("Message {cw_name}..."), cx);
+        });
+    }
+
+    pub fn start_new_conversation(
+        &mut self,
+        coworker_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cw_id = coworker_id.unwrap_or_else(|| self.state.selected_coworker_id.clone());
+        self.state.create_conversation(&cw_id, None);
+        self.state.route = Route::Chat;
+        self.state.engine_picker_open = false;
+        self.state.attached_file = None;
+        self.chat_composer.update(cx, |input, cx| input.clear(cx));
+        self.update_composer_placeholder(cx);
+        let composer = self.chat_composer.clone();
+        composer.read(cx).focus(window);
+        self.persist_state();
+        cx.notify();
+    }
+
+    pub fn submit_from_home(&mut self, raw_text: String, cx: &mut Context<Self>) {
+        let trimmed = raw_text.trim().to_string();
+        if trimmed.is_empty() && self.state.attached_file.is_none() {
+            return;
+        }
+        let cw_id = self.state.selected_coworker_id.clone();
+        self.state.create_conversation(&cw_id, None);
+        self.state.route = Route::Chat;
+        self.home_composer.update(cx, |input, cx| input.clear(cx));
+        self.update_composer_placeholder(cx);
+        self.send_chat_message(trimmed, cx);
+    }
+
+    pub fn send_chat_message(&mut self, raw_text: String, cx: &mut Context<Self>) {
+        let mut combined = raw_text.trim().to_string();
+        if let Some((filename, snippet)) = self.state.attached_file.take() {
+            let attachment_block = format!("[Attached file: {filename}]\n{snippet}");
+            if combined.is_empty() {
+                combined = attachment_block;
+            } else {
+                combined = format!("{combined}\n\n{attachment_block}");
+            }
+        }
+        if combined.is_empty() {
+            return;
+        }
+
+        // Cancel any previous in-flight run before starting a new one.
+        if let Some(prev_cancel) = self.active_run_cancel.take() {
+            prev_cancel.store(true, Ordering::Relaxed);
+        }
+
+        let conv_id = self.state.selected_conversation_id.clone();
+        let cw_id = self.state.selected_coworker_id.clone();
+
+        if chat::append_user_message(&mut self.state, &combined).is_none() {
+            return;
+        }
+        // Conversational Bot-Spawns-Bot: if the user asked to create/spawn a new Bot, surface an
+        // inline Harness / Model Reuse / New Own-Weight Specialist proposal card right inside this thread.
+        let proposal_id = format!("sp-{}-{}", conv_id, self.state.spawn_proposals.len() + 1);
+        if let Some(proposal) = build_bot_spawn_proposal(
+            &conv_id,
+            &combined,
+            &self.state.models,
+            &self.state.engine_accounts,
+            &self.state.detected_local_engines,
+            proposal_id,
+        ) {
+            self.state.record_spawn_proposal(proposal);
+        }
+        if let Some(last_msg) = self.state.messages_for(&conv_id).last().cloned() {
+            if let Ok(payload) = serde_json::to_vec(&serde_json::json!({
+                "conversation_id": conv_id,
+                "message": last_msg,
+            })) {
+                let rec_id =
+                    sanitize_vault_record_id("chat", &format!("{conv_id}-{}", last_msg.id));
+                self.trigger_seal_and_sync_record(
+                    rec_id,
+                    ZkRecordKind::ChatText,
+                    "application/json",
+                    payload,
+                    cx,
+                );
+            }
+        }
+        self.chat_composer.update(cx, |input, cx| input.clear(cx));
+        self.state.engine_picker_open = false;
+        self.persist_state();
+
+        let account = self
+            .effective_engine_account_for_conversation(&conv_id)
+            .cloned();
+        let has_explicit_binding = self.state.conversation_has_explicit_binding(&conv_id);
+        let (_, model_override) = self.state.effective_binding_for_conversation(&conv_id);
+        let is_eigna_acc = account
+            .as_ref()
+            .map(|a| a.kind == EngineKind::Eigna)
+            .unwrap_or(true);
+        let selected_model = if is_eigna_acc {
+            model_override
+                .as_deref()
+                .or(self.state.selected_model_id.as_deref())
+        } else {
+            model_override.as_deref()
+        };
+        let org_slug = self.state.eigna_account.as_ref().map(|a| {
+            if !a.org_slug.trim().is_empty() {
+                a.org_slug.as_str()
+            } else {
+                a.org_id.as_str()
+            }
+        });
+        let decision = route_turn(&RouteRequest {
+            prompt: &combined,
+            active_coworker_id: &cw_id,
+            auto_router_enabled: self.state.auto_router_enabled && !has_explicit_binding,
+            eigna_only_mode: self.state.eigna_only_mode,
+            bound_account: account.as_ref(),
+            all_accounts: &self.state.engine_accounts,
+            eigna_api_base: &self.state.eigna_api_base,
+            selected_model_id: selected_model,
+            org_slug,
+            secrets: &self.secrets,
+            markets_mcp_url: &self.state.markets_mcp_url,
+        });
+
+        let effective_cw_id = decision.effective_coworker_id.clone();
+        let system_prompt = self
+            .state
+            .coworker_by_id(&effective_cw_id)
+            .and_then(|c| c.system_prompt.clone());
+
+        let mut outbound_history = self.state.messages_for(&conv_id).to_vec();
+        if decision.sent_redacted {
+            if let Some(last_user) = outbound_history.iter_mut().rev().find(|m| m.role == "user") {
+                last_user.content = decision.outbound_prompt.clone();
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active_run_cancel = Some(Arc::clone(&cancel));
+        self.active_run_id = self.active_run_id.wrapping_add(1);
+        let run_id = self.active_run_id;
+
+        let reasoning_effort = self.state.coworker_reasoning_effort(&cw_id);
+
+        let workspace_cwd = std::env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().to_string());
+        let sandbox_mode = self.state.coworker_runtime_mode(&effective_cw_id);
+        let sandbox_endpoint = match self.state.resolve_coworker_sandbox_endpoint(
+            &effective_cw_id,
+            workspace_cwd.as_deref().unwrap_or("."),
+        ) {
+            Ok(ep) => ep,
+            Err(err) => {
+                self.active_run_cancel = None;
+                self.state.ack_turn_started(&conv_id);
+                self.state.mark_turn_stopped();
+                let msg = err.to_string();
+                self.state.cloud_upgrade_notice = Some(msg.clone());
+                self.state.status_banner = Some(msg.clone());
+                let next_num = self.state.messages_for(&conv_id).len() + 1;
+                self.state.push_message(
+                    &conv_id,
+                    ChatMessage {
+                        id: format!("m-{next_num}"),
+                        role: "assistant".into(),
+                        content: msg,
+                        timestamp: "Just now".into(),
+                        engine_label: Some("Eigna Cloud".into()),
+                        routing_receipt: Some("Cloud quota · Upgrade required".into()),
+                        reasoning_content: None,
+                    },
+                );
+                self.persist_state();
+                cx.notify();
+                return;
+            }
+        };
+        let plugin_mcp_servers =
+            plugin_mcp_servers_from_enabled(&self.state.plugins, &self.state.eigna_api_base);
+
+        let target_is_external_harness = decision.target.is_third_party_external();
+        let source_harness_label = decision.target.display_label();
+        let raw_prompt_for_learning = combined.clone();
+        let target_eigna_model_id = self
+            .state
+            .selected_model_id
+            .clone()
+            .or_else(|| self.state.models.first().map(|m| m.id.clone()))
+            .unwrap_or_else(|| crate::api::DEFAULT_EIGNA_MODEL_ID.to_string());
+
+        let req = ChatExecutionRequest {
+            target: decision.target,
+            system_prompt,
+            history: outbound_history,
+            cancel,
+            eigna_only_mode: self.state.eigna_only_mode,
+            restore_token_map: decision.verdict.token_map,
+            routing_receipt: Some(decision.receipt_pill),
+            reasoning_effort,
+            coworker_id: Some(effective_cw_id),
+            workspace_cwd,
+            plugin_mcp_servers,
+            sandbox_mode,
+            cloud_quota: Some(self.state.cloud_quota.clone()),
+            sandbox_endpoint: Some(sandbox_endpoint),
+        };
+
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { execute_chat(req) })
+                .await;
+
+            this.update(cx, |shell, cx| {
+                if shell.active_run_id != run_id {
+                    return;
+                }
+                shell.active_run_cancel = None;
+                shell.state.ack_turn_started(&conv_id);
+                shell.state.mark_turn_stopped();
+
+                let (
+                    content,
+                    reasoning_content,
+                    engine_label,
+                    routing_receipt,
+                    pending_approval,
+                    succeeded,
+                ) = match outcome {
+                    Ok(res) => {
+                        if res.clear_stale_delegation {
+                            shell.secrets.set_eigna_delegation_token(None);
+                            shell.persist_secrets();
+                        }
+                        shell.state.warming_model_id = res.warming_model_id;
+                        (
+                            res.reply,
+                            res.reasoning_content,
+                            Some(res.engine_label),
+                            res.routing_receipt,
+                            res.pending_approval,
+                            true,
+                        )
+                    }
+                    Err(err) => (
+                        format!("Error: {err}"),
+                        None,
+                        Some("Error".into()),
+                        None,
+                        None,
+                        false,
+                    ),
+                };
+
+                let has_pending_card = pending_approval.is_some();
+                if let Some(mut card) = pending_approval {
+                    card.conversation_id = Some(conv_id.clone());
+                    let card_title = card.title.clone();
+                    if let Some(existing) =
+                        shell.state.approvals.iter_mut().find(|a| a.id == card.id)
+                    {
+                        *existing = card;
+                    } else {
+                        shell.state.approvals.insert(0, card);
+                    }
+                    shell.state.status_banner =
+                        Some(format!("{card_title} needs approval in this chat."));
+                }
+
+                let next_num = shell.state.messages_for(&conv_id).len() + 1;
+                let assistant_msg_id = format!("m-{next_num}");
+                let assistant_msg = ChatMessage {
+                    id: assistant_msg_id.clone(),
+                    role: "assistant".into(),
+                    content: content.clone(),
+                    timestamp: "Just now".into(),
+                    engine_label,
+                    routing_receipt,
+                    reasoning_content,
+                };
+                if succeeded && target_is_external_harness {
+                    let org_id = shell
+                        .state
+                        .eigna_account
+                        .as_ref()
+                        .map(|a| a.org_id.as_str())
+                        .unwrap_or("local-workspace");
+                    let composite_msg_id = format!("{conv_id}:{assistant_msg_id}");
+                    if let Some(obs) = capture_external_harness_turn(
+                        shell.state.learn_from_external_harnesses,
+                        true,
+                        CaptureTurnInput {
+                            org_id,
+                            target_eigna_model_id: &target_eigna_model_id,
+                            source_harness: &source_harness_label,
+                            raw_prompt: &raw_prompt_for_learning,
+                            raw_response: &content,
+                            message_id: Some(&composite_msg_id),
+                        },
+                    ) {
+                        shell.state.record_learning_observation(obs.clone());
+                        let queue_path = default_learning_queue_path();
+                        let obs_for_disk = obs.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = append_observation_jsonl(&queue_path, &obs_for_disk);
+                            })
+                            .detach();
+                        if shell.secrets.has_eigna_auth() {
+                            shell.trigger_sync_learning_bucket(cx);
+                        }
+                    }
+                }
+                if let Ok(payload) = serde_json::to_vec(&serde_json::json!({
+                    "conversation_id": conv_id,
+                    "message": &assistant_msg,
+                })) {
+                    let rec_id = sanitize_vault_record_id(
+                        "chat",
+                        &format!("{conv_id}-{}", assistant_msg.id),
+                    );
+                    shell.trigger_seal_and_sync_record(
+                        rec_id,
+                        ZkRecordKind::ChatText,
+                        "application/json",
+                        payload,
+                        cx,
+                    );
+                }
+                shell.state.push_message(&conv_id, assistant_msg);
+
+                let viewing_this_conv = shell.state.route == Route::Chat
+                    && shell.state.selected_conversation_id == conv_id;
+                if let Some(conv) = shell
+                    .state
+                    .conversations
+                    .iter_mut()
+                    .find(|c| c.id == conv_id)
+                {
+                    let preview: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
+                    conv.preview = preview.chars().take(110).collect();
+                    conv.updated_at = "Now".into();
+                    if !viewing_this_conv || has_pending_card {
+                        conv.has_unread = !viewing_this_conv;
+                    }
+                }
+
+                shell.persist_state();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn stop_running_turn(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.active_run_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.active_run_id = self.active_run_id.wrapping_add(1);
+        chat::stop_active_turn(&mut self.state);
+        cx.notify();
+    }
+
+    pub fn toggle_learn_from_external_harnesses(&mut self, cx: &mut Context<Self>) {
+        self.state.learn_from_external_harnesses = !self.state.learn_from_external_harnesses;
+        self.persist_state();
+        self.state.status_banner = Some(if self.state.learn_from_external_harnesses {
+            "Cross-harness auto-learning enabled for next-version own weights.".into()
+        } else {
+            "Cross-harness auto-learning paused.".into()
+        });
+        cx.notify();
+    }
+
+    pub fn set_learning_observation_feedback(
+        &mut self,
+        obs_or_msg_id: String,
+        accepted: bool,
+        skipped: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(updated) =
+            self.state
+                .mark_observation_feedback(&obs_or_msg_id, accepted, skipped)
+        {
+            let snapshot = self.state.learning_observations.clone();
+            let queue_path = default_learning_queue_path();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = save_observations_jsonl(&queue_path, &snapshot);
+                })
+                .detach();
+            self.state.status_banner = Some(if updated.skipped {
+                "Excluded from next-version training.".into()
+            } else if updated.accepted {
+                "Marked useful for next Eigna model version v(n+1).".into()
+            } else {
+                "Kept queued for next-version training.".into()
+            });
+            if updated.accepted && self.secrets.has_eigna_auth() {
+                self.trigger_sync_learning_bucket(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn trigger_sync_learning_bucket(&mut self, cx: &mut Context<Self>) {
+        if self.state.syncing_learning_bucket {
+            return;
+        }
+        let observations = self.state.learning_observations.clone();
+        let gateway_url = self.state.eigna_api_base.clone();
+        let session_cookie = self.secrets.eigna_session_cookie().map(str::to_string);
+        let api_key = self.secrets.eigna_key().map(str::to_string);
+
+        self.state.syncing_learning_bucket = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move {
+                    match ReqwestBucketTransport::new() {
+                        Ok(transport) => sync_observations_to_bucket(
+                            &gateway_url,
+                            session_cookie.as_deref(),
+                            api_key.as_deref(),
+                            &observations,
+                            &transport,
+                        ),
+                        Err(err) => crate::cross_harness_learning::BucketSyncReport {
+                            synced_ids: Vec::new(),
+                            failed_count: observations.len(),
+                            detail: format!("Bucket sync deferred locally: {err}"),
+                        },
+                    }
+                })
+                .await;
+
+            this.update(cx, |shell, cx| {
+                shell.state.syncing_learning_bucket = false;
+                if !report.synced_ids.is_empty() {
+                    shell.state.apply_bucket_sync_ids(&report.synced_ids);
+                    let snapshot = shell.state.learning_observations.clone();
+                    let queue_path = default_learning_queue_path();
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = save_observations_jsonl(&queue_path, &snapshot);
+                        })
+                        .detach();
+                }
+                shell.state.status_banner = Some(report.detail);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn clear_learning_queue(&mut self, cx: &mut Context<Self>) {
+        self.state.clear_learning_observations();
+        let queue_path = default_learning_queue_path();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = clear_observations_jsonl(&queue_path);
+            })
+            .detach();
+        self.state.status_banner = Some("Cleared queued external-harness observations.".into());
+        cx.notify();
+    }
+
+    /// Triggered by the subtle inline "Spawn Bot" pill in Chat composer:
+    /// evaluates the current draft immediately if non-empty, or prefills a Bot spawn prompt.
+    pub fn trigger_inline_spawn_from_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft = self.chat_composer.read(cx).text().trim().to_string();
+        if draft.is_empty() {
+            self.chat_composer
+                .update(cx, |input, cx| input.set_text("Create a ", cx));
+            let focus = self.chat_composer.focus_handle(cx);
+            window.focus(&focus);
+            self.state.status_banner = Some(
+                "Describe the Bot you want to spawn (e.g. \"Create a Rust billing bot\").".into(),
+            );
+            cx.notify();
+            return;
+        }
+        let conv_id = self.state.selected_conversation_id.clone();
+        let prompt = if crate::bot_spawner::detect_spawn_intent(&draft) {
+            draft
+        } else {
+            format!("Create a {draft} bot")
+        };
+        let proposal_id = format!("sp-{}-{}", conv_id, self.state.spawn_proposals.len() + 1);
+        if let Some(proposal) = build_bot_spawn_proposal(
+            &conv_id,
+            &prompt,
+            &self.state.models,
+            &self.state.engine_accounts,
+            &self.state.detected_local_engines,
+            proposal_id,
+        ) {
+            let banner = if proposal.effective_decision().is_harness() {
+                format!(
+                    "Prepared {} ({}).",
+                    proposal.proposed_name,
+                    proposal.effective_decision().badge_label()
+                )
+            } else {
+                "Evaluated your org models for the new Bot.".into()
+            };
+            self.state.record_spawn_proposal(proposal);
+            self.chat_composer.update(cx, |input, cx| input.clear(cx));
+            self.state.status_banner = Some(banner);
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_create_bot_from_proposal(
+        &mut self,
+        proposal_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((created, specialist_req)) =
+            self.state.create_bot_from_spawn_proposal(&proposal_id)
+        else {
+            return;
+        };
+        self.persist_state();
+        if let Some(req) = specialist_req {
+            self.trigger_specialist_model_creation(req, cx);
+        }
+        self.start_new_conversation(Some(created.id), window, cx);
+    }
+
+    pub fn trigger_specialist_model_creation(
+        &mut self,
+        req: SpecialistModelCreationRequest,
+        cx: &mut Context<Self>,
+    ) {
+        let gateway_url = self.state.eigna_api_base.clone();
+        let session_cookie = self.secrets.eigna_session_cookie().map(str::to_string);
+        let api_key = self.secrets.eigna_key().map(str::to_string);
+        let model_name = req.suggested_name.clone();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    match ReqwestSpecialistTransport::new() {
+                        Ok(transport) => submit_specialist_model_creation(
+                            &gateway_url,
+                            session_cookie.as_deref(),
+                            api_key.as_deref(),
+                            &req,
+                            &transport,
+                        ),
+                        Err(err) => SpecialistModelCreationOutcome::QueuedOffline {
+                            local_model_id: format!("eigna-{}-specialist", req.suggested_kind),
+                            detail: format!("Queued locally: {err}"),
+                        },
+                    }
+                })
+                .await;
+
+            this.update(cx, |shell, cx| {
+                match outcome {
+                    SpecialistModelCreationOutcome::Submitted(receipt) => {
+                        if let Some(model) = shell
+                            .state
+                            .models
+                            .iter_mut()
+                            .find(|m| m.id == receipt.model_id || m.name == model_name)
+                        {
+                            model.status = "learning".into();
+                            model.readiness = Some(receipt.status.clone());
+                        }
+                        shell.state.status_banner = Some(format!(
+                            "Started own-weight specialist model creation for {model_name} ({}).",
+                            receipt.creation_id
+                        ));
+                    }
+                    SpecialistModelCreationOutcome::QueuedOffline { detail, .. } => {
+                        shell.state.status_banner = Some(format!("{model_name}: {detail}"));
+                    }
+                }
+                shell.persist_state();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn trigger_local_engine_scan(&mut self, cx: &mut Context<Self>) {
+        self.state.scanning_engines = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let detected = cx
+                .background_executor()
+                .spawn(async move { detect_all_local_engines() })
+                .await;
+            this.update(cx, |shell, cx| {
+                let installed_count = detected.iter().filter(|e| e.installed).count();
+                shell.state.apply_detected_local_engines(detected);
+                shell.state.scanning_engines = false;
+                shell.persist_state();
+                shell.state.record_event(format!(
+                    "Detected {installed_count} local harnesses on this device"
+                ));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn trigger_local_session_scan(&mut self, cx: &mut Context<Self>) {
+        self.state.scanning_sessions = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let scanned = cx
+                .background_executor()
+                .spawn(async move { scan_local_sessions() })
+                .await;
+            this.update(cx, |shell, cx| {
+                let count = scanned.sessions.len();
+                shell.state.apply_local_sessions(scanned);
+                shell.state.scanning_sessions = false;
+                shell
+                    .state
+                    .record_event(format!("Found {count} local AI sessions ready to import"));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Registers ONLY the device's PQ public key (`X25519 + ML-KEM-1024 + Ed25519 + ML-DSA-87`)
+    /// with `PUT /v1/vault/public-key` in the background. Private key never leaves this device.
+    pub fn trigger_register_zk_public_key(&mut self, cx: &mut Context<Self>) {
+        let Some(cookie) = self.secrets.eigna_session_cookie().map(str::to_string) else {
+            return;
+        };
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let dir = default_config_dir();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { sync_local_public_key_to_gateway(&dir, &gateway_url, &cookie) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match outcome {
+                    Ok(rec) => {
+                        let short_fp: String = rec.fingerprint.chars().take(12).collect();
+                        shell.state.zk_vault_cloud_synced = true;
+                        shell.state.zk_vault_sync_detail =
+                            Some(format!("Public key synced (#{short_fp})"));
+                    }
+                    Err(err) => {
+                        shell.state.zk_vault_cloud_synced = false;
+                        shell.state.zk_vault_sync_detail = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Seals plaintext locally with `zk_data` and uploads ONLY the ciphertext envelope to
+    /// `PUT /v1/vault/records/{record_id}` when signed in. Non-blocking and best-effort.
+    pub fn trigger_seal_and_sync_record(
+        &mut self,
+        record_id: String,
+        kind: ZkRecordKind,
+        content_type: &'static str,
+        plaintext: Vec<u8>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cookie) = self.secrets.eigna_session_cookie().map(str::to_string) else {
+            return;
+        };
+        let Some(org_id) = self
+            .state
+            .eigna_account
+            .as_ref()
+            .map(|a| a.org_id.clone())
+            .filter(|id| !id.trim().is_empty())
+        else {
+            return;
+        };
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let dir = default_config_dir();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    sync_encrypted_record_to_gateway(
+                        &dir,
+                        &gateway_url,
+                        &cookie,
+                        &org_id,
+                        &record_id,
+                        kind,
+                        content_type,
+                        &plaintext,
+                    )
+                })
+                .await;
+            if outcome.is_ok() {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.state.zk_vault_cloud_synced = true;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn copy_local_text(&mut self, text: String, banner: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        self.state.status_banner = Some(banner.to_string());
+        cx.spawn(async move |_this, cx| {
+            let _ = cx
+                .background_executor()
+                .spawn(async move { copy_to_system_clipboard(&text) })
+                .await;
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn trigger_server_health_check(&mut self, cx: &mut Context<Self>) {
+        let client = self.state.client.clone();
+        cx.spawn(async move |this, cx| {
+            let health = cx
+                .background_executor()
+                .spawn(async move { client.check_health() })
+                .await;
+            this.update(cx, |shell, cx| {
+                if health.ok {
+                    shell.state.health = health;
+                } else {
+                    shell.state.health.ok = false;
+                    shell.state.health.detail =
+                        "Standalone desktop mode (no local server running)".into();
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn trigger_file_attach(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Attach file".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = match receiver.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(path) => cx
+                        .background_executor()
+                        .spawn(async move { read_attached_file_snippet(&path) })
+                        .await
+                        .map(Some),
+                    None => Ok(None),
+                },
+                Ok(Ok(None)) | Err(_) => Ok(None),
+                Ok(Err(err)) => Err(format!("Could not open file picker: {err}")),
+            };
+            this.update(cx, |shell, cx| {
+                match picked {
+                    Ok(Some((name, snippet))) => {
+                        shell.state.status_banner = Some(format!("Attached {name} to draft."));
+                        shell.state.attached_file = Some((name, snippet));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        shell.state.status_banner = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn select_engine_form_kind(&mut self, kind: EngineKind, cx: &mut Context<Self>) {
+        self.state.engine_form_kind = kind;
+        self.engine_endpoint_input.update(cx, |i, cx| {
+            i.set_placeholder(kind.base_url_placeholder(), cx);
+            i.set_text(kind.default_endpoint().unwrap_or(""), cx);
+        });
+        self.engine_key_input.update(cx, |i, cx| {
+            i.set_placeholder(kind.api_key_placeholder(), cx);
+            i.clear(cx);
+        });
+        cx.notify();
+    }
+
+    /// OpenBot / OpenClaw 1-step Connect flow: seals the API key in the PQ vault and
+    /// immediately discovers all models from the provider's model listing endpoint.
+    pub fn trigger_connect_provider(&mut self, cx: &mut Context<Self>) {
+        if self.state.connecting_provider {
+            return;
+        }
+        let kind = self.state.engine_form_kind;
+        let api_key = self.engine_key_input.read(cx).text().trim().to_string();
+        let endpoint_raw = if kind.needs_base_url_input() {
+            self.engine_endpoint_input
+                .read(cx)
+                .text()
+                .trim()
+                .to_string()
+        } else {
+            kind.default_endpoint().unwrap_or("").to_string()
+        };
+
+        if kind.requires_api_key() && api_key.is_empty() {
+            self.state.status_banner = Some(format!("Paste your {} API key.", kind.label()));
+            cx.notify();
+            return;
+        }
+        if kind == EngineKind::OpenAiCompatible && endpoint_raw.is_empty() {
+            self.state.status_banner =
+                Some("Enter a Base URL for your custom OpenAI-compatible server.".into());
+            cx.notify();
+            return;
+        }
+
+        let endpoint = if endpoint_raw.is_empty() {
+            kind.default_endpoint()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        } else {
+            Some(endpoint_raw)
+        };
+        let existing_id = self
+            .state
+            .engine_accounts
+            .iter()
+            .find(|a| a.kind == kind && a.id != crate::state::EIGNA_ACCOUNT_ENGINE_ID)
+            .map(|a| a.id.clone());
+        let id = existing_id.unwrap_or_else(|| {
+            if kind == EngineKind::Eigna {
+                crate::state::EIGNA_ACCOUNT_ENGINE_ID.to_string()
+            } else {
+                let slug = kind
+                    .label()
+                    .to_ascii_lowercase()
+                    .replace([' ', '/', '.'], "-");
+                format!("eng-{slug}")
+            }
+        });
+        let has_secret = !api_key.is_empty();
+        if has_secret {
+            self.secrets
+                .set_engine_key(id.clone(), Some(api_key.clone()));
+            if kind == EngineKind::Eigna {
+                self.secrets.set_eigna_key(Some(api_key.clone()));
+            }
+            self.persist_secrets();
+        }
+
+        let label = if kind == EngineKind::OpenAiCompatible {
+            endpoint
+                .as_deref()
+                .and_then(|u| u.split("://").nth(1))
+                .and_then(|rest| rest.split('/').next())
+                .filter(|host| !host.is_empty())
+                .map(|host| format!("Custom ({host})"))
+                .unwrap_or_else(|| "Custom OpenAI-compatible".to_string())
+        } else {
+            kind.label().to_string()
+        };
+
+        let initial_account = EngineAccount {
+            id: id.clone(),
+            kind,
+            label: label.clone(),
+            auth_mode: Some(if has_secret {
+                AuthMode::ApiKey
+            } else {
+                AuthMode::LocalSubscription
+            }),
+            endpoint: endpoint.clone(),
+            model_id: Some(kind.default_model().to_string()),
+            discovered_models: Vec::new(),
+            has_secret,
+            created_at: "Just now".into(),
+            updated_at: "Just now".into(),
+        };
+        self.state.upsert_engine_account(initial_account);
+        self.engine_key_input.update(cx, |i, cx| i.clear(cx));
+        self.state.connecting_provider = true;
+        self.state.status_banner = Some(format!("Connecting {label} & discovering models…"));
+        self.persist_state();
+        cx.notify();
+
+        let key_opt = has_secret.then_some(api_key);
+        let ep_opt = endpoint.clone();
+        let acc_id = id.clone();
+        let acc_label = label.clone();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    discover_provider_models(kind, ep_opt.as_deref(), key_opt.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.connecting_provider = false;
+                let first_model = outcome.models.first().cloned();
+                shell
+                    .state
+                    .update_account_discovered_models(&acc_id, outcome.models);
+                let cw_id = shell.state.selected_coworker_id.clone();
+                shell
+                    .state
+                    .set_coworker_engine(&cw_id, Some(acc_id.clone()), first_model);
+                shell.persist_state();
+                shell.state.status_banner =
+                    Some(format!("Connected {acc_label} · {}.", outcome.detail));
+                shell
+                    .state
+                    .record_event(format!("Connected {acc_label} ({})", outcome.detail));
+                if kind == EngineKind::Eigna {
+                    shell.trigger_sync_eigna_models(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Re-queries a connected provider's model listing endpoint and persists discovered models.
+    pub fn trigger_sync_engine_models(&mut self, account_id: String, cx: &mut Context<Self>) {
+        if self.state.syncing_engine_id.is_some() {
+            return;
+        }
+        let Some(account) = self
+            .state
+            .engine_accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned()
+        else {
+            return;
+        };
+        if account.kind == EngineKind::Eigna && account.id == crate::state::EIGNA_ACCOUNT_ENGINE_ID
+        {
+            self.trigger_sync_eigna_models(cx);
+            return;
+        }
+        let key_opt = self
+            .secrets
+            .engine_key(&account.id)
+            .or_else(|| {
+                if account.kind == EngineKind::Eigna {
+                    self.secrets.eigna_key()
+                } else {
+                    None
+                }
+            })
+            .map(str::to_string);
+        let ep_opt = account.endpoint.clone();
+        let kind = account.kind;
+        let label = account.label.clone();
+
+        self.state.syncing_engine_id = Some(account_id.clone());
+        self.state.status_banner = Some(format!("Discovering models for {label}…"));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    discover_provider_models(kind, ep_opt.as_deref(), key_opt.as_deref())
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.syncing_engine_id = None;
+                shell
+                    .state
+                    .update_account_discovered_models(&account_id, outcome.models);
+                shell.persist_state();
+                shell.state.status_banner = Some(format!("{label}: {}.", outcome.detail));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Launches a local CLI harness sign-in / OAuth command cleanly in the user's terminal.
+    pub fn trigger_local_cli_login(&mut self, kind: EngineKind, cx: &mut Context<Self>) {
+        let Some((cmd, args)) = kind.cli_login_command() else {
+            return;
+        };
+        let full_cmd = if args.is_empty() {
+            cmd.to_string()
+        } else {
+            format!("{cmd} {}", args.join(" "))
+        };
+        let label = kind.label();
+
+        #[cfg(target_os = "macos")]
+        {
+            let script = format!(
+                "tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell",
+                full_cmd.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+            let launch = std::process::Command::new("osascript")
+                .args(["-e", &script])
+                .spawn();
+            match launch {
+                Ok(_) => {
+                    self.state.status_banner = Some(format!(
+                        "Opened Terminal to sign in with {label} (`{full_cmd}`)."
+                    ));
+                }
+                Err(err) => {
+                    self.state.status_banner =
+                        Some(format!("Run `{full_cmd}` in Terminal to sign in ({err})."));
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.state.status_banner = Some(format!(
+                "Run `{full_cmd}` in your terminal to sign in with {label}."
+            ));
+        }
+        cx.notify();
+    }
+
+    /// Checks `https://eigna.ai/downloads/eigna-bots/manifest.json` for a newer version.
+    /// Background startup checks (`manual == false`) stay silent on offline/network errors.
+    pub fn trigger_check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.state.update_state,
+            UpdateState::Checking | UpdateState::Downloading { .. }
+        ) {
+            return;
+        }
+        if manual {
+            self.state.update_state = UpdateState::Checking;
+            cx.notify();
+        }
+        let manifest_url = resolve_manifest_url();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { check_for_updates(&manifest_url) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(next_state) => {
+                        if manual {
+                            match &next_state {
+                                UpdateState::Available { version, .. } => {
+                                    shell.state.status_banner = Some(format!(
+                                        "Eigna Bots v{version} is available to download."
+                                    ));
+                                }
+                                UpdateState::UpToDate { current } => {
+                                    shell.state.status_banner =
+                                        Some(format!("Eigna Bots v{current} is up to date."));
+                                }
+                                _ => {}
+                            }
+                        }
+                        shell.state.update_state = next_state;
+                    }
+                    Err(err) => {
+                        if manual {
+                            shell.state.update_state = UpdateState::Error(err.clone());
+                            shell.state.status_banner = Some(err);
+                        } else if matches!(shell.state.update_state, UpdateState::Idle) {
+                            shell.state.update_state = UpdateState::UpToDate {
+                                current: CURRENT_APP_VERSION.to_string(),
+                            };
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Streams the available update into `~/.config/eigna/updates/v<ver>/`, verifies SHA-256
+    /// fail-closed + macOS codesign, and transitions to `ReadyToRestart`.
+    pub fn trigger_download_update(&mut self, cx: &mut Context<Self>) {
+        let UpdateState::Available {
+            version,
+            url,
+            sha256,
+            ..
+        } = self.state.update_state.clone()
+        else {
+            return;
+        };
+
+        if let Some(prev) = self.update_download_cancel.take() {
+            prev.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.update_download_cancel = Some(Arc::clone(&cancel));
+        self.update_download_run_id = self.update_download_run_id.wrapping_add(1);
+        let run_id = self.update_download_run_id;
+
+        let shared_pct = Arc::new(Mutex::new(0u8));
+        let finished = Arc::new(AtomicBool::new(false));
+
+        self.state.update_state = UpdateState::Downloading {
+            version: version.clone(),
+            percent: 0,
+        };
+        self.state.status_banner = Some(format!("Downloading Eigna Bots v{version}…"));
+        cx.notify();
+
+        let worker_pct = Arc::clone(&shared_pct);
+        let worker_done = Arc::clone(&finished);
+        let worker_cancel = Arc::clone(&cancel);
+        let ver_for_dl = version.clone();
+        let download_task = cx.background_executor().spawn(async move {
+            let outcome =
+                download_and_stage_update(&ver_for_dl, &url, &sha256, &worker_cancel, |pct| {
+                    if let Ok(mut guard) = worker_pct.lock() {
+                        *guard = pct;
+                    }
+                });
+            worker_done.store(true, Ordering::Release);
+            outcome
+        });
+
+        let poll_pct = Arc::clone(&shared_pct);
+        let poll_done = Arc::clone(&finished);
+        let ver_for_poll = version.clone();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .spawn(async move {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                })
+                .await;
+            let pct = poll_pct.lock().ok().map(|g| *g).unwrap_or(0);
+            let is_done = poll_done.load(Ordering::Acquire);
+            let keep = this
+                .update(cx, |shell, cx| {
+                    if shell.update_download_run_id != run_id {
+                        return false;
+                    }
+                    if matches!(shell.state.update_state, UpdateState::Downloading { .. }) {
+                        shell.state.update_state = UpdateState::Downloading {
+                            version: ver_for_poll.clone(),
+                            percent: pct,
+                        };
+                        cx.notify();
+                    }
+                    !is_done
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = download_task.await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.update_download_run_id != run_id {
+                    return;
+                }
+                shell.update_download_cancel = None;
+                match outcome {
+                    Ok(staged_app_path) => {
+                        shell.state.update_state = UpdateState::ReadyToRestart {
+                            version: version.clone(),
+                            staged_app_path,
+                        };
+                        shell.state.status_banner = Some(format!(
+                            "Verified Eigna Bots v{version} ready. Click Restart to update."
+                        ));
+                        shell
+                            .state
+                            .record_event(format!("Staged verified update v{version}"));
+                    }
+                    Err(err) => {
+                        shell.state.update_state = UpdateState::Error(err.clone());
+                        shell.state.status_banner = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Spawns the atomic swap-and-relaunch helper and exits cleanly so the update installs.
+    pub fn trigger_restart_to_update(&mut self, cx: &mut Context<Self>) {
+        let UpdateState::ReadyToRestart {
+            staged_app_path, ..
+        } = self.state.update_state.clone()
+        else {
+            return;
+        };
+        let target_bundle = resolve_current_macos_app_bundle();
+        match spawn_swap_and_relaunch_helper(&staged_app_path, &target_bundle, std::process::id()) {
+            Ok(()) => {
+                self.persist_state();
+                cx.quit();
+            }
+            Err(err) => {
+                self.state.update_state = UpdateState::Error(err.clone());
+                self.state.status_banner = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn save_profile_and_eigna_credentials(&mut self, cx: &mut Context<Self>) {
+        let user_name = self.settings_user_input.read(cx).text().trim().to_string();
+        let company = self
+            .settings_company_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let base_url = self
+            .settings_eigna_url_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let api_key = self
+            .settings_eigna_key_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let markets_mcp_url = self
+            .settings_markets_mcp_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+
+        if !user_name.is_empty() {
+            self.state.user_name = user_name;
+        }
+        if !company.is_empty() {
+            self.state.company = company;
+        }
+        if !base_url.is_empty() {
+            self.state.eigna_api_base = base_url;
+        }
+        if !markets_mcp_url.is_empty() {
+            self.state.markets_mcp_url = markets_mcp_url;
+        }
+        self.secrets.set_eigna_key(if api_key.is_empty() {
+            None
+        } else {
+            Some(api_key)
+        });
+
+        self.persist_state();
+        self.persist_secrets();
+        self.state.status_banner = Some("Settings saved.".into());
+        cx.notify();
+    }
+
+    pub fn trigger_sync_eigna_models(&mut self, cx: &mut Context<Self>) {
+        self.save_profile_and_eigna_credentials(cx);
+        let base_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let api_key = self.secrets.eigna_key().map(str::to_string);
+        let session_cookie = self.secrets.eigna_session_cookie().map(str::to_string);
+        let delegation_token = self.secrets.eigna_delegation_token().map(str::to_string);
+
+        if api_key.is_none() && session_cookie.is_none() {
+            self.state.status_banner = Some("Sign in or add an Eigna API key first.".into());
+            cx.notify();
+            return;
+        }
+
+        self.state.status_banner = Some("Syncing models…".into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(cookie) = session_cookie {
+                        fetch_eigna_models_with_session(
+                            &base_url,
+                            &cookie,
+                            delegation_token.as_deref(),
+                        )
+                    } else {
+                        let key = api_key.unwrap_or_default();
+                        sync_eigna_models(&base_url, &key).map(|m| (m, None))
+                    }
+                })
+                .await;
+            this.update(cx, |shell, cx| {
+                match res {
+                    Ok((synced, new_delegation)) => {
+                        let count = synced.len();
+                        if let Some(tok) = new_delegation {
+                            shell.secrets.set_eigna_delegation_token(Some(tok));
+                            shell.persist_secrets();
+                        }
+                        if shell.state.selected_model_id.is_none() {
+                            shell.state.selected_model_id = synced.first().map(|m| m.id.clone());
+                        }
+                        shell.state.models = synced;
+                        shell.persist_state();
+                        shell.state.status_banner =
+                            Some(format!("Connected to Eigna and synced {count} models."));
+                    }
+                    Err(err) => {
+                        shell.state.status_banner = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn trigger_test_engine(&mut self, account_id: String, cx: &mut Context<Self>) {
+        let account = self
+            .state
+            .engine_accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .cloned();
+        let target = resolve_execution_target(
+            account.as_ref(),
+            &self.state.eigna_api_base,
+            self.state.selected_model_id.as_deref(),
+            &self.secrets,
+        );
+        self.state.status_banner = Some(format!("Testing {}…", target.display_label()));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { test_engine_target(&target) })
+                .await;
+            this.update(cx, |shell, cx| {
+                shell.state.status_banner = Some(match res {
+                    Ok(msg) => msg,
+                    Err(err) => format!("Connection test failed: {err}"),
+                });
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn run_routine_now(&mut self, routine_id: String, cx: &mut Context<Self>) {
+        let Some(rtn) = self
+            .state
+            .routines
+            .iter()
+            .find(|r| r.id == routine_id)
+            .cloned()
+        else {
+            return;
+        };
+        if let Some(slot) = self.state.routines.iter_mut().find(|r| r.id == routine_id) {
+            slot.last_run = Some(crate::routines::RoutineLastRun {
+                status: Some("ran".into()),
+                at: Some("Just now".into()),
+            });
+        }
+        let title = rtn
+            .title
+            .clone()
+            .unwrap_or_else(|| rtn.instruction.chars().take(48).collect());
+        self.state.create_conversation(&rtn.agent_id, Some(title));
+        self.state.route = Route::Chat;
+        self.update_composer_placeholder(cx);
+        self.send_chat_message(rtn.instruction, cx);
+    }
+
+    fn on_global_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.is_hq_approved() {
+            return;
+        }
+        let ks = &event.keystroke;
+        if ks.modifiers.secondary() && ks.key.eq_ignore_ascii_case("k") {
+            let search = self.search_input.clone();
+            search.read(cx).focus(window);
+            cx.notify();
+        } else if ks.modifiers.secondary() && ks.key.eq_ignore_ascii_case("n") {
+            self.start_new_conversation(None, window, cx);
+        } else if ks.modifiers.secondary() && ks.key == "," {
+            self.state.open_settings(SettingsTab::General);
+            cx.notify();
+        } else if ks.key.eq_ignore_ascii_case("escape") && self.state.close_all_popovers() {
+            cx.notify();
+        }
+    }
+}
+
+impl Focusable for EignaBotsShell {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.root_focus.clone()
+    }
+}
+
+/// Reads an attached file into `(filename, snippet)` with bounded UTF-8 truncation (8 KiB)
+/// and binary fallback, shared across macOS, Windows, and Linux file pickers.
+pub fn read_attached_file_snippet(path: &Path) -> Result<(String, String), String> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let bytes = std::fs::read(path).map_err(|err| format!("Could not read {name}: {err}"))?;
+    let snippet = if bytes.len() <= 8192 {
+        match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(e) => format!("(Binary file, {} bytes)", e.into_bytes().len()),
+        }
+    } else {
+        let prefix = String::from_utf8_lossy(&bytes[..8192]);
+        format!("{prefix}\n… (truncated; total {} bytes)", bytes.len())
+    };
+    Ok((name, snippet))
+}
+
+impl Render for EignaBotsShell {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.state.revealed_pq_secret.is_some()
+            && (self.state.route != Route::Settings
+                || self.state.settings_tab != SettingsTab::General)
+        {
+            self.revealed_secret_run_id = self.revealed_secret_run_id.wrapping_add(1);
+            self.state.clear_revealed_pq_secret();
+        }
+        let theme = EignaBotsTheme::for_mode(self.state.theme_mode);
+
+        // Strict HQ Whitelist / Approval Gate: lock the entire workspace until HQ-approved!
+        if !self.state.is_hq_approved() {
+            let status_banner = self.state.status_banner.clone();
+            #[cfg(target_os = "macos")]
+            let top_pad = px(38.0);
+            #[cfg(not(target_os = "macos"))]
+            let top_pad = px(16.0);
+
+            return div()
+                .id("eigna-bots-locked-gate")
+                .track_focus(&self.root_focus)
+                .font_family(crate::theme::ui_font_family())
+                .size_full()
+                .bg(theme.canvas)
+                .text_color(theme.ink)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .w_full()
+                        .pt(top_pad)
+                        .px_6()
+                        .pb_2()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("locked-theme-toggle")
+                                .px_3()
+                                .py_1()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.surface)
+                                .border_1()
+                                .border_color(theme.line)
+                                .text_xs()
+                                .text_color(theme.soft)
+                                .hover(|s| s.text_color(theme.ink))
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    let next = this.state.theme_mode.toggle();
+                                    this.set_theme_mode(next, cx);
+                                }))
+                                .child(self.state.theme_mode.label()),
+                        ),
+                )
+                .when_some(status_banner, |el, message| {
+                    el.child(
+                        div()
+                            .mx_6()
+                            .mb_2()
+                            .px_4()
+                            .py_2()
+                            .rounded_xl()
+                            .bg(theme.sunk)
+                            .border_1()
+                            .border_color(theme.line)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(div().text_xs().text_color(theme.ink).child(message))
+                            .child(
+                                div()
+                                    .id("locked-dismiss-banner")
+                                    .px_2()
+                                    .py_0p5()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(theme.soft)
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.state.status_banner = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Dismiss"),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .id("locked-gate-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .px_6()
+                        .pb_10()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(onboarding::render_onboarding(self, &theme, cx)),
+                );
+        }
+
+        let active_route = self.state.route;
+        let query = self.state.sidebar_search_query.trim().to_ascii_lowercase();
+        let unread_dot_color = theme.info_ink;
+        let amber_dot_color = theme.warn_ink;
+
+        let recent_convs: Vec<_> = self
+            .state
+            .conversations
+            .iter()
+            .filter(|conv| {
+                if query.is_empty() {
+                    return true;
+                }
+                let cw_name = self
+                    .state
+                    .coworker_by_id(&conv.coworker_id)
+                    .map(|c| c.name.as_str())
+                    .unwrap_or("");
+                conv.title.to_ascii_lowercase().contains(&query)
+                    || conv.preview.to_ascii_lowercase().contains(&query)
+                    || cw_name.to_ascii_lowercase().contains(&query)
+            })
+            .map(|conv| {
+                let is_selected =
+                    active_route == Route::Chat && conv.id == self.state.selected_conversation_id;
+                let cw = self.state.coworker_by_id(&conv.coworker_id);
+                let outfit_override = cw.and_then(|c| c.outfit_id.as_deref());
+                let bot = derive_coworker_bot_dna(
+                    &self.state.company,
+                    &conv.coworker_id,
+                    outfit_override,
+                );
+                let cw_name = cw.map(|c| c.name.clone()).unwrap_or_else(|| "Bot".into());
+                let harness_kind = self.state.resolved_engine_kind_for_conversation(&conv.id);
+                let active_model_label = self.state.conversation_picker_model_label(&conv.id);
+                let ring_bg = if is_selected {
+                    theme.surface_3
+                } else {
+                    theme.surface_1
+                };
+                let conv_id = conv.id.clone();
+                let inspect_cw_id = conv.coworker_id.clone();
+                let conv_pending = self.state.pending_approval_count_for_conversation(&conv.id);
+                let has_unread = conv.has_unread;
+
+                div()
+                    .id(SharedString::from(format!("rail-conv-{}", conv.id)))
+                    .w_full()
+                    .px_2p5()
+                    .py_2()
+                    .rounded(px(10.0))
+                    .cursor_pointer()
+                    .bg(if is_selected {
+                        theme.surface_3
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .border_1()
+                    .border_color(if is_selected {
+                        theme.hairline_subtle
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(|s| {
+                        if is_selected {
+                            s
+                        } else {
+                            s.bg(theme.surface_2)
+                        }
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        chat::select_conversation(&mut this.state, &conv_id);
+                        this.state.route = Route::Chat;
+                        this.update_composer_placeholder(cx);
+                        this.persist_state();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("rail-face-{}", conv.id)))
+                            .relative()
+                            .size(px(34.0))
+                            .flex_shrink_0()
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                cx.stop_propagation();
+                                this.state.inspected_coworker_id = Some(inspect_cw_id.clone());
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .size_full()
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .bg(theme.sunk)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .child(
+                                        img(bot.image())
+                                            .size_full()
+                                            .rounded_full()
+                                            .object_fit(ObjectFit::Cover),
+                                    ),
+                            )
+                            .child(render_harness_avatar_badge(
+                                harness_kind,
+                                &theme,
+                                self.state.theme_mode,
+                                ring_bg,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme.soft)
+                                            .child(cw_name),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .when(conv_pending > 0, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px_1p5()
+                                                        .py(px(1.0))
+                                                        .rounded_full()
+                                                        .bg(theme.warn_bg)
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .size(px(6.0))
+                                                                .rounded_full()
+                                                                .bg(amber_dot_color),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(10.5))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(theme.warn_ink)
+                                                                .child(conv_pending.to_string()),
+                                                        ),
+                                                )
+                                            })
+                                            .when(conv_pending == 0 && has_unread, |el| {
+                                                el.child(
+                                                    div()
+                                                        .size(px(8.0))
+                                                        .rounded_full()
+                                                        .bg(unread_dot_color),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted)
+                                                    .child(conv.updated_at.clone()),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div().w_full().flex().items_center().child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(if has_unread || conv_pending > 0 {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(theme.ink)
+                                        .child(conv.title.clone()),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.muted)
+                                    .child(active_model_label),
+                            ),
+                    )
+            })
+            .collect();
+
+        let routines_count = self.state.routines.len();
+        let models_count = self.state.models.len();
+
+        let nav_items: Vec<_> = Route::NAV
+            .into_iter()
+            .map(|route| {
+                let is_active = route == active_route;
+                let badge = match route {
+                    Route::Routines if routines_count > 0 => {
+                        Some((routines_count.to_string(), false))
+                    }
+                    Route::Models if models_count > 0 => Some((models_count.to_string(), false)),
+                    _ => None,
+                };
+
+                div()
+                    .id(route.label())
+                    .px_3()
+                    .py_1p5()
+                    .rounded(px(9.0))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_sm()
+                    .font_weight(if is_active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .bg(if is_active {
+                        theme.surface_3
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .border_1()
+                    .border_color(if is_active {
+                        theme.hairline_subtle
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .text_color(if is_active { theme.ink } else { theme.soft })
+                    .hover(|s| {
+                        if is_active {
+                            s
+                        } else {
+                            s.bg(theme.surface_2).text_color(theme.ink)
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.state.route = route;
+                        this.state.engine_picker_open = false;
+                        this.state.user_menu_open = false;
+                        cx.notify();
+                    }))
+                    .child(route.label())
+                    .when_some(badge, |el, (count, warm)| {
+                        el.child(
+                            div()
+                                .px_2()
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(if warm {
+                                    theme.warn_bg
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .text_color(if warm { theme.warn_ink } else { theme.muted })
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(count),
+                        )
+                    })
+            })
+            .collect();
+
+        let main_view = match self.state.route {
+            Route::Home => home::render_home(self, &theme, cx),
+            Route::Chat => chat::render_chat(self, &theme, cx),
+            Route::CoWorkers => coworkers::render_coworkers(self, &theme, cx),
+            Route::Approvals => approvals::render_approvals(&self.state, &theme, cx),
+            Route::Routines => routines::render_routines(self, &theme, cx),
+            Route::Computer => {
+                settings::render_settings_with_tab(self, &theme, SettingsTab::SharedVm, cx)
+            }
+            Route::Plugins => {
+                settings::render_settings_with_tab(self, &theme, SettingsTab::Plugins, cx)
+            }
+            Route::Engines => {
+                settings::render_settings_with_tab(self, &theme, SettingsTab::General, cx)
+            }
+            Route::Imports => {
+                settings::render_settings_with_tab(self, &theme, SettingsTab::Imports, cx)
+            }
+            Route::Models => models::render_models(self, &theme, cx),
+            Route::Forge => forge::render_forge(self, &theme, cx),
+            Route::Settings => settings::render_settings(self, &theme, cx),
+            Route::Onboarding => onboarding::render_onboarding(self, &theme, cx),
+        };
+
+        let status_banner = self.state.status_banner.clone();
+
+        let main_body = if matches!(self.state.route, Route::Home | Route::Chat) {
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(main_view)
+                .into_any_element()
+        } else {
+            div()
+                .id("main-scroll-area")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_8()
+                .child(main_view)
+                .into_any_element()
+        };
+
+        #[cfg(target_os = "macos")]
+        let sidebar_top_pad = px(34.0);
+        #[cfg(not(target_os = "macos"))]
+        let sidebar_top_pad = px(12.0);
+
+        #[cfg(target_os = "macos")]
+        let search_shortcut_hint = "⌘K";
+        #[cfg(not(target_os = "macos"))]
+        let search_shortcut_hint = "Ctrl+K";
+
+        #[cfg(target_os = "macos")]
+        let show_permissions_chip = !self.state.permissions.all_required_granted()
+            && !self.state.permissions_banner_dismissed
+            && self.state.route != Route::Settings;
+        #[cfg(not(target_os = "macos"))]
+        let show_permissions_chip = false;
+
+        div()
+            .id("eigna-bots-shell-root")
+            .track_focus(&self.root_focus)
+            .on_key_down(cx.listener(Self::on_global_key_down))
+            .font_family(crate::theme::ui_font_family())
+            .relative()
+            .flex()
+            .size_full()
+            .bg(theme.canvas)
+            .text_color(theme.ink)
+            // Quiet sidebar (surface_1) separated by a crisp 1px hairline right border
+            .child(
+                div()
+                    .w(px(280.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .px_3()
+                    .pb_3()
+                    .pt(sidebar_top_pad)
+                    .bg(theme.surface_1)
+                    .border_r_1()
+                    .border_color(theme.hairline_subtle)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            // Brand header + unmistakable New chat action
+                            .child(
+                                div()
+                                    .px_2()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("brand-home-btn")
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.state.route = Route::Home;
+                                                this.state.engine_picker_open = false;
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .text_base()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.ink)
+                                                    .child("Eigna Bots"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("new-chat-btn")
+                                            .px_2p5()
+                                            .py(px(4.0))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(theme.surface_2)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.ink)
+                                            .hover(|s| {
+                                                s.bg(theme.surface_3)
+                                                    .border_color(theme.line_strong)
+                                            })
+                                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                                this.start_new_conversation(None, window, cx);
+                                            }))
+                                            .child("New chat"),
+                                    ),
+                            )
+                            // Live interactive Search... ⌘K input
+                            .child(
+                                div()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(10.0))
+                                    .bg(theme.surface_2)
+                                    .border_1()
+                                    .border_color(theme.hairline_subtle)
+                                    .hover(|s| s.border_color(theme.line))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div().flex_1().min_w_0().child(self.search_input.clone()),
+                                    )
+                                    .child(if self.state.sidebar_search_query.is_empty() {
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded_md()
+                                            .bg(theme.surface_3)
+                                            .font_family(crate::theme::ui_mono_font_family())
+                                            .text_size(px(11.0))
+                                            .text_color(theme.ink_faint)
+                                            .child(search_shortcut_hint)
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .id("sidebar-search-clear")
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .bg(theme.surface_3)
+                                            .text_xs()
+                                            .text_color(theme.soft)
+                                            .hover(|s| s.text_color(theme.ink))
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.search_input.update(cx, |i, cx| i.clear(cx));
+                                                this.state.sidebar_search_query.clear();
+                                                cx.notify();
+                                            }))
+                                            .child("×")
+                                            .into_any_element()
+                                    }),
+                            )
+                            // Scrollable recent conversations list
+                            .child(
+                                div()
+                                    .id("rail-conv-scroll")
+                                    .w_full()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(if recent_convs.is_empty() {
+                                        div()
+                                            .w_full()
+                                            .px_2p5()
+                                            .py_3()
+                                            .text_xs()
+                                            .text_color(theme.muted)
+                                            .child("No chats")
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .children(recent_convs)
+                                            .into_any_element()
+                                    }),
+                            ),
+                    )
+                    // Bottom navigation (Bots, Routines, Models) + Org switcher + User pill
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .pt_2()
+                            .children(nav_items)
+                            .child({
+                                let signed_in = self.state.eigna_account.clone();
+                                let (profile_title, profile_sub) = sidebar_profile_lines(
+                                    signed_in.as_ref(),
+                                    &self.state.user_name,
+                                    &self.state.company,
+                                );
+                                let initials = initials_for_name(&profile_title);
+                                let memberships = signed_in
+                                    .as_ref()
+                                    .map(|a| a.memberships.clone())
+                                    .unwrap_or_default();
+                                let active_org_name = signed_in
+                                    .as_ref()
+                                    .map(|a| a.org_name.clone())
+                                    .unwrap_or_else(|| self.state.company.clone());
+                                let active_org_id = signed_in
+                                    .as_ref()
+                                    .map(|a| a.org_id.clone())
+                                    .unwrap_or_default();
+                                let can_switch_org = memberships.len() > 1;
+                                let switcher_open =
+                                    can_switch_org && self.state.company_switcher_open;
+
+                                div()
+                                    .mt_2()
+                                    .pt_2()
+                                    .border_t_1()
+                                    .border_color(theme.line)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    // Active company workspace + multi-company switcher
+                                    .when(signed_in.is_some(), |el| {
+                                        el.child(
+                                            div()
+                                                .id("sidebar-company-pill")
+                                                .px_2p5()
+                                                .py_1p5()
+                                                .rounded_lg()
+                                                .bg(theme.surface)
+                                                .border_1()
+                                                .border_color(if switcher_open {
+                                                    theme.line_strong
+                                                } else {
+                                                    theme.line
+                                                })
+                                                .when(can_switch_org, |s| {
+                                                    s.cursor_pointer()
+                                                        .hover(|h| h.bg(theme.raised))
+                                                        .on_click(cx.listener(
+                                                            |this, _ev, _window, cx| {
+                                                                this.state.user_menu_open = false;
+                                                                this.state.company_switcher_open =
+                                                                    !this.state
+                                                                        .company_switcher_open;
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.ink)
+                                                        .child(active_org_name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted)
+                                                        .child(if can_switch_org {
+                                                            "Switch ▾"
+                                                        } else {
+                                                            "HQ"
+                                                        }),
+                                                ),
+                                        )
+                                        .when(switcher_open, |el| {
+                                            el.child(
+                                                div()
+                                                    .p_1p5()
+                                                    .rounded_lg()
+                                                    .bg(theme.raised)
+                                                    .border_1()
+                                                    .border_color(theme.line_strong)
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .children(memberships.into_iter().map(|m| {
+                                                        let is_cur = m.org_id == active_org_id;
+                                                        let slug = if m.org_slug.is_empty() {
+                                                            m.org_id.clone()
+                                                        } else {
+                                                            m.org_slug.clone()
+                                                        };
+                                                        div()
+                                                            .id(SharedString::from(format!(
+                                                                "sidebar-org-{}",
+                                                                slug
+                                                            )))
+                                                            .px_2p5()
+                                                            .py_1()
+                                                            .rounded_md()
+                                                            .cursor_pointer()
+                                                            .bg(if is_cur {
+                                                                theme.ok_bg
+                                                            } else {
+                                                                rgba(0x00000000)
+                                                            })
+                                                            .hover(|s| s.bg(theme.sunk))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap_2()
+                                                            .on_click(cx.listener(
+                                                                move |this, _ev, _window, cx| {
+                                                                    if !is_cur {
+                                                                        this.trigger_switch_eigna_org(
+                                                                            slug.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    } else {
+                                                                        this.state
+                                                                            .company_switcher_open =
+                                                                            false;
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(if is_cur {
+                                                                        theme.ok_ink
+                                                                    } else {
+                                                                        theme.ink
+                                                                    })
+                                                                    .child(m.org_display_name),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(theme.muted)
+                                                                    .child(if is_cur {
+                                                                        "Active"
+                                                                    } else {
+                                                                        ""
+                                                                    }),
+                                                            )
+                                                    })),
+                                            )
+                                        })
+                                    })
+                                    // Codex / GrokBot / Herdr-style Update control directly ABOVE the User row
+                                    .child(match &self.state.update_state {
+                                        UpdateState::Available { version, .. } => {
+                                            let ver_label = version.clone();
+                                            div()
+                                                .p_2p5()
+                                                .rounded_xl()
+                                                .bg(theme.surface_2)
+                                                .border_1()
+                                                .border_color(theme.line_strong)
+                                                .flex()
+                                                .flex_col()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_1p5()
+                                                                .child(
+                                                                    div()
+                                                                        .size(px(6.0))
+                                                                        .rounded_full()
+                                                                        .bg(theme.info_ink),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(theme.ink)
+                                                                        .child(format!(
+                                                                            "Update v{ver_label}"
+                                                                        )),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("sidebar-update-notes-btn")
+                                                                .cursor_pointer()
+                                                                .text_size(px(11.0))
+                                                                .text_color(theme.muted)
+                                                                .hover(|s| s.text_color(theme.ink))
+                                                                .on_click(cx.listener(
+                                                                    |this, _ev, _window, cx| {
+                                                                        this.state
+                                                                            .update_modal_open =
+                                                                            true;
+                                                                        this.state.user_menu_open =
+                                                                            false;
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child("Details"),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("sidebar-update-download-btn")
+                                                        .w_full()
+                                                        .py_1p5()
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .bg(theme.accent)
+                                                        .text_color(theme.accent_ink)
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .on_click(cx.listener(
+                                                            |this, _ev, _window, cx| {
+                                                                this.trigger_download_update(cx);
+                                                            },
+                                                        ))
+                                                        .child("Download"),
+                                                )
+                                                .into_any_element()
+                                        }
+                                        UpdateState::Downloading { version, percent } => {
+                                            let pct = (*percent).min(100);
+                                            let bar_w = (228.0 * (pct as f32 / 100.0)).max(6.0);
+                                            div()
+                                                .id("sidebar-update-downloading-card")
+                                                .cursor_pointer()
+                                                .p_2p5()
+                                                .rounded_xl()
+                                                .bg(theme.surface_2)
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1p5()
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.state.update_modal_open = true;
+                                                    this.state.user_menu_open = false;
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme.ink)
+                                                                .child(format!(
+                                                                    "Downloading v{version}"
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .font_family(
+                                                                    crate::theme::ui_mono_font_family(),
+                                                                )
+                                                                .text_size(px(11.0))
+                                                                .text_color(theme.soft)
+                                                                .child(format!("{pct}%")),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .h(px(4.0))
+                                                        .rounded_full()
+                                                        .bg(theme.surface_3)
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            div()
+                                                                .w(px(bar_w))
+                                                                .h_full()
+                                                                .rounded_full()
+                                                                .bg(theme.accent),
+                                                        ),
+                                                )
+                                                .into_any_element()
+                                        }
+                                        UpdateState::ReadyToRestart { version, .. } => div()
+                                            .p_2p5()
+                                            .rounded_xl()
+                                            .bg(theme.ok_bg)
+                                            .border_1()
+                                            .border_color(theme.ok_ink)
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .size(px(6.0))
+                                                            .rounded_full()
+                                                            .bg(theme.ok_ink),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(theme.ok_ink)
+                                                            .child(format!("v{version} ready")),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("sidebar-update-restart-btn")
+                                                    .w_full()
+                                                    .py_1p5()
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(theme.accent)
+                                                    .text_color(theme.accent_ink)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .on_click(cx.listener(
+                                                        |this, _ev, _window, cx| {
+                                                            this.trigger_restart_to_update(cx);
+                                                        },
+                                                    ))
+                                                    .child("Restart to update"),
+                                            )
+                                            .into_any_element(),
+                                        UpdateState::Checking => div()
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_lg()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.muted)
+                                            .child(format!("v{CURRENT_APP_VERSION}"))
+                                            .child("Checking…")
+                                            .into_any_element(),
+                                        UpdateState::Error(_) => div()
+                                            .id("sidebar-update-error-btn")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .bg(theme.danger_bg)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.danger_ink)
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.state.update_modal_open = true;
+                                                this.state.user_menu_open = false;
+                                                cx.notify();
+                                            }))
+                                            .child("Update check failed")
+                                            .child("Retry")
+                                            .into_any_element(),
+                                        UpdateState::Idle | UpdateState::UpToDate { .. } => div()
+                                            .id("sidebar-update-trigger-btn")
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme.surface_2).text_color(theme.ink)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.muted)
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.state.update_modal_open = true;
+                                                this.state.user_menu_open = false;
+                                                this.trigger_check_for_updates(true, cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .font_family(
+                                                        crate::theme::ui_mono_font_family(),
+                                                    )
+                                                    .child(format!("v{CURRENT_APP_VERSION}")),
+                                            )
+                                            .child("Check updates")
+                                            .into_any_element(),
+                                    })
+                                    // Bottom User row: opens upward mini dropdown menu (Settings, Updates, Appearance, Sign out)
+                                    .child({
+                                        let menu_open = self.state.user_menu_open;
+                                        let is_signed_in = signed_in.is_some();
+                                        div()
+                                            .id("sidebar-user-menu-trigger")
+                                            .w_full()
+                                            .px_2()
+                                            .py_1p5()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .bg(if menu_open {
+                                                theme.surface_3
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .border_1()
+                                            .border_color(if menu_open {
+                                                theme.line
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .hover(|s| s.bg(theme.surface_2))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.state.toggle_user_menu();
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2p5()
+                                                    .child(
+                                                        div()
+                                                            .relative()
+                                                            .size(px(28.0))
+                                                            .flex_shrink_0()
+                                                            .rounded_full()
+                                                            .bg(if is_signed_in {
+                                                                theme.ok_bg
+                                                            } else {
+                                                                theme.sunk
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if is_signed_in {
+                                                                theme.ok_ink
+                                                            } else {
+                                                                theme.line
+                                                            })
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(if is_signed_in {
+                                                                theme.ok_ink
+                                                            } else {
+                                                                theme.soft
+                                                            })
+                                                            .child(initials)
+                                                            .when(is_signed_in, |badge| {
+                                                                badge.child(
+                                                                    div()
+                                                                        .absolute()
+                                                                        .bottom(px(-1.0))
+                                                                        .right(px(-1.0))
+                                                                        .size(px(8.0))
+                                                                        .rounded_full()
+                                                                        .bg(theme.ok_ink)
+                                                                        .border_1()
+                                                                        .border_color(
+                                                                            theme.surface_1,
+                                                                        ),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .text_xs()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(theme.ink)
+                                                                    .child(profile_title),
+                                                            )
+                                                            .when_some(profile_sub, |el, sub| {
+                                                                el.child(
+                                                                    div()
+                                                                        .truncate()
+                                                                        .text_size(px(11.0))
+                                                                        .text_color(theme.muted)
+                                                                        .child(sub),
+                                                                )
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .text_color(theme.muted)
+                                                    .child(if menu_open { "⌄" } else { "⌃" }),
+                                            )
+                                    })
+                            }),
+                    ),
+            )
+            // Main stage (canvas) with zero muddy shadows
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(theme.canvas)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .when_some(status_banner, |el, message| {
+                        el.child(
+                            div()
+                                .px_5()
+                                .py_2()
+                                .bg(theme.surface_1)
+                                .border_b_1()
+                                .border_color(theme.hairline_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(div().text_xs().text_color(theme.ink).child(message))
+                                .child(
+                                    div()
+                                        .id("dismiss-banner")
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(theme.muted)
+                                        .hover(|s| s.text_color(theme.ink))
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.state.status_banner = None;
+                                            cx.notify();
+                                        }))
+                                        .child("Dismiss"),
+                                ),
+                        )
+                    })
+                    .when(show_permissions_chip, |el| {
+                        el.child(
+                            div()
+                                .px_5()
+                                .py_2()
+                                .bg(theme.warn_bg)
+                                .border_b_1()
+                                .border_color(theme.hairline_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.warn_ink)
+                                        .child("Mac permissions needed for screen and input."),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .id("post-login-open-perm-settings")
+                                                .px_2p5()
+                                                .py(px(3.0))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(theme.surface_2)
+                                                .border_1()
+                                                .border_color(theme.line_strong)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ink)
+                                                .on_click(cx.listener(
+                                                    |this, _ev, _window, cx| {
+                                                        this.state.route = Route::Settings;
+                                                        this.state.settings_tab =
+                                                            SettingsTab::General;
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child("Settings"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("post-login-dismiss-perm-chip")
+                                                .px_1p5()
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .text_color(theme.warn_ink)
+                                                .on_click(cx.listener(
+                                                    |this, _ev, _window, cx| {
+                                                        this.state.permissions_banner_dismissed =
+                                                            true;
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child("×"),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(main_body),
+            )
+            // Click-to-inspect full-body 3D Eigna Bot Liquid Glass modal
+            .when_some(
+                self.state.inspected_coworker_id.clone(),
+                |el, inspect_id| {
+                    let cw = self
+                        .state
+                        .coworker_by_id(&inspect_id)
+                        .or_else(|| self.state.coworkers.first());
+                    let (cw_target_id, name, role, outfit_override, runtime_mode) = match cw {
+                        Some(c) => (
+                            c.id.clone(),
+                            c.name.clone(),
+                            c.role.clone(),
+                            c.outfit_id.as_deref(),
+                            c.runtime_mode,
+                        ),
+                        None => (
+                            inspect_id.clone(),
+                            "Bot".to_string(),
+                            "Assistant".to_string(),
+                            None,
+                            SandboxRuntimeMode::LocalFree,
+                        ),
+                    };
+                    let cloud_status = self.state.coworker_cloud_status(&cw_target_id);
+                    let (chip_bg, chip_ink) = match cloud_status {
+                        CloudVmPowerState::LocalOnly => (theme.ok_bg, theme.ok_ink),
+                        CloudVmPowerState::Awake => (theme.info_bg, theme.info_ink),
+                        CloudVmPowerState::Sleeping => (theme.sunk, theme.muted),
+                        CloudVmPowerState::UpgradeRequired => (theme.warn_bg, theme.warn_ink),
+                    };
+                    let is_local = runtime_mode == SandboxRuntimeMode::LocalFree;
+                    let is_cloud = runtime_mode == SandboxRuntimeMode::EignaCloud;
+                    let cw_id_local = cw_target_id.clone();
+                    let cw_id_cloud = cw_target_id;
+                    let inspector_upgrade = self.state.cloud_upgrade_notice.clone();
+                    let dna =
+                        derive_coworker_bot_dna(&self.state.company, &inspect_id, outfit_override);
+                    el.child(
+                        div()
+                            .id("bot-inspector-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .bg(rgba(0x0b0c0e66))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.state.inspected_coworker_id = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .id("bot-inspector-card")
+                                    .w(px(380.0))
+                                    .p_6()
+                                    .rounded(px(20.0))
+                                    .bg(theme.surface_2)
+                                    .border_1()
+                                    .border_color(theme.line_strong)
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap_4()
+                                    .on_click(|_ev, _window, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .size(px(280.0))
+                                            .rounded(px(20.0))
+                                            .overflow_hidden()
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .child(
+                                                img(dna.image())
+                                                    .size_full()
+                                                    .rounded(px(20.0))
+                                                    .object_fit(ObjectFit::Cover),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_size(px(18.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.ink)
+                                                    .child(name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.0))
+                                                    .text_color(theme.soft)
+                                                    .child(format!("{role} · {}", dna.outfit.name)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .mt_1()
+                                                    .px_2p5()
+                                                    .py(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(chip_bg)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(chip_ink)
+                                                    .child(cloud_status.chip_label()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .p_2()
+                                            .rounded_xl()
+                                            .bg(theme.surface_1)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .id("inspector-rt-local")
+                                                    .w_full()
+                                                    .px_3()
+                                                    .py_1p5()
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(if is_local {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.surface_2
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if is_local {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.line
+                                                    })
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if is_local {
+                                                        theme.accent_ink
+                                                    } else {
+                                                        theme.ink
+                                                    })
+                                                    .flex()
+                                                    .justify_center()
+                                                    .on_click(cx.listener(
+                                                        move |this, _ev, _window, cx| {
+                                                            this.set_coworker_runtime_mode(
+                                                                &cw_id_local,
+                                                                SandboxRuntimeMode::LocalFree,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        SandboxRuntimeMode::LocalFree
+                                                            .segmented_label(),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("inspector-rt-cloud")
+                                                    .w_full()
+                                                    .px_3()
+                                                    .py_1p5()
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(if is_cloud {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.surface_2
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if is_cloud {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.line
+                                                    })
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if is_cloud {
+                                                        theme.accent_ink
+                                                    } else {
+                                                        theme.ink
+                                                    })
+                                                    .flex()
+                                                    .justify_center()
+                                                    .on_click(cx.listener(
+                                                        move |this, _ev, _window, cx| {
+                                                            this.set_coworker_runtime_mode(
+                                                                &cw_id_cloud,
+                                                                SandboxRuntimeMode::EignaCloud,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        SandboxRuntimeMode::EignaCloud
+                                                            .segmented_label(),
+                                                    ),
+                                            )
+                                            .when_some(inspector_upgrade, |el, note| {
+                                                el.child(
+                                                    div()
+                                                        .px_2p5()
+                                                        .py_1p5()
+                                                        .rounded_lg()
+                                                        .bg(theme.warn_bg)
+                                                        .text_size(px(11.0))
+                                                        .line_height(px(15.0))
+                                                        .text_color(theme.warn_ink)
+                                                        .child(note),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("customize-bot-btn")
+                                                    .px_4()
+                                                    .py_2()
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(theme.sunk)
+                                                    .border_1()
+                                                    .border_color(theme.line)
+                                                    .text_color(theme.ink)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .on_click(cx.listener(
+                                                        |this, _ev, _window, cx| {
+                                                            this.state.inspected_coworker_id = None;
+                                                            this.state.route = Route::Forge;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child("Edit look"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("close-bot-inspector")
+                                                    .px_4()
+                                                    .py_2()
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(theme.accent)
+                                                    .text_color(theme.accent_ink)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .on_click(cx.listener(
+                                                        |this, _ev, _window, cx| {
+                                                            this.state.inspected_coworker_id = None;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child("Close"),
+                                            ),
+                                    ),
+                            ),
+                    )
+                },
+            )
+            // Floating upward mini-dropdown above bottom-left User row (never clipped by sidebar overflow)
+            .when(self.state.user_menu_open, |el| {
+                let is_signed_in = self.state.eigna_account.is_some();
+                let next_theme_label = match self.state.theme_mode {
+                    ThemeMode::Light => "Switch to Dark",
+                    ThemeMode::Dark => "Switch to Light",
+                };
+                let update_menu_label = self.state.user_menu_update_label();
+                let update_has_badge = self.state.update_state.has_actionable_update();
+                #[cfg(target_os = "macos")]
+                let settings_hint = "⌘,";
+                #[cfg(not(target_os = "macos"))]
+                let settings_hint = "Ctrl+,";
+
+                el.child(
+                    div()
+                        .id("user-menu-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.state.user_menu_open = false;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id("sidebar-user-menu-popover")
+                                .absolute()
+                                .bottom(px(58.0))
+                                .left(px(12.0))
+                                .w(px(256.0))
+                                .p_1p5()
+                                .rounded(px(14.0))
+                                .bg(theme.raised)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .on_click(|_ev, _window, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .id("user-menu-settings")
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.sunk))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.state.open_settings(SettingsTab::General);
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ink)
+                                                .child("Settings"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(crate::theme::ui_mono_font_family())
+                                                .text_size(px(11.0))
+                                                .text_color(theme.muted)
+                                                .child(settings_hint),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("user-menu-updates")
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.sunk))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.state.user_menu_open = false;
+                                            match this.state.update_state {
+                                                UpdateState::Available { .. } => {
+                                                    this.trigger_download_update(cx);
+                                                }
+                                                UpdateState::ReadyToRestart { .. } => {
+                                                    this.trigger_restart_to_update(cx);
+                                                }
+                                                UpdateState::Downloading { .. } => {
+                                                    this.state.update_modal_open = true;
+                                                    cx.notify();
+                                                }
+                                                _ => {
+                                                    this.state.update_modal_open = true;
+                                                    this.trigger_check_for_updates(true, cx);
+                                                }
+                                            }
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if update_has_badge {
+                                                    theme.info_ink
+                                                } else {
+                                                    theme.ink
+                                                })
+                                                .child(update_menu_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(crate::theme::ui_mono_font_family())
+                                                .text_size(px(10.5))
+                                                .text_color(theme.muted)
+                                                .child(format!("v{CURRENT_APP_VERSION}")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("user-menu-theme")
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.sunk))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            let next = this.state.theme_mode.toggle();
+                                            this.state.user_menu_open = false;
+                                            this.set_theme_mode(next, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ink)
+                                                .child(next_theme_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.muted)
+                                                .child(self.state.theme_mode.label()),
+                                        ),
+                                )
+                                .child(div().h(px(1.0)).my_1().bg(theme.hairline_subtle))
+                                .child(if is_signed_in {
+                                    div()
+                                        .id("user-menu-sign-out")
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.danger_bg))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.danger_ink)
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.state.user_menu_open = false;
+                                            this.sign_out_eigna_account(cx);
+                                        }))
+                                        .child("Sign out")
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .id("user-menu-sign-in")
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.sunk))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.state.user_menu_open = false;
+                                            this.state.route = Route::Onboarding;
+                                            cx.notify();
+                                        }))
+                                        .child("Sign in")
+                                        .into_any_element()
+                                }),
+                        ),
+                )
+            })
+            // Software Update modal (current version, available version, release notes, Download / Restart)
+            .when(self.state.update_modal_open, |el| {
+                let (status_title, status_detail, notes_opt, dl_percent) =
+                    match &self.state.update_state {
+                        UpdateState::Idle => (
+                            "Check for updates".to_string(),
+                            format!("Currently running Eigna Bots v{CURRENT_APP_VERSION}."),
+                            None,
+                            None,
+                        ),
+                        UpdateState::Checking => (
+                            "Checking for updates…".to_string(),
+                            format!("Current version: v{CURRENT_APP_VERSION}."),
+                            None,
+                            None,
+                        ),
+                        UpdateState::UpToDate { current } => (
+                            "You are up to date".to_string(),
+                            format!("Eigna Bots v{current} is the latest version."),
+                            None,
+                            None,
+                        ),
+                        UpdateState::Available { version, notes, .. } => (
+                            format!("Eigna Bots v{version} is available"),
+                            format!("Current version: v{CURRENT_APP_VERSION}."),
+                            (!notes.trim().is_empty()).then(|| notes.clone()),
+                            None,
+                        ),
+                        UpdateState::Downloading { version, percent } => (
+                            format!("Downloading v{version}…"),
+                            format!("Verifying SHA-256 checksum and signature ({percent}%)."),
+                            None,
+                            Some(*percent),
+                        ),
+                        UpdateState::ReadyToRestart { version, .. } => (
+                            format!("Eigna Bots v{version} is ready"),
+                            "Verified checksum and macOS signature. Restart to finish updating."
+                                .to_string(),
+                            None,
+                            None,
+                        ),
+                        UpdateState::Error(err) => (
+                            "Update check failed".to_string(),
+                            err.clone(),
+                            None,
+                            None,
+                        ),
+                    };
+
+                let primary_action = match &self.state.update_state {
+                    UpdateState::Available { version, .. } => Some(
+                        div()
+                            .id("update-modal-download-btn")
+                            .px_4()
+                            .py_2()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(theme.accent)
+                            .text_color(theme.accent_ink)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.trigger_download_update(cx);
+                            }))
+                            .child(format!("Download v{version}"))
+                            .into_any_element(),
+                    ),
+                    UpdateState::ReadyToRestart { .. } => Some(
+                        div()
+                            .id("update-modal-restart-btn")
+                            .px_4()
+                            .py_2()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(theme.accent)
+                            .text_color(theme.accent_ink)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.trigger_restart_to_update(cx);
+                            }))
+                            .child("Restart to update")
+                            .into_any_element(),
+                    ),
+                    UpdateState::Checking | UpdateState::Downloading { .. } => None,
+                    UpdateState::Idle | UpdateState::UpToDate { .. } | UpdateState::Error(_) => {
+                        Some(
+                            div()
+                                .id("update-modal-check-btn")
+                                .px_4()
+                                .py_2()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.accent)
+                                .text_color(theme.accent_ink)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.trigger_check_for_updates(true, cx);
+                                }))
+                                .child("Check again")
+                                .into_any_element(),
+                        )
+                    }
+                };
+
+                el.child(
+                    div()
+                        .id("update-modal-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x0b0c0e66))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.state.update_modal_open = false;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id("update-modal-card")
+                                .w(px(420.0))
+                                .max_w_full()
+                                .p_5()
+                                .rounded(px(18.0))
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .flex()
+                                .flex_col()
+                                .gap_3p5()
+                                .on_click(|_ev, _window, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(15.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.ink)
+                                                        .child("Updates"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px_2()
+                                                        .py(px(2.0))
+                                                        .rounded_full()
+                                                        .bg(theme.sunk)
+                                                        .font_family(
+                                                            crate::theme::ui_mono_font_family(),
+                                                        )
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.soft)
+                                                        .child(format!("v{CURRENT_APP_VERSION}")),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("update-modal-close-x")
+                                                .px_1p5()
+                                                .cursor_pointer()
+                                                .text_sm()
+                                                .text_color(theme.muted)
+                                                .hover(|s| s.text_color(theme.ink))
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.state.update_modal_open = false;
+                                                    cx.notify();
+                                                }))
+                                                .child("×"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink)
+                                                .child(status_title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .line_height(px(18.0))
+                                                .text_color(theme.soft)
+                                                .child(status_detail),
+                                        ),
+                                )
+                                .when_some(notes_opt, |card, notes| {
+                                    card.child(
+                                        div()
+                                            .p_3()
+                                            .rounded_lg()
+                                            .bg(theme.surface_1)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .text_xs()
+                                            .line_height(px(18.0))
+                                            .text_color(theme.ink)
+                                            .child(notes),
+                                    )
+                                })
+                                .when_some(dl_percent, |card, pct| {
+                                    let bar_w = (376.0 * (pct.min(100) as f32 / 100.0)).max(8.0);
+                                    card.child(
+                                        div()
+                                            .w_full()
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(theme.surface_3)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .w(px(bar_w))
+                                                    .h_full()
+                                                    .rounded_full()
+                                                    .bg(theme.accent),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .pt_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap_2()
+                                        .when_some(primary_action, |row, btn| row.child(btn))
+                                        .child(
+                                            div()
+                                                .id("update-modal-close-btn")
+                                                .px_4()
+                                                .py_2()
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(theme.sunk)
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ink)
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.state.update_modal_open = false;
+                                                    cx.notify();
+                                                }))
+                                                .child("Close"),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn read_attached_file_snippet_handles_utf8_truncation_and_binary() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "eigna-bots-attach-test-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let small = dir.join("notes.txt");
+        std::fs::write(&small, "hello cross-platform").unwrap();
+        let (name, text) = read_attached_file_snippet(&small).unwrap();
+        assert_eq!(name, "notes.txt");
+        assert_eq!(text, "hello cross-platform");
+
+        let large = dir.join("large.log");
+        std::fs::write(&large, "a".repeat(9000)).unwrap();
+        let (lname, ltext) = read_attached_file_snippet(&large).unwrap();
+        assert_eq!(lname, "large.log");
+        assert!(ltext.contains("truncated; total 9000 bytes"));
+
+        let bin = dir.join("blob.bin");
+        std::fs::write(&bin, [0xffu8, 0xfe, 0x00, 0x01]).unwrap();
+        let (bname, btext) = read_attached_file_snippet(&bin).unwrap();
+        assert_eq!(bname, "blob.bin");
+        assert_eq!(btext, "(Binary file, 4 bytes)");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sign_in_poll_stays_below_gateway_rate_limit_and_surfaces_errors_cleanly() {
+        // 3s cadence = 20 req/min max, safely below the gateway's 30 req/min ACTION_LIMITS cap.
+        let poll_ms = SIGN_IN_POLL_TICKS_200MS * 200;
+        assert_eq!(poll_ms, 3_000);
+        assert!(60_000 / poll_ms < 30);
+        assert_eq!(
+            SIGN_IN_INITIAL_STATUS_DETAIL,
+            "Click Allow Eigna Bots in the browser tab at app.eigna.ai."
+        );
+
+        // HTTP 429 triggers an extra 3s backoff and calm status copy.
+        let (backoff_429, detail_429) = handoff_poll_error_decision(
+            "Sign-in check returned HTTP 429. Try again in a moment.",
+            1,
+        );
+        assert_eq!(backoff_429, SIGN_IN_RATE_LIMIT_BACKOFF_TICKS_200MS);
+        assert!(detail_429.is_some());
+
+        // Single non-429 blip stays quiet; 2nd consecutive error surfaces real diagnostics.
+        assert_eq!(
+            handoff_poll_error_decision("Sign-in check returned HTTP 500.", 1),
+            (0, None)
+        );
+        let (backoff_500, detail_500) =
+            handoff_poll_error_decision("Sign-in check returned HTTP 500.", 2);
+        assert_eq!(backoff_500, 0);
+        assert!(detail_500.unwrap_or_default().contains("HTTP 500"));
+    }
+}

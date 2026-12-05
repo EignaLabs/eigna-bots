@@ -1,0 +1,2071 @@
+use crate::cross_harness_learning::{accepted_observation_count, queued_for_next_version_count};
+#[cfg(not(target_os = "macos"))]
+use crate::permissions::open_config_directory;
+use crate::permissions::open_target;
+#[cfg(target_os = "macos")]
+use crate::permissions::{
+    open_system_settings, prompt_accessibility_access, reveal_app_in_finder, PermissionKind,
+    PermissionStatus,
+};
+use crate::state::{CloudPlanTier, EignaSignInState, Route, SettingsTab};
+#[cfg(not(target_os = "macos"))]
+use crate::storage::default_config_dir;
+use crate::theme::{EignaBotsTheme, ThemeMode};
+use crate::updater::{UpdateState, CURRENT_APP_VERSION};
+use crate::views::{
+    computer, engines::render_harnesses_section, imports, plugins, shell::EignaBotsShell,
+};
+use crate::zk_data::{ZK_SELF_CUSTODY_SUMMARY, ZK_WALLET_PASSKEY_NOTE};
+#[cfg(target_os = "macos")]
+use gpui::Rgba;
+use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
+
+#[cfg(target_os = "macos")]
+fn status_badge_colors(status: PermissionStatus, theme: &EignaBotsTheme) -> (Rgba, Rgba) {
+    match status {
+        PermissionStatus::Granted => (theme.ok_bg, theme.ok_ink),
+        PermissionStatus::ActionNeeded => (theme.warn_bg, theme.warn_ink),
+        PermissionStatus::Optional => (theme.sunk, theme.muted),
+    }
+}
+
+pub fn render_settings(
+    shell: &EignaBotsShell,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    render_settings_with_tab(shell, theme, shell.state.settings_tab, cx)
+}
+
+pub fn render_settings_with_tab(
+    shell: &EignaBotsShell,
+    theme: &EignaBotsTheme,
+    active_tab: SettingsTab,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let state = &shell.state;
+    let is_light = state.theme_mode == ThemeMode::Light;
+    let is_dark = state.theme_mode == ThemeMode::Dark;
+    let eigna_key_set = shell.secrets.eigna_key().is_some();
+    let eigna_pq_key_active = shell
+        .secrets
+        .eigna_key()
+        .is_some_and(crate::pq_auth::is_pq_api_key);
+    let has_session_cookie = shell.secrets.eigna_session_cookie().is_some();
+    let zk_cloud_synced = state.zk_vault_cloud_synced;
+
+    let (eigna_badge_label, eigna_badge_bg, eigna_badge_ink) = if eigna_pq_key_active {
+        ("PQ-Auth active", theme.ok_bg, theme.ok_ink)
+    } else if state.eigna_account.is_some() {
+        ("Signed in", theme.ok_bg, theme.ok_ink)
+    } else if !state.models.is_empty() {
+        ("Synced", theme.ok_bg, theme.ok_ink)
+    } else if eigna_key_set {
+        ("Key saved", theme.warn_bg, theme.warn_ink)
+    } else {
+        ("Offline", theme.sunk, theme.muted)
+    };
+
+    let pq = &state.pq_vault_status;
+    let eigna_only = state.eigna_only_mode;
+    let auto_router = state.auto_router_enabled;
+    let learn_external = state.learn_from_external_harnesses;
+    let queued_obs_count = queued_for_next_version_count(&state.learning_observations);
+    let accepted_obs_count = accepted_observation_count(&state.learning_observations);
+    let total_obs_count = state.learning_observations.len();
+    let syncing_bucket = state.syncing_learning_bucket;
+    let full_fingerprint = pq.full_fingerprint.clone();
+    let copy_fp = full_fingerprint.clone();
+    let revealed_secret = state.revealed_pq_secret.clone();
+    let revealed_secs_left = state.revealed_pq_secret_secs_left;
+    let revealing_secret = state.revealing_pq_secret;
+
+    let security_spec_row = |label: &'static str, value: String| {
+        div()
+            .flex_1()
+            .min_w(px(260.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .bg(theme.surface_2)
+            .border_1()
+            .border_color(theme.hairline_subtle)
+            .child(div().text_xs().text_color(theme.muted).child(label))
+            .child(
+                div()
+                    .font_family(crate::theme::ui_mono_font_family())
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.ink)
+                    .child(value),
+            )
+    };
+
+    // Security card: compact 2-column specs + privacy toggles + backup
+    let pq_security_card = div()
+        .flex()
+        .flex_col()
+        .gap_3p5()
+        .p_5()
+        .rounded_xl()
+        .bg(theme.surface_1)
+        .border_1()
+        .border_color(theme.line)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.ink)
+                        .child("Security"),
+                )
+                .child(
+                    div()
+                        .px_2p5()
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(theme.ok_bg)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.ok_ink)
+                        .child(if pq.vault_encrypted {
+                            "Protected"
+                        } else {
+                            "Initializing"
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(security_spec_row(
+                    "Protocol",
+                    pq.protocol_version.to_string(),
+                ))
+                .child(security_spec_row("KEM", pq.kem_suite.replace('+', " + ")))
+                .child(security_spec_row(
+                    "Signatures",
+                    pq.sig_suite.replace('+', " + "),
+                ))
+                .child(security_spec_row("Transport", pq.pq_tls_group.clone()))
+                .child(security_spec_row("Vault URI", pq.vault_uri.to_string()))
+                .child(security_spec_row("Vault ID", format!("#{}", pq.vault_id))),
+        )
+        // Zero-knowledge self-custody PQ data key + Passkey reveal gate
+        .child(
+            div()
+                .p_3p5()
+                .rounded_lg()
+                .bg(theme.surface_2)
+                .border_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child("Zero-knowledge data key"),
+                        )
+                        .child(
+                            div()
+                                .px_2()
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(theme.ok_bg)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ok_ink)
+                                .child(if zk_cloud_synced {
+                                    "Self-custody · Cloud key synced"
+                                } else {
+                                    "Self-custody · Local only"
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .line_height(px(18.0))
+                        .text_color(theme.soft)
+                        .child(ZK_SELF_CUSTODY_SUMMARY),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .line_height(px(17.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.ink)
+                        .child(ZK_WALLET_PASSKEY_NOTE),
+                )
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(theme.surface_3)
+                        .border_1()
+                        .border_color(theme.hairline_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.muted)
+                                .child("Public SHA-256 fingerprint"),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(crate::theme::ui_mono_font_family())
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .child(full_fingerprint),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("settings-copy-pq-fingerprint")
+                                .px_3p5()
+                                .py(px(6.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.surface)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .hover(|s| s.bg(theme.raised))
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.copy_local_text(
+                                        copy_fp.clone(),
+                                        "Copied public fingerprint.",
+                                        cx,
+                                    );
+                                }))
+                                .child("Copy public fingerprint"),
+                        )
+                        .when(has_session_cookie, |el| {
+                            el.child(
+                                div()
+                                    .id("settings-sync-zk-public-key")
+                                    .px_3p5()
+                                    .py(px(6.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.surface)
+                                    .border_1()
+                                    .border_color(theme.line_strong)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.ink)
+                                    .hover(|s| s.bg(theme.raised))
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.trigger_register_zk_public_key(cx);
+                                        this.state.status_banner =
+                                            Some("Syncing public key to zero-knowledge vault…".into());
+                                        cx.notify();
+                                    }))
+                                    .child(if zk_cloud_synced {
+                                        "Re-sync public key"
+                                    } else {
+                                        "Sync public key"
+                                    }),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("settings-reveal-pq-secret")
+                                .px_3p5()
+                                .py(px(6.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if revealed_secret.is_some() {
+                                    theme.warn_bg
+                                } else {
+                                    theme.accent
+                                })
+                                .border_1()
+                                .border_color(if revealed_secret.is_some() {
+                                    theme.warn_ink
+                                } else {
+                                    theme.accent
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if revealed_secret.is_some() {
+                                    theme.warn_ink
+                                } else {
+                                    theme.accent_ink
+                                })
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.trigger_reveal_pq_secret_with_passkey(cx);
+                                }))
+                                .child(if revealing_secret {
+                                    "Verifying passkey…".to_string()
+                                } else if revealed_secret.is_some() {
+                                    format!("Hide secret ({revealed_secs_left}s)")
+                                } else {
+                                    "Reveal secret (Passkey required)".to_string()
+                                }),
+                        ),
+                )
+                .when_some(revealed_secret, |el, secret| {
+                    let copy_secret_json = secret.recovery_json.clone();
+                    let preview: String = secret
+                        .recovery_json
+                        .lines()
+                        .take(8)
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    el.child(
+                        div()
+                            .p_3()
+                            .rounded_md()
+                            .bg(theme.warn_bg)
+                            .border_1()
+                            .border_color(theme.warn_ink)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.warn_ink)
+                                            .child(format!(
+                                                "Private recovery key (auto-hides in {revealed_secs_left}s)"
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .id("settings-copy-revealed-secret")
+                                                    .px_2p5()
+                                                    .py(px(3.0))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(theme.raised)
+                                                    .border_1()
+                                                    .border_color(theme.warn_ink)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.ink)
+                                                    .on_click(cx.listener(
+                                                        move |this, _ev, _window, cx| {
+                                                            this.copy_local_text(
+                                                                copy_secret_json.clone(),
+                                                                "Copied recovery key bundle. Keep it offline.",
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child("Copy secret"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("settings-hide-revealed-secret")
+                                                    .px_2p5()
+                                                    .py(px(3.0))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(theme.surface)
+                                                    .border_1()
+                                                    .border_color(theme.line)
+                                                    .text_xs()
+                                                    .text_color(theme.soft)
+                                                    .on_click(cx.listener(
+                                                        |this, _ev, _window, cx| {
+                                                            this.hide_revealed_pq_secret(cx);
+                                                        },
+                                                    ))
+                                                    .child("Hide now"),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(theme.surface_1)
+                                    .border_1()
+                                    .border_color(theme.hairline_subtle)
+                                    .font_family(crate::theme::ui_mono_font_family())
+                                    .text_size(px(11.0))
+                                    .line_height(px(16.0))
+                                    .text_color(theme.ink)
+                                    .child(preview),
+                            ),
+                    )
+                }),
+        )
+        // Markets MCP Endpoint + Export Backup
+        .child(
+            div()
+                .flex()
+                .items_end()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(theme.soft).child("Markets MCP"))
+                        .child(shell.settings_markets_mcp_input.clone()),
+                )
+                .child(
+                    div()
+                        .id("settings-test-markets-mcp")
+                        .px_3p5()
+                        .py(px(7.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .bg(theme.sunk)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .text_color(theme.ink)
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.trigger_test_markets_mcp(cx);
+                        }))
+                        .child("Test"),
+                )
+                .child(
+                    div()
+                        .id("settings-export-pq-backup")
+                        .px_3p5()
+                        .py(px(7.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .bg(theme.accent)
+                        .text_color(theme.accent_ink)
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.trigger_export_pq_backup(cx);
+                        }))
+                        .child("Export backup"),
+                ),
+        );
+
+    // Privacy card (moved out of sidebar into Settings -> General -> Privacy with crystal-clear copy)
+    let privacy_card = div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_5()
+        .rounded_xl()
+        .bg(theme.surface_1)
+        .border_1()
+        .border_color(theme.line)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.ink)
+                        .child("Privacy"),
+                )
+                .child(
+                    div()
+                        .px_2p5()
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(if eigna_only { theme.ok_bg } else { theme.sunk })
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if eigna_only {
+                            theme.ok_ink
+                        } else {
+                            theme.soft
+                        })
+                        .child(if eigna_only { "Private" } else { "Hybrid" }),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .line_height(px(18.0))
+                .text_color(theme.soft)
+                .child("Private work stays on Eigna. Public tasks can use external harnesses in one unified interface behind the Privacy Firewall."),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px_3p5()
+                        .py_2p5()
+                        .rounded_lg()
+                        .bg(if eigna_only { theme.ok_bg } else { theme.sunk })
+                        .border_1()
+                        .border_color(if eigna_only { theme.ok_ink } else { theme.line })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .child("Private mode"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(if eigna_only {
+                                            theme.ok_ink
+                                        } else {
+                                            theme.soft
+                                        })
+                                        .child(if eigna_only {
+                                            "Only your Eigna models run. External harnesses are blocked."
+                                        } else {
+                                            "External harnesses allowed. Sensitive data is masked automatically."
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-eigna-only-toggle")
+                                .px_3p5()
+                                .py(px(6.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if eigna_only {
+                                    theme.ok_ink
+                                } else {
+                                    theme.surface
+                                })
+                                .border_1()
+                                .border_color(if eigna_only {
+                                    theme.ok_ink
+                                } else {
+                                    theme.line_strong
+                                })
+                                .text_color(if eigna_only {
+                                    theme.accent_ink
+                                } else {
+                                    theme.ink
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.toggle_eigna_only_mode(cx);
+                                }))
+                                .child(if eigna_only { "ON" } else { "OFF" }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px_3p5()
+                        .py_2p5()
+                        .rounded_lg()
+                        .bg(theme.sunk)
+                        .border_1()
+                        .border_color(theme.line)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .child("Auto routing"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(theme.soft)
+                                        .child("Pick the best model and mask secrets automatically."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-auto-router-toggle")
+                                .px_3p5()
+                                .py(px(6.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if auto_router {
+                                    theme.ok_bg
+                                } else {
+                                    theme.surface
+                                })
+                                .border_1()
+                                .border_color(if auto_router {
+                                    theme.ok_ink
+                                } else {
+                                    theme.line_strong
+                                })
+                                .text_color(if auto_router { theme.ok_ink } else { theme.ink })
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    let next = !this.state.auto_router_enabled;
+                                    this.set_auto_router_enabled(next, cx);
+                                }))
+                                .child(if auto_router { "ON" } else { "OFF" }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .px_3p5()
+                        .py_2p5()
+                        .rounded_lg()
+                        .bg(theme.sunk)
+                        .border_1()
+                        .border_color(theme.line)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ink)
+                                                .child("Learn from external harness replies"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .line_height(px(17.0))
+                                                .text_color(theme.soft)
+                                                .child("Scrubbed answers from external harnesses feed your encrypted Bucket so your next Eigna model version learns them into its own weights."),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-learn-external-toggle")
+                                        .px_3p5()
+                                        .py(px(6.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(if learn_external {
+                                            theme.ok_bg
+                                        } else {
+                                            theme.surface
+                                        })
+                                        .border_1()
+                                        .border_color(if learn_external {
+                                            theme.ok_ink
+                                        } else {
+                                            theme.line_strong
+                                        })
+                                        .text_color(if learn_external {
+                                            theme.ok_ink
+                                        } else {
+                                            theme.ink
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.toggle_learn_from_external_harnesses(cx);
+                                        }))
+                                        .child(if learn_external { "ON" } else { "OFF" }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pt_1p5()
+                                .border_t_1()
+                                .border_color(theme.hairline_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_family(crate::theme::ui_mono_font_family())
+                                        .text_size(px(11.5))
+                                        .text_color(theme.soft)
+                                        .child(if accepted_obs_count > 0 {
+                                            format!(
+                                                "{queued_obs_count} {} queued for next version ({accepted_obs_count} useful)",
+                                                if queued_obs_count == 1 {
+                                                    "observation"
+                                                } else {
+                                                    "observations"
+                                                }
+                                            )
+                                        } else {
+                                            format!(
+                                                "{queued_obs_count} {} queued for next version",
+                                                if queued_obs_count == 1 {
+                                                    "observation"
+                                                } else {
+                                                    "observations"
+                                                }
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .id("settings-sync-learning-bucket")
+                                                .px_3()
+                                                .py(px(4.5))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(theme.accent)
+                                                .text_color(theme.accent_ink)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.trigger_sync_learning_bucket(cx);
+                                                }))
+                                                .child(if syncing_bucket {
+                                                    "Syncing…"
+                                                } else {
+                                                    "Sync to Bucket"
+                                                }),
+                                        )
+                                        .when(total_obs_count > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("settings-clear-learning-queue")
+                                                    .px_3()
+                                                    .py(px(4.5))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(theme.surface)
+                                                    .border_1()
+                                                    .border_color(theme.line_strong)
+                                                    .text_color(theme.ink)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .hover(|s| s.bg(theme.raised))
+                                                    .on_click(cx.listener(
+                                                        |this, _ev, _window, cx| {
+                                                            this.clear_learning_queue(cx);
+                                                        },
+                                                    ))
+                                                    .child("Clear queue"),
+                                            )
+                                        }),
+                                ),
+                        ),
+                ),
+        );
+
+    // Eigna browser sign-in status row + inline Organization switcher when multi-org
+    let eigna_account_banner = if let Some(account) = &state.eigna_account {
+        let display_name = account.display_name();
+        let banner_heading = if display_name.eq_ignore_ascii_case(&account.email) {
+            account.org_name.clone()
+        } else {
+            format!("{} · {}", display_name, account.org_name)
+        };
+        div()
+            .w_full()
+            .p_3p5()
+            .rounded_lg()
+            .bg(theme.ok_bg)
+            .border_1()
+            .border_color(theme.ok_ink)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(200.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.ok_ink)
+                            .child(banner_heading),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.ok_ink)
+                            .child(account.email.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("settings-account-sync-models")
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(theme.surface)
+                            .border_1()
+                            .border_color(theme.ok_ink)
+                            .text_color(theme.ok_ink)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.trigger_sync_eigna_models(cx);
+                            }))
+                            .child("Sync"),
+                    )
+                    .child(
+                        div()
+                            .id("settings-account-sign-out")
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(theme.danger_bg)
+                            .text_color(theme.danger_ink)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.sign_out_eigna_account(cx);
+                            }))
+                            .child("Sign out"),
+                    ),
+            )
+            .into_any_element()
+    } else if let EignaSignInState::WaitingForBrowser {
+        authorization_url,
+        status_detail,
+        ..
+    } = &state.eigna_sign_in_state
+    {
+        let reopen_url = authorization_url.clone();
+        div()
+            .w_full()
+            .p_3p5()
+            .rounded_lg()
+            .bg(theme.sunk)
+            .border_1()
+            .border_color(theme.line_strong)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(200.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.ink)
+                            .child("Finish sign-in in your browser"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.soft)
+                            .child(status_detail.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("settings-signin-reopen")
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(theme.accent)
+                            .text_color(theme.accent_ink)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                if let Err(err) = open_target(&reopen_url) {
+                                    this.state.status_banner = Some(err);
+                                    cx.notify();
+                                }
+                            }))
+                            .child("Open again"),
+                    )
+                    .child(
+                        div()
+                            .id("settings-signin-cancel")
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(theme.surface)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .text_color(theme.ink)
+                            .text_xs()
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.cancel_eigna_sign_in(cx);
+                            }))
+                            .child("Cancel"),
+                    ),
+            )
+            .into_any_element()
+    } else {
+        let starting = matches!(state.eigna_sign_in_state, EignaSignInState::Starting);
+        div()
+            .w_full()
+            .p_3p5()
+            .rounded_lg()
+            .bg(theme.sunk)
+            .border_1()
+            .border_color(theme.line)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(200.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.ink)
+                            .child("Eigna account"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme.soft)
+                            .child("Sync your workspace and private models."),
+                    ),
+            )
+            .child(
+                div()
+                    .id("settings-sign-in-eigna")
+                    .px_4()
+                    .py(px(7.0))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(theme.accent)
+                    .text_color(theme.accent_ink)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.trigger_eigna_browser_sign_in(cx);
+                    }))
+                    .child(if starting { "Opening..." } else { "Sign in" }),
+            )
+            .into_any_element()
+    };
+
+    let org_switcher_row = state.eigna_account.as_ref().and_then(|account| {
+        if account.memberships.len() <= 1 {
+            return None;
+        }
+        let active_org_id = account.org_id.clone();
+        let pills: Vec<_> = account
+            .memberships
+            .iter()
+            .map(|m| {
+                let is_cur = m.org_id == active_org_id;
+                let slug = m.org_slug.clone();
+                div()
+                    .id(SharedString::from(format!("settings-org-{}", m.org_slug)))
+                    .px_3()
+                    .py(px(5.0))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(if is_cur { theme.ok_ink } else { theme.line })
+                    .bg(if is_cur { theme.ok_bg } else { theme.surface_2 })
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if is_cur { theme.ok_ink } else { theme.ink })
+                    .hover(|s| if is_cur { s } else { s.bg(theme.sunk) })
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        if !is_cur {
+                            this.trigger_switch_eigna_org(slug.clone(), cx);
+                        }
+                    }))
+                    .child(m.org_display_name.clone())
+            })
+            .collect();
+
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(div().text_xs().text_color(theme.soft).child("Organization"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .children(pills),
+                ),
+        )
+    });
+
+    // Account & Profile card
+    let account_and_eigna_card = div()
+        .flex()
+        .flex_col()
+        .gap_3p5()
+        .p_5()
+        .rounded_xl()
+        .bg(theme.surface_1)
+        .border_1()
+        .border_color(theme.line)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.ink)
+                        .child("Account"),
+                )
+                .child(
+                    div()
+                        .px_2p5()
+                        .py(px(2.0))
+                        .rounded_full()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .bg(eigna_badge_bg)
+                        .text_color(eigna_badge_ink)
+                        .child(eigna_badge_label),
+                ),
+        )
+        .child(eigna_account_banner)
+        .when_some(org_switcher_row, |el, row| el.child(row))
+        .child(
+            div()
+                .flex()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(theme.soft).child("Name"))
+                        .child(shell.settings_user_input.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(theme.soft).child("Workspace"))
+                        .child(shell.settings_company_input.clone()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(theme.soft).child("API URL"))
+                        .child(shell.settings_eigna_url_input.clone()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(theme.soft).child("API key"))
+                        .child(shell.settings_eigna_key_input.clone()),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id("settings-save-profile")
+                        .px_4()
+                        .py(px(7.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .bg(theme.sunk)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .text_color(theme.ink)
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.save_profile_and_eigna_credentials(cx);
+                        }))
+                        .child("Save"),
+                )
+                .child(
+                    div()
+                        .id("settings-sync-eigna-models")
+                        .px_4()
+                        .py(px(7.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .bg(theme.accent)
+                        .text_color(theme.accent_ink)
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.trigger_sync_eigna_models(cx);
+                        }))
+                        .child("Sync models"),
+                ),
+        );
+
+    let appearance_card = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .p_5()
+        .rounded_xl()
+        .bg(theme.surface_1)
+        .border_1()
+        .border_color(theme.line)
+        .child(
+            div()
+                .text_size(px(15.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.ink)
+                .child("Appearance"),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .id("settings-theme-light")
+                        .px_4()
+                        .py(px(6.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .border_1()
+                        .border_color(if is_light {
+                            theme.accent
+                        } else {
+                            theme.line_strong
+                        })
+                        .bg(if is_light { theme.accent } else { theme.sunk })
+                        .text_color(if is_light {
+                            theme.accent_ink
+                        } else {
+                            theme.soft
+                        })
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.set_theme_mode(ThemeMode::Light, cx);
+                        }))
+                        .child("Light"),
+                )
+                .child(
+                    div()
+                        .id("settings-theme-dark")
+                        .px_4()
+                        .py(px(6.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .border_1()
+                        .border_color(if is_dark {
+                            theme.accent
+                        } else {
+                            theme.line_strong
+                        })
+                        .bg(if is_dark { theme.accent } else { theme.sunk })
+                        .text_color(if is_dark {
+                            theme.accent_ink
+                        } else {
+                            theme.soft
+                        })
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.set_theme_mode(ThemeMode::Dark, cx);
+                        }))
+                        .child("Dark"),
+                ),
+        );
+
+    #[cfg(target_os = "macos")]
+    let permissions_card = {
+        let all_granted = state.permissions.all_required_granted();
+        let (perm_summary_bg, perm_summary_ink) = if all_granted {
+            (theme.ok_bg, theme.ok_ink)
+        } else {
+            (theme.warn_bg, theme.warn_ink)
+        };
+        let perm_summary_text = if all_granted {
+            "All set".to_string()
+        } else {
+            format!(
+                "{}/{} granted",
+                state.permissions.required_granted_count(),
+                state.permissions.required_total_count()
+            )
+        };
+
+        let permission_rows: Vec<_> = state
+            .permissions
+            .items
+            .iter()
+            .map(|item| {
+                let kind = item.kind;
+                let title = item.title;
+                let (badge_bg, badge_ink) = status_badge_colors(item.status, theme);
+                let open_id = SharedString::from(format!("settings-perm-open-{}", kind.id()));
+                let is_accessibility_action = kind == PermissionKind::Accessibility
+                    && item.status == PermissionStatus::ActionNeeded;
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded_lg()
+                    .bg(theme.sunk)
+                    .border_1()
+                    .border_color(if is_accessibility_action {
+                        theme.warn_ink
+                    } else {
+                        theme.line
+                    })
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.ink)
+                            .child(item.title),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .bg(badge_bg)
+                                    .text_color(badge_ink)
+                                    .child(item.status.label()),
+                            )
+                            .when(is_accessibility_action, |el| {
+                                el.child(
+                                    div()
+                                        .id("settings-perm-prompt-accessibility")
+                                        .px_2p5()
+                                        .py(px(4.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .bg(theme.accent)
+                                        .text_color(theme.accent_ink)
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            let trusted = prompt_accessibility_access();
+                                            this.state.refresh_permissions();
+                                            this.state.status_banner = Some(if trusted {
+                                                "Accessibility granted.".into()
+                                            } else {
+                                                "Enable Eigna Bots in Accessibility, then Re-check."
+                                                    .into()
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child("Allow"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(open_id)
+                                    .px_2p5()
+                                    .py(px(4.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .bg(theme.surface)
+                                    .border_1()
+                                    .border_color(theme.line_strong)
+                                    .text_color(theme.ink)
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        match open_system_settings(kind) {
+                                            Ok(()) => {
+                                                this.state.status_banner =
+                                                    Some(format!("Opened {title} settings."));
+                                            }
+                                            Err(err) => {
+                                                this.state.status_banner = Some(err);
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Open"),
+                            ),
+                    )
+            })
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded_xl()
+            .bg(theme.surface_1)
+            .border_1()
+            .border_color(theme.line)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.ink)
+                            .child("Mac permissions"),
+                    )
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py(px(2.0))
+                            .rounded_full()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .bg(perm_summary_bg)
+                            .text_color(perm_summary_ink)
+                            .child(perm_summary_text),
+                    ),
+            )
+            .child(div().flex().flex_col().gap_1p5().children(permission_rows))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("settings-recheck-permissions")
+                            .px_3p5()
+                            .py(px(6.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .bg(theme.accent)
+                            .text_color(theme.accent_ink)
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.recheck_permissions_with_prompt(cx);
+                            }))
+                            .child("Re-check"),
+                    )
+                    .child(
+                        div()
+                            .id("settings-reveal-in-finder")
+                            .px_3p5()
+                            .py(px(6.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .bg(theme.sunk)
+                            .text_color(theme.ink)
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                match reveal_app_in_finder() {
+                                    Ok(_) => {
+                                        this.state.status_banner =
+                                            Some("Revealed app in Finder.".into());
+                                    }
+                                    Err(err) => {
+                                        this.state.status_banner = Some(err);
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child("Reveal app"),
+                    ),
+            )
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let permissions_card = {
+        let config_dir_label = default_config_dir().display().to_string();
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded_xl()
+            .bg(theme.surface_1)
+            .border_1()
+            .border_color(theme.line)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.ink)
+                            .child("Workspace storage"),
+                    )
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py(px(2.0))
+                            .rounded_full()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .bg(theme.ok_bg)
+                            .text_color(theme.ok_ink)
+                            .child("Ready"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.soft)
+                    .child(config_dir_label),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("settings-open-vault-folder")
+                            .px_3p5()
+                            .py(px(6.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .bg(theme.accent)
+                            .text_color(theme.accent_ink)
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                let dir = default_config_dir();
+                                match open_config_directory(&dir) {
+                                    Ok(_) => {
+                                        this.state.status_banner =
+                                            Some("Opened workspace folder.".into());
+                                    }
+                                    Err(err) => {
+                                        this.state.status_banner = Some(err);
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child("Open folder"),
+                    )
+                    .child(
+                        div()
+                            .id("settings-open-permissions-setup")
+                            .px_3p5()
+                            .py(px(6.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .bg(theme.sunk)
+                            .text_color(theme.ink)
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.state.route = Route::Onboarding;
+                                cx.notify();
+                            }))
+                            .child("Setup"),
+                    ),
+            )
+    };
+
+    let imports_count = state.local_sessions.len();
+    let imports_tab_label = if imports_count > 0 {
+        format!("Imports · {imports_count}")
+    } else {
+        "Imports".to_string()
+    };
+
+    let tab_button =
+        |id: &'static str, label: String, tab: SettingsTab, cx: &mut Context<EignaBotsShell>| {
+            let active = active_tab == tab;
+            div()
+                .id(id)
+                .px_3p5()
+                .py(px(6.0))
+                .rounded_full()
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .border_1()
+                .border_color(if active { theme.accent } else { theme.line })
+                .bg(if active { theme.accent } else { theme.surface })
+                .text_color(if active { theme.accent_ink } else { theme.soft })
+                .hover(|s| {
+                    if active {
+                        s
+                    } else {
+                        s.bg(theme.sunk).text_color(theme.ink)
+                    }
+                })
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    if tab != SettingsTab::General {
+                        this.hide_revealed_pq_secret(cx);
+                    }
+                    this.state.route = Route::Settings;
+                    this.state.settings_tab = tab;
+                    cx.notify();
+                }))
+                .child(label)
+        };
+
+    let tab_bar = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_1p5()
+        .child(tab_button(
+            "settings-tab-general",
+            "General".into(),
+            SettingsTab::General,
+            cx,
+        ))
+        .child(tab_button(
+            "settings-tab-plugins",
+            "Plugins".into(),
+            SettingsTab::Plugins,
+            cx,
+        ))
+        .child(tab_button(
+            "settings-tab-shared-vm",
+            "Shared VM".into(),
+            SettingsTab::SharedVm,
+            cx,
+        ))
+        .child(tab_button(
+            "settings-tab-imports",
+            imports_tab_label,
+            SettingsTab::Imports,
+            cx,
+        ));
+
+    let cloud_credits_card = {
+        let quota = &state.cloud_quota;
+        let is_free = quota.plan == CloudPlanTier::FreeLocal;
+        let hard_cutoff = !is_free && quota.is_hard_cutoff();
+        let (plan_badge_bg, plan_badge_ink) = if hard_cutoff {
+            (theme.danger_bg, theme.danger_ink)
+        } else if is_free {
+            (theme.ok_bg, theme.ok_ink)
+        } else {
+            (theme.info_bg, theme.info_ink)
+        };
+        let plan_badge_text = if hard_cutoff {
+            "Credits paused".to_string()
+        } else {
+            format!(
+                "{} · {}",
+                quota.plan.display_name(),
+                quota.plan.price_label()
+            )
+        };
+        let cloud_spec_tile = |label: &'static str, value: String| {
+            div()
+                .flex_1()
+                .min_w(px(200.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .bg(theme.surface_2)
+                .border_1()
+                .border_color(theme.hairline_subtle)
+                .child(div().text_xs().text_color(theme.muted).child(label))
+                .child(
+                    div()
+                        .font_family(crate::theme::ui_mono_font_family())
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.ink)
+                        .child(value),
+                )
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3p5()
+            .p_5()
+            .rounded_xl()
+            .bg(theme.surface_1)
+            .border_1()
+            .border_color(theme.line)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.ink)
+                                    .child("Cloud & credits"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.soft)
+                                    .child("Run Bots free on this computer or in isolated Eigna Cloud VMs."),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py(px(2.0))
+                            .rounded_full()
+                            .bg(plan_badge_bg)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(plan_badge_ink)
+                            .child(plan_badge_text),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(cloud_spec_tile(
+                        "Plan",
+                        quota.plan.display_name().to_string(),
+                    ))
+                    .child(cloud_spec_tile(
+                        "Saved cloud bots",
+                        quota.saved_bots_summary(),
+                    ))
+                    .child(cloud_spec_tile("Active VMs", quota.active_vms_summary()))
+                    .child(cloud_spec_tile(
+                        "VM hours left",
+                        quota.vm_hours_remaining_summary(),
+                    ))
+                    .child(cloud_spec_tile("Credits", quota.credits_summary()))
+                    .child(cloud_spec_tile("Auto-pause", quota.auto_pause_summary())),
+            )
+            .when(is_free || hard_cutoff, |el| {
+                el.child(
+                    div()
+                        .p_3p5()
+                        .rounded_lg()
+                        .bg(theme.warn_bg)
+                        .border_1()
+                        .border_color(theme.warn_ink)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(220.0))
+                                .text_xs()
+                                .line_height(px(18.0))
+                                .text_color(theme.warn_ink)
+                                .child(if is_free {
+                                    "Upgrade to Pro Cloud ($29/mo) for 15 saved isolated VMs, 2 active at once, 120 h/mo compute, 5 min idle auto-pause, and $8 in credits."
+                                } else {
+                                    "Cloud runs are paused at $0.00 credits or exhausted VM hours. Add prepaid credits to resume cloud VMs; local Bots remain free."
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("settings-open-cloud-billing")
+                                .px_3p5()
+                                .py(px(6.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.accent)
+                                .text_color(theme.accent_ink)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    match open_target("https://app.eigna.ai/billing") {
+                                        Ok(()) => {
+                                            this.state.status_banner =
+                                                Some("Opened Eigna Cloud plans in your browser.".into());
+                                        }
+                                        Err(err) => {
+                                            this.state.status_banner = Some(err);
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(if is_free { "Upgrade plan" } else { "Add credits" }),
+                        ),
+                )
+            })
+    };
+
+    let updates_card = {
+        let (upd_badge_label, upd_badge_bg, upd_badge_ink, upd_summary) = match &state.update_state
+        {
+            UpdateState::Idle => (
+                format!("v{CURRENT_APP_VERSION}"),
+                theme.sunk,
+                theme.soft,
+                "Automatic checks run in the background on startup.".to_string(),
+            ),
+            UpdateState::Checking => (
+                "Checking…".into(),
+                theme.info_bg,
+                theme.info_ink,
+                "Checking for a newer version of Eigna Bots…".to_string(),
+            ),
+            UpdateState::UpToDate { current } => (
+                format!("v{current} · Up to date"),
+                theme.ok_bg,
+                theme.ok_ink,
+                "You are running the latest version.".to_string(),
+            ),
+            UpdateState::Available { version, notes, .. } => (
+                format!("v{version} available"),
+                theme.info_bg,
+                theme.info_ink,
+                if notes.is_empty() {
+                    format!("Version {version} is ready to download.")
+                } else {
+                    notes.clone()
+                },
+            ),
+            UpdateState::Downloading { version, percent } => (
+                format!("Downloading · {percent}%"),
+                theme.info_bg,
+                theme.info_ink,
+                format!("Streaming v{version} and verifying SHA-256 checksum…"),
+            ),
+            UpdateState::ReadyToRestart { version, .. } => (
+                format!("v{version} ready"),
+                theme.ok_bg,
+                theme.ok_ink,
+                format!("Verified v{version} is staged and signed. Restart to apply."),
+            ),
+            UpdateState::Error(err) => (
+                "Check failed".into(),
+                theme.danger_bg,
+                theme.danger_ink,
+                err.clone(),
+            ),
+        };
+
+        let action_btn = match &state.update_state {
+            UpdateState::Available { version, .. } => div()
+                .id("settings-update-download")
+                .px_4()
+                .py(px(6.0))
+                .rounded_full()
+                .cursor_pointer()
+                .bg(theme.accent)
+                .text_color(theme.accent_ink)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.trigger_download_update(cx);
+                }))
+                .child(format!("Download v{version}"))
+                .into_any_element(),
+            UpdateState::ReadyToRestart { .. } => div()
+                .id("settings-update-restart")
+                .px_4()
+                .py(px(6.0))
+                .rounded_full()
+                .cursor_pointer()
+                .bg(theme.accent)
+                .text_color(theme.accent_ink)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.trigger_restart_to_update(cx);
+                }))
+                .child("Restart to update")
+                .into_any_element(),
+            UpdateState::Downloading { percent, .. } => div()
+                .px_3p5()
+                .py(px(6.0))
+                .rounded_full()
+                .bg(theme.sunk)
+                .border_1()
+                .border_color(theme.line)
+                .font_family(crate::theme::ui_mono_font_family())
+                .text_xs()
+                .text_color(theme.ink)
+                .child(format!("{percent}%"))
+                .into_any_element(),
+            UpdateState::Checking => div()
+                .px_3p5()
+                .py(px(6.0))
+                .rounded_full()
+                .bg(theme.sunk)
+                .border_1()
+                .border_color(theme.line)
+                .text_xs()
+                .text_color(theme.muted)
+                .child("Checking…")
+                .into_any_element(),
+            UpdateState::Idle | UpdateState::UpToDate { .. } | UpdateState::Error(_) => div()
+                .id("settings-check-updates")
+                .px_4()
+                .py(px(6.0))
+                .rounded_full()
+                .cursor_pointer()
+                .bg(theme.sunk)
+                .border_1()
+                .border_color(theme.line_strong)
+                .text_color(theme.ink)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .hover(|s| s.bg(theme.raised))
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.trigger_check_for_updates(true, cx);
+                }))
+                .child("Check for updates")
+                .into_any_element(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded_xl()
+            .bg(theme.surface_1)
+            .border_1()
+            .border_color(theme.line)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.ink)
+                                    .child("Updates"),
+                            )
+                            .child(
+                                div()
+                                    .px_2p5()
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(upd_badge_bg)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(upd_badge_ink)
+                                    .child(upd_badge_label),
+                            ),
+                    )
+                    .child(action_btn),
+            )
+            .child(div().text_xs().text_color(theme.soft).child(upd_summary))
+    };
+
+    let tab_body: AnyElement = match active_tab {
+        SettingsTab::General => div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(account_and_eigna_card)
+            .child(privacy_card)
+            .child(appearance_card)
+            .child(updates_card)
+            .child(render_harnesses_section(shell, theme, cx))
+            .child(cloud_credits_card)
+            .child(pq_security_card)
+            .child(permissions_card)
+            .into_any_element(),
+        SettingsTab::Plugins => plugins::render_plugins(shell, theme, cx),
+        SettingsTab::SharedVm => computer::render_computer(shell, theme, cx),
+        SettingsTab::Imports => imports::render_imports(&shell.state, theme, cx),
+    };
+
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .w(px(740.0))
+                .max_w_full()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_size(px(22.0))
+                                .line_height(px(28.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child("Settings"),
+                        )
+                        .child(tab_bar),
+                )
+                .child(tab_body),
+        )
+        .into_any_element()
+}

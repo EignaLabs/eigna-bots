@@ -1,0 +1,350 @@
+import React from "react";
+import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { Avatar } from "../components/Avatar";
+import { HarnessAvatarBadge } from "../components/HarnessBrandIcon";
+import {
+  AppState,
+  coworkerCloudStatusChip,
+  effectiveModelLabelForCoworker,
+  resolvedHarnessKindForCoworker,
+  SandboxRuntimeMode,
+} from "../lib/appState";
+import { FONTS, RADII } from "../theme/tokens";
+import { useTheme } from "../theme/ThemeContext";
+
+interface CoWorkersScreenProps {
+  state: AppState;
+  onOpenCoworker: (coworkerId: string) => void;
+  onOpenForge: () => void;
+  onSetRuntimeMode: (coworkerId: string, mode: SandboxRuntimeMode) => void;
+  onOpenCloudSettings: () => void;
+  onDismissCloudNotice: () => void;
+}
+
+export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
+  state,
+  onOpenCoworker,
+  onOpenForge,
+  onSetRuntimeMode,
+  onOpenCloudSettings,
+  onDismissCloudNotice,
+}) => {
+  const { theme } = useTheme();
+
+  return (
+    <ScrollView
+      style={[styles.screen, { backgroundColor: theme.canvas }]}
+      contentContainerStyle={styles.content}
+      showsVerticalScrollIndicator={false}
+    >
+      <View style={styles.headerRow}>
+        <Text style={[styles.title, { color: theme.ink }]}>Bots</Text>
+        <Pressable
+          onPress={onOpenForge}
+          style={[styles.primaryPill, { backgroundColor: theme.accent }]}
+        >
+          <Text style={[styles.primaryPillText, { color: theme.accentInk }]}>
+            + New Bot
+          </Text>
+        </Pressable>
+      </View>
+
+      {state.cloudUpgradeNotice ? (
+        <View
+          style={[
+            styles.noticeBanner,
+            { backgroundColor: theme.warnBg, borderColor: theme.warnInk },
+          ]}
+        >
+          <Text style={[styles.noticeText, { color: theme.warnInk }]}>
+            {state.cloudUpgradeNotice}
+          </Text>
+          <View style={styles.noticeActions}>
+            <Pressable
+              onPress={onOpenCloudSettings}
+              style={[styles.smallBtn, { backgroundColor: theme.accent }]}
+            >
+              <Text style={[styles.smallBtnText, { color: theme.accentInk }]}>
+                Cloud & credits
+              </Text>
+            </Pressable>
+            <Pressable
+              onPress={onDismissCloudNotice}
+              style={[
+                styles.smallBtn,
+                { backgroundColor: theme.surface, borderColor: theme.line, borderWidth: 1 },
+              ]}
+            >
+              <Text style={[styles.smallBtnText, { color: theme.soft }]}>
+                Dismiss
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
+
+      <View
+        style={[
+          styles.listCard,
+          { backgroundColor: theme.surface, borderColor: theme.line },
+        ]}
+      >
+        {state.coworkers.map((cw, idx) => {
+          const status = coworkerCloudStatusChip(state, cw.id);
+          const chipColors =
+            status.state === "local_only"
+              ? { bg: theme.okBg, ink: theme.okInk }
+              : status.state === "awake"
+                ? { bg: theme.infoBg, ink: theme.infoInk }
+                : status.state === "upgrade_required"
+                  ? { bg: theme.warnBg, ink: theme.warnInk }
+                  : { bg: theme.sunk, ink: theme.muted };
+          const isLocal = cw.runtimeMode === "local_free";
+          const isCloud = cw.runtimeMode === "eigna_cloud";
+
+          return (
+            <Pressable
+              key={cw.id}
+              onPress={() => onOpenCoworker(cw.id)}
+              style={[
+                styles.row,
+                idx > 0
+                  ? { borderTopWidth: 1, borderTopColor: theme.line }
+                  : null,
+              ]}
+            >
+              <View style={styles.avatarWrap}>
+                <Avatar outfitId={cw.outfitId} size={46} />
+                <HarnessAvatarBadge
+                  kind={resolvedHarnessKindForCoworker(state, cw.id)}
+                  ringColor={theme.surface}
+                />
+              </View>
+              <View style={styles.rowBody}>
+                <View style={styles.nameLine}>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.name, { color: theme.ink }]}
+                  >
+                    {cw.name}
+                  </Text>
+                  <View
+                    style={[
+                      styles.enginePill,
+                      { backgroundColor: theme.sunk, borderColor: theme.line },
+                    ]}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.enginePillText, { color: theme.soft }]}
+                    >
+                      {effectiveModelLabelForCoworker(state, cw.id)}
+                    </Text>
+                  </View>
+                  <View
+                    style={[
+                      styles.statusPill,
+                      { backgroundColor: chipColors.bg },
+                    ]}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.enginePillText, { color: chipColors.ink }]}
+                    >
+                      {status.label}
+                    </Text>
+                  </View>
+                </View>
+                <Text
+                  numberOfLines={2}
+                  style={[styles.summary, { color: theme.soft }]}
+                >
+                  {cw.summary}
+                </Text>
+                <View style={styles.runtimeRow}>
+                  <Pressable
+                    onPress={(ev) => {
+                      ev.stopPropagation();
+                      onSetRuntimeMode(cw.id, "local_free");
+                    }}
+                    style={[
+                      styles.runtimePill,
+                      {
+                        backgroundColor: isLocal ? theme.accent : theme.surface2,
+                        borderColor: isLocal ? theme.accent : theme.line,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.runtimePillText,
+                        { color: isLocal ? theme.accentInk : theme.soft },
+                      ]}
+                    >
+                      This computer · Free
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={(ev) => {
+                      ev.stopPropagation();
+                      onSetRuntimeMode(cw.id, "eigna_cloud");
+                    }}
+                    style={[
+                      styles.runtimePill,
+                      {
+                        backgroundColor: isCloud ? theme.accent : theme.surface2,
+                        borderColor: isCloud ? theme.accent : theme.line,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.runtimePillText,
+                        { color: isCloud ? theme.accentInk : theme.soft },
+                      ]}
+                    >
+                      Eigna Cloud · Isolated VM
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+              <Text style={[styles.chevron, { color: theme.muted }]}>›</Text>
+            </Pressable>
+          );
+        })}
+      </View>
+    </ScrollView>
+  );
+};
+
+const styles = StyleSheet.create({
+  screen: {
+    flex: 1,
+  },
+  content: {
+    paddingHorizontal: 18,
+    paddingTop: 18,
+    paddingBottom: 32,
+    gap: 16,
+    maxWidth: 640,
+    width: "100%",
+    alignSelf: "center",
+  },
+  headerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+  },
+  title: {
+    fontFamily: FONTS.bold,
+    fontSize: 22,
+  },
+  primaryPill: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 999,
+  },
+  primaryPillText: {
+    fontFamily: FONTS.medium,
+    fontSize: 12.5,
+  },
+  listCard: {
+    borderRadius: RADII.lg,
+    borderWidth: 1,
+    overflow: "hidden",
+  },
+  row: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 13,
+    paddingHorizontal: 14,
+    paddingVertical: 14,
+  },
+  rowBody: {
+    flex: 1,
+    minWidth: 0,
+    gap: 4,
+  },
+  nameLine: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  name: {
+    fontFamily: FONTS.semibold,
+    fontSize: 14.5,
+  },
+  enginePill: {
+    paddingHorizontal: 9,
+    paddingVertical: 2.5,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  enginePillText: {
+    fontFamily: FONTS.medium,
+    fontSize: 11,
+  },
+  statusPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 2.5,
+    borderRadius: 999,
+  },
+  runtimeRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+    marginTop: 4,
+  },
+  runtimePill: {
+    paddingHorizontal: 9,
+    paddingVertical: 3.5,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  runtimePillText: {
+    fontFamily: FONTS.medium,
+    fontSize: 11,
+  },
+  noticeBanner: {
+    borderRadius: RADII.md,
+    borderWidth: 1,
+    padding: 12,
+    gap: 8,
+  },
+  noticeText: {
+    fontFamily: FONTS.regular,
+    fontSize: 12.5,
+    lineHeight: 18,
+  },
+  noticeActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  smallBtn: {
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    borderRadius: 999,
+  },
+  smallBtnText: {
+    fontFamily: FONTS.medium,
+    fontSize: 11.5,
+  },
+  summary: {
+    fontFamily: FONTS.regular,
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  chevron: {
+    fontSize: 18,
+    paddingLeft: 4,
+  },
+  avatarWrap: {
+    position: "relative",
+    width: 46,
+    height: 46,
+    flexShrink: 0,
+  },
+});

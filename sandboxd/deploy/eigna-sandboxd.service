@@ -1,0 +1,46 @@
+[Unit]
+Description=Eigna Sandbox Daemon (Firecracker microVMs + ZFS CoW + PQ ACP)
+Documentation=https://docs.eigna.ai
+After=network-online.target zfs-mount.service local-fs.target
+Wants=network-online.target zfs-mount.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/install -d -m 0750 /run/eigna-sandboxd /run/eigna-sandboxd/vms /run/eigna-sandboxd/jailer
+ExecStartPre=/usr/bin/install -d -m 0700 /run/eigna-sandboxd/keys
+ExecStartPre=/usr/local/bin/eigna-sandboxd --config /etc/eigna-sandboxd/config.json --check
+ExecStart=/usr/local/bin/eigna-sandboxd --config /etc/eigna-sandboxd/config.json
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+RuntimeDirectory=eigna-sandboxd
+RuntimeDirectoryMode=0750
+StateDirectory=eigna-sandboxd
+StateDirectoryMode=0750
+
+# Hardened Linux sandbox profile compatible with Firecracker jailer, KVM, and OpenZFS.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/eigna-sandboxd /run/eigna-sandboxd /dev/kvm /dev/zfs /dev/vhost-vsock /dev/net/tun
+ProtectHome=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_VSOCK
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_SYS_CHROOT CAP_SETUID CAP_SETGID CAP_MKNOD CAP_DAC_OVERRIDE CAP_FOWNER
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+DeviceAllow=/dev/zfs rw
+DeviceAllow=/dev/vhost-vsock rw
+DeviceAllow=/dev/net/tun rw
+DeviceAllow=/dev/null rw
+DeviceAllow=/dev/zero rw
+DeviceAllow=/dev/urandom r
+DeviceAllow=block-zvol rw
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=eigna-sandboxd
+
+[Install]
+WantedBy=multi-user.target

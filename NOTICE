@@ -1,0 +1,11 @@
+Eigna Bots
+Copyright (c) 2026 Eigna Labs, Inc. All rights reserved.
+
+Portions of Eigna Bots are derived from OpenBot
+(https://github.com/CopilotKit/openbot), at commit 888d7303, which is
+licensed under the MIT License (Copyright (c) 2026 CopilotKit).
+
+The Onest typeface in desktop-gpui/assets/fonts and mobile/assets/fonts
+is licensed under the SIL Open Font License, Version 1.1 (OFL-Onest.txt).
+
+See THIRD_PARTY_LICENSES.md for full third-party license texts and notices.

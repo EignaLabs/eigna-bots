@@ -1,0 +1,22 @@
+[package]
+name = "eigna-sandboxd"
+version = "0.1.0"
+edition = "2021"
+license = "LicenseRef-Proprietary"
+publish = false
+description = "Eigna isolated microVM, ZFS Copy-on-Write disk, PQ ACP tunnel, and cloud quota engine"
+
+[lib]
+name = "eigna_sandboxd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "eigna-sandboxd"
+path = "src/bin/eigna-sandboxd.rs"
+
+[dependencies]
+base64 = "0.22"
+eigna-protocol = { path = "../desktop-gpui/vendor/eigna-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"

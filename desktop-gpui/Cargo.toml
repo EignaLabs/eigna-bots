@@ -1,0 +1,32 @@
+[package]
+name = "eigna-bots-desktop"
+version = "0.4.1"
+edition = "2021"
+license = "LicenseRef-Proprietary"
+publish = false
+description = "Eigna Bots native GPU-accelerated desktop app built with GPUI"
+
+[lib]
+name = "eigna_bots_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "eigna-bots-desktop"
+path = "src/main.rs"
+
+[dependencies]
+eigna-protocol = { path = "vendor/eigna-protocol" }
+eigna-sandboxd = { path = "../sandboxd" }
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+base64 = "0.22"
+aws-lc-rs = "1.19"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "blocking", "json"] }
+
+# ponytail: gpui 0.2.2 -> zed-async-tar 0.5.0-zed -> xattr 0.2.3 references libc::ENOATTR on Linux,
+# which libc 0.2.191 removed. Remove once gpui upgrades past zed-async-tar/xattr 0.2.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = ">=0.2.155, <=0.2.189"
