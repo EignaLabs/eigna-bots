@@ -547,8 +547,8 @@ where
         })?;
         hasher.update(&buf[..n]);
         downloaded += n as u64;
-        if total_bytes > 0 {
-            let pct = ((downloaded * 95) / total_bytes).min(95) as u8;
+        if let Some(pct_raw) = downloaded.saturating_mul(95).checked_div(total_bytes) {
+            let pct = pct_raw.min(95) as u8;
             if pct > last_reported {
                 last_reported = pct;
                 on_progress(pct);
