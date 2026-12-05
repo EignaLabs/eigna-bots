@@ -64,7 +64,7 @@ jobs:
     name: Build, Sign & Notarize (macos-arm64)
     needs: prepare
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 180
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -78,7 +78,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: .
-          key: release-macos-arm64
 
       - name: Run unit tests
         run: cargo test --workspace
@@ -217,30 +216,58 @@ jobs:
             exit 1
           fi
 
-          echo "Submitting $DMG_PATH to Apple notary service..."
+          echo "Checking recent Apple notary submission history..."
+          xcrun notarytool history \
+            --key "$AUTH_KEY_PATH" \
+            --key-id "$APPLE_API_KEY_ID" \
+            --issuer "$APPLE_API_KEY_ISSUER_ID" || true
+
+          SUBMIT_JSON="$RUNNER_TEMP/notary-submit.json"
+          echo "Uploading $DMG_PATH to Apple notary service..."
           xcrun notarytool submit "$DMG_PATH" \
             --key "$AUTH_KEY_PATH" \
             --key-id "$APPLE_API_KEY_ID" \
             --issuer "$APPLE_API_KEY_ISSUER_ID" \
-            --wait \
-            --output-format json > "$NOTARY_JSON"
+            --output-format json > "$SUBMIT_JSON"
 
-          STATUS="$(python3 - "$NOTARY_JSON" <<'PY'
-          import json, sys
-          with open(sys.argv[1], "r", encoding="utf-8") as f:
-              data = json.load(f)
-          print(data.get("status", ""))
-          PY
-          )"
-          SUBMISSION_ID="$(python3 - "$NOTARY_JSON" <<'PY'
+          SUBMISSION_ID="$(python3 - "$SUBMIT_JSON" <<'PY'
           import json, sys
           with open(sys.argv[1], "r", encoding="utf-8") as f:
               data = json.load(f)
           print(data.get("id", ""))
           PY
           )"
+          if [[ -z "$SUBMISSION_ID" ]]; then
+            echo "::error::notarytool submit did not return a submission ID."
+            cat "$SUBMIT_JSON"
+            exit 1
+          fi
           echo "Notary submission ID: ${SUBMISSION_ID}"
-          echo "Notary status: ${STATUS}"
+
+          STATUS="In Progress"
+          for attempt in $(seq 1 300); do
+            if xcrun notarytool info "$SUBMISSION_ID" \
+              --key "$AUTH_KEY_PATH" \
+              --key-id "$APPLE_API_KEY_ID" \
+              --issuer "$APPLE_API_KEY_ISSUER_ID" \
+              --output-format json > "$NOTARY_JSON"; then
+              STATUS="$(python3 - "$NOTARY_JSON" <<'PY'
+          import json, sys
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              data = json.load(f)
+          print(data.get("status", ""))
+          PY
+          )"
+              echo "[$(date -u +%H:%M:%SZ)] Poll ${attempt}/300: submission ${SUBMISSION_ID} -> ${STATUS}"
+              if [[ "$STATUS" != "In Progress" && -n "$STATUS" ]]; then
+                break
+              fi
+            else
+              echo "[$(date -u +%H:%M:%SZ)] Poll ${attempt}/300: transient notarytool info error, retrying..."
+            fi
+            sleep 30
+          done
+          echo "Final notary status: ${STATUS}"
 
           if [[ "$STATUS" != "Accepted" ]]; then
             echo "::error::Apple notarization did not return Accepted (got '${STATUS}'). Fetching notary log..."
@@ -276,6 +303,7 @@ jobs:
             "$RUNNER_TEMP/cert.p12" \
             "$RUNNER_TEMP/AuthKey.p8" \
             "$RUNNER_TEMP/notary.json" \
+            "$RUNNER_TEMP/notary-submit.json" \
             "$RUNNER_TEMP/DeveloperIDG2CA.cer"
 
       - name: Upload macOS ARM64 DMG artifact
