@@ -64,11 +64,42 @@ pub fn render_coworkers(
             let engine_kind = state.resolved_engine_kind_for(&cw.id);
             let runtime_mode = cw.runtime_mode;
             let cloud_status = state.coworker_cloud_status(&cw.id);
-            let (status_bg, status_ink) = match cloud_status {
-                CloudVmPowerState::LocalOnly => (theme.ok_bg, theme.ok_ink),
-                CloudVmPowerState::Awake => (theme.info_bg, theme.info_ink),
-                CloudVmPowerState::Sleeping => (theme.sunk, theme.muted),
-                CloudVmPowerState::UpgradeRequired => (theme.warn_bg, theme.warn_ink),
+            let placement = state.bot_device_placement(&cw.id);
+            let device_dot_color = if placement.online {
+                theme.ok_ink
+            } else {
+                theme.muted
+            };
+            let device_chip_bg = if placement.is_cloud_vm {
+                match cloud_status {
+                    CloudVmPowerState::Awake => theme.info_bg,
+                    CloudVmPowerState::UpgradeRequired => theme.warn_bg,
+                    _ => theme.sunk,
+                }
+            } else if placement.online {
+                theme.ok_bg
+            } else {
+                theme.sunk
+            };
+            let device_chip_ink = if placement.is_cloud_vm {
+                match cloud_status {
+                    CloudVmPowerState::Awake => theme.info_ink,
+                    CloudVmPowerState::UpgradeRequired => theme.warn_ink,
+                    _ => theme.muted,
+                }
+            } else if placement.online {
+                theme.ok_ink
+            } else {
+                theme.muted
+            };
+            let device_chip_label = if placement.is_cloud_vm || placement.is_current_device {
+                placement.label.clone()
+            } else {
+                format!(
+                    "{} · {}",
+                    placement.label,
+                    placement.transport.short_label()
+                )
             };
             let cw_id_local = cw.id.clone();
             let cw_id_cloud = cw.id.clone();
@@ -174,14 +205,33 @@ pub fn render_coworkers(
                                         )
                                         .child(
                                             div()
+                                                .id(SharedString::from(format!(
+                                                    "cw-host-device-{}",
+                                                    cw.id
+                                                )))
                                                 .px_2()
                                                 .py(px(2.0))
                                                 .rounded_full()
-                                                .bg(status_bg)
+                                                .cursor_pointer()
+                                                .bg(device_chip_bg)
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
-                                                .text_color(status_ink)
-                                                .child(cloud_status.chip_label()),
+                                                .text_color(device_chip_ink)
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.state.open_settings(SettingsTab::Devices);
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .size(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(device_dot_color),
+                                                )
+                                                .child(device_chip_label),
                                         )
                                         .when_some(ownership_badge, |el, badge| {
                                             el.child(

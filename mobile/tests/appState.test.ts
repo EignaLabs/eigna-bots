@@ -54,6 +54,7 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
 
     expect(SETTINGS_TABS.map((t) => t.label)).toEqual([
       "General",
+      "Devices",
       "Plugins",
       "Shared VM",
       "Imports",

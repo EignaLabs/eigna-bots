@@ -13,7 +13,7 @@ use crate::storage::default_config_dir;
 use crate::theme::{EignaBotsTheme, ThemeMode};
 use crate::updater::{UpdateState, CURRENT_APP_VERSION};
 use crate::views::{
-    computer, engines::render_harnesses_section, imports, plugins, shell::EignaBotsShell,
+    computer, devices, engines::render_harnesses_section, imports, plugins, shell::EignaBotsShell,
 };
 use crate::zk_data::{ZK_SELF_CUSTODY_SUMMARY, ZK_WALLET_PASSKEY_NOTE};
 #[cfg(target_os = "macos")]
@@ -1662,6 +1662,12 @@ pub fn render_settings_with_tab(
             cx,
         ))
         .child(tab_button(
+            "settings-tab-devices",
+            "Devices".into(),
+            SettingsTab::Devices,
+            cx,
+        ))
+        .child(tab_button(
             "settings-tab-plugins",
             "Plugins".into(),
             SettingsTab::Plugins,
@@ -2032,6 +2038,7 @@ pub fn render_settings_with_tab(
             .child(pq_security_card)
             .child(permissions_card)
             .into_any_element(),
+        SettingsTab::Devices => devices::render_devices(shell, theme, cx),
         SettingsTab::Plugins => plugins::render_plugins(shell, theme, cx),
         SettingsTab::SharedVm => computer::render_computer(shell, theme, cx),
         SettingsTab::Imports => imports::render_imports(&shell.state, theme, cx),

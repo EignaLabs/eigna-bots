@@ -1,13 +1,13 @@
 !include "MUI2.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.4.0"
+  !define VERSION "0.5.0"
 !endif
 !ifndef BIN_PATH
   !define BIN_PATH "..\target\release\eigna-bots-desktop.exe"
 !endif
 !ifndef ICON_PATH
-  !define ICON_PATH "..\..\desktop\src-tauri\icons\icon.ico"
+  !define ICON_PATH "..\assets\icon.ico"
 !endif
 !ifndef OUT_FILE
   !define OUT_FILE "..\dist\Eigna-Bots-${VERSION}-windows-x64-setup.exe"

@@ -37,7 +37,10 @@ if (-not (Test-Path $BinPath)) {
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $OutDir = (Resolve-Path $OutDir).Path
 $OutFile = Join-Path $OutDir "Eigna-Bots-$Version-windows-x64-setup.exe"
-$IconPath = Join-Path $RootDir "desktop\src-tauri\icons\icon.ico"
+$IconPath = Join-Path $RootDir "desktop-gpui\assets\icon.ico"
+if (-not (Test-Path $IconPath)) {
+  $IconPath = Join-Path $RootDir "desktop\src-tauri\icons\icon.ico"
+}
 $NsiPath = Join-Path $ScriptDir "eigna-bots.nsi"
 
 $Makensis = Get-Command makensis -ErrorAction SilentlyContinue

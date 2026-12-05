@@ -156,6 +156,7 @@ describe("Design tokens, assets, and Eigna public copy compliance", () => {
     const settingsLabels = SETTINGS_TABS.map((tab) => tab.label);
     expect(settingsLabels).toEqual([
       "General",
+      "Devices",
       "Plugins",
       "Shared VM",
       "Imports",

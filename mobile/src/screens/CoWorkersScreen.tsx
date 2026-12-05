@@ -4,11 +4,13 @@ import { Avatar } from "../components/Avatar";
 import { HarnessAvatarBadge } from "../components/HarnessBrandIcon";
 import {
   AppState,
+  botDevicePlacement,
   coworkerCloudStatusChip,
   effectiveModelLabelForCoworker,
   resolvedHarnessKindForCoworker,
   SandboxRuntimeMode,
 } from "../lib/appState";
+import { deviceTransportShortLabel } from "../lib/devices";
 import { FONTS, RADII } from "../theme/tokens";
 import { useTheme } from "../theme/ThemeContext";
 
@@ -18,6 +20,7 @@ interface CoWorkersScreenProps {
   onOpenForge: () => void;
   onSetRuntimeMode: (coworkerId: string, mode: SandboxRuntimeMode) => void;
   onOpenCloudSettings: () => void;
+  onOpenDevices: () => void;
   onDismissCloudNotice: () => void;
 }
 
@@ -27,6 +30,7 @@ export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
   onOpenForge,
   onSetRuntimeMode,
   onOpenCloudSettings,
+  onOpenDevices,
   onDismissCloudNotice,
 }) => {
   const { theme } = useTheme();
@@ -91,14 +95,20 @@ export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
       >
         {state.coworkers.map((cw, idx) => {
           const status = coworkerCloudStatusChip(state, cw.id);
-          const chipColors =
-            status.state === "local_only"
+          const placement = botDevicePlacement(state, cw.id);
+          const chipColors = placement.isCloudVm
+            ? status.state === "awake"
+              ? { bg: theme.infoBg, ink: theme.infoInk }
+              : status.state === "upgrade_required"
+                ? { bg: theme.warnBg, ink: theme.warnInk }
+                : { bg: theme.sunk, ink: theme.muted }
+            : placement.online
               ? { bg: theme.okBg, ink: theme.okInk }
-              : status.state === "awake"
-                ? { bg: theme.infoBg, ink: theme.infoInk }
-                : status.state === "upgrade_required"
-                  ? { bg: theme.warnBg, ink: theme.warnInk }
-                  : { bg: theme.sunk, ink: theme.muted };
+              : { bg: theme.sunk, ink: theme.muted };
+          const deviceLabel =
+            placement.isCloudVm || placement.isCurrentDevice
+              ? placement.label
+              : `${placement.label} · ${deviceTransportShortLabel(placement.transport)}`;
           const isLocal = cw.runtimeMode === "local_free";
           const isCloud = cw.runtimeMode === "eigna_cloud";
 
@@ -141,19 +151,38 @@ export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
                       {effectiveModelLabelForCoworker(state, cw.id)}
                     </Text>
                   </View>
-                  <View
+                  <Pressable
+                    onPress={(ev) => {
+                      ev.stopPropagation();
+                      onOpenDevices();
+                    }}
                     style={[
                       styles.statusPill,
-                      { backgroundColor: chipColors.bg },
+                      {
+                        backgroundColor: chipColors.bg,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 5,
+                      },
                     ]}
                   >
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 999,
+                        backgroundColor: placement.online
+                          ? theme.okInk
+                          : theme.muted,
+                      }}
+                    />
                     <Text
                       numberOfLines={1}
                       style={[styles.enginePillText, { color: chipColors.ink }]}
                     >
-                      {status.label}
+                      {deviceLabel}
                     </Text>
-                  </View>
+                  </Pressable>
                 </View>
                 <Text
                   numberOfLines={2}

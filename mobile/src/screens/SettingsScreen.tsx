@@ -10,10 +10,21 @@ import {
 import { HarnessBrandIcon } from "../components/HarnessBrandIcon";
 import {
   AppState,
+  botDevicePlacement,
+  botsHostedOnDevice,
   cloudPlanMeta,
+  onlineDeviceCount,
+  SandboxRuntimeMode,
   SETTINGS_TABS,
   SettingsTab,
 } from "../lib/appState";
+import {
+  devicePlatformSummary,
+  deviceTransportBadgeLabel,
+  effectiveDeviceName,
+  resolveDeviceTransport,
+  shortDeviceHexId,
+} from "../lib/devices";
 import {
   acceptedObservationCount,
   queuedForNextVersionCount,
@@ -64,11 +75,14 @@ interface SettingsScreenProps {
   onSleepVm: () => void;
   onRunVmCheck: () => void;
   onResetVm: () => void;
+  onSyncDevices: () => void;
+  onAssignBotDevice: (coworkerId: string, deviceId: string | null) => void;
+  onSetBotRuntimeMode: (coworkerId: string, mode: SandboxRuntimeMode) => void;
 }
 
 /**
  * Unified Settings hub matching desktop 1:1:
- * General | Plugins | Shared VM | Imports.
+ * General | Devices | Plugins | Shared VM | Imports.
  */
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   state,
@@ -96,6 +110,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onSleepVm,
   onRunVmCheck,
   onResetVm,
+  onSyncDevices,
+  onAssignBotDevice,
+  onSetBotRuntimeMode,
 }) => {
   const { theme } = useTheme();
   const [gatewayInput, setGatewayInput] = useState(state.gatewayUrl);
@@ -1073,6 +1090,398 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           </View>
         </>
       ) : null}
+
+      {state.settingsTab === "devices" ? (() => {
+        const current = state.currentDevice;
+        const peers = state.workspaceDevices.filter(
+          (d) => !d.isCurrentDevice && d.deviceId !== current.deviceId
+        );
+        const localBots = botsHostedOnDevice(state, current.deviceId);
+        const onlineTotal = onlineDeviceCount(state);
+
+        return (
+          <>
+            {/* This device card */}
+            <View
+              style={[
+                styles.card,
+                { backgroundColor: theme.surface, borderColor: theme.line },
+              ]}
+            >
+              <View style={styles.cardHeader}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
+                  <View
+                    style={{
+                      width: 9,
+                      height: 9,
+                      borderRadius: 999,
+                      backgroundColor: theme.okInk,
+                    }}
+                  />
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.cardTitle, { color: theme.ink }]}>
+                      {effectiveDeviceName(current)}
+                    </Text>
+                    <Text style={[styles.toggleSub, { color: theme.muted }]}>
+                      {`${devicePlatformSummary(current)} · This device`}
+                    </Text>
+                  </View>
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={onSyncDevices}
+                  style={[
+                    styles.primaryPill,
+                    {
+                      backgroundColor: state.syncingDevices
+                        ? theme.sunk
+                        : theme.accent,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.primaryPillText,
+                      {
+                        color: state.syncingDevices
+                          ? theme.muted
+                          : theme.accentInk,
+                      },
+                    ]}
+                  >
+                    {state.syncingDevices ? "Syncing..." : "Sync devices"}
+                  </Text>
+                </Pressable>
+              </View>
+
+              <View style={styles.specsList}>
+                <SpecRow
+                  label="Tailscale IP"
+                  value={current.tailscaleIp ?? "Not detected"}
+                />
+                <SpecRow
+                  label="LAN IP"
+                  value={current.lanIp ?? "Not detected"}
+                />
+                <SpecRow
+                  label="Mesh Node ID"
+                  value={shortDeviceHexId(current.irohNodeId)}
+                />
+                <SpecRow
+                  label="PQ Key"
+                  value={shortDeviceHexId(current.pqPubkeyFingerprint)}
+                />
+              </View>
+
+              <Text style={[styles.toggleSub, { color: theme.muted }]}>
+                {`Bots running on this device (${localBots.length})`}
+              </Text>
+              <View style={styles.tabRow}>
+                {localBots.map((bot) => (
+                  <View
+                    key={bot.id}
+                    style={[
+                      styles.pillBadge,
+                      {
+                        backgroundColor: theme.sunk,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 5,
+                      },
+                    ]}
+                  >
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 999,
+                        backgroundColor: theme.okInk,
+                      }}
+                    />
+                    <Text style={[styles.pillBadgeText, { color: theme.ink }]}>
+                      {bot.name}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+
+              {state.lastDeviceSyncDetail ? (
+                <Text style={[styles.toggleSub, { color: theme.muted }]}>
+                  {state.lastDeviceSyncDetail}
+                </Text>
+              ) : null}
+            </View>
+
+            {/* Peer workspace devices */}
+            <View
+              style={[
+                styles.card,
+                { backgroundColor: theme.surface, borderColor: theme.line },
+              ]}
+            >
+              <View style={styles.cardHeader}>
+                <Text style={[styles.cardTitle, { color: theme.ink }]}>
+                  Workspace devices
+                </Text>
+                <View style={[styles.pillBadge, { backgroundColor: theme.okBg }]}>
+                  <Text style={[styles.pillBadgeText, { color: theme.okInk }]}>
+                    {`${onlineTotal} online`}
+                  </Text>
+                </View>
+              </View>
+              <Text style={[styles.toggleSub, { color: theme.soft }]}>
+                Peers communicate directly over Tailscale or LAN when present, or
+                automatically over peer-to-peer mesh and encrypted relay wrapped in
+                eigna:// post-quantum encryption.
+              </Text>
+
+              {peers.length === 0 ? (
+                <Text style={[styles.toggleSub, { color: theme.muted }]}>
+                  No other computers signed in yet. Open Eigna Bots on your Mac or
+                  Linux workstation with the same account to see it appear here.
+                </Text>
+              ) : (
+                <View style={{ gap: 10 }}>
+                  {peers.map((peer) => {
+                    const transport = resolveDeviceTransport(current, peer);
+                    const isFast =
+                      transport === "tailscale_direct" ||
+                      transport === "lan_direct";
+                    return (
+                      <View
+                        key={peer.deviceId}
+                        style={[
+                          styles.specRow,
+                          {
+                            backgroundColor: theme.sunk,
+                            borderColor: theme.line,
+                            flexDirection: "column",
+                            alignItems: "stretch",
+                            gap: 6,
+                            paddingVertical: 10,
+                          },
+                        ]}
+                      >
+                        <View style={styles.cardHeader}>
+                          <View
+                            style={{
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 7,
+                              flex: 1,
+                            }}
+                          >
+                            <View
+                              style={{
+                                width: 8,
+                                height: 8,
+                                borderRadius: 999,
+                                backgroundColor: peer.online
+                                  ? theme.okInk
+                                  : theme.muted,
+                              }}
+                            />
+                            <Text
+                              numberOfLines={1}
+                              style={[styles.specValue, { color: theme.ink }]}
+                            >
+                              {effectiveDeviceName(peer)}
+                            </Text>
+                            <Text
+                              style={[styles.specLabel, { color: theme.muted }]}
+                            >
+                              {devicePlatformSummary(peer)}
+                            </Text>
+                          </View>
+                          <View
+                            style={[
+                              styles.pillBadge,
+                              {
+                                backgroundColor: isFast
+                                  ? theme.okBg
+                                  : theme.infoBg,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.pillBadgeText,
+                                {
+                                  color: isFast ? theme.okInk : theme.infoInk,
+                                },
+                              ]}
+                            >
+                              {deviceTransportBadgeLabel(transport)}
+                            </Text>
+                          </View>
+                        </View>
+                        <Text style={[styles.toggleSub, { color: theme.muted }]}>
+                          {peer.online
+                            ? `Online · ${peer.tailscaleIp ?? peer.lanIp ?? shortDeviceHexId(peer.irohNodeId)}`
+                            : `Offline${peer.lastSeenAt ? ` · Last seen ${peer.lastSeenAt}` : ""}`}
+                        </Text>
+                      </View>
+                    );
+                  })}
+                </View>
+              )}
+            </View>
+
+            {/* Bot device assignment card */}
+            <View
+              style={[
+                styles.card,
+                { backgroundColor: theme.surface, borderColor: theme.line },
+              ]}
+            >
+              <Text style={[styles.cardTitle, { color: theme.ink }]}>
+                Bot device assignment
+              </Text>
+              <Text style={[styles.toggleSub, { color: theme.soft }]}>
+                Choose which computer or isolated cloud VM runs each Bot.
+              </Text>
+              <View style={{ gap: 10 }}>
+                {state.coworkers.map((bot) => {
+                  const placement = botDevicePlacement(state, bot.id);
+                  const isCloud = bot.runtimeMode === "eigna_cloud";
+                  return (
+                    <View
+                      key={bot.id}
+                      style={[
+                        styles.specRow,
+                        {
+                          backgroundColor: theme.sunk,
+                          borderColor: theme.line,
+                          flexDirection: "column",
+                          alignItems: "stretch",
+                          gap: 8,
+                          paddingVertical: 10,
+                        },
+                      ]}
+                    >
+                      <View style={styles.cardHeader}>
+                        <Text style={[styles.specValue, { color: theme.ink }]}>
+                          {bot.name}
+                        </Text>
+                        <View
+                          style={[
+                            styles.pillBadge,
+                            {
+                              backgroundColor: placement.online
+                                ? theme.okBg
+                                : theme.surface,
+                              flexDirection: "row",
+                              alignItems: "center",
+                              gap: 5,
+                            },
+                          ]}
+                        >
+                          <View
+                            style={{
+                              width: 6,
+                              height: 6,
+                              borderRadius: 999,
+                              backgroundColor: placement.online
+                                ? theme.okInk
+                                : theme.muted,
+                            }}
+                          />
+                          <Text
+                            style={[
+                              styles.pillBadgeText,
+                              {
+                                color: placement.online
+                                  ? theme.okInk
+                                  : theme.muted,
+                              },
+                            ]}
+                          >
+                            {placement.label}
+                          </Text>
+                        </View>
+                      </View>
+                      <View style={styles.tabRow}>
+                        {state.workspaceDevices.map((dev) => {
+                          const active =
+                            !isCloud && placement.deviceId === dev.deviceId;
+                          return (
+                            <Pressable
+                              key={dev.deviceId}
+                              onPress={() =>
+                                onAssignBotDevice(bot.id, dev.deviceId)
+                              }
+                              style={[
+                                styles.tabPill,
+                                {
+                                  backgroundColor: active
+                                    ? theme.accent
+                                    : theme.surface,
+                                  borderColor: active
+                                    ? theme.accent
+                                    : theme.line,
+                                  flexDirection: "row",
+                                  alignItems: "center",
+                                  gap: 5,
+                                },
+                              ]}
+                            >
+                              <View
+                                style={{
+                                  width: 6,
+                                  height: 6,
+                                  borderRadius: 999,
+                                  backgroundColor: active
+                                    ? theme.accentInk
+                                    : dev.online || dev.isCurrentDevice
+                                      ? theme.okInk
+                                      : theme.muted,
+                                }}
+                              />
+                              <Text
+                                style={[
+                                  styles.tabText,
+                                  {
+                                    color: active ? theme.accentInk : theme.ink,
+                                  },
+                                ]}
+                              >
+                                {effectiveDeviceName(dev)}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                        <Pressable
+                          onPress={() =>
+                            onSetBotRuntimeMode(bot.id, "eigna_cloud")
+                          }
+                          style={[
+                            styles.tabPill,
+                            {
+                              backgroundColor: isCloud
+                                ? theme.accent
+                                : theme.surface,
+                              borderColor: isCloud ? theme.accent : theme.line,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.tabText,
+                              { color: isCloud ? theme.accentInk : theme.soft },
+                            ]}
+                          >
+                            Eigna Cloud · Isolated VM
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  );
+                })}
+              </View>
+            </View>
+          </>
+        );
+      })() : null}
 
       {state.settingsTab === "plugins" ? (
         <PluginsScreen

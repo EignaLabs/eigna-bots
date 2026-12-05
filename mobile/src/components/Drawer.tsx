@@ -15,10 +15,12 @@ import {
   AppState,
   DRAWER_NAV_ITEMS,
   effectiveModelLabelForConversation,
+  onlineDeviceCount,
   pendingApprovalsForConversation,
   profileLabelForState,
   resolvedHarnessKindForConversation,
 } from "../lib/appState";
+import { effectiveDeviceName } from "../lib/devices";
 import { FONTS, RADII } from "../theme/tokens";
 import { useTheme } from "../theme/ThemeContext";
 
@@ -26,6 +28,7 @@ interface DrawerProps {
   state: AppState;
   onClose: () => void;
   onNavigate: (route: AppRoute) => void;
+  onOpenDevices: () => void;
   onSelectConversation: (conversationId: string) => void;
   onNewConversation: () => void;
   onSearchChange: (q: string) => void;
@@ -45,6 +48,7 @@ export const Drawer: React.FC<DrawerProps> = ({
   state,
   onClose,
   onNavigate,
+  onOpenDevices,
   onSelectConversation,
   onNewConversation,
   onSearchChange,
@@ -401,6 +405,34 @@ export const Drawer: React.FC<DrawerProps> = ({
               >
                 <Text style={[styles.userMenuItemText, { color: theme.ink }]}>
                   Settings
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                onPress={onOpenDevices}
+                style={styles.userMenuItem}
+              >
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
+                  <View
+                    style={{
+                      width: 6.5,
+                      height: 6.5,
+                      borderRadius: 999,
+                      backgroundColor: theme.okInk,
+                    }}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.userMenuItemText, { color: theme.ink }]}
+                  >
+                    {`Devices · ${onlineDeviceCount(state)} online`}
+                  </Text>
+                </View>
+                <Text
+                  numberOfLines={1}
+                  style={[styles.userMenuHint, { color: theme.muted, maxWidth: 92 }]}
+                >
+                  {effectiveDeviceName(state.currentDevice)}
                 </Text>
               </Pressable>
               <Pressable

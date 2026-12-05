@@ -14,6 +14,11 @@ use crate::cross_harness_learning::{
     default_learning_queue_path, save_observations_jsonl, sync_observations_to_bucket,
     CaptureTurnInput, ReqwestBucketTransport,
 };
+use crate::devices::{
+    default_eigna_device_dir, detect_and_persist_local_device, dispatch_to_remote_device,
+    fetch_workspace_devices, send_device_heartbeat, DeviceHeartbeatPayload, DeviceMeshAuth,
+    RemoteBotPromptPayload, ReqwestDeviceMeshTransport,
+};
 use crate::engines::{discover_provider_models, AuthMode, EngineAccount, EngineKind};
 use crate::executor::{
     execute_chat, resolve_execution_target, sync_eigna_models, test_engine_target,
@@ -29,6 +34,7 @@ use crate::local_sessions::scan_local_sessions;
 use crate::permissions::open_target;
 #[cfg(target_os = "macos")]
 use crate::permissions::{prompt_accessibility_access, PermissionKind, PermissionStatus};
+use crate::pq_vault::PqVaultIdentity;
 use crate::router::{route_turn, RouteRequest};
 use crate::state::{
     initials_for_name, sidebar_profile_lines, AppState, CloudVmPowerState, EignaSignInState, Route,
@@ -170,6 +176,7 @@ fn parse_start_route() -> Option<(Route, Option<SettingsTab>)> {
             Some((Route::Settings, Some(SettingsTab::SharedVm)))
         }
         "plugins" | "settings:plugins" => Some((Route::Settings, Some(SettingsTab::Plugins))),
+        "devices" | "settings:devices" => Some((Route::Settings, Some(SettingsTab::Devices))),
         "engines" | "harnesses" | "settings:harnesses" | "settings:security" | "settings" => {
             Some((Route::Settings, Some(SettingsTab::General)))
         }
@@ -200,6 +207,21 @@ impl EignaBotsShell {
             state.status_banner = Some("Moved saved keys to encrypted vault.".into());
         }
         state.pq_vault_status = vault_status;
+        let device_dir = default_eigna_device_dir();
+        let local_bot_ids: Vec<String> = state
+            .coworkers
+            .iter()
+            .filter(|cw| {
+                cw.runtime_mode == SandboxRuntimeMode::LocalFree && cw.host_device_id.is_none()
+            })
+            .map(|cw| cw.id.clone())
+            .collect();
+        let detected_device = detect_and_persist_local_device(
+            &device_dir,
+            &state.pq_vault_status.full_fingerprint,
+            local_bot_ids,
+        );
+        state.set_current_device(detected_device);
         if let Some(ref account) = state.eigna_account {
             state.hq_entitlement_verified =
                 verify_stored_hq_entitlement(&config_dir, &secrets, account);
@@ -433,6 +455,7 @@ impl EignaBotsShell {
         if shell.state.is_hq_approved() {
             shell.trigger_inspect_shared_vm(cx);
             shell.trigger_register_zk_public_key(cx);
+            shell.trigger_sync_devices(false, cx);
         }
 
         shell
@@ -1307,12 +1330,128 @@ impl EignaBotsShell {
                     "{cw_name} runtime set to {}.",
                     mode.segmented_label()
                 ));
+                self.trigger_sync_devices(false, cx);
             }
             Err(err) => {
                 self.state.status_banner = Some(err.to_string());
             }
         }
         cx.notify();
+    }
+
+    pub fn assign_coworker_host_device(
+        &mut self,
+        coworker_id: &str,
+        device_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let cw_name = self
+            .state
+            .coworker_by_id(coworker_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Bot".into());
+        match self.state.set_coworker_host_device(coworker_id, device_id) {
+            Ok(dev_label) => {
+                self.persist_state();
+                self.state.status_banner = Some(format!("{cw_name} assigned to {dev_label}."));
+                self.trigger_sync_devices(false, cx);
+            }
+            Err(err) => {
+                self.state.status_banner = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Refreshes local network interfaces (Tailscale/LAN), sends `POST /v1/devices/heartbeat`,
+    /// and pulls `GET /v1/devices` on a background thread. Gracefully degrades offline without
+    /// blocking local usage.
+    pub fn trigger_sync_devices(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.state.syncing_devices {
+            return;
+        }
+        self.state.syncing_devices = true;
+        if manual {
+            self.state.status_banner = Some("Syncing workspace devices…".into());
+        }
+        cx.notify();
+
+        let device_dir = default_eigna_device_dir();
+        let pq_fp = self.state.pq_vault_status.full_fingerprint.clone();
+        let local_id = self.state.current_device.device_id.clone();
+        let hosted_bot_ids: Vec<String> = self
+            .state
+            .bots_hosted_on_device(&local_id)
+            .into_iter()
+            .map(|cw| cw.id.clone())
+            .collect();
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let auth = DeviceMeshAuth {
+            session_cookie: self.secrets.eigna_session_cookie().map(str::to_string),
+            api_key: self.secrets.eigna_key().map(str::to_string),
+        };
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let local_device =
+                        detect_and_persist_local_device(&device_dir, &pq_fp, hosted_bot_ids);
+                    if !auth.has_credentials() {
+                        return (
+                            local_device,
+                            Err("Offline local mode (sign in to sync peer devices).".to_string()),
+                        );
+                    }
+                    let transport = match ReqwestDeviceMeshTransport::new() {
+                        Ok(t) => t,
+                        Err(err) => return (local_device, Err(err)),
+                    };
+                    let hb = DeviceHeartbeatPayload::from_device(&local_device);
+                    let _ = send_device_heartbeat(&gateway_url, &auth, &hb, &transport);
+                    let synced =
+                        fetch_workspace_devices(&gateway_url, &auth, &local_device, &transport);
+                    (local_device, synced)
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.syncing_devices = false;
+                let (local_device, synced_res) = outcome;
+                shell.state.set_current_device(local_device);
+                match synced_res {
+                    Ok(devices) => {
+                        let count = devices.len();
+                        let online = devices
+                            .iter()
+                            .filter(|d| d.online || d.is_current_device)
+                            .count();
+                        shell.state.workspace_devices = devices;
+                        shell.state.last_device_sync_detail = Some(format!(
+                            "Synced {count} workspace devices ({online} online)."
+                        ));
+                        shell.persist_state();
+                        if manual {
+                            shell.state.status_banner = Some(format!(
+                                "Synced {count} workspace devices ({online} online)."
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        shell.state.last_device_sync_detail = Some(format!(
+                            "Local device ready · {}",
+                            shell.state.current_device.effective_name()
+                        ));
+                        if manual {
+                            shell.state.status_banner =
+                                Some(format!("Local device ready (peer sync offline: {err})."));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn effective_engine_account(&self, agent_id: &str) -> Option<&EngineAccount> {
@@ -1497,6 +1636,119 @@ impl EignaBotsShell {
         });
 
         let effective_cw_id = decision.effective_coworker_id.clone();
+
+        // If this Bot is pinned to a remote peer device (e.g. Mac Studio / DGX Spark), seal the
+        // prompt in an `eigna://` PQ envelope and dispatch over TailscaleDirect / LanDirect /
+        // IrohP2p / PqGatewayRelay before falling back gracefully if the peer is offline.
+        let host_placement = self.state.bot_device_placement(&effective_cw_id);
+        if !host_placement.is_cloud_vm && !host_placement.is_current_device {
+            if let Some(target_device) = host_placement.device_id.as_deref().and_then(|id| {
+                self.state
+                    .workspace_devices
+                    .iter()
+                    .find(|d| d.device_id == id)
+                    .cloned()
+            }) {
+                let local_device = self.state.current_device.clone();
+                let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+                let auth = DeviceMeshAuth {
+                    session_cookie: self.secrets.eigna_session_cookie().map(str::to_string),
+                    api_key: self.secrets.eigna_key().map(str::to_string),
+                };
+                let config_dir = default_config_dir();
+                let msg_id = format!(
+                    "relay-{}-{}",
+                    conv_id,
+                    self.state.messages_for(&conv_id).len() + 1
+                );
+                let prompt_payload = RemoteBotPromptPayload {
+                    message_id: msg_id,
+                    conversation_id: conv_id.clone(),
+                    coworker_id: effective_cw_id.clone(),
+                    prompt: combined.clone(),
+                    sender_device_id: local_device.device_id.clone(),
+                    target_device_id: target_device.device_id.clone(),
+                    created_at: format!(
+                        "{}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0)
+                    ),
+                };
+                self.active_run_id = self.active_run_id.wrapping_add(1);
+                let run_id = self.active_run_id;
+                let conv_id_bg = conv_id.clone();
+                cx.notify();
+
+                cx.spawn(async move |this, cx| {
+                    let dispatch_res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let identity = PqVaultIdentity::load_or_create(&config_dir)?;
+                            let transport = ReqwestDeviceMeshTransport::new()?;
+                            // Seal with this device's PQ identity (recipient uses workspace PQ identity).
+                            let recipient_pub = identity.public_identity();
+                            dispatch_to_remote_device(
+                                identity.inner_identity(),
+                                &recipient_pub,
+                                &local_device,
+                                &target_device,
+                                &prompt_payload,
+                                &gateway_url,
+                                &auth,
+                                &transport,
+                            )
+                        })
+                        .await;
+
+                    let _ = this.update(cx, |shell, cx| {
+                        if shell.active_run_id != run_id {
+                            return;
+                        }
+                        shell.state.ack_turn_started(&conv_id_bg);
+                        shell.state.mark_turn_stopped();
+                        let next_num = shell.state.messages_for(&conv_id_bg).len() + 1;
+                        let (content, receipt) = match dispatch_res {
+                            Ok(out) => (
+                                format!(
+                                    "Sent sealed eigna:// PQ request to {} via {}. Waiting for peer reply.",
+                                    out.target_device_name,
+                                    out.delivered_via.badge_label()
+                                ),
+                                Some(out.receipt_label),
+                            ),
+                            Err(err) => (
+                                format!(
+                                    "Could not reach {} ({}). Ensure the peer computer is online or reassign this Bot to {} in Settings > Devices.",
+                                    host_placement.label,
+                                    err,
+                                    shell.state.current_device.effective_name()
+                                ),
+                                Some(format!("{} · Offline", host_placement.label)),
+                            ),
+                        };
+                        shell.state.push_message(
+                            &conv_id_bg,
+                            ChatMessage {
+                                id: format!("m-{next_num}"),
+                                role: "assistant".into(),
+                                content,
+                                timestamp: "Just now".into(),
+                                engine_label: Some(host_placement.label.clone()),
+                                routing_receipt: receipt,
+                                reasoning_content: None,
+                            },
+                        );
+                        shell.persist_state();
+                        cx.notify();
+                    });
+                })
+                .detach();
+                return;
+            }
+        }
+
         let system_prompt = self
             .state
             .coworker_by_id(&effective_cw_id)
@@ -4121,6 +4373,7 @@ impl Render for EignaBotsShell {
                         ),
                     };
                     let cloud_status = self.state.coworker_cloud_status(&cw_target_id);
+                    let inspector_placement = self.state.bot_device_placement(&cw_target_id);
                     let (chip_bg, chip_ink) = match cloud_status {
                         CloudVmPowerState::LocalOnly => (theme.ok_bg, theme.ok_ink),
                         CloudVmPowerState::Awake => (theme.info_bg, theme.info_ink),
@@ -4130,7 +4383,14 @@ impl Render for EignaBotsShell {
                     let is_local = runtime_mode == SandboxRuntimeMode::LocalFree;
                     let is_cloud = runtime_mode == SandboxRuntimeMode::EignaCloud;
                     let cw_id_local = cw_target_id.clone();
-                    let cw_id_cloud = cw_target_id;
+                    let cw_id_cloud = cw_target_id.clone();
+                    let inspector_devices: Vec<(String, String, bool)> = self
+                        .state
+                        .workspace_devices
+                        .iter()
+                        .map(|d| (d.device_id.clone(), d.effective_name(), d.online || d.is_current_device))
+                        .collect();
+                    let inspector_bot_id = cw_target_id;
                     let inspector_upgrade = self.state.cloud_upgrade_notice.clone();
                     let dna =
                         derive_coworker_bot_dna(&self.state.company, &inspect_id, outfit_override);
@@ -4203,10 +4463,23 @@ impl Render for EignaBotsShell {
                                                     .py(px(2.0))
                                                     .rounded_full()
                                                     .bg(chip_bg)
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
                                                     .text_xs()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(chip_ink)
-                                                    .child(cloud_status.chip_label()),
+                                                    .child(
+                                                        div()
+                                                            .size(px(6.0))
+                                                            .rounded_full()
+                                                            .bg(if inspector_placement.online {
+                                                                theme.ok_ink
+                                                            } else {
+                                                                theme.muted
+                                                            }),
+                                                    )
+                                                    .child(inspector_placement.label.clone()),
                                             ),
                                     )
                                     .child(
@@ -4304,6 +4577,79 @@ impl Render for EignaBotsShell {
                                                             .segmented_label(),
                                                     ),
                                             )
+                                            .when(inspector_devices.len() > 1, |el| {
+                                                el.child(
+                                                    div()
+                                                        .pt_1()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .flex_wrap()
+                                                        .gap_1()
+                                                        .children(inspector_devices.into_iter().map(
+                                                            |(dev_id, dev_name, dev_online)| {
+                                                                let active = !is_cloud
+                                                                    && inspector_placement
+                                                                        .device_id
+                                                                        .as_deref()
+                                                                        == Some(dev_id.as_str());
+                                                                let bot_id = inspector_bot_id.clone();
+                                                                let target_id = dev_id.clone();
+                                                                div()
+                                                                    .id(SharedString::from(format!(
+                                                                        "inspector-dev-{dev_id}"
+                                                                    )))
+                                                                    .px_2p5()
+                                                                    .py(px(3.0))
+                                                                    .rounded_full()
+                                                                    .cursor_pointer()
+                                                                    .bg(if active {
+                                                                        theme.accent
+                                                                    } else {
+                                                                        theme.surface_2
+                                                                    })
+                                                                    .border_1()
+                                                                    .border_color(if active {
+                                                                        theme.accent
+                                                                    } else {
+                                                                        theme.line
+                                                                    })
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_1()
+                                                                    .text_size(px(11.0))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(if active {
+                                                                        theme.accent_ink
+                                                                    } else {
+                                                                        theme.ink
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _ev, _window, cx| {
+                                                                            this.assign_coworker_host_device(
+                                                                                &bot_id,
+                                                                                Some(target_id.clone()),
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                    .child(
+                                                                        div()
+                                                                            .size(px(5.5))
+                                                                            .rounded_full()
+                                                                            .bg(if active {
+                                                                                theme.accent_ink
+                                                                            } else if dev_online {
+                                                                                theme.ok_ink
+                                                                            } else {
+                                                                                theme.muted
+                                                                            }),
+                                                                    )
+                                                                    .child(dev_name)
+                                                            },
+                                                        )),
+                                                )
+                                            })
                                             .when_some(inspector_upgrade, |el, note| {
                                                 el.child(
                                                     div()
@@ -4378,6 +4724,8 @@ impl Render for EignaBotsShell {
                 };
                 let update_menu_label = self.state.user_menu_update_label();
                 let update_has_badge = self.state.update_state.has_actionable_update();
+                let devices_menu_label = self.state.user_menu_devices_label();
+                let current_device_short = self.state.current_device.effective_name();
                 #[cfg(target_os = "macos")]
                 let settings_hint = "⌘,";
                 #[cfg(not(target_os = "macos"))]
@@ -4439,6 +4787,54 @@ impl Render for EignaBotsShell {
                                                 .text_size(px(11.0))
                                                 .text_color(theme.muted)
                                                 .child(settings_hint),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("user-menu-devices")
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.sunk))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.state.open_settings(SettingsTab::Devices);
+                                            this.trigger_sync_devices(false, cx);
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .size(px(6.5))
+                                                        .rounded_full()
+                                                        .bg(theme.ok_ink)
+                                                        .flex_shrink_0(),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.ink)
+                                                        .child(devices_menu_label),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .max_w(px(96.0))
+                                                .truncate()
+                                                .text_size(px(10.5))
+                                                .text_color(theme.muted)
+                                                .child(current_device_short),
                                         ),
                                 )
                                 .child(

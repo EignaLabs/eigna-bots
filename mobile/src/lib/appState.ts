@@ -17,6 +17,14 @@ import {
 import type { LearningObservation } from "./crossHarnessLearning";
 import { updateObservationFeedback } from "./crossHarnessLearning";
 import {
+  BotDevicePlacement,
+  createDefaultLocalMobileDevice,
+  effectiveDeviceName,
+  mergeWorkspaceDevices,
+  resolveBotHostDevice,
+  WorkspaceDevice,
+} from "./devices";
+import {
   DEFAULT_EIGNA_GATEWAY_URL,
   DEFAULT_EIGNA_MODEL_ID,
   DEFAULT_REASONING_EFFORT,
@@ -43,12 +51,14 @@ export type AppRoute =
 
 export type SettingsTab =
   | "general"
+  | "devices"
   | "plugins"
   | "shared-vm"
   | "imports";
 
 export const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
   { id: "general", label: "General" },
+  { id: "devices", label: "Devices" },
   { id: "plugins", label: "Plugins" },
   { id: "shared-vm", label: "Shared VM" },
   { id: "imports", label: "Imports" },
@@ -174,6 +184,7 @@ export interface CoWorker {
   reasoningEffort: ReasoningEffort;
   runtimeMode: SandboxRuntimeMode;
   cloudVmState: CloudVmPowerState;
+  hostDeviceId?: string | null;
 }
 
 export interface ConversationSummary {
@@ -287,9 +298,19 @@ export interface AppState {
   learnFromExternalHarnesses: boolean;
   learningObservations: LearningObservation[];
   syncingLearningBucket: boolean;
+  currentDevice: WorkspaceDevice;
+  workspaceDevices: WorkspaceDevice[];
+  syncingDevices: boolean;
+  lastDeviceSyncDetail: string | null;
 }
 
 export function createInitialAppState(): AppState {
+  const initialCoworkers = DEFAULT_COWORKERS.map((c) => ({ ...c }));
+  const currentDevice = createDefaultLocalMobileDevice({
+    hostedBotIds: initialCoworkers
+      .filter((c) => c.runtimeMode === "local_free")
+      .map((c) => c.id),
+  });
   const initialConv: ConversationSummary = {
     id: "conv-1",
     title: "New conversation",
@@ -315,7 +336,7 @@ export function createInitialAppState(): AppState {
     signInState: { kind: "idle" },
     eignaOnlyMode: false,
     autoRouterEnabled: true,
-    coworkers: DEFAULT_COWORKERS.map((c) => ({ ...c })),
+    coworkers: initialCoworkers,
     selectedCoworkerId: "cw-general",
     conversations: [initialConv],
     selectedConversationId: initialConv.id,
@@ -341,6 +362,10 @@ export function createInitialAppState(): AppState {
     learnFromExternalHarnesses: true,
     learningObservations: [],
     syncingLearningBucket: false,
+    currentDevice,
+    workspaceDevices: [currentDevice],
+    syncingDevices: false,
+    lastDeviceSyncDetail: null,
   };
 }
 
@@ -756,6 +781,7 @@ export function setCoworkerReasoningEffort(
 export interface PersistedCoWorkerPref {
   modelChoice?: CoWorkerModelChoice;
   reasoningEffort?: ReasoningEffort;
+  hostDeviceId?: string | null;
 }
 
 const COWORKER_PREFS_KEY = "coworker_llm_prefs_v1";
@@ -769,6 +795,7 @@ export async function saveCoworkerPreferences(
     map[cw.id] = {
       modelChoice: cw.modelChoice,
       reasoningEffort: cw.reasoningEffort,
+      hostDeviceId: cw.hostDeviceId ?? null,
     };
   }
   await store.setItem(COWORKER_PREFS_KEY, JSON.stringify(map));
@@ -808,6 +835,8 @@ export function applyCoworkerPreferences(
         ...cw,
         modelChoice: saved.modelChoice ?? cw.modelChoice,
         reasoningEffort: effort,
+        hostDeviceId:
+          saved.hostDeviceId !== undefined ? saved.hostDeviceId : cw.hostDeviceId,
       };
     }),
   };
@@ -835,6 +864,7 @@ export function createForgedCoworker(
     instructions: string;
     outfitId: AvatarId;
     modelChoice: CoWorkerModelChoice;
+    hostDeviceId?: string | null;
   }
 ): { nextState: AppState; coworker: CoWorker } {
   const id = `cw-forged-${state.coworkers.length + 1}`;
@@ -857,13 +887,15 @@ export function createForgedCoworker(
     reasoningEffort: DEFAULT_REASONING_EFFORT,
     runtimeMode: "local_free",
     cloudVmState: "local_only",
+    hostDeviceId: input.hostDeviceId ?? state.currentDevice.deviceId,
   };
 
-  const withCw: AppState = {
+  const nextCoworkers = [...state.coworkers, coworker];
+  const withCw = refreshLocalDeviceBots({
     ...state,
-    coworkers: [...state.coworkers, coworker],
+    coworkers: nextCoworkers,
     statusBanner: `Created ${cleanName}.`,
-  };
+  });
   return {
     nextState: startNewConversation(withCw, coworker.id),
     coworker,
@@ -1244,4 +1276,137 @@ export function applyBucketSyncIds(
       idSet.has(o.id) ? { ...o, synced: true } : o
     ),
   };
+}
+
+export function onlineDeviceCount(state: AppState): number {
+  const count = state.workspaceDevices.filter(
+    (d) => d.online || d.isCurrentDevice
+  ).length;
+  return Math.max(1, count);
+}
+
+export function botDevicePlacement(
+  state: AppState,
+  coworkerId: string
+): BotDevicePlacement {
+  const cw = state.coworkers.find((c) => c.id === coworkerId);
+  if (!cw) {
+    return {
+      label: effectiveDeviceName(state.currentDevice),
+      deviceId: state.currentDevice.deviceId,
+      online: true,
+      isCloudVm: false,
+      isCurrentDevice: true,
+      transport: "local",
+    };
+  }
+  return resolveBotHostDevice(cw, state.currentDevice, state.workspaceDevices);
+}
+
+export function botsHostedOnDevice(
+  state: AppState,
+  deviceId: string
+): CoWorker[] {
+  const isLocal = deviceId === state.currentDevice.deviceId;
+  return state.coworkers.filter((cw) => {
+    if (cw.runtimeMode !== "local_free") return false;
+    const pinned = (cw.hostDeviceId ?? "").trim();
+    return pinned ? pinned === deviceId : isLocal;
+  });
+}
+
+function refreshLocalDeviceBots(state: AppState): AppState {
+  const hostedIds = botsHostedOnDevice(state, state.currentDevice.deviceId).map(
+    (c) => c.id
+  );
+  const nextCurrent: WorkspaceDevice = {
+    ...state.currentDevice,
+    hostedBotIds: hostedIds,
+    online: true,
+    isCurrentDevice: true,
+  };
+  const peers = state.workspaceDevices.filter(
+    (d) => !d.isCurrentDevice && d.deviceId !== nextCurrent.deviceId
+  );
+  return {
+    ...state,
+    currentDevice: nextCurrent,
+    workspaceDevices: mergeWorkspaceDevices(nextCurrent, peers),
+  };
+}
+
+export function applyCurrentDevice(
+  state: AppState,
+  device: WorkspaceDevice
+): AppState {
+  const oldId = state.currentDevice.deviceId;
+  const nextCoworkers = state.coworkers.map((cw) =>
+    cw.hostDeviceId === oldId ? { ...cw, hostDeviceId: device.deviceId } : cw
+  );
+  return refreshLocalDeviceBots({
+    ...state,
+    coworkers: nextCoworkers,
+    currentDevice: { ...device, isCurrentDevice: true, online: true },
+  });
+}
+
+export function applySyncedDevices(
+  state: AppState,
+  remoteDevices: WorkspaceDevice[],
+  detail?: string
+): AppState {
+  const refreshed = refreshLocalDeviceBots(state);
+  const merged = mergeWorkspaceDevices(refreshed.currentDevice, remoteDevices);
+  return {
+    ...refreshed,
+    workspaceDevices: merged,
+    syncingDevices: false,
+    lastDeviceSyncDetail: detail ?? refreshed.lastDeviceSyncDetail,
+  };
+}
+
+export function setCoworkerHostDevice(
+  state: AppState,
+  coworkerId: string,
+  deviceId: string | null
+): AppState {
+  const target = state.coworkers.find((c) => c.id === coworkerId);
+  if (!target) {
+    return { ...state, statusBanner: "Bot not found." };
+  }
+  const cleanId = deviceId?.trim() || state.currentDevice.deviceId;
+  const dev =
+    cleanId === state.currentDevice.deviceId
+      ? state.currentDevice
+      : state.workspaceDevices.find((d) => d.deviceId === cleanId);
+  const devLabel = dev ? effectiveDeviceName(dev) : "This device";
+
+  const nextCoworkers: CoWorker[] = state.coworkers.map((cw) =>
+    cw.id === coworkerId
+      ? {
+          ...cw,
+          runtimeMode: "local_free",
+          cloudVmState: "local_only",
+          hostDeviceId: cleanId,
+        }
+      : cw
+  );
+  const savedCloudBots = nextCoworkers.filter(
+    (c) => c.runtimeMode === "eigna_cloud"
+  ).length;
+  const activeCloudVms = nextCoworkers.filter(
+    (c) => c.runtimeMode === "eigna_cloud" && c.cloudVmState === "awake"
+  ).length;
+
+  return refreshLocalDeviceBots({
+    ...state,
+    coworkers: nextCoworkers,
+    cloudQuota: {
+      ...state.cloudQuota,
+      savedCloudBots,
+      activeCloudVms,
+    },
+    cloudUpgradeNotice: null,
+    statusBanner: `${target.name} assigned to ${devLabel}.`,
+  });
 }

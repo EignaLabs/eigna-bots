@@ -11,6 +11,10 @@ use crate::cross_harness_learning::{
     default_learning_queue_path, load_observations_jsonl, set_observation_feedback,
     LearningObservation,
 };
+use crate::devices::{
+    bootstrap_local_device, merge_workspace_devices, resolve_bot_host_device, BotDevicePlacement,
+    WorkspaceDevice,
+};
 use crate::engines::{
     AgentEngineBinding, AuthMode, DetectedLocalEngine, EngineAccount, EngineKind, ReasoningEffort,
 };
@@ -68,17 +72,25 @@ pub enum ForgeBindingChoice {
 pub enum SettingsTab {
     #[default]
     General,
+    Devices,
     Plugins,
     SharedVm,
     Imports,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 4] = [Self::General, Self::Plugins, Self::SharedVm, Self::Imports];
+    pub const ALL: [SettingsTab; 5] = [
+        Self::General,
+        Self::Devices,
+        Self::Plugins,
+        Self::SharedVm,
+        Self::Imports,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Devices => "Devices",
             Self::Plugins => "Plugins",
             Self::SharedVm => "Shared VM",
             Self::Imports => "Imports",
@@ -285,6 +297,12 @@ pub struct AppState {
     pub learn_from_external_harnesses: bool,
     pub learning_observations: Vec<LearningObservation>,
     pub syncing_learning_bucket: bool,
+    // Multi-Device Presence ("Devices") & Peer-to-Peer Device Mesh
+    pub current_device: WorkspaceDevice,
+    pub workspace_devices: Vec<WorkspaceDevice>,
+    pub syncing_devices: bool,
+    pub last_device_sync_detail: Option<String>,
+    pub forge_host_device_id: Option<String>,
 }
 
 impl AppState {
@@ -307,6 +325,13 @@ impl AppState {
         };
 
         let coworkers = default_coworkers();
+        let mut current_device = bootstrap_local_device("This-Computer.local", "");
+        current_device.hosted_bot_ids = coworkers
+            .iter()
+            .filter(|cw| cw.runtime_mode == SandboxRuntimeMode::LocalFree)
+            .map(|cw| cw.id.clone())
+            .collect();
+        let workspace_devices = vec![current_device.clone()];
         let initial_conv = ConversationSummary {
             id: "conv-1".into(),
             title: "New conversation".into(),
@@ -409,6 +434,11 @@ impl AppState {
             learn_from_external_harnesses: true,
             learning_observations: Vec::new(),
             syncing_learning_bucket: false,
+            current_device,
+            workspace_devices,
+            syncing_devices: false,
+            last_device_sync_detail: None,
+            forge_host_device_id: None,
         }
     }
 
@@ -642,6 +672,19 @@ impl AppState {
         self.shared_vm_config = saved.shared_vm_config;
         self.cloud_quota = saved.cloud_quota;
         self.sync_cloud_quota_counts();
+        self.refresh_local_device_hosted_bots();
+        if !saved.known_devices.is_empty() {
+            let offline_cached: Vec<WorkspaceDevice> = saved
+                .known_devices
+                .into_iter()
+                .map(|mut d| {
+                    d.online = false;
+                    d.is_current_device = false;
+                    d
+                })
+                .collect();
+            self.workspace_devices = merge_workspace_devices(&self.current_device, offline_cached);
+        }
         if let Some(cw) = self.coworker_by_id(&self.selected_coworker_id) {
             self.computer.active_coworker = cw.name.clone();
         }
@@ -697,6 +740,12 @@ impl AppState {
             onboarding_completed: self.onboarding_completed,
             shared_vm_config: self.shared_vm_config.clone(),
             cloud_quota: self.cloud_quota.clone(),
+            known_devices: self
+                .workspace_devices
+                .iter()
+                .filter(|d| !d.is_current_device && d.device_id != self.current_device.device_id)
+                .cloned()
+                .collect(),
         }
     }
 
@@ -1767,6 +1816,7 @@ impl AppState {
         }
         self.cloud_upgrade_notice = None;
         self.sync_cloud_quota_counts();
+        self.refresh_local_device_hosted_bots();
         Ok(())
     }
 
@@ -2012,8 +2062,10 @@ impl AppState {
             reasoning_effort: ReasoningEffort::default(),
             runtime_mode: SandboxRuntimeMode::LocalFree,
             cloud_vm_state: CloudVmPowerState::LocalOnly,
+            host_device_id: Some(self.current_device.device_id.clone()),
         };
         self.coworkers.push(coworker.clone());
+        self.refresh_local_device_hosted_bots();
         self.set_coworker_engine(&new_id, bound_acc_id, bound_model_id);
 
         if let Some(p) = self.spawn_proposals.get_mut(idx) {
@@ -2064,6 +2116,129 @@ impl AppState {
 
     pub fn clear_learning_observations(&mut self) {
         self.learning_observations.clear();
+    }
+
+    /// Number of currently online workspace devices (always at least 1 for this computer).
+    pub fn online_device_count(&self) -> usize {
+        self.workspace_devices
+            .iter()
+            .filter(|d| d.online || d.is_current_device)
+            .count()
+            .max(1)
+    }
+
+    /// Live status label for the Devices quick row in the bottom User mini-dropdown.
+    pub fn user_menu_devices_label(&self) -> String {
+        format!("Devices · {} online", self.online_device_count())
+    }
+
+    /// Resolves which Device (or Cloud VM) hosts `coworker_id`.
+    pub fn bot_device_placement(&self, coworker_id: &str) -> BotDevicePlacement {
+        if let Some(cw) = self.coworker_by_id(coworker_id) {
+            resolve_bot_host_device(cw, &self.current_device, &self.workspace_devices)
+        } else {
+            BotDevicePlacement {
+                label: self.current_device.effective_name(),
+                device_id: Some(self.current_device.device_id.clone()),
+                online: true,
+                is_cloud_vm: false,
+                is_current_device: true,
+                transport: crate::devices::DeviceTransport::Local,
+            }
+        }
+    }
+
+    /// Lists all local Bots hosted on `device_id` (Bots with `host_device_id: None` belong to `current_device`).
+    pub fn bots_hosted_on_device(&self, device_id: &str) -> Vec<&CoWorker> {
+        let is_local = device_id == self.current_device.device_id;
+        self.coworkers
+            .iter()
+            .filter(|cw| {
+                if cw.runtime_mode != SandboxRuntimeMode::LocalFree {
+                    return false;
+                }
+                match cw
+                    .host_device_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(pinned) => pinned == device_id,
+                    None => is_local,
+                }
+            })
+            .collect()
+    }
+
+    /// Recomputes `hosted_bot_ids` for `current_device` and synchronizes it into `workspace_devices`.
+    pub fn refresh_local_device_hosted_bots(&mut self) {
+        let local_id = self.current_device.device_id.clone();
+        let hosted: Vec<String> = self
+            .bots_hosted_on_device(&local_id)
+            .into_iter()
+            .map(|c| c.id.clone())
+            .collect();
+        self.current_device.hosted_bot_ids = hosted;
+        self.current_device.online = true;
+        self.current_device.is_current_device = true;
+        let peers: Vec<WorkspaceDevice> = self
+            .workspace_devices
+            .iter()
+            .filter(|d| !d.is_current_device && d.device_id != local_id)
+            .cloned()
+            .collect();
+        self.workspace_devices = merge_workspace_devices(&self.current_device, peers);
+    }
+
+    /// Replaces `current_device` with the runtime-detected local device identity and re-merges peers.
+    pub fn set_current_device(&mut self, mut device: WorkspaceDevice) {
+        device.is_current_device = true;
+        device.online = true;
+        let old_id = self.current_device.device_id.clone();
+        let new_id = device.device_id.clone();
+        for cw in &mut self.coworkers {
+            if cw.host_device_id.as_deref() == Some(old_id.as_str()) {
+                cw.host_device_id = Some(new_id.clone());
+            }
+        }
+        self.current_device = device;
+        self.refresh_local_device_hosted_bots();
+    }
+
+    /// Merges devices returned by `GET /v1/devices` with the current local machine.
+    pub fn merge_synced_devices(&mut self, remote_devices: Vec<WorkspaceDevice>) {
+        self.refresh_local_device_hosted_bots();
+        self.workspace_devices = merge_workspace_devices(&self.current_device, remote_devices);
+    }
+
+    /// Assigns `coworker_id` to run on `device_id` (`None` or current device ID = this computer).
+    pub fn set_coworker_host_device(
+        &mut self,
+        coworker_id: &str,
+        device_id: Option<String>,
+    ) -> Result<String, String> {
+        let normalized = device_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let target_label = match normalized.as_deref() {
+            None => self.current_device.effective_name(),
+            Some(id) if id == self.current_device.device_id => self.current_device.effective_name(),
+            Some(id) => self
+                .workspace_devices
+                .iter()
+                .find(|d| d.device_id == id)
+                .map(WorkspaceDevice::effective_name)
+                .ok_or_else(|| "Selected device was not found in this workspace.".to_string())?,
+        };
+        let Some(cw) = self.coworkers.iter_mut().find(|c| c.id == coworker_id) else {
+            return Err("Bot not found.".to_string());
+        };
+        cw.runtime_mode = SandboxRuntimeMode::LocalFree;
+        cw.cloud_vm_state = CloudVmPowerState::LocalOnly;
+        cw.host_device_id = normalized.or_else(|| Some(self.current_device.device_id.clone()));
+        self.sync_cloud_quota_counts();
+        self.refresh_local_device_hosted_bots();
+        Ok(target_label)
     }
 }
 
@@ -2117,6 +2292,7 @@ pub fn markets_specialist_coworker() -> CoWorker {
         reasoning_effort: ReasoningEffort::default(),
         runtime_mode: SandboxRuntimeMode::LocalFree,
         cloud_vm_state: CloudVmPowerState::LocalOnly,
+        host_device_id: None,
     }
 }
 
@@ -2138,6 +2314,7 @@ fn default_coworkers() -> Vec<CoWorker> {
             reasoning_effort: ReasoningEffort::default(),
             runtime_mode: SandboxRuntimeMode::LocalFree,
             cloud_vm_state: CloudVmPowerState::LocalOnly,
+            host_device_id: None,
         },
         CoWorker {
             id: "cw-coding".into(),
@@ -2155,6 +2332,7 @@ fn default_coworkers() -> Vec<CoWorker> {
             reasoning_effort: ReasoningEffort::default(),
             runtime_mode: SandboxRuntimeMode::LocalFree,
             cloud_vm_state: CloudVmPowerState::LocalOnly,
+            host_device_id: None,
         },
         CoWorker {
             id: "cw-research".into(),
@@ -2172,6 +2350,7 @@ fn default_coworkers() -> Vec<CoWorker> {
             reasoning_effort: ReasoningEffort::default(),
             runtime_mode: SandboxRuntimeMode::LocalFree,
             cloud_vm_state: CloudVmPowerState::LocalOnly,
+            host_device_id: None,
         },
         markets_specialist_coworker(),
     ]
@@ -2371,7 +2550,7 @@ mod tests {
             .collect();
         assert_eq!(
             settings_labels,
-            vec!["General", "Plugins", "Shared VM", "Imports"]
+            vec!["General", "Devices", "Plugins", "Shared VM", "Imports"]
         );
         assert!(
             !settings_labels
@@ -2381,6 +2560,10 @@ mod tests {
         );
 
         let mut state = AppState::bootstrap();
+        state.open_settings(SettingsTab::Devices);
+        assert_eq!(state.route, Route::Settings);
+        assert_eq!(state.settings_tab, SettingsTab::Devices);
+
         state.open_settings(SettingsTab::Imports);
         assert_eq!(state.route, Route::Settings);
         assert_eq!(state.settings_tab, SettingsTab::Imports);

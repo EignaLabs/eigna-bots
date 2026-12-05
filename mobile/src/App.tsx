@@ -22,6 +22,8 @@ import {
   appendMessageToConversation,
   applyBucketSyncIds,
   applyCoworkerPreferences,
+  applyCurrentDevice,
+  applySyncedDevices,
   AppRoute,
   AppState,
   conversationUsesEignaModel,
@@ -42,12 +44,19 @@ import {
   saveCoworkerPreferences,
   selectConversation,
   setConversationModelChoice,
+  setCoworkerHostDevice,
   setCoworkerReasoningEffort,
   setCoworkerRuntimeMode,
   SettingsTab,
   startNewConversation,
   toggleSpawnProposalChoice,
 } from "./lib/appState";
+import {
+  buildDeviceHeartbeatPayload,
+  fetchWorkspaceDevices,
+  loadOrCreateStoredMobileDevice,
+  sendDeviceHeartbeat,
+} from "./lib/devices";
 import {
   buildQueuedSpecialistModelItem,
   buildSpawnProposal,
@@ -284,21 +293,31 @@ const AppShell: React.FC<{
     if (readLocalVisualQaScene()) return;
     let mounted = true;
     (async () => {
-      const [gate, storedKey, savedPrefs, savedObservations, savedLearnToggle] =
-        await Promise.all([
-          restoreApprovedEntitlement(store),
-          loadApiKey(store),
-          loadCoworkerPreferences(store),
-          loadLearningObservations(store),
-          loadLearningToggle(store),
-        ]);
+      const [
+        gate,
+        storedKey,
+        savedPrefs,
+        savedObservations,
+        savedLearnToggle,
+        storedDevice,
+      ] = await Promise.all([
+        restoreApprovedEntitlement(store),
+        loadApiKey(store),
+        loadCoworkerPreferences(store),
+        loadLearningObservations(store),
+        loadLearningToggle(store),
+        loadOrCreateStoredMobileDevice(store, { platformOs: Platform.OS }),
+      ]);
       if (!mounted) return;
       setState((prev) => {
-        const withPrefs: AppState = {
-          ...applyCoworkerPreferences(prev, savedPrefs),
-          learningObservations: savedObservations,
-          learnFromExternalHarnesses: savedLearnToggle,
-        };
+        const withPrefs: AppState = applyCurrentDevice(
+          {
+            ...applyCoworkerPreferences(prev, savedPrefs),
+            learningObservations: savedObservations,
+            learnFromExternalHarnesses: savedLearnToggle,
+          },
+          storedDevice
+        );
         if (gate.state === "approved") {
           return {
             ...withPrefs,
@@ -358,6 +377,76 @@ const AppShell: React.FC<{
   }, [setState]);
 
   const providerSecretsRef = useRef<Record<string, string>>({});
+
+  const handleSyncDevices = async (manual = false) => {
+    setState((prev) => ({
+      ...prev,
+      syncingDevices: true,
+      statusBanner: manual ? "Syncing workspace devices..." : prev.statusBanner,
+    }));
+    const auth = {
+      sessionCookie: state.sessionCookie,
+      apiKey: state.apiKey,
+    };
+    if (!auth.sessionCookie && !auth.apiKey) {
+      setState((prev) => ({
+        ...prev,
+        syncingDevices: false,
+        lastDeviceSyncDetail: "Local device ready (offline mode).",
+        statusBanner: manual
+          ? "Local device ready (sign in to sync peer devices)."
+          : prev.statusBanner,
+      }));
+      return;
+    }
+    try {
+      const hb = buildDeviceHeartbeatPayload(state.currentDevice);
+      await sendDeviceHeartbeat(state.gatewayUrl, auth, hb).catch(() => null);
+      const devices = await fetchWorkspaceDevices(
+        state.gatewayUrl,
+        auth,
+        state.currentDevice
+      );
+      const online = devices.filter((d) => d.online || d.isCurrentDevice).length;
+      const summary = `Synced ${devices.length} workspace devices (${online} online).`;
+      setState((prev) => ({
+        ...applySyncedDevices(prev, devices, summary),
+        statusBanner: manual ? summary : prev.statusBanner,
+      }));
+    } catch {
+      setState((prev) => ({
+        ...prev,
+        syncingDevices: false,
+        lastDeviceSyncDetail: "Local device ready (peer sync offline).",
+        statusBanner: manual
+          ? "Local device ready (peer sync offline)."
+          : prev.statusBanner,
+      }));
+    }
+  };
+
+  const handleOpenDevices = () => {
+    setState((prev) => ({
+      ...prev,
+      route: "settings",
+      settingsTab: "devices",
+      drawerOpen: false,
+      companySwitcherOpen: false,
+      userMenuOpen: false,
+    }));
+    void handleSyncDevices(false);
+  };
+
+  const handleAssignBotDevice = (
+    coworkerId: string,
+    deviceId: string | null
+  ) => {
+    setState((prev) => {
+      const next = setCoworkerHostDevice(prev, coworkerId, deviceId);
+      saveCoworkerPreferences(store, next.coworkers).catch(() => {});
+      return next;
+    });
+  };
 
   const handleConnectProvider = async (
     providerId: ProviderId,
@@ -1192,6 +1281,7 @@ const AppShell: React.FC<{
                 settingsTab: "general",
               }))
             }
+            onOpenDevices={handleOpenDevices}
             onSwitchToBaseModel={() => {
               handleSelectConversationModelChoice(activeConvId, {
                 kind: "eigna",
@@ -1275,6 +1365,7 @@ const AppShell: React.FC<{
                 settingsTab: "general",
               }))
             }
+            onOpenDevices={handleOpenDevices}
             onDismissCloudNotice={() =>
               setState((prev) => ({ ...prev, cloudUpgradeNotice: null }))
             }
@@ -1310,6 +1401,7 @@ const AppShell: React.FC<{
                   instructions: input.instructions,
                   outfitId: input.outfitId,
                   modelChoice: effectiveChoice,
+                  hostDeviceId: input.hostDeviceId,
                 });
                 if (input.specialistRequest) {
                   pendingReq = {
@@ -1620,6 +1712,13 @@ const AppShell: React.FC<{
                 statusBanner: "Shared VM reset.",
               }))
             }
+            onSyncDevices={() => {
+              void handleSyncDevices(true);
+            }}
+            onAssignBotDevice={handleAssignBotDevice}
+            onSetBotRuntimeMode={(coworkerId, mode) =>
+              setState((prev) => setCoworkerRuntimeMode(prev, coworkerId, mode).nextState)
+            }
           />
         ) : null}
       </View>
@@ -1643,6 +1742,7 @@ const AppShell: React.FC<{
             userMenuOpen: false,
           }))
         }
+        onOpenDevices={handleOpenDevices}
         onSelectConversation={(convId) =>
           setState((prev) => selectConversation(prev, convId))
         }

@@ -11,6 +11,7 @@ import { Avatar } from "../components/Avatar";
 import { HarnessBrandIcon } from "../components/HarnessBrandIcon";
 import { AVATAR_CATALOG, AvatarId, avatarMetaFor } from "../data/avatars";
 import { AppState, CoWorkerModelChoice } from "../lib/appState";
+import { effectiveDeviceName } from "../lib/devices";
 import {
   BotModality,
   buildForgeRecommendation,
@@ -30,6 +31,7 @@ interface ForgeScreenProps {
     instructions: string;
     outfitId: AvatarId;
     modelChoice: CoWorkerModelChoice;
+    hostDeviceId?: string | null;
     specialistRequest?: {
       suggestedKind: string;
       suggestedName: string;
@@ -59,6 +61,9 @@ export const ForgeScreen: React.FC<ForgeScreenProps> = ({
   const [modelChoice, setModelChoice] = useState<CoWorkerModelChoice>({
     kind: "auto",
   });
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(
+    state.currentDevice.deviceId
+  );
   const [overrideSteps, setOverrideSteps] = useState<number>(0);
   const [specialistRequest, setSpecialistRequest] = useState<{
     suggestedKind: string;
@@ -107,6 +112,7 @@ export const ForgeScreen: React.FC<ForgeScreenProps> = ({
       instructions: instructions.trim(),
       outfitId: selectedOutfit,
       modelChoice,
+      hostDeviceId: selectedDeviceId || state.currentDevice.deviceId,
       specialistRequest,
     });
   };
@@ -570,6 +576,52 @@ export const ForgeScreen: React.FC<ForgeScreenProps> = ({
                   ]}
                 >
                   {h.name}
+                </Text>
+              </Pressable>
+            );
+          })}
+        </View>
+
+        <Text style={[styles.subGroupLabel, { color: theme.muted }]}>
+          Host device
+        </Text>
+        <View style={styles.chipWrap}>
+          {state.workspaceDevices.map((dev) => {
+            const active = selectedDeviceId === dev.deviceId;
+            return (
+              <Pressable
+                key={dev.deviceId}
+                onPress={() => setSelectedDeviceId(dev.deviceId)}
+                style={[
+                  styles.choiceChip,
+                  {
+                    backgroundColor: active ? theme.accent : theme.surface,
+                    borderColor: active ? theme.accent : theme.lineStrong,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                  },
+                ]}
+              >
+                <View
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: 999,
+                    backgroundColor: active
+                      ? theme.accentInk
+                      : dev.online || dev.isCurrentDevice
+                        ? theme.okInk
+                        : theme.muted,
+                  }}
+                />
+                <Text
+                  style={[
+                    styles.choiceChipText,
+                    { color: active ? theme.accentInk : theme.ink },
+                  ]}
+                >
+                  {effectiveDeviceName(dev)}
                 </Text>
               </Pressable>
             );

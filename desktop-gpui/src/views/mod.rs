@@ -2,6 +2,7 @@ pub mod approvals;
 pub mod chat;
 pub mod computer;
 pub mod coworkers;
+pub mod devices;
 pub mod engines;
 pub mod forge;
 pub mod home;

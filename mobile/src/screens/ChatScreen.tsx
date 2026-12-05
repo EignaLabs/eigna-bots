@@ -15,6 +15,7 @@ import { ModelPickerSheet } from "../components/ModelPickerSheet";
 import { avatarMetaFor } from "../data/avatars";
 import {
   AppState,
+  botDevicePlacement,
   compactReceiptLabel,
   CoWorkerModelChoice,
   effectiveModelLabelForConversation,
@@ -22,6 +23,7 @@ import {
   pendingApprovalsForConversation,
   pendingSpawnProposalsForConversation,
 } from "../lib/appState";
+import { deviceTransportShortLabel } from "../lib/devices";
 import {
   effectiveSpawnDecision,
   spawnDecisionBadgeLabel,
@@ -44,6 +46,7 @@ interface ChatScreenProps {
   onSelectModelChoice: (conversationId: string, choice: CoWorkerModelChoice) => void;
   onSelectReasoningEffort: (coworkerId: string, effort: ReasoningEffort) => void;
   onOpenHarnesses: () => void;
+  onOpenDevices?: () => void;
   onSwitchToBaseModel: () => void;
   onTriggerSpawnFromText: (text: string) => void;
   onCreateBotFromProposal: (proposalId: string) => void;
@@ -67,6 +70,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   onSelectModelChoice,
   onSelectReasoningEffort,
   onOpenHarnesses,
+  onOpenDevices,
   onSwitchToBaseModel,
   onTriggerSpawnFromText,
   onCreateBotFromProposal,
@@ -108,6 +112,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const meta = avatarMetaFor(activeCw.outfitId);
   const activeConvId = activeConv?.id ?? state.selectedConversationId;
   const modelLabel = effectiveModelLabelForConversation(state, activeConvId);
+  const activePlacement = botDevicePlacement(state, activeCw.id);
+  const activeDeviceLabel =
+    activePlacement.isCloudVm || activePlacement.isCurrentDevice
+      ? activePlacement.label
+      : `${activePlacement.label} · ${deviceTransportShortLabel(activePlacement.transport)}`;
 
   const handleSend = () => {
     const clean = draft.trim();
@@ -139,6 +148,33 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
               <Text style={[styles.introName, { color: theme.ink }]}>
                 {activeCw.name}
               </Text>
+              <Pressable
+                onPress={onOpenDevices}
+                style={[
+                  styles.routingPill,
+                  {
+                    backgroundColor: theme.sunk,
+                    borderColor: theme.line,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                  },
+                ]}
+              >
+                <View
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: 999,
+                    backgroundColor: activePlacement.online
+                      ? theme.okInk
+                      : theme.muted,
+                  }}
+                />
+                <Text style={[styles.routingPillText, { color: theme.soft }]}>
+                  {activeDeviceLabel}
+                </Text>
+              </Pressable>
               <View
                 style={[
                   styles.routingPill,

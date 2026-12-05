@@ -73,22 +73,47 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 EOF
 
 SIGN_IDENTITY="${SIGN_IDENTITY:-}"
+REQUIRE_DEVELOPER_ID="${REQUIRE_DEVELOPER_ID:-0}"
+KEYCHAIN_PATH="${KEYCHAIN_PATH:-}"
+KEYCHAIN_ARGS=()
+if [[ -n "$KEYCHAIN_PATH" ]]; then
+  KEYCHAIN_ARGS=(--keychain "$KEYCHAIN_PATH")
+fi
+
 if [[ -z "$SIGN_IDENTITY" ]]; then
   if [[ -z "${CI:-}" ]]; then
-    IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+    IDENTITIES="$(security find-identity -v -p codesigning ${KEYCHAIN_PATH:+"$KEYCHAIN_PATH"} 2>/dev/null || true)"
     SIGN_IDENTITY="$(printf '%s\n' "$IDENTITIES" | awk -F'"' '/Developer ID Application:/ {print $2; exit}')"
-    if [[ -z "$SIGN_IDENTITY" ]]; then
+    if [[ -z "$SIGN_IDENTITY" && "$REQUIRE_DEVELOPER_ID" != "1" ]]; then
       SIGN_IDENTITY="$(printf '%s\n' "$IDENTITIES" | awk -F'"' '/Apple Development:/ {print $2; exit}')"
     fi
   fi
   if [[ -z "$SIGN_IDENTITY" ]]; then
+    if [[ "$REQUIRE_DEVELOPER_ID" == "1" ]]; then
+      echo "error: REQUIRE_DEVELOPER_ID=1 but no Developer ID Application signing identity was provided or found." >&2
+      exit 1
+    fi
     SIGN_IDENTITY="-"
   fi
 fi
 
+if [[ "$REQUIRE_DEVELOPER_ID" == "1" && "$SIGN_IDENTITY" != *"Developer ID Application"* ]]; then
+  echo "error: REQUIRE_DEVELOPER_ID=1 requires a 'Developer ID Application' identity (got '$SIGN_IDENTITY')." >&2
+  exit 1
+fi
+
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
   echo "Signing app bundle with identity: $SIGN_IDENTITY"
-  if ! codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"; then
+  # Sign any embedded shared libraries or helpers before signing the outer app bundle.
+  while IFS= read -r -d '' embedded; do
+    codesign --force --options runtime --timestamp ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --sign "$SIGN_IDENTITY" "$embedded"
+  done < <(find "$APP_DIR/Contents" -type f \( -name '*.dylib' -o -name '*.so' \) -print0)
+
+  if ! codesign --force --deep --options runtime --timestamp ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --sign "$SIGN_IDENTITY" "$APP_DIR"; then
+    if [[ "$REQUIRE_DEVELOPER_ID" == "1" ]]; then
+      echo "error: Developer ID codesign failed for $APP_DIR" >&2
+      exit 1
+    fi
     echo "warning: codesign failed with '$SIGN_IDENTITY' (keychain locked or unavailable); falling back to ad-hoc '-'" >&2
     SIGN_IDENTITY="-"
     codesign --force --deep --sign - "$APP_DIR"
@@ -97,7 +122,7 @@ else
   echo "Signing app bundle ad-hoc (-)"
   codesign --force --deep --sign - "$APP_DIR"
 fi
-codesign --verify --deep --strict "$APP_DIR"
+codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
 if [[ "$INSTALL_APP" == "--install-app" ]]; then
   rm -rf "/Applications/Eigna Bots.app"
@@ -119,6 +144,12 @@ hdiutil create \
   -ov \
   -format UDZO \
   "$DMG_PATH"
+
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+  echo "Signing DMG with identity: $SIGN_IDENTITY"
+  codesign --force --timestamp ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --sign "$SIGN_IDENTITY" "$DMG_PATH"
+  codesign --verify --strict --verbose=2 "$DMG_PATH"
+fi
 
 shasum -a 256 "$DMG_PATH"
 echo "Packaged: $DMG_PATH"

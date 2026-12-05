@@ -232,6 +232,21 @@ pub fn render_chat(
     let picker_model_label = state.conversation_picker_model_label(conv_id);
     let active_effort = state.coworker_reasoning_effort(cw_id);
     let active_engine_kind = state.resolved_engine_kind_for_conversation(conv_id);
+    let active_placement = state.bot_device_placement(cw_id);
+    let chat_device_dot = if active_placement.online {
+        theme.ok_ink
+    } else {
+        theme.muted
+    };
+    let chat_device_label = if active_placement.is_cloud_vm || active_placement.is_current_device {
+        active_placement.label.clone()
+    } else {
+        format!(
+            "{} · {}",
+            active_placement.label,
+            active_placement.transport.short_label()
+        )
+    };
     let is_carrying_turn = state.thinking || server_carries_turn(&state.carried_work);
     let carried_turn_label = state
         .carried_work
@@ -1298,6 +1313,36 @@ pub fn render_chat(
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.ink)
                                 .child(cw_name.to_string()),
+                        )
+                        .child(
+                            div()
+                                .id("chat-host-device-pill")
+                                .flex_shrink_0()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.sunk)
+                                .border_1()
+                                .border_color(theme.line)
+                                .hover(|s| s.bg(theme.raised))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.soft)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.state.open_settings(SettingsTab::Devices);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .size(px(6.0))
+                                        .rounded_full()
+                                        .bg(chat_device_dot),
+                                )
+                                .child(chat_device_label),
                         )
                         .when(is_carrying_turn, |el| {
                             el.child(

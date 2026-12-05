@@ -1,6 +1,7 @@
 use crate::api::{
     ApprovalItem, ChatMessage, CoWorker, ConversationSummary, EignaAccount, ModelItem, PluginItem,
 };
+use crate::devices::WorkspaceDevice;
 use crate::engines::{AgentEngineBinding, EngineAccount};
 use crate::mcp_client::DEFAULT_MARKETS_MCP_URL;
 use crate::pq_vault::{
@@ -80,6 +81,8 @@ pub struct PersistedAppState {
     pub shared_vm_config: SharedVmConfig,
     #[serde(default)]
     pub cloud_quota: QuotaState,
+    #[serde(default)]
+    pub known_devices: Vec<WorkspaceDevice>,
 }
 
 fn default_schema_version() -> u32 {
@@ -479,6 +482,7 @@ mod tests {
                 reasoning_effort: crate::engines::ReasoningEffort::High,
                 runtime_mode: SandboxRuntimeMode::LocalFree,
                 cloud_vm_state: CloudVmPowerState::LocalOnly,
+                host_device_id: None,
             }],
             conversations: vec![ConversationSummary {
                 id: "conv-1".into(),
@@ -540,6 +544,7 @@ mod tests {
             onboarding_completed: true,
             shared_vm_config: SharedVmConfig::default(),
             cloud_quota: QuotaState::default(),
+            known_devices: Vec::new(),
         };
 
         save_state_to_dir(&dir, &persisted).unwrap();

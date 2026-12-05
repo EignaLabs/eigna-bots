@@ -335,6 +335,15 @@ pub fn forge_coworker_with_binding(
         (SandboxRuntimeMode::LocalFree, CloudVmPowerState::LocalOnly)
     };
 
+    let host_device_id = if runtime_mode == SandboxRuntimeMode::LocalFree {
+        state
+            .forge_host_device_id
+            .clone()
+            .or_else(|| Some(state.current_device.device_id.clone()))
+    } else {
+        None
+    };
+
     let coworker = CoWorker {
         id: new_id.clone(),
         name: name.clone(),
@@ -349,9 +358,11 @@ pub fn forge_coworker_with_binding(
         reasoning_effort: crate::engines::ReasoningEffort::default(),
         runtime_mode,
         cloud_vm_state,
+        host_device_id,
     };
     state.coworkers.push(coworker.clone());
     state.sync_cloud_quota_counts();
+    state.refresh_local_device_hosted_bots();
 
     match state.forge_binding_choice.clone() {
         ForgeBindingChoice::AutoRouter => {
@@ -1437,6 +1448,14 @@ pub fn render_forge(
                                                 .on_click(cx.listener(|this, _ev, _window, cx| {
                                                     this.state.forge_runtime_mode =
                                                         SandboxRuntimeMode::LocalFree;
+                                                    if this.state.forge_host_device_id.is_none() {
+                                                        this.state.forge_host_device_id = Some(
+                                                            this.state
+                                                                .current_device
+                                                                .device_id
+                                                                .clone(),
+                                                        );
+                                                    }
                                                     this.state.cloud_upgrade_notice = None;
                                                     cx.notify();
                                                 }))
@@ -1479,6 +1498,85 @@ pub fn render_forge(
                                                 .child(SandboxRuntimeMode::EignaCloud.segmented_label()),
                                         ),
                                 )
+                                .when(is_local, |el| {
+                                    let selected_dev = state
+                                        .forge_host_device_id
+                                        .as_deref()
+                                        .unwrap_or(state.current_device.device_id.as_str());
+                                    let dev_choices: Vec<(String, String, bool)> = state
+                                        .workspace_devices
+                                        .iter()
+                                        .map(|d| {
+                                            (
+                                                d.device_id.clone(),
+                                                d.effective_name(),
+                                                d.online || d.is_current_device,
+                                            )
+                                        })
+                                        .collect();
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.muted)
+                                                    .child("Host device:"),
+                                            )
+                                            .children(dev_choices.into_iter().map(
+                                                |(dev_id, dev_name, online)| {
+                                                    let active = selected_dev == dev_id;
+                                                    let pick_id = dev_id.clone();
+                                                    div()
+                                                        .id(SharedString::from(format!(
+                                                            "forge-host-dev-{dev_id}"
+                                                        )))
+                                                        .px_2p5()
+                                                        .py(px(3.0))
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .bg(if active {
+                                                            theme.surface_3
+                                                        } else {
+                                                            theme.surface
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if active {
+                                                            theme.line_strong
+                                                        } else {
+                                                            theme.line
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.ink)
+                                                        .on_click(cx.listener(
+                                                            move |this, _ev, _window, cx| {
+                                                                this.state.forge_host_device_id =
+                                                                    Some(pick_id.clone());
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .size(px(6.0))
+                                                                .rounded_full()
+                                                                .bg(if online {
+                                                                    theme.ok_ink
+                                                                } else {
+                                                                    theme.muted
+                                                                }),
+                                                        )
+                                                        .child(dev_name)
+                                                },
+                                            )),
+                                    )
+                                })
                                 .when(is_cloud && !plan_allows_cloud, |el| {
                                     el.child(
                                         div()

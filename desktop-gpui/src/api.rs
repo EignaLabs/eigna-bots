@@ -702,6 +702,8 @@ pub struct CoWorker {
     pub runtime_mode: SandboxRuntimeMode,
     #[serde(default)]
     pub cloud_vm_state: CloudVmPowerState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_device_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
