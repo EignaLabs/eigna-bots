@@ -1,9 +1,12 @@
 import React from "react";
 import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import {
+  availableMediaModes,
   composerPlaceholderForCapabilities,
   effectiveMediaMode,
+  isVideoEditMode,
   MediaGenMode,
+  mediaModeLabel,
   ModelCapabilities,
   VIDEO_ASPECT_PRESETS,
   VIDEO_DURATION_OPTIONS,
@@ -27,6 +30,16 @@ interface ComposerProps {
   onChangeVideoSize?: (size: string) => void;
   videoSeconds?: VideoDurationSeconds;
   onChangeVideoSeconds?: (seconds: VideoDurationSeconds) => void;
+  refVideoName?: string | null;
+  onPickRefVideo?: () => void;
+  onClearRefVideo?: () => void;
+  characterImageName?: string | null;
+  onPickCharacterImage?: () => void;
+  onClearCharacterImage?: () => void;
+  performerConsentConfirmed?: boolean;
+  onTogglePerformerConsent?: () => void;
+  keepSourceAudio?: boolean;
+  onToggleKeepSourceAudio?: () => void;
   liveDuplexActive?: boolean;
   onToggleLiveDuplex?: () => void;
   voiceDictationActive?: boolean;
@@ -50,6 +63,16 @@ export const Composer: React.FC<ComposerProps> = ({
   onChangeVideoSize,
   videoSeconds = 3,
   onChangeVideoSeconds,
+  refVideoName = null,
+  onPickRefVideo,
+  onClearRefVideo,
+  characterImageName = null,
+  onPickCharacterImage,
+  onClearCharacterImage,
+  performerConsentConfirmed = false,
+  onTogglePerformerConsent,
+  keepSourceAudio = true,
+  onToggleKeepSourceAudio,
   liveDuplexActive = false,
   onToggleLiveDuplex,
   voiceDictationActive = false,
@@ -58,10 +81,14 @@ export const Composer: React.FC<ComposerProps> = ({
   onDismissNotice,
 }) => {
   const { theme } = useTheme();
-  const canSend = value.trim().length > 0 && !disabled;
   const activeMediaMode = capabilities
     ? effectiveMediaMode(capabilities, mediaMode)
     : null;
+  const availableModes = capabilities ? availableMediaModes(capabilities) : [];
+  const inVideoEditMode = activeMediaMode ? isVideoEditMode(activeMediaMode) : false;
+  const editReady = Boolean(refVideoName) && performerConsentConfirmed;
+  const canSubmit = !disabled && (inVideoEditMode || value.trim().length > 0);
+  const sendActive = !disabled && (inVideoEditMode ? editReady : value.trim().length > 0);
   const resolvedPlaceholder = capabilities
     ? composerPlaceholderForCapabilities(capabilities, mediaMode, placeholder)
     : placeholder;
@@ -102,14 +129,14 @@ export const Composer: React.FC<ComposerProps> = ({
 
       {capabilities && activeMediaMode ? (
         <View style={styles.mediaBar}>
-          {capabilities.videoGen && capabilities.imageGen && onChangeMediaMode ? (
+          {availableModes.length > 1 && onChangeMediaMode ? (
             <View
               style={[
                 styles.modeSegment,
                 { backgroundColor: theme.sunk, borderColor: theme.line },
               ]}
             >
-              {(["video", "image"] as const).map((modeOption) => {
+              {availableModes.map((modeOption) => {
                 const selected = activeMediaMode === modeOption;
                 return (
                   <Pressable
@@ -129,7 +156,7 @@ export const Composer: React.FC<ComposerProps> = ({
                         { color: selected ? theme.accentInk : theme.soft },
                       ]}
                     >
-                      {modeOption === "video" ? "Video" : "Image"}
+                      {mediaModeLabel(modeOption)}
                     </Text>
                   </Pressable>
                 );
@@ -196,6 +223,177 @@ export const Composer: React.FC<ComposerProps> = ({
                 })}
               </View>
             </>
+          ) : inVideoEditMode ? (
+            <>
+              <View style={styles.presetGroup}>
+                {VIDEO_ASPECT_PRESETS.map((preset) => {
+                  const selected = videoSize === preset.size;
+                  return (
+                    <Pressable
+                      key={preset.id}
+                      accessibilityRole="button"
+                      onPress={() => onChangeVideoSize?.(preset.size)}
+                      style={[
+                        styles.presetChip,
+                        {
+                          backgroundColor: selected ? theme.surface2 : theme.sunk,
+                          borderColor: selected ? theme.lineStrong : theme.hairlineSubtle,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.presetChipText,
+                          { color: selected ? theme.ink : theme.muted },
+                        ]}
+                      >
+                        {preset.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              {refVideoName ? (
+                <View
+                  style={[
+                    styles.attachedPill,
+                    { backgroundColor: theme.surface2, borderColor: theme.lineStrong },
+                  ]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.presetChipText, { color: theme.ink, maxWidth: 140 }]}
+                  >
+                    🎬 {refVideoName}
+                  </Text>
+                  {onClearRefVideo ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Remove reference video"
+                      onPress={onClearRefVideo}
+                    >
+                      <Text style={[styles.presetChipText, { color: theme.muted }]}>×</Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              ) : onPickRefVideo ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={onPickRefVideo}
+                  style={[
+                    styles.presetChip,
+                    { backgroundColor: theme.sunk, borderColor: theme.lineStrong },
+                  ]}
+                >
+                  <Text style={[styles.presetChipText, { color: theme.ink }]}>
+                    + Ref video
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              {characterImageName ? (
+                <View
+                  style={[
+                    styles.attachedPill,
+                    { backgroundColor: theme.surface2, borderColor: theme.line },
+                  ]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.presetChipText, { color: theme.ink, maxWidth: 130 }]}
+                  >
+                    📎 {characterImageName}
+                  </Text>
+                  {onClearCharacterImage ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel="Remove character photo"
+                      onPress={onClearCharacterImage}
+                    >
+                      <Text style={[styles.presetChipText, { color: theme.muted }]}>×</Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              ) : capabilities.imageIn && onPickCharacterImage ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={onPickCharacterImage}
+                  style={[
+                    styles.presetChip,
+                    { backgroundColor: theme.sunk, borderColor: theme.hairlineSubtle },
+                  ]}
+                >
+                  <Text style={[styles.presetChipText, { color: theme.muted }]}>
+                    + Character
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              {onTogglePerformerConsent ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={onTogglePerformerConsent}
+                  style={[
+                    styles.presetChip,
+                    {
+                      backgroundColor: performerConsentConfirmed
+                        ? theme.okBg
+                        : theme.warnBg,
+                      borderColor: performerConsentConfirmed
+                        ? theme.okInk
+                        : theme.line,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.presetChipText,
+                      {
+                        color: performerConsentConfirmed
+                          ? theme.okInk
+                          : theme.warnInk,
+                      },
+                    ]}
+                  >
+                    {performerConsentConfirmed
+                      ? "✓ Consent confirmed"
+                      : "☐ Confirm performer consent"}
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              {onToggleKeepSourceAudio ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={onToggleKeepSourceAudio}
+                  style={[
+                    styles.presetChip,
+                    {
+                      backgroundColor: keepSourceAudio ? theme.infoBg : theme.sunk,
+                      borderColor: keepSourceAudio
+                        ? theme.lineStrong
+                        : theme.hairlineSubtle,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.presetChipText,
+                      { color: keepSourceAudio ? theme.infoInk : theme.muted },
+                    ]}
+                  >
+                    {keepSourceAudio ? "♪ Keep audio" : "♪ Keep audio · Off"}
+                  </Text>
+                </Pressable>
+              ) : null}
+
+              {!characterImageName ? (
+                <Text style={[styles.characterHint, { color: theme.muted }]}>
+                  Optional · uses trained org character (e.g. Roman) if named in prompt
+                </Text>
+              ) : null}
+            </>
           ) : (
             <View
               style={[
@@ -218,7 +416,7 @@ export const Composer: React.FC<ComposerProps> = ({
         placeholderTextColor={theme.muted}
         multiline
         returnKeyType="send"
-        onSubmitEditing={canSend ? onSubmit : undefined}
+        onSubmitEditing={canSubmit ? onSubmit : undefined}
         style={[styles.input, { color: theme.ink }]}
       />
       <View style={styles.footerRow}>
@@ -287,19 +485,19 @@ export const Composer: React.FC<ComposerProps> = ({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Send message"
-          onPress={canSend ? onSubmit : undefined}
-          disabled={!canSend}
+          onPress={canSubmit ? onSubmit : undefined}
+          disabled={!canSubmit}
           style={[
             styles.sendBtn,
             {
-              backgroundColor: canSend ? theme.accent : theme.sunk,
+              backgroundColor: sendActive ? theme.accent : theme.sunk,
             },
           ]}
         >
           <Text
             style={[
               styles.sendArrow,
-              { color: canSend ? theme.accentInk : theme.muted },
+              { color: sendActive ? theme.accentInk : theme.muted },
             ]}
           >
             ↑
@@ -379,6 +577,20 @@ const styles = StyleSheet.create({
   presetChipText: {
     fontFamily: FONTS.medium,
     fontSize: 10.5,
+  },
+  attachedPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  characterHint: {
+    fontFamily: FONTS.regular,
+    fontSize: 10.5,
+    width: "100%",
   },
   input: {
     fontFamily: FONTS.regular,

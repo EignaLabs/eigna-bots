@@ -1481,11 +1481,35 @@ pub fn parse_eigna_models_response(raw: &str) -> Result<Vec<ModelItem>, String> 
             });
 
         let protocol_uri = eigna_model_uri(owned_by, id, tier).map(|u| u.canonical());
-        let capabilities = Some(parse_eigna_model_capabilities(
+        let mut parsed_caps = parse_eigna_model_capabilities(
             id,
             business.as_deref().or(Some(kind.as_str())),
             item.get("capabilities"),
-        ));
+        );
+        let explicit_video_edit_false = item
+            .get("capabilities")
+            .and_then(|v| v.as_object())
+            .and_then(|obj| {
+                obj.get("video_edit")
+                    .or_else(|| obj.get("video_editing"))
+                    .or_else(|| obj.get("videoEdit"))
+            })
+            .and_then(|v| v.as_bool())
+            == Some(false);
+        if !explicit_video_edit_false
+            && crate::engines::value_has_video_edit_technique(item.get("techniques"))
+        {
+            parsed_caps.video_edit = true;
+            let explicit_image_in = item
+                .get("capabilities")
+                .and_then(|v| v.as_object())
+                .and_then(|obj| obj.get("image_input").or_else(|| obj.get("vision")))
+                .and_then(|v| v.as_bool());
+            if explicit_image_in.is_none() {
+                parsed_caps.image_in = true;
+            }
+        }
+        let capabilities = Some(parsed_caps);
 
         out.push(ModelItem {
             id: id.to_string(),
@@ -2951,7 +2975,7 @@ impl ReqwestMediaTransport {
     pub fn new() -> Result<Self, String> {
         install_pq_tls_provider();
         let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(120))
+            .timeout(Duration::from_secs(180))
             .build()
             .map_err(|e| format!("HTTP client error: {e}"))?;
         Ok(Self { client })
@@ -3007,7 +3031,11 @@ pub struct EignaVideoGenerationRequest {
     pub prompt: String,
     pub size: String,
     pub seconds: u32,
+    pub mode: Option<String>,
     pub reference_image_b64: Option<String>,
+    pub reference_video_b64: Option<String>,
+    pub consent_confirmed: bool,
+    pub keep_audio: bool,
     pub bot_id: String,
     pub workspace_dir: Option<PathBuf>,
     pub api_key: Option<String>,
@@ -3069,11 +3097,42 @@ pub fn eigna_images_url(gateway_url: &str) -> String {
     }
 }
 
+pub const MAX_REFERENCE_VIDEO_BYTES: usize = 28 * 1024 * 1024;
+pub const DEFAULT_VIDEO_MAX_POLLS: usize = 300;
+
 pub fn validate_mp4_bytes(bytes: &[u8]) -> Result<(), String> {
     if bytes.get(4..8) == Some(b"ftyp") {
         Ok(())
     } else {
         Err("Invalid MP4 payload: missing ftyp header.".into())
+    }
+}
+
+/// Validates driving reference video bytes before base64 encoding for Motion Transfer / Character Swap.
+/// Accepts MP4 (`ftyp`), QuickTime MOV (`ftyp` or valid QuickTime atom), and WebM (`\x1A\x45\xDF\xA3`)
+/// up to 28 MiB.
+pub fn validate_reference_video_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("Reference video file is empty.".into());
+    }
+    if bytes.len() > MAX_REFERENCE_VIDEO_BYTES {
+        return Err(format!(
+            "Reference video ({:.1} MiB) exceeds the 28 MiB limit.",
+            bytes.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    let is_mp4_or_mov_ftyp = bytes.get(4..8) == Some(b"ftyp");
+    let is_quicktime_atom = bytes.len() >= 8
+        && matches!(bytes.get(4..8), Some(b"moov" | b"wide" | b"mdat" | b"free"))
+        && {
+            let atom_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+            atom_size >= 8 && atom_size <= bytes.len()
+        };
+    let is_webm = bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]);
+    if is_mp4_or_mov_ftyp || is_quicktime_atom || is_webm {
+        Ok(())
+    } else {
+        Err("Unsupported reference video format. Attach a valid .mp4, .mov, or .webm video.".into())
     }
 }
 
@@ -3103,14 +3162,38 @@ fn sanitize_media_filename_id(raw: &str) -> String {
     }
 }
 
-fn format_video_progress_status(status: &str, progress: Option<u64>) -> String {
-    if let Some(pct) = progress {
-        let clamped = pct.min(100);
-        format!("Generating video... {clamped}%")
-    } else if status.eq_ignore_ascii_case("queued") {
-        "Generating video... queued".into()
-    } else {
-        "Generating video...".into()
+fn format_video_progress_status(mode: Option<&str>, status: &str, progress: Option<u64>) -> String {
+    match mode {
+        Some("animate") => {
+            if let Some(pct) = progress {
+                let clamped = pct.min(100);
+                format!("Generating motion video ({clamped}%)...")
+            } else if status.eq_ignore_ascii_case("queued") {
+                "Generating motion video (queued)...".into()
+            } else {
+                "Generating motion video...".into()
+            }
+        }
+        Some("replace") => {
+            if let Some(pct) = progress {
+                let clamped = pct.min(100);
+                format!("Generating character swap ({clamped}%)...")
+            } else if status.eq_ignore_ascii_case("queued") {
+                "Generating character swap (queued)...".into()
+            } else {
+                "Generating character swap...".into()
+            }
+        }
+        _ => {
+            if let Some(pct) = progress {
+                let clamped = pct.min(100);
+                format!("Generating video... {clamped}%")
+            } else if status.eq_ignore_ascii_case("queued") {
+                "Generating video... queued".into()
+            } else {
+                "Generating video...".into()
+            }
+        }
     }
 }
 
@@ -3305,7 +3388,37 @@ where
     F: FnMut(String),
 {
     let prompt = req.prompt.trim();
-    if prompt.is_empty() {
+    let normalized_mode = req
+        .mode
+        .as_deref()
+        .map(|m| m.trim().to_ascii_lowercase())
+        .filter(|m| !m.is_empty());
+    if let Some(ref mode_str) = normalized_mode {
+        if !matches!(mode_str.as_str(), "animate" | "replace" | "auto") {
+            return Err(format!("Unsupported video generation mode: {mode_str}."));
+        }
+    }
+    let is_character_edit = matches!(normalized_mode.as_deref(), Some("animate" | "replace"));
+    let ref_video_b64 = req
+        .reference_video_b64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Fail-closed consent + reference video guard before any auth or network call.
+    if is_character_edit || ref_video_b64.is_some() {
+        if ref_video_b64.is_none() {
+            return Err(
+                "Attach a driving reference video (.mp4, .mov, or .webm) before running Motion or Swap mode."
+                    .into(),
+            );
+        }
+        if !req.consent_confirmed {
+            return Err(
+                "Confirm performer consent before generating a Motion or Swap video.".into(),
+            );
+        }
+    } else if prompt.is_empty() {
         return Err("Enter a prompt describing the video to generate.".into());
     }
     if req.cancel.load(Ordering::Relaxed) {
@@ -3329,6 +3442,9 @@ where
         "seconds": req.seconds,
         "response_format": "b64_json",
     });
+    if let Some(ref mode_str) = normalized_mode {
+        payload["mode"] = json!(mode_str);
+    }
     if let Some(ref_b64) = req
         .reference_image_b64
         .as_deref()
@@ -3336,6 +3452,13 @@ where
         .filter(|s| !s.is_empty())
     {
         payload["reference_image_b64"] = json!(ref_b64);
+    }
+    if let Some(video_b64) = ref_video_b64 {
+        payload["reference_video_b64"] = json!(video_b64);
+    }
+    if is_character_edit || ref_video_b64.is_some() {
+        payload["consent_confirmed"] = json!(req.consent_confirmed);
+        payload["keep_audio"] = json!(req.keep_audio);
     }
 
     let url = eigna_videos_url(&req.gateway_url);
@@ -3350,7 +3473,11 @@ where
         req.eigna_uri.as_deref(),
     )?;
 
-    on_progress("Generating video...".into());
+    on_progress(format_video_progress_status(
+        normalized_mode.as_deref(),
+        "in_progress",
+        None,
+    ));
     let resp = transport.post_json(&url, &headers, &body_bytes)?;
     if resp.status != 200 && resp.status != 202 {
         return Err(extract_media_error_message(&resp.body, resp.status));
@@ -3409,6 +3536,7 @@ where
         .ok_or_else(|| "Async video response missed job id.".to_string())?
         .to_string();
     on_progress(format_video_progress_status(
+        normalized_mode.as_deref(),
         &status,
         val.get("progress").and_then(|v| v.as_u64()),
     ));
@@ -3476,6 +3604,7 @@ where
             }
             _ => {
                 on_progress(format_video_progress_status(
+                    normalized_mode.as_deref(),
                     &poll_status,
                     poll_val.get("progress").and_then(|v| v.as_u64()),
                 ));
@@ -3495,7 +3624,13 @@ where
     F: FnMut(String),
 {
     let transport = ReqwestMediaTransport::new()?;
-    generate_eigna_video_with_transport(req, &transport, Duration::from_secs(2), 300, on_progress)
+    generate_eigna_video_with_transport(
+        req,
+        &transport,
+        Duration::from_secs(2),
+        DEFAULT_VIDEO_MAX_POLLS,
+        on_progress,
+    )
 }
 
 /// Generates an image via `POST {gateway}/v1/images/generations`, validates PNG magic bytes,
@@ -4915,7 +5050,11 @@ mod tests {
             prompt: "Golden hour ocean wave rolling onto volcanic sand".into(),
             size: "480x832".into(),
             seconds: 3,
+            mode: None,
             reference_image_b64: Some("iVBORw0KGgo=".into()),
+            reference_video_b64: None,
+            consent_confirmed: false,
+            keep_audio: true,
             bot_id: "cw-media".into(),
             workspace_dir: Some(tmp.clone()),
             api_key: None,
@@ -5004,7 +5143,11 @@ mod tests {
             prompt: "Drone glide above snow-capped alpine ridge".into(),
             size: "1280x720".into(),
             seconds: 5,
+            mode: None,
             reference_image_b64: None,
+            reference_video_b64: None,
+            consent_confirmed: false,
+            keep_audio: true,
             bot_id: "cw-general".into(),
             workspace_dir: Some(tmp.clone()),
             api_key: Some("eigna_live_key".into()),
@@ -5254,5 +5397,219 @@ mod tests {
 
         // 4. Empty input fails cleanly.
         assert!(encode_reference_image_b64(&[]).is_err());
+    }
+
+    #[test]
+    fn validates_reference_video_magic_bytes_and_28_mib_size_limit() {
+        // Valid MP4 `ftyp` header.
+        let mp4 = b"\x00\x00\x00\x1cftypisom\x00\x00\x02\x00isommp41";
+        assert!(validate_reference_video_bytes(mp4).is_ok());
+
+        // Valid WebM EBML magic header (`\x1A\x45\xDF\xA3`).
+        let webm = b"\x1A\x45\xDF\xA3\x9F\x42\x86\x81\x01";
+        assert!(validate_reference_video_bytes(webm).is_ok());
+
+        // Valid QuickTime MOV `wide` atom.
+        let mov = b"\x00\x00\x00\x08wide\x00\x00\x00\x08mdat";
+        assert!(validate_reference_video_bytes(mov).is_ok());
+
+        // Rejects empty and fake text bytes.
+        assert!(validate_reference_video_bytes(b"").is_err());
+        let text_err =
+            validate_reference_video_bytes(b"hello this is plain text not a video").unwrap_err();
+        assert!(text_err.contains(".mp4"));
+
+        // Rejects oversized (> 28 MiB) video even with valid MP4 header.
+        let mut oversized = vec![0u8; MAX_REFERENCE_VIDEO_BYTES + 1];
+        oversized[4..8].copy_from_slice(b"ftyp");
+        let size_err = validate_reference_video_bytes(&oversized).unwrap_err();
+        assert!(size_err.contains("28 MiB"));
+    }
+
+    #[test]
+    fn enforces_fail_closed_consent_and_serializes_motion_and_swap_requests() {
+        let tmp = std::env::temp_dir().join(format!(
+            "eigna-motion-swap-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mp4_bytes = b"\x00\x00\x00\x1cftypisom\x00\x00\x02\x00isommp41";
+        let mp4_b64 = base64::engine::general_purpose::STANDARD.encode(mp4_bytes);
+
+        // 1. Fail-closed: Motion without reference_video_b64 sends ZERO network requests.
+        let zero_transport = MockMediaTransport::new(vec![], vec![]);
+        let missing_video_req = EignaVideoGenerationRequest {
+            gateway_url: "https://api.eigna.ai".into(),
+            model_id: "roman-studio-v2".into(),
+            prompt: "Roman walking on stage".into(),
+            size: "1280x720".into(),
+            seconds: 5,
+            mode: Some("animate".into()),
+            reference_image_b64: None,
+            reference_video_b64: None,
+            consent_confirmed: true,
+            keep_audio: true,
+            bot_id: "cw-media".into(),
+            workspace_dir: Some(tmp.clone()),
+            api_key: Some("eigna_live_key".into()),
+            session_cookie: None,
+            delegation_token: None,
+            eigna_uri: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let err_no_vid = generate_eigna_video_with_transport(
+            &missing_video_req,
+            &zero_transport,
+            Duration::ZERO,
+            5,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err_no_vid.contains("driving reference video"));
+        assert!(zero_transport.recorded_posts.lock().unwrap().is_empty());
+
+        // 2. Fail-closed: Swap with video but consent_confirmed=false sends ZERO network requests.
+        let unconsented_req = EignaVideoGenerationRequest {
+            mode: Some("replace".into()),
+            reference_video_b64: Some(mp4_b64.clone()),
+            consent_confirmed: false,
+            ..missing_video_req.clone()
+        };
+        let err_no_consent = generate_eigna_video_with_transport(
+            &unconsented_req,
+            &zero_transport,
+            Duration::ZERO,
+            5,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err_no_consent.contains("performer consent"));
+        assert!(zero_transport.recorded_posts.lock().unwrap().is_empty());
+
+        // 3. Motion (`animate`) with empty prompt + ref video + consent=true + keep_audio=true
+        //    serializes cleanly and reports live motion progress.
+        let motion_transport = MockMediaTransport::new(
+            vec![MediaHttpResponse {
+                status: 202,
+                body: json!({"id": "vid_motion_1", "status": "queued"}).to_string(),
+            }],
+            vec![
+                MediaHttpResponse {
+                    status: 200,
+                    body: json!({"id": "vid_motion_1", "status": "in_progress", "progress": 45})
+                        .to_string(),
+                },
+                MediaHttpResponse {
+                    status: 200,
+                    body: json!({
+                        "id": "vid_motion_1",
+                        "object": "video",
+                        "status": "completed",
+                        "seconds": 5,
+                        "size": "1280x720",
+                        "b64_json": mp4_b64,
+                    })
+                    .to_string(),
+                },
+            ],
+        );
+        let motion_req = EignaVideoGenerationRequest {
+            prompt: String::new(),
+            mode: Some("animate".into()),
+            reference_video_b64: Some(mp4_b64.clone()),
+            consent_confirmed: true,
+            keep_audio: true,
+            ..missing_video_req.clone()
+        };
+        let mut motion_progress = Vec::new();
+        let motion_asset = generate_eigna_video_with_transport(
+            &motion_req,
+            &motion_transport,
+            Duration::ZERO,
+            10,
+            |line| motion_progress.push(line),
+        )
+        .unwrap();
+        assert!(motion_asset.path.ends_with("video-vid_motion_1.mp4"));
+        assert!(motion_progress
+            .iter()
+            .any(|p| p == "Generating motion video (45%)..."));
+        let motion_posts = motion_transport.recorded_posts.lock().unwrap();
+        assert_eq!(motion_posts.len(), 1);
+        let motion_body: Value = serde_json::from_str(&motion_posts[0].body).unwrap();
+        assert_eq!(motion_body["mode"], "animate");
+        assert_eq!(motion_body["prompt"], "");
+        assert_eq!(motion_body["reference_video_b64"], mp4_b64);
+        assert_eq!(motion_body["consent_confirmed"], true);
+        assert_eq!(motion_body["keep_audio"], true);
+        assert!(motion_body.get("reference_image_b64").is_none());
+
+        // 4. Swap (`replace`) with optional character photo + keep_audio=false serializes cleanly.
+        let swap_transport = MockMediaTransport::new(
+            vec![MediaHttpResponse {
+                status: 200,
+                body: json!({
+                    "id": "vid_swap_2",
+                    "object": "video",
+                    "status": "completed",
+                    "seconds": 5,
+                    "size": "720x1280",
+                    "b64_json": mp4_b64,
+                })
+                .to_string(),
+            }],
+            vec![],
+        );
+        let swap_req = EignaVideoGenerationRequest {
+            prompt: "Roman in studio daylight".into(),
+            size: "720x1280".into(),
+            mode: Some("replace".into()),
+            reference_image_b64: Some("iVBORw0KGgo=".into()),
+            reference_video_b64: Some(mp4_b64.clone()),
+            consent_confirmed: true,
+            keep_audio: false,
+            ..missing_video_req
+        };
+        let swap_asset = generate_eigna_video_with_transport(
+            &swap_req,
+            &swap_transport,
+            Duration::ZERO,
+            5,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(swap_asset.size, "720x1280");
+        let swap_posts = swap_transport.recorded_posts.lock().unwrap();
+        let swap_body: Value = serde_json::from_str(&swap_posts[0].body).unwrap();
+        assert_eq!(swap_body["mode"], "replace");
+        assert_eq!(swap_body["reference_image_b64"], "iVBORw0KGgo=");
+        assert_eq!(swap_body["reference_video_b64"], mp4_b64);
+        assert_eq!(swap_body["consent_confirmed"], true);
+        assert_eq!(swap_body["keep_audio"], false);
+
+        // 5. Gateway `/v1/models` parses top-level `techniques` and `video_edit` cleanly.
+        let models_json = r#"{
+            "object": "list",
+            "data": [
+                {
+                    "id": "roman-studio-v2",
+                    "name": "Roman Studio",
+                    "business": "media",
+                    "readiness": "ready",
+                    "techniques": ["video_character_edit"],
+                    "capabilities": {
+                        "video_generation": true,
+                        "image_generation": true,
+                        "image_input": true
+                    }
+                }
+            ]
+        }"#;
+        let models = parse_eigna_models_response(models_json).unwrap();
+        assert!(models[0].effective_capabilities().video_edit);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -283,6 +283,11 @@ pub struct AppState {
     pub composer_draft: String,
     pub attached_file: Option<(String, String)>, // (filename, content snippet)
     pub attached_file_meta: Option<AttachedFileMeta>,
+    pub ref_video_path: Option<String>,
+    pub ref_video_name: Option<String>,
+    pub ref_video_b64: Option<String>,
+    pub performer_consent_confirmed: bool,
+    pub keep_source_audio: bool,
     pub composer_notice: Option<String>,
     pub media_gen_mode: MediaGenMode,
     pub video_aspect_preset: VideoAspectPreset,
@@ -455,6 +460,11 @@ impl AppState {
             composer_draft: String::new(),
             attached_file: None,
             attached_file_meta: None,
+            ref_video_path: None,
+            ref_video_name: None,
+            ref_video_b64: None,
+            performer_consent_confirmed: false,
+            keep_source_audio: true,
             composer_notice: None,
             media_gen_mode: MediaGenMode::Video,
             video_aspect_preset: VideoAspectPreset::Portrait9x16,
@@ -1508,14 +1518,13 @@ impl AppState {
 
     /// Computes the active media generation mode for `caps` (defaulting to `Video` when `video_gen`).
     pub fn effective_media_mode(&self, caps: &ModelCapabilities) -> Option<MediaGenMode> {
-        if caps.video_gen && caps.image_gen {
-            Some(self.media_gen_mode)
-        } else if caps.video_gen {
-            Some(MediaGenMode::Video)
-        } else if caps.image_gen {
-            Some(MediaGenMode::Image)
-        } else {
+        let modes = caps.available_media_modes();
+        if modes.is_empty() {
             None
+        } else if modes.contains(&self.media_gen_mode) {
+            Some(self.media_gen_mode)
+        } else {
+            modes.first().copied()
         }
     }
 
@@ -1524,6 +1533,12 @@ impl AppState {
         let caps = self.active_capabilities_for_conversation(conv_id);
         match self.effective_media_mode(&caps) {
             Some(MediaGenMode::Video) => "Describe the video you want to generate...".into(),
+            Some(MediaGenMode::Motion) => {
+                "Optional: describe scene or name a trained character (e.g. Roman)...".into()
+            }
+            Some(MediaGenMode::Swap) => {
+                "Optional: describe lighting or name a trained character (e.g. Roman)...".into()
+            }
             Some(MediaGenMode::Image) => "Describe the image you want to generate...".into(),
             None => {
                 if let Some(group_name) = self
@@ -1549,6 +1564,12 @@ impl AppState {
         let caps = self.active_capabilities_for_coworker(&self.selected_coworker_id);
         match self.effective_media_mode(&caps) {
             Some(MediaGenMode::Video) => "Describe the video you want to generate...".into(),
+            Some(MediaGenMode::Motion) => {
+                "Optional: describe scene or name a trained character (e.g. Roman)...".into()
+            }
+            Some(MediaGenMode::Swap) => {
+                "Optional: describe lighting or name a trained character (e.g. Roman)...".into()
+            }
             Some(MediaGenMode::Image) => "Describe the image you want to generate...".into(),
             None => "Message...".into(),
         }
@@ -1558,6 +1579,52 @@ impl AppState {
     pub fn clear_attachment(&mut self) {
         self.attached_file = None;
         self.attached_file_meta = None;
+    }
+
+    /// Clears the staged driving reference video and resets performer consent (fail-closed).
+    pub fn clear_reference_video(&mut self) {
+        self.ref_video_path = None;
+        self.ref_video_name = None;
+        self.ref_video_b64 = None;
+        self.performer_consent_confirmed = false;
+    }
+
+    /// Stages a validated driving reference video for Motion Transfer / Character Swap.
+    /// Always resets performer consent to `false` so consent never carries across clips.
+    pub fn stage_reference_video(&mut self, name: String, path: String, b64: String) {
+        self.ref_video_name = Some(name);
+        self.ref_video_path = Some(path);
+        self.ref_video_b64 = Some(b64);
+        self.performer_consent_confirmed = false;
+        self.composer_notice = None;
+    }
+
+    /// Fail-closed validation before submitting a Motion Transfer or Character Swap turn.
+    pub fn validate_video_edit_submission(&self, caps: &ModelCapabilities) -> Result<(), String> {
+        let Some(mode) = self.effective_media_mode(caps) else {
+            return Ok(());
+        };
+        if !mode.is_video_edit() {
+            return Ok(());
+        }
+        let has_ref_video = self
+            .ref_video_b64
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !has_ref_video {
+            return Err(format!(
+                "Attach a driving reference video (.mp4, .mov, or .webm) before running {} mode.",
+                mode.label()
+            ));
+        }
+        if !self.performer_consent_confirmed {
+            return Err(format!(
+                "Confirm performer consent before running {} mode.",
+                mode.label()
+            ));
+        }
+        Ok(())
     }
 
     /// Validates an attachment against `caps` before staging it into the composer draft.
@@ -1597,10 +1664,11 @@ impl AppState {
         if !caps.audio_duplex_live {
             self.live_duplex_active = false;
         }
-        if caps.video_gen {
-            self.media_gen_mode = MediaGenMode::Video;
-        } else if caps.image_gen {
-            self.media_gen_mode = MediaGenMode::Image;
+        if let Some(default_mode) = caps.available_media_modes().first().copied() {
+            self.media_gen_mode = default_mode;
+        }
+        if !caps.video_edit {
+            self.clear_reference_video();
         }
         if let Some((fname, _)) = self.attached_file.clone() {
             match caps.validate_attachment(&fname) {
@@ -6098,5 +6166,111 @@ mod tests {
         assert!(state.live_duplex_active);
         state.set_conversation_engine(&conv_id, Some("acc-claude".into()), Some("opus".into()));
         assert!(!state.live_duplex_active);
+    }
+
+    #[test]
+    fn enforces_fail_closed_consent_and_reference_video_for_motion_and_swap_modes() {
+        let mut state = AppState::bootstrap();
+        let conv_id = state.selected_conversation_id.clone();
+        assert!(!state.performer_consent_confirmed);
+        assert!(state.keep_source_audio);
+
+        state.models = vec![
+            ModelItem {
+                id: "roman-studio-v2".into(),
+                name: "Roman Studio Video".into(),
+                kind: "media".into(),
+                status: "ready".into(),
+                version: "v2".into(),
+                auto_learning_units: 0,
+                auto_learning_target: 100,
+                tier: crate::api::EignaModelTier::Company,
+                business: Some("media".into()),
+                variant: None,
+                pack_kind: None,
+                readiness: Some("ready".into()),
+                missing: Vec::new(),
+                serving_state: None,
+                protocol_uri: None,
+                capabilities: Some(parse_eigna_model_capabilities(
+                    "roman-studio-v2",
+                    Some("media"),
+                    Some(&serde_json::json!({
+                        "video_generation": true,
+                        "image_generation": true,
+                        "image_input": true,
+                        "video_edit": true
+                    })),
+                )),
+            },
+            ModelItem {
+                id: "eigna-base".into(),
+                name: "Eigna Base".into(),
+                kind: "base".into(),
+                status: "ready".into(),
+                version: "v1".into(),
+                auto_learning_units: 0,
+                auto_learning_target: 100,
+                tier: crate::api::EignaModelTier::Base,
+                business: Some("base".into()),
+                variant: Some("base".into()),
+                pack_kind: None,
+                readiness: Some("ready".into()),
+                missing: Vec::new(),
+                serving_state: None,
+                protocol_uri: None,
+                capabilities: Some(ModelCapabilities::text_only()),
+            },
+        ];
+
+        state.set_conversation_engine(&conv_id, None, Some("roman-studio-v2".into()));
+        let caps = state.active_capabilities_for_conversation(&conv_id);
+        assert!(caps.video_edit);
+
+        // Motion mode fails closed without a reference video.
+        state.media_gen_mode = MediaGenMode::Motion;
+        assert_eq!(
+            state.effective_media_mode(&caps),
+            Some(MediaGenMode::Motion)
+        );
+        assert!(state
+            .composer_placeholder_for_conversation(&conv_id)
+            .contains("Roman"));
+        let err_missing_video = state.validate_video_edit_submission(&caps).unwrap_err();
+        assert!(err_missing_video.contains("driving reference video"));
+
+        // Attaching a reference video still fails closed until consent is explicitly confirmed.
+        state.stage_reference_video(
+            "take1.mp4".into(),
+            "/tmp/take1.mp4".into(),
+            "AAAAHGZ0eXBpc29t".into(),
+        );
+        assert!(!state.performer_consent_confirmed);
+        let err_missing_consent = state.validate_video_edit_submission(&caps).unwrap_err();
+        assert!(err_missing_consent.contains("performer consent"));
+
+        // Confirming consent unlocks Motion and Swap modes.
+        state.performer_consent_confirmed = true;
+        assert!(state.validate_video_edit_submission(&caps).is_ok());
+        state.media_gen_mode = MediaGenMode::Swap;
+        assert_eq!(state.effective_media_mode(&caps), Some(MediaGenMode::Swap));
+        assert!(state.validate_video_edit_submission(&caps).is_ok());
+
+        // Staging a new clip resets performer consent (fail-closed across clips).
+        state.stage_reference_video(
+            "take2.webm".into(),
+            "/tmp/take2.webm".into(),
+            "GkXfoQ==".into(),
+        );
+        assert!(!state.performer_consent_confirmed);
+        assert!(state.validate_video_edit_submission(&caps).is_err());
+
+        // Switching to a text-only model clears the reference video and consent automatically.
+        state.performer_consent_confirmed = true;
+        state.set_conversation_engine(&conv_id, None, Some("eigna-base".into()));
+        assert!(state.ref_video_b64.is_none());
+        assert!(state.ref_video_name.is_none());
+        assert!(state.ref_video_path.is_none());
+        assert!(!state.performer_consent_confirmed);
     }
 }

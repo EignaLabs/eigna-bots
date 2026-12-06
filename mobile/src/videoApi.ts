@@ -13,6 +13,10 @@ import {
   FetchLike,
   normalizeGatewayUrl,
 } from "./lib/gatewayApi";
+import { normalizedFileExtension, VideoWireMode } from "./modelCapabilities";
+
+export const MAX_REFERENCE_VIDEO_BYTES = 28 * 1024 * 1024;
+export const DEFAULT_VIDEO_MAX_POLLS = 300;
 
 export interface GeneratedMediaAsset {
   kind: "video" | "image";
@@ -32,7 +36,11 @@ export interface GenerateEignaVideoOptions {
   prompt: string;
   size: string;
   seconds: number;
+  mode?: VideoWireMode;
   referenceImageB64?: string;
+  referenceVideoB64?: string;
+  consentConfirmed?: boolean;
+  keepAudio?: boolean;
   sessionCookie?: string | null;
   apiKey?: string | null;
   eignaUri?: string | null;
@@ -95,6 +103,59 @@ export function validateMp4Header(bytes: Uint8Array): boolean {
     bytes[6] === 0x79 && // y
     bytes[7] === 0x70 // p
   );
+}
+
+const REFERENCE_VIDEO_EXTS = new Set(["mp4", "mov", "webm"]);
+
+export function isSupportedReferenceVideoExtension(pathOrExt: string): boolean {
+  return REFERENCE_VIDEO_EXTS.has(normalizedFileExtension(pathOrExt));
+}
+
+export function validateReferenceVideoBytes(
+  bytes: Uint8Array
+): { ok: true } | { ok: false; error: string } {
+  if (bytes.byteLength === 0) {
+    return { ok: false, error: "Reference video file is empty." };
+  }
+  if (bytes.byteLength > MAX_REFERENCE_VIDEO_BYTES) {
+    const mib = (bytes.byteLength / (1024 * 1024)).toFixed(1);
+    return {
+      ok: false,
+      error: `Reference video (${mib} MiB) exceeds the 28 MiB limit.`,
+    };
+  }
+  const isMp4OrMovFtyp = validateMp4Header(bytes);
+  const isWebm =
+    bytes.length >= 4 &&
+    bytes[0] === 0x1a &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0xdf &&
+    bytes[3] === 0xa3;
+  const atomTag =
+    bytes.length >= 8
+      ? String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7])
+      : "";
+  const atomSize =
+    bytes.length >= 8
+      ? (((bytes[0] << 24) >>> 0) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3])
+      : 0;
+  const isQuickTimeAtom =
+    bytes.length >= 8 &&
+    (atomTag === "moov" ||
+      atomTag === "wide" ||
+      atomTag === "mdat" ||
+      atomTag === "free") &&
+    atomSize >= 8 &&
+    atomSize <= bytes.byteLength;
+
+  if (isMp4OrMovFtyp || isWebm || isQuickTimeAtom) {
+    return { ok: true };
+  }
+  return {
+    ok: false,
+    error:
+      "Unsupported reference video format. Attach a valid .mp4, .mov, or .webm video.",
+  };
 }
 
 const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
@@ -161,10 +222,27 @@ function extractMediaError(body: string, status: number): string {
   return `Media generation failed (HTTP ${status}).`;
 }
 
-function formatProgressStatus(status: string, progress?: unknown): string {
-  if (typeof progress === "number" && Number.isFinite(progress)) {
-    const clamped = Math.max(0, Math.min(100, Math.round(progress)));
-    return `Generating video... ${clamped}%`;
+function formatProgressStatus(
+  mode: VideoWireMode | undefined,
+  status: string,
+  progress?: unknown
+): string {
+  const pct =
+    typeof progress === "number" && Number.isFinite(progress)
+      ? Math.max(0, Math.min(100, Math.round(progress)))
+      : null;
+  if (mode === "animate") {
+    if (pct !== null) return `Generating motion video (${pct}%)...`;
+    if (status === "queued") return "Generating motion video (queued)...";
+    return "Generating motion video...";
+  }
+  if (mode === "replace") {
+    if (pct !== null) return `Generating character swap (${pct}%)...`;
+    if (status === "queued") return "Generating character swap (queued)...";
+    return "Generating character swap...";
+  }
+  if (pct !== null) {
+    return `Generating video... ${pct}%`;
   }
   if (status === "queued") return "Generating video... queued";
   return "Generating video...";
@@ -180,9 +258,37 @@ export async function generateEignaVideo(
   fetchImpl: FetchLike = fetch
 ): Promise<GeneratedMediaAsset> {
   const prompt = options.prompt.trim();
-  if (!prompt) {
+  const normalizedMode = options.mode
+    ? (options.mode.trim().toLowerCase() as VideoWireMode)
+    : undefined;
+  if (
+    normalizedMode !== undefined &&
+    normalizedMode !== "animate" &&
+    normalizedMode !== "replace" &&
+    normalizedMode !== "auto"
+  ) {
+    throw new Error(`Unsupported video generation mode: ${String(normalizedMode)}.`);
+  }
+  const refVideoB64 = options.referenceVideoB64?.trim() ?? "";
+  const isCharacterEdit =
+    normalizedMode === "animate" || normalizedMode === "replace";
+
+  // Fail-closed consent + driving reference video guard before any auth or network call.
+  if (isCharacterEdit || refVideoB64.length > 0) {
+    if (!refVideoB64) {
+      throw new Error(
+        "Attach a driving reference video (.mp4, .mov, or .webm) before running Motion or Swap mode."
+      );
+    }
+    if (options.consentConfirmed !== true) {
+      throw new Error(
+        "Confirm performer consent before generating a Motion or Swap video."
+      );
+    }
+  } else if (!prompt) {
     throw new Error("Enter a prompt describing the video to generate.");
   }
+
   const headers = buildMediaHeaders({
     method: "POST",
     apiKey: options.apiKey,
@@ -197,11 +303,21 @@ export async function generateEignaVideo(
     seconds: options.seconds,
     response_format: "b64_json",
   };
+  if (normalizedMode) {
+    payload.mode = normalizedMode;
+  }
   if (options.referenceImageB64?.trim()) {
     payload.reference_image_b64 = options.referenceImageB64.trim();
   }
+  if (refVideoB64) {
+    payload.reference_video_b64 = refVideoB64;
+  }
+  if (isCharacterEdit || refVideoB64.length > 0) {
+    payload.consent_confirmed = options.consentConfirmed === true;
+    payload.keep_audio = options.keepAudio ?? true;
+  }
 
-  options.onProgress?.("Generating video...");
+  options.onProgress?.(formatProgressStatus(normalizedMode, "in_progress"));
   const resp = await fetchImpl(eignaVideosUrl(options.gatewayUrl), {
     method: "POST",
     headers,
@@ -260,11 +376,11 @@ export async function generateEignaVideo(
   if (!jobId) {
     throw new Error("Async video response missed job id.");
   }
-  options.onProgress?.(formatProgressStatus(status, parsed.progress));
+  options.onProgress?.(formatProgressStatus(normalizedMode, status, parsed.progress));
 
   const pollUrl = eignaVideoPollUrl(options.gatewayUrl, jobId, options.modelId);
   const pollIntervalMs = options.pollIntervalMs ?? 2000;
-  const maxPolls = options.maxPolls ?? 300;
+  const maxPolls = options.maxPolls ?? DEFAULT_VIDEO_MAX_POLLS;
   const pollHeaders = buildMediaHeaders({
     method: "GET",
     apiKey: options.apiKey,
@@ -297,7 +413,9 @@ export async function generateEignaVideo(
     if (pollStatus === "failed" || pollStatus === "error" || pollStatus === "cancelled") {
       throw new Error(extractMediaError(pollBody, pollResp.status));
     }
-    options.onProgress?.(formatProgressStatus(pollStatus, pollObj.progress));
+    options.onProgress?.(
+      formatProgressStatus(normalizedMode, pollStatus, pollObj.progress)
+    );
   }
 
   throw new Error("Video generation timed out after 10 minutes.");

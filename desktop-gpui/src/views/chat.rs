@@ -1001,7 +1001,7 @@ pub(crate) fn render_capability_chips(
         .into_iter()
         .take(max_chips)
         .map(|tag| {
-            let is_media_gen = tag == "Video Gen" || tag == "Image Gen";
+            let is_media_gen = tag == "Video Gen" || tag == "Image Gen" || tag == "Motion / Swap";
             let is_duplex = tag == "Duplex Live";
             div()
                 .flex_shrink_0()
@@ -1032,7 +1032,7 @@ pub(crate) fn render_capability_chips(
         .collect()
 }
 
-/// Renders the inline Video / Image generation controls bar when the active model supports media generation.
+/// Renders the inline Video / Motion / Swap / Image generation controls bar when the active model supports media generation.
 pub(crate) fn render_media_generation_bar(
     id_prefix: &'static str,
     caps: &ModelCapabilities,
@@ -1041,11 +1041,15 @@ pub(crate) fn render_media_generation_bar(
     theme: &EignaBotsTheme,
     cx: &mut Context<EignaBotsShell>,
 ) -> AnyElement {
-    let show_mode_toggle = caps.video_gen && caps.image_gen;
+    let available_modes = caps.available_media_modes();
+    let show_mode_toggle = available_modes.len() > 1;
     let has_ref_image = state
         .attached_file_meta
         .as_ref()
         .is_some_and(|m| m.is_image && m.reference_image_b64.is_some());
+    let ref_video_name = state.ref_video_name.clone();
+    let consent_confirmed = state.performer_consent_confirmed;
+    let keep_audio = state.keep_source_audio;
 
     div()
         .w_full()
@@ -1064,34 +1068,30 @@ pub(crate) fn render_media_generation_bar(
                     .flex()
                     .items_center()
                     .gap(px(2.0))
-                    .children(
-                        [MediaGenMode::Video, MediaGenMode::Image]
-                            .into_iter()
-                            .map(|m| {
-                                let is_sel = active_mode == m;
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "{id_prefix}-media-mode-{}",
-                                        m.label().to_ascii_lowercase()
-                                    )))
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .bg(if is_sel {
-                                        theme.accent
-                                    } else {
-                                        gpui::rgba(0x00000000)
-                                    })
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if is_sel { theme.accent_ink } else { theme.soft })
-                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                        this.set_media_gen_mode(m, cx);
-                                    }))
-                                    .child(m.label())
-                            }),
-                    ),
+                    .children(available_modes.into_iter().map(|m| {
+                        let is_sel = active_mode == m;
+                        div()
+                            .id(SharedString::from(format!(
+                                "{id_prefix}-media-mode-{}",
+                                m.label().to_ascii_lowercase()
+                            )))
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(if is_sel {
+                                theme.accent
+                            } else {
+                                gpui::rgba(0x00000000)
+                            })
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if is_sel { theme.accent_ink } else { theme.soft })
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.set_media_gen_mode(m, cx);
+                            }))
+                            .child(m.label())
+                    })),
             )
         })
         .when(active_mode == MediaGenMode::Video, |row| {
@@ -1174,6 +1174,199 @@ pub(crate) fn render_media_generation_bar(
                             this.trigger_file_attach(cx);
                         }))
                         .child("+ Ref image"),
+                )
+            })
+        })
+        .when(active_mode.is_video_edit(), |row| {
+            row.child(div().flex().items_center().flex_wrap().gap_1().children(
+                VideoAspectPreset::ALL.into_iter().map(|preset| {
+                    let is_sel = state.video_aspect_preset == preset;
+                    div()
+                        .id(SharedString::from(format!(
+                            "{id_prefix}-edit-aspect-{}",
+                            preset.wire_size()
+                        )))
+                        .px_2()
+                        .py(px(2.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(if is_sel { theme.surface } else { theme.sunk })
+                        .border_1()
+                        .border_color(if is_sel {
+                            theme.line_strong
+                        } else {
+                            theme.hairline_subtle
+                        })
+                        .text_size(px(10.5))
+                        .font_weight(if is_sel {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_sel { theme.ink } else { theme.muted })
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.set_video_aspect_preset(preset, cx);
+                        }))
+                        .child(preset.label())
+                }),
+            ))
+            .child(if let Some(vname) = ref_video_name {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.line_strong)
+                    .child(
+                        div()
+                            .max_w(px(160.0))
+                            .truncate()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.ink)
+                            .child(format!("🎬 {vname}")),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("{id_prefix}-clear-ref-video")))
+                            .px_1()
+                            .cursor_pointer()
+                            .text_size(px(10.5))
+                            .text_color(theme.muted)
+                            .hover(|s| s.text_color(theme.ink))
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.clear_ref_video_action(cx);
+                            }))
+                            .child("×"),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-ref-video-btn")))
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(theme.sunk)
+                    .border_1()
+                    .border_color(theme.line_strong)
+                    .hover(|s| s.bg(theme.surface).text_color(theme.ink))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.ink)
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.trigger_ref_video_attach(cx);
+                    }))
+                    .child("+ Ref video")
+                    .into_any_element()
+            })
+            .when(caps.image_in && !has_ref_image, |el| {
+                el.child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-character-img-btn")))
+                        .px_2()
+                        .py(px(2.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(theme.sunk)
+                        .border_1()
+                        .border_color(theme.hairline_subtle)
+                        .hover(|s| s.border_color(theme.line_strong).text_color(theme.ink))
+                        .text_size(px(10.5))
+                        .text_color(theme.muted)
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.trigger_file_attach(cx);
+                        }))
+                        .child("+ Character"),
+                )
+            })
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-consent-toggle")))
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(if consent_confirmed {
+                        theme.ok_bg
+                    } else {
+                        theme.warn_bg
+                    })
+                    .border_1()
+                    .border_color(if consent_confirmed {
+                        theme.ok_ink
+                    } else {
+                        theme.line
+                    })
+                    .hover(|s| s.border_color(theme.line_strong))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if consent_confirmed {
+                        theme.ok_ink
+                    } else {
+                        theme.warn_ink
+                    })
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.toggle_performer_consent_action(cx);
+                    }))
+                    .child(if consent_confirmed {
+                        "✓ Consent confirmed"
+                    } else {
+                        "☐ Confirm performer consent"
+                    }),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-keep-audio-toggle")))
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(if keep_audio {
+                        theme.info_bg
+                    } else {
+                        theme.sunk
+                    })
+                    .border_1()
+                    .border_color(if keep_audio {
+                        theme.line_strong
+                    } else {
+                        theme.hairline_subtle
+                    })
+                    .hover(|s| s.border_color(theme.line_strong))
+                    .text_size(px(10.5))
+                    .font_weight(if keep_audio {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if keep_audio {
+                        theme.info_ink
+                    } else {
+                        theme.muted
+                    })
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.toggle_keep_source_audio_action(cx);
+                    }))
+                    .child(if keep_audio {
+                        "♪ Keep audio"
+                    } else {
+                        "♪ Keep audio · Off"
+                    }),
+            )
+            .when(!has_ref_image, |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .text_size(px(10.5))
+                        .text_color(theme.muted)
+                        .child(
+                            "Optional · uses trained org character (e.g. Roman) if named in prompt",
+                        ),
                 )
             })
         })
@@ -4167,6 +4360,11 @@ pub fn render_chat(
                 .child({
                     let active_caps = state.active_capabilities_for_conversation(conv_id);
                     let active_media_mode = state.effective_media_mode(&active_caps);
+                    let composer_ready = if active_media_mode.is_some_and(MediaGenMode::is_video_edit) {
+                        state.ref_video_b64.is_some() && state.performer_consent_confirmed
+                    } else {
+                        has_draft_or_file
+                    };
                     let media_bar = active_media_mode.map(|mode| {
                         render_media_generation_bar("chat", &active_caps, mode, state, theme, cx)
                     });
@@ -4176,6 +4374,10 @@ pub fn render_chat(
                         state.attached_file_meta.as_ref().and_then(|meta| {
                             if meta.is_video && meta.route == AttachmentRoute::ViaTools {
                                 Some("Video · tools")
+                            } else if active_media_mode.is_some_and(MediaGenMode::is_video_edit)
+                                && meta.is_image
+                            {
+                                Some("Character photo")
                             } else if active_media_mode == Some(MediaGenMode::Video)
                                 && meta.is_image
                             {
@@ -4429,12 +4631,12 @@ pub fn render_chat(
                                                 .size(px(32.0))
                                                 .rounded_full()
                                                 .cursor_pointer()
-                                                .bg(if has_draft_or_file {
+                                                .bg(if composer_ready {
                                                     theme.accent
                                                 } else {
                                                     theme.sunk
                                                 })
-                                                .text_color(if has_draft_or_file {
+                                                .text_color(if composer_ready {
                                                     theme.accent_ink
                                                 } else {
                                                     theme.muted

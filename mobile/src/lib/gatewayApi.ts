@@ -5,6 +5,7 @@ import {
   EIGNA_URI_HEADER,
 } from "./eignaProtocol";
 import {
+  hasVideoEditTechnique,
   ModelCapabilities,
   parseEignaModelCapabilities,
 } from "../modelCapabilities";
@@ -690,6 +691,28 @@ export function parseEignaModelsResponse(rawText: string): ModelItem[] {
       business ?? kindRaw,
       item.capabilities
     );
+    const rawCapsObj =
+      item.capabilities &&
+      typeof item.capabilities === "object" &&
+      !Array.isArray(item.capabilities)
+        ? (item.capabilities as Record<string, unknown>)
+        : null;
+    const explicitVideoEditFalse =
+      rawCapsObj !== null &&
+      (rawCapsObj.video_edit === false ||
+        rawCapsObj.video_editing === false ||
+        rawCapsObj.videoEdit === false);
+    if (!explicitVideoEditFalse && hasVideoEditTechnique(item.techniques)) {
+      capabilities.videoEdit = true;
+      if (
+        rawCapsObj === null ||
+        (typeof rawCapsObj.image_input !== "boolean" &&
+          typeof rawCapsObj.imageIn !== "boolean" &&
+          typeof rawCapsObj.vision !== "boolean")
+      ) {
+        capabilities.imageIn = true;
+      }
+    }
 
     out.push({
       id,

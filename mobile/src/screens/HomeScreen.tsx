@@ -17,9 +17,12 @@ import {
 import {
   AUDIO_TRANSCRIPTION_NOTICE,
   capabilitiesForModel,
+  effectiveMediaMode,
+  isVideoEditMode,
   LIVE_DUPLEX_SELECTED_NOTICE,
   MediaGenMode,
   validateLiveDuplex,
+  validateVideoEditSubmission,
   VideoDurationSeconds,
 } from "../modelCapabilities";
 import { FONTS } from "../theme/tokens";
@@ -50,6 +53,10 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const [mediaMode, setMediaMode] = useState<MediaGenMode>("video");
   const [videoSize, setVideoSize] = useState("480x832");
   const [videoSeconds, setVideoSeconds] = useState<VideoDurationSeconds>(3);
+  const [refVideoName, setRefVideoName] = useState<string | null>(null);
+  const [refVideoB64, setRefVideoB64] = useState<string | null>(null);
+  const [performerConsentConfirmed, setPerformerConsentConfirmed] = useState(false);
+  const [keepSourceAudio, setKeepSourceAudio] = useState(true);
   const [liveDuplexActive, setLiveDuplexActive] = useState(false);
   const [voiceDictationActive, setVoiceDictationActive] = useState(false);
   const [composerNotice, setComposerNotice] = useState<string | null>(null);
@@ -76,9 +83,30 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     });
   const customBots = state.coworkers.filter((cw) => !cw.isOrchestrator);
 
+  const activeMediaMode = effectiveMediaMode(activeCapabilities, mediaMode);
+
   const handleSubmit = () => {
     const clean = draft.trim();
+    if (activeMediaMode && isVideoEditMode(activeMediaMode)) {
+      const check = validateVideoEditSubmission({
+        mode: activeMediaMode,
+        referenceVideoB64: refVideoB64,
+        consentConfirmed: performerConsentConfirmed,
+      });
+      if (!check.ok) {
+        setComposerNotice(check.error);
+        return;
+      }
+      setComposerNotice(null);
+      setDraft("");
+      setRefVideoName(null);
+      setRefVideoB64(null);
+      setPerformerConsentConfirmed(false);
+      onSubmitPrompt(clean || `${activeMediaMode === "motion" ? "Motion transfer" : "Character swap"} · [Ref video: ${refVideoName ?? "clip.mp4"}]`);
+      return;
+    }
     if (!clean) return;
+    setComposerNotice(null);
     setDraft("");
     onSubmitPrompt(clean);
   };
@@ -107,11 +135,30 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         onOpenModelPicker={() => setPickerOpen(true)}
         capabilities={activeCapabilities}
         mediaMode={mediaMode}
-        onChangeMediaMode={setMediaMode}
+        onChangeMediaMode={(nextMode) => {
+          setMediaMode(nextMode);
+          setComposerNotice(null);
+        }}
         videoSize={videoSize}
         onChangeVideoSize={setVideoSize}
         videoSeconds={videoSeconds}
         onChangeVideoSeconds={setVideoSeconds}
+        refVideoName={refVideoName}
+        onClearRefVideo={() => {
+          setRefVideoName(null);
+          setRefVideoB64(null);
+          setPerformerConsentConfirmed(false);
+        }}
+        performerConsentConfirmed={performerConsentConfirmed}
+        onTogglePerformerConsent={() => {
+          setPerformerConsentConfirmed((prev) => {
+            const next = !prev;
+            if (next) setComposerNotice(null);
+            return next;
+          });
+        }}
+        keepSourceAudio={keepSourceAudio}
+        onToggleKeepSourceAudio={() => setKeepSourceAudio((prev) => !prev)}
         liveDuplexActive={activeCapabilities.audioDuplexLive && liveDuplexActive}
         onToggleLiveDuplex={() => {
           if (liveDuplexActive) {

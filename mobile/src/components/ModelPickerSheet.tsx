@@ -435,7 +435,9 @@ export const ModelPickerSheet: React.FC<ModelPickerSheetProps> = ({
                               styles.capChip,
                               {
                                 backgroundColor:
-                                  tag === "Video Gen" || tag === "Image Gen"
+                                  tag === "Video Gen" ||
+                                  tag === "Image Gen" ||
+                                  tag === "Motion / Swap"
                                     ? theme.infoBg
                                     : tag === "Duplex Live"
                                       ? theme.okBg
@@ -448,7 +450,9 @@ export const ModelPickerSheet: React.FC<ModelPickerSheetProps> = ({
                                 styles.capChipText,
                                 {
                                   color:
-                                    tag === "Video Gen" || tag === "Image Gen"
+                                    tag === "Video Gen" ||
+                                    tag === "Image Gen" ||
+                                    tag === "Motion / Swap"
                                       ? theme.infoInk
                                       : tag === "Duplex Live"
                                         ? theme.okInk

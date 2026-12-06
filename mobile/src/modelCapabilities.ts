@@ -4,7 +4,8 @@
  */
 
 export type AttachmentRoute = "direct" | "via_tools";
-export type MediaGenMode = "video" | "image";
+export type MediaGenMode = "video" | "motion" | "swap" | "image";
+export type VideoWireMode = "auto" | "animate" | "replace";
 
 export interface ModelCapabilities {
   textIn: boolean;
@@ -16,7 +17,33 @@ export interface ModelCapabilities {
   audioDuplexLive: boolean;
   imageGen: boolean;
   videoGen: boolean;
+  videoEdit: boolean;
   tools: boolean;
+}
+
+export function isVideoEditMode(mode: MediaGenMode): boolean {
+  return mode === "motion" || mode === "swap";
+}
+
+export function mediaModeLabel(mode: MediaGenMode): string {
+  switch (mode) {
+    case "video":
+      return "Video";
+    case "motion":
+      return "Motion";
+    case "swap":
+      return "Swap";
+    case "image":
+      return "Image";
+  }
+}
+
+export function videoWireModeForMediaMode(
+  mode: MediaGenMode
+): VideoWireMode | undefined {
+  if (mode === "motion") return "animate";
+  if (mode === "swap") return "replace";
+  return undefined;
 }
 
 export interface VideoAspectPreset {
@@ -62,17 +89,30 @@ export function textOnlyCapabilities(): ModelCapabilities {
     audioDuplexLive: false,
     imageGen: false,
     videoGen: false,
+    videoEdit: false,
     tools: false,
   };
 }
 
 export function supportsMediaGeneration(caps: ModelCapabilities): boolean {
-  return caps.videoGen || caps.imageGen;
+  return caps.videoGen || caps.videoEdit || caps.imageGen;
+}
+
+export function availableMediaModes(caps: ModelCapabilities): MediaGenMode[] {
+  const modes: MediaGenMode[] = [];
+  if (caps.videoGen) modes.push("video");
+  if (caps.videoEdit) {
+    modes.push("motion");
+    modes.push("swap");
+  }
+  if (caps.imageGen) modes.push("image");
+  return modes;
 }
 
 export function capabilityTags(caps: ModelCapabilities): string[] {
   const out: string[] = [];
   if (caps.videoGen) out.push("Video Gen");
+  if (caps.videoEdit) out.push("Motion / Swap");
   if (caps.imageGen) out.push("Image Gen");
   if (caps.audioDuplexLive) out.push("Duplex Live");
   if (caps.videoInNative) out.push("Video");
@@ -181,10 +221,10 @@ export function effectiveMediaMode(
   caps: ModelCapabilities,
   preferred: MediaGenMode = "video"
 ): MediaGenMode | null {
-  if (caps.videoGen && caps.imageGen) return preferred;
-  if (caps.videoGen) return "video";
-  if (caps.imageGen) return "image";
-  return null;
+  const modes = availableMediaModes(caps);
+  if (modes.length === 0) return null;
+  if (modes.includes(preferred)) return preferred;
+  return modes[0] ?? null;
 }
 
 export function composerPlaceholderForCapabilities(
@@ -194,8 +234,56 @@ export function composerPlaceholderForCapabilities(
 ): string {
   const mode = effectiveMediaMode(caps, preferredMode);
   if (mode === "video") return "Describe the video you want to generate...";
+  if (mode === "motion") {
+    return "Optional: describe scene or name a trained character (e.g. Roman)...";
+  }
+  if (mode === "swap") {
+    return "Optional: describe lighting or name a trained character (e.g. Roman)...";
+  }
   if (mode === "image") return "Describe the image you want to generate...";
   return fallbackPlaceholder;
+}
+
+export function validateVideoEditSubmission(params: {
+  mode: MediaGenMode | null;
+  referenceVideoB64?: string | null;
+  consentConfirmed: boolean;
+}): { ok: true } | { ok: false; error: string } {
+  const { mode, referenceVideoB64, consentConfirmed } = params;
+  if (!mode || !isVideoEditMode(mode)) {
+    return { ok: true };
+  }
+  const label = mediaModeLabel(mode);
+  if (!referenceVideoB64 || !referenceVideoB64.trim()) {
+    return {
+      ok: false,
+      error: `Attach a driving reference video (.mp4, .mov, or .webm) before running ${label} mode.`,
+    };
+  }
+  if (!consentConfirmed) {
+    return {
+      ok: false,
+      error: `Confirm performer consent before running ${label} mode.`,
+    };
+  }
+  return { ok: true };
+}
+
+const VIDEO_EDIT_TECHNIQUES = new Set([
+  "video_character_edit",
+  "motion_transfer",
+  "character_swap",
+  "video_edit",
+  "video_editing",
+]);
+
+export function hasVideoEditTechnique(raw: unknown): boolean {
+  if (!Array.isArray(raw)) return false;
+  return raw.some(
+    (entry) =>
+      typeof entry === "string" &&
+      VIDEO_EDIT_TECHNIQUES.has(entry.trim().toLowerCase())
+  );
 }
 
 function readBool(obj: Record<string, unknown>, key: string): boolean | undefined {
@@ -287,7 +375,11 @@ export function parseEignaModelCapabilities(
       readBool(obj, "vision");
     if (explicitImageIn !== undefined) caps.imageIn = explicitImageIn;
 
-    const videoIn = readBool(obj, "video_input") ?? readBool(obj, "videoInNative");
+    const videoIn =
+      readBool(obj, "video_input") ??
+      readBool(obj, "video_in") ??
+      readBool(obj, "videoInNative") ??
+      readBool(obj, "videoIn");
     if (videoIn !== undefined) caps.videoInNative = videoIn;
 
     const videoTools = readBool(obj, "video_via_tools") ?? readBool(obj, "videoViaTools");
@@ -314,6 +406,15 @@ export function parseEignaModelCapabilities(
     const explicitVideoGen = readBool(obj, "video_generation") ?? readBool(obj, "videoGen");
     if (explicitVideoGen !== undefined) caps.videoGen = explicitVideoGen;
 
+    const explicitVideoEdit =
+      readBool(obj, "video_edit") ??
+      readBool(obj, "video_editing") ??
+      readBool(obj, "videoEdit");
+    const hasEditTechnique =
+      hasVideoEditTechnique(obj.techniques) ||
+      readBool(obj, "motion_transfer") === true ||
+      readBool(obj, "character_swap") === true;
+
     const tools = readBool(obj, "tool_calling") ?? readBool(obj, "tools");
     if (tools !== undefined) caps.tools = tools;
 
@@ -327,6 +428,15 @@ export function parseEignaModelCapabilities(
     if (vidFlag !== undefined) {
       if (explicitVideoGen === undefined) caps.videoGen = vidFlag;
       if (explicitImageIn === undefined && vidFlag) caps.imageIn = true;
+    }
+
+    if (explicitVideoEdit !== undefined) {
+      caps.videoEdit = explicitVideoEdit;
+    } else if (hasEditTechnique || (caps.videoGen && caps.videoInNative)) {
+      caps.videoEdit = true;
+    }
+    if (caps.videoEdit && explicitImageIn === undefined) {
+      caps.imageIn = true;
     }
   }
 

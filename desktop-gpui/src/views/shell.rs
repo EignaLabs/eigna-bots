@@ -21,13 +21,14 @@ use crate::devices::{
     RemoteBotPromptPayload, ReqwestDeviceMeshTransport,
 };
 use crate::engines::{
-    discover_provider_models, is_image_attachment, AttachmentRoute, AuthMode, EngineAccount,
-    EngineKind, MediaGenMode, VideoAspectPreset,
+    discover_provider_models, is_image_attachment, is_supported_reference_video_extension,
+    AttachmentRoute, AuthMode, EngineAccount, EngineKind, MediaGenMode, VideoAspectPreset,
 };
 use crate::executor::{
     execute_chat, generate_eigna_image, generate_eigna_video, resolve_execution_target,
-    sync_eigna_models, test_engine_target, ChatExecutionRequest, EignaImageGenerationRequest,
-    EignaVideoGenerationRequest, ExecutionTarget,
+    sync_eigna_models, test_engine_target, validate_reference_video_bytes, ChatExecutionRequest,
+    EignaImageGenerationRequest, EignaVideoGenerationRequest, ExecutionTarget,
+    MAX_REFERENCE_VIDEO_BYTES,
 };
 use crate::handoff_callback::{
     plan_a_initial_wait_ms, wait_for_callback_or_cancel, CallbackWaitOutcome,
@@ -68,6 +69,7 @@ use crate::vm_runtime::{
 use crate::zk_data::{
     reveal_recovery_secret_from_dir, SystemPasskeyVerifier, ZkRecordKind, REVEALED_SECRET_TTL_SECS,
 };
+use base64::Engine as _;
 use gpui::{
     div, img, prelude::*, px, rgba, svg, AnyElement, ClipboardItem, Context, Entity, FocusHandle,
     Focusable, FontWeight, IntoElement, KeyDownEvent, ObjectFit, PathPromptOptions, Render, Rgba,
@@ -1628,6 +1630,25 @@ impl EignaBotsShell {
         cx.notify();
     }
 
+    pub fn toggle_performer_consent_action(&mut self, cx: &mut Context<Self>) {
+        self.state.performer_consent_confirmed = !self.state.performer_consent_confirmed;
+        if self.state.performer_consent_confirmed {
+            self.state.composer_notice = None;
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_keep_source_audio_action(&mut self, cx: &mut Context<Self>) {
+        self.state.keep_source_audio = !self.state.keep_source_audio;
+        cx.notify();
+    }
+
+    pub fn clear_ref_video_action(&mut self, cx: &mut Context<Self>) {
+        self.state.clear_reference_video();
+        self.state.composer_notice = None;
+        cx.notify();
+    }
+
     pub fn toggle_live_duplex_action(&mut self, cx: &mut Context<Self>) {
         let caps = self.state.active_composer_capabilities();
         match self.state.toggle_live_duplex(&caps) {
@@ -1685,6 +1706,7 @@ impl EignaBotsShell {
         if self.state.create_group_conversation(group_id).is_some() {
             self.state.engine_picker_open = false;
             self.state.clear_attachment();
+            self.state.clear_reference_video();
             self.chat_composer.update(cx, |input, cx| input.clear(cx));
             self.update_composer_placeholder(cx);
             let composer = self.chat_composer.clone();
@@ -1763,6 +1785,7 @@ impl EignaBotsShell {
         self.state.route = Route::Chat;
         self.state.engine_picker_open = false;
         self.state.clear_attachment();
+        self.state.clear_reference_video();
         self.chat_composer.update(cx, |input, cx| input.clear(cx));
         self.update_composer_placeholder(cx);
         let composer = self.chat_composer.clone();
@@ -1773,7 +1796,18 @@ impl EignaBotsShell {
 
     pub fn submit_from_home(&mut self, raw_text: String, cx: &mut Context<Self>) {
         let trimmed = raw_text.trim().to_string();
-        if trimmed.is_empty() && self.state.attached_file.is_none() {
+        let active_caps = self
+            .state
+            .active_capabilities_for_coworker(&self.state.selected_coworker_id);
+        let active_media_mode = self.state.effective_media_mode(&active_caps);
+        let is_video_edit = active_media_mode.is_some_and(MediaGenMode::is_video_edit);
+        if is_video_edit {
+            if let Err(err) = self.state.validate_video_edit_submission(&active_caps) {
+                self.state.composer_notice = Some(err);
+                cx.notify();
+                return;
+            }
+        } else if trimmed.is_empty() && self.state.attached_file.is_none() {
             return;
         }
         let cw_id = self.state.selected_coworker_id.clone();
@@ -1786,7 +1820,41 @@ impl EignaBotsShell {
 
     pub fn send_chat_message(&mut self, raw_text: String, cx: &mut Context<Self>) {
         let raw_prompt = raw_text.trim().to_string();
+        let conv_id = self.state.selected_conversation_id.clone();
+        let pre_caps = self.state.active_capabilities_for_conversation(&conv_id);
+        let pre_media_mode = self.state.effective_media_mode(&pre_caps);
+        let is_video_edit = pre_media_mode.is_some_and(MediaGenMode::is_video_edit);
+        if is_video_edit {
+            if let Err(err) = self.state.validate_video_edit_submission(&pre_caps) {
+                self.state.composer_notice = Some(err);
+                cx.notify();
+                return;
+            }
+        }
+
         let attached_meta = self.state.attached_file_meta.take();
+        let ref_video_name = if is_video_edit {
+            self.state.ref_video_name.take()
+        } else {
+            None
+        };
+        let ref_video_b64 = if is_video_edit {
+            self.state.ref_video_b64.take()
+        } else {
+            None
+        };
+        if is_video_edit {
+            self.state.ref_video_path = None;
+        }
+        let consent_confirmed = if is_video_edit {
+            let confirmed = self.state.performer_consent_confirmed;
+            self.state.performer_consent_confirmed = false;
+            confirmed
+        } else {
+            false
+        };
+        let keep_audio = self.state.keep_source_audio;
+
         let mut combined = raw_prompt.clone();
         if let Some((filename, snippet)) = self.state.attached_file.take() {
             let attachment_block = format!("[Attached file: {filename}]\n{snippet}");
@@ -1794,6 +1862,19 @@ impl EignaBotsShell {
                 combined = attachment_block;
             } else {
                 combined = format!("{combined}\n\n{attachment_block}");
+            }
+        }
+        if let Some(ref vname) = ref_video_name {
+            let mode_prefix = match pre_media_mode {
+                Some(MediaGenMode::Motion) => "Motion transfer",
+                Some(MediaGenMode::Swap) => "Character swap",
+                _ => "Video",
+            };
+            let video_tag = format!("[Ref video: {vname}]");
+            if combined.is_empty() {
+                combined = format!("{mode_prefix} · {video_tag}");
+            } else {
+                combined = format!("{combined}\n\n{video_tag}");
             }
         }
         if combined.is_empty() {
@@ -1805,8 +1886,6 @@ impl EignaBotsShell {
         if let Some(prev_cancel) = self.active_run_cancel.take() {
             prev_cancel.store(true, Ordering::Relaxed);
         }
-
-        let conv_id = self.state.selected_conversation_id.clone();
         let active_group_ctx = self.state.active_group_id.clone().or_else(|| {
             self.state
                 .conversation_by_id(&conv_id)
@@ -1945,7 +2024,9 @@ impl EignaBotsShell {
             &decision.target,
             self.state.effective_media_mode(&active_caps),
         ) {
-            let media_prompt = if raw_prompt.is_empty() {
+            let media_prompt = if media_mode.is_video_edit() {
+                raw_prompt.clone()
+            } else if raw_prompt.is_empty() {
                 combined.clone()
             } else {
                 raw_prompt.clone()
@@ -1954,15 +2035,15 @@ impl EignaBotsShell {
             self.active_run_cancel = Some(Arc::clone(&cancel));
             self.active_run_id = self.active_run_id.wrapping_add(1);
             let run_id = self.active_run_id;
-            let shared_progress = Arc::new(Mutex::new(Some(match media_mode {
+            let initial_progress = match media_mode {
                 MediaGenMode::Video => "Generating video...".to_string(),
+                MediaGenMode::Motion => "Generating motion video...".to_string(),
+                MediaGenMode::Swap => "Generating character swap...".to_string(),
                 MediaGenMode::Image => "Generating image...".to_string(),
-            })));
+            };
+            let shared_progress = Arc::new(Mutex::new(Some(initial_progress.clone())));
             let finished = Arc::new(AtomicBool::new(false));
-            self.state.media_gen_progress = Some(match media_mode {
-                MediaGenMode::Video => "Generating video...".into(),
-                MediaGenMode::Image => "Generating image...".into(),
-            });
+            self.state.media_gen_progress = Some(initial_progress);
             cx.notify();
 
             let gateway_url = base_url.clone();
@@ -1988,14 +2069,18 @@ impl EignaBotsShell {
             let worker_cancel = Arc::clone(&cancel);
             let media_task = cx.background_executor().spawn(async move {
                 let res = match media_mode {
-                    MediaGenMode::Video => {
+                    MediaGenMode::Video | MediaGenMode::Motion | MediaGenMode::Swap => {
                         let req = EignaVideoGenerationRequest {
                             gateway_url,
                             model_id: model_id_bg,
                             prompt: media_prompt,
                             size: video_size,
                             seconds: video_seconds,
+                            mode: media_mode.video_wire_mode().map(str::to_string),
                             reference_image_b64: ref_image_b64,
+                            reference_video_b64: ref_video_b64,
+                            consent_confirmed,
+                            keep_audio,
                             bot_id: bot_id_bg,
                             workspace_dir: None,
                             api_key: api_key_bg,
@@ -2076,21 +2161,37 @@ impl EignaBotsShell {
                     let next_num = shell.state.messages_for(&conv_id_bg).len() + 1;
                     let assistant_msg = match outcome {
                         Ok(asset) => {
-                            let summary = match asset.kind {
-                                GeneratedMediaKind::Video => {
+                            let summary = match (asset.kind, media_mode) {
+                                (GeneratedMediaKind::Video, MediaGenMode::Motion) => {
+                                    let aspect = VideoAspectPreset::badge_for_size(&asset.size);
+                                    let secs = asset.seconds.unwrap_or(3);
+                                    format!("Generated {aspect} · {secs}s motion video saved to your Bot workspace.")
+                                }
+                                (GeneratedMediaKind::Video, MediaGenMode::Swap) => {
+                                    let aspect = VideoAspectPreset::badge_for_size(&asset.size);
+                                    let secs = asset.seconds.unwrap_or(3);
+                                    format!("Generated {aspect} · {secs}s character swap video saved to your Bot workspace.")
+                                }
+                                (GeneratedMediaKind::Video, _) => {
                                     let aspect = VideoAspectPreset::badge_for_size(&asset.size);
                                     let secs = asset.seconds.unwrap_or(3);
                                     format!("Generated {aspect} · {secs}s video saved to your Bot workspace.")
                                 }
-                                GeneratedMediaKind::Image => {
+                                (GeneratedMediaKind::Image, _) => {
                                     format!("Generated {} image saved to your Bot workspace.", asset.size)
                                 }
                             };
-                            let receipt = match asset.kind {
-                                GeneratedMediaKind::Video => {
+                            let receipt = match (asset.kind, media_mode) {
+                                (GeneratedMediaKind::Video, MediaGenMode::Motion) => {
+                                    Some(format!("{model_label} · Motion"))
+                                }
+                                (GeneratedMediaKind::Video, MediaGenMode::Swap) => {
+                                    Some(format!("{model_label} · Swap"))
+                                }
+                                (GeneratedMediaKind::Video, _) => {
                                     Some(format!("{model_label} · Video"))
                                 }
-                                GeneratedMediaKind::Image => {
+                                (GeneratedMediaKind::Image, _) => {
                                     Some(format!("{model_label} · Image"))
                                 }
                             };
@@ -3047,17 +3148,64 @@ impl EignaBotsShell {
                                     Some(format!("Attached {name} (Video · tools)."));
                             }
                             Ok(AttachmentRoute::Direct) => {
-                                let in_video_mode = shell.state.effective_media_mode(&caps)
-                                    == Some(MediaGenMode::Video)
-                                    && has_ref_image;
-                                shell.state.status_banner = Some(if in_video_mode {
-                                    format!("Attached {name} as reference frame.")
-                                } else {
-                                    format!("Attached {name} to draft.")
-                                });
+                                let mode = shell.state.effective_media_mode(&caps);
+                                shell.state.status_banner = Some(
+                                    if mode.is_some_and(MediaGenMode::is_video_edit)
+                                        && has_ref_image
+                                    {
+                                        format!("Attached {name} as target character photo.")
+                                    } else if mode == Some(MediaGenMode::Video) && has_ref_image {
+                                        format!("Attached {name} as reference frame.")
+                                    } else {
+                                        format!("Attached {name} to draft.")
+                                    },
+                                );
                             }
                             Err(_) => {}
                         }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        shell.state.composer_notice = Some(err.clone());
+                        shell.state.status_banner = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn trigger_ref_video_attach(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select driving reference video (.mp4, .mov, .webm)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = match receiver.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(path) => cx
+                        .background_executor()
+                        .spawn(async move { read_reference_video_for_composer(&path) })
+                        .await
+                        .map(Some),
+                    None => Ok(None),
+                },
+                Ok(Ok(None)) | Err(_) => Ok(None),
+                Ok(Err(err)) => Err(format!("Could not open video picker: {err}")),
+            };
+            this.update(cx, |shell, cx| {
+                match picked {
+                    Ok(Some((name, path_str, ref_video_b64))) => {
+                        shell
+                            .state
+                            .stage_reference_video(name.clone(), path_str, ref_video_b64);
+                        shell.state.status_banner = Some(format!(
+                            "Attached {name} as driving reference video. Confirm performer consent to generate."
+                        ));
                     }
                     Ok(None) => {}
                     Err(err) => {
@@ -3746,6 +3894,32 @@ pub fn read_attached_file_for_composer(
         None
     };
     Ok((name, snippet, path_str, ref_b64))
+}
+
+/// Validates and base64-encodes a driving reference video (`.mp4`, `.mov`, `.webm`, <= 28 MiB)
+/// for Motion Transfer and Character Swap.
+pub fn read_reference_video_for_composer(path: &Path) -> Result<(String, String, String), String> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video.mp4")
+        .to_string();
+    if !is_supported_reference_video_extension(&name) {
+        return Err("Reference video must be an .mp4, .mov, or .webm file.".into());
+    }
+    let meta = std::fs::metadata(path)
+        .map_err(|err| format!("Could not read metadata for {name}: {err}"))?;
+    if meta.len() > MAX_REFERENCE_VIDEO_BYTES as u64 {
+        return Err(format!(
+            "Reference video ({:.1} MiB) exceeds the 28 MiB limit.",
+            meta.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|err| format!("Could not read {name}: {err}"))?;
+    validate_reference_video_bytes(&bytes)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let path_str = path.to_string_lossy().to_string();
+    Ok((name, path_str, b64))
 }
 
 impl Render for EignaBotsShell {
@@ -7340,6 +7514,53 @@ mod tests {
         }
         assert!(LIVE_DUPLEX_SELECTED_BANNER.contains("real-time mic streaming finishes connecting"));
         assert!(DICTATION_SELECTED_BANNER.contains("/v1/audio/transcriptions"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_reference_video_for_composer_validates_extension_magic_bytes_and_encodes_b64() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "eigna-bots-ref-vid-test-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Valid MP4 passes and encodes base64.
+        let mp4_path = dir.join("clip.mp4");
+        let mp4_bytes = b"\x00\x00\x00\x1cftypisom\x00\x00\x02\x00isommp41";
+        std::fs::write(&mp4_path, mp4_bytes).unwrap();
+        let (name, _path, b64) = read_reference_video_for_composer(&mp4_path).unwrap();
+        assert_eq!(name, "clip.mp4");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&b64)
+                .unwrap(),
+            mp4_bytes
+        );
+
+        // Valid WebM passes.
+        let webm_path = dir.join("motion.webm");
+        let webm_bytes = b"\x1A\x45\xDF\xA3\x9F\x42\x86\x81\x01";
+        std::fs::write(&webm_path, webm_bytes).unwrap();
+        assert!(read_reference_video_for_composer(&webm_path).is_ok());
+
+        // Unsupported extension rejected cleanly.
+        let txt_path = dir.join("notes.txt");
+        std::fs::write(&txt_path, b"not a video").unwrap();
+        let ext_err = read_reference_video_for_composer(&txt_path).unwrap_err();
+        assert!(ext_err.contains(".mp4"));
+
+        // Fake `.mp4` containing text rejected by magic byte check.
+        let fake_mp4 = dir.join("fake.mp4");
+        std::fs::write(&fake_mp4, b"plain text pretending to be mp4").unwrap();
+        let magic_err = read_reference_video_for_composer(&fake_mp4).unwrap_err();
+        assert!(magic_err.contains("Unsupported reference video format"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

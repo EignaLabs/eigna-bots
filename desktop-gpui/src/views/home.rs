@@ -607,6 +607,12 @@ pub fn render_home(
                     let active_caps =
                         state.active_capabilities_for_coworker(&state.selected_coworker_id);
                     let active_media_mode = state.effective_media_mode(&active_caps);
+                    let composer_ready =
+                        if active_media_mode.is_some_and(MediaGenMode::is_video_edit) {
+                            state.ref_video_b64.is_some() && state.performer_consent_confirmed
+                        } else {
+                            has_draft_or_file
+                        };
                     let media_bar = active_media_mode.map(|gen_mode| {
                         render_media_generation_bar(
                             "home",
@@ -623,6 +629,10 @@ pub fn render_home(
                         state.attached_file_meta.as_ref().and_then(|meta| {
                             if meta.is_video && meta.route == AttachmentRoute::ViaTools {
                                 Some("Video · tools")
+                            } else if active_media_mode.is_some_and(MediaGenMode::is_video_edit)
+                                && meta.is_image
+                            {
+                                Some("Character photo")
                             } else if active_media_mode == Some(MediaGenMode::Video)
                                 && meta.is_image
                             {
@@ -824,12 +834,12 @@ pub fn render_home(
                                                 .size(px(32.0))
                                                 .rounded_full()
                                                 .cursor_pointer()
-                                                .bg(if has_draft_or_file {
+                                                .bg(if composer_ready {
                                                     theme.accent
                                                 } else {
                                                     theme.sunk
                                                 })
-                                                .text_color(if has_draft_or_file {
+                                                .text_color(if composer_ready {
                                                     theme.accent_ink
                                                 } else {
                                                     theme.muted

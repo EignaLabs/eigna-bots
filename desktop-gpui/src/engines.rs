@@ -1058,6 +1058,8 @@ pub enum AttachmentRoute {
 pub enum MediaGenMode {
     #[default]
     Video,
+    Motion,
+    Swap,
     Image,
 }
 
@@ -1065,7 +1067,22 @@ impl MediaGenMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Video => "Video",
+            Self::Motion => "Motion",
+            Self::Swap => "Swap",
             Self::Image => "Image",
+        }
+    }
+
+    pub fn is_video_edit(self) -> bool {
+        matches!(self, Self::Motion | Self::Swap)
+    }
+
+    /// Wire `mode` parameter sent to `POST /v1/videos` for character video editing modes.
+    pub fn video_wire_mode(self) -> Option<&'static str> {
+        match self {
+            Self::Motion => Some("animate"),
+            Self::Swap => Some("replace"),
+            Self::Video | Self::Image => None,
         }
     }
 }
@@ -1151,6 +1168,14 @@ pub fn is_video_attachment(path_or_ext: &str) -> bool {
     )
 }
 
+/// Supported driving reference video extensions for Motion Transfer and Character Swap.
+pub fn is_supported_reference_video_extension(path_or_ext: &str) -> bool {
+    matches!(
+        normalized_file_extension(path_or_ext).as_str(),
+        "mp4" | "mov" | "webm"
+    )
+}
+
 pub fn is_audio_attachment(path_or_ext: &str) -> bool {
     matches!(
         normalized_file_extension(path_or_ext).as_str(),
@@ -1172,6 +1197,8 @@ pub struct ModelCapabilities {
     pub audio_duplex_live: bool,
     pub image_gen: bool,
     pub video_gen: bool,
+    #[serde(default)]
+    pub video_edit: bool,
     pub tools: bool,
 }
 
@@ -1193,12 +1220,30 @@ impl ModelCapabilities {
             audio_duplex_live: false,
             image_gen: false,
             video_gen: false,
+            video_edit: false,
             tools: false,
         }
     }
 
     pub fn supports_media_generation(&self) -> bool {
-        self.video_gen || self.image_gen
+        self.video_gen || self.video_edit || self.image_gen
+    }
+
+    /// Ordered composer media modes supported by this model (`Motion` and `Swap` appear only
+    /// when `video_edit` is enabled).
+    pub fn available_media_modes(&self) -> Vec<MediaGenMode> {
+        let mut modes = Vec::new();
+        if self.video_gen {
+            modes.push(MediaGenMode::Video);
+        }
+        if self.video_edit {
+            modes.push(MediaGenMode::Motion);
+            modes.push(MediaGenMode::Swap);
+        }
+        if self.image_gen {
+            modes.push(MediaGenMode::Image);
+        }
+        modes
     }
 
     /// Concise dynamic capability tags shown in the Model Picker and composer.
@@ -1206,6 +1251,9 @@ impl ModelCapabilities {
         let mut out = Vec::new();
         if self.video_gen {
             out.push("Video Gen");
+        }
+        if self.video_edit {
+            out.push("Motion / Swap");
         }
         if self.image_gen {
             out.push("Image Gen");
@@ -1273,6 +1321,25 @@ impl ModelCapabilities {
             Err("Only live duplex models support real-time audio.".into())
         }
     }
+}
+
+/// Returns true when a JSON `techniques` array includes a consented character motion or swap technique.
+pub fn value_has_video_edit_technique(val: Option<&serde_json::Value>) -> bool {
+    let Some(items) = val.and_then(|v| v.as_array()) else {
+        return false;
+    };
+    items.iter().any(|entry| {
+        entry.as_str().is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "video_character_edit"
+                    | "motion_transfer"
+                    | "character_swap"
+                    | "video_edit"
+                    | "video_editing"
+            )
+        })
+    })
 }
 
 /// Parses Eigna gateway `/v1/models` `capabilities` JSON together with model ID and business kind
@@ -1355,7 +1422,11 @@ pub fn parse_eigna_model_capabilities(
         if let Some(v) = explicit_image_in {
             caps.image_in = v;
         }
-        if let Some(v) = bool_field("video_input") {
+        if let Some(v) = bool_field("video_input")
+            .or_else(|| bool_field("video_in"))
+            .or_else(|| bool_field("videoInNative"))
+            .or_else(|| bool_field("videoIn"))
+        {
             caps.video_in_native = v;
         }
         if let Some(v) = bool_field("video_via_tools") {
@@ -1383,6 +1454,12 @@ pub fn parse_eigna_model_capabilities(
         if let Some(v) = explicit_video_gen {
             caps.video_gen = v;
         }
+        let explicit_video_edit = bool_field("video_edit")
+            .or_else(|| bool_field("video_editing"))
+            .or_else(|| bool_field("videoEdit"));
+        let has_edit_technique = value_has_video_edit_technique(obj.get("techniques"))
+            || bool_field("motion_transfer") == Some(true)
+            || bool_field("character_swap") == Some(true);
         if let Some(v) = bool_field("tool_calling").or_else(|| bool_field("tools")) {
             caps.tools = v;
         }
@@ -1403,6 +1480,15 @@ pub fn parse_eigna_model_capabilities(
             if explicit_image_in.is_none() && vid {
                 caps.image_in = true;
             }
+        }
+
+        if let Some(v) = explicit_video_edit {
+            caps.video_edit = v;
+        } else if has_edit_technique || (caps.video_gen && caps.video_in_native) {
+            caps.video_edit = true;
+        }
+        if caps.video_edit && explicit_image_in.is_none() {
+            caps.image_in = true;
         }
     }
 
@@ -3345,5 +3431,103 @@ model = "ignored-section-model"
             .validate_attachment("study.dicom")
             .unwrap_err()
             .contains("doesn't accept images"));
+    }
+
+    #[test]
+    fn parses_video_edit_capabilities_and_gates_motion_and_swap_modes() {
+        // Explicit `video_edit: true` exposes Video, Motion, Swap, and Image.
+        let explicit = parse_eigna_model_capabilities(
+            "roman-studio-v2",
+            Some("media"),
+            Some(&serde_json::json!({
+                "video_generation": true,
+                "image_generation": true,
+                "image_input": true,
+                "video_edit": true
+            })),
+        );
+        assert!(explicit.video_edit);
+        assert!(explicit.supports_media_generation());
+        assert!(explicit.tags().contains(&"Motion / Swap"));
+        assert_eq!(
+            explicit.available_media_modes(),
+            vec![
+                MediaGenMode::Video,
+                MediaGenMode::Motion,
+                MediaGenMode::Swap,
+                MediaGenMode::Image
+            ]
+        );
+
+        // Inferred `video_edit` when `video_gen && video_in` (supporting both `video_input` and `video_in`).
+        let inferred_from_video_in = parse_eigna_model_capabilities(
+            "org-studio-edit",
+            None,
+            Some(&serde_json::json!({
+                "video_generation": true,
+                "video_in": true
+            })),
+        );
+        assert!(inferred_from_video_in.video_gen);
+        assert!(inferred_from_video_in.video_in_native);
+        assert!(inferred_from_video_in.video_edit);
+        assert!(inferred_from_video_in.image_in);
+        assert_eq!(
+            inferred_from_video_in.available_media_modes(),
+            vec![
+                MediaGenMode::Video,
+                MediaGenMode::Motion,
+                MediaGenMode::Swap
+            ]
+        );
+
+        // Inferred `video_edit` from `techniques` list (`video_character_edit`, `motion_transfer`, `character_swap`).
+        for tech in ["video_character_edit", "motion_transfer", "character_swap"] {
+            let tech_caps = parse_eigna_model_capabilities(
+                "org-char-v1",
+                None,
+                Some(&serde_json::json!({
+                    "techniques": [tech]
+                })),
+            );
+            assert!(tech_caps.video_edit, "expected video_edit for {tech}");
+            assert_eq!(
+                tech_caps.available_media_modes(),
+                vec![MediaGenMode::Motion, MediaGenMode::Swap]
+            );
+        }
+
+        // Explicit `video_edit: false` overrides `video_gen && video_input` and `techniques`.
+        let disabled = parse_eigna_model_capabilities(
+            "roman-video-only",
+            Some("media"),
+            Some(&serde_json::json!({
+                "video_generation": true,
+                "video_input": true,
+                "video_edit": false,
+                "techniques": ["motion_transfer"]
+            })),
+        );
+        assert!(!disabled.video_edit);
+        assert_eq!(
+            disabled.available_media_modes(),
+            vec![MediaGenMode::Video, MediaGenMode::Image]
+        );
+
+        // Standard text/code models stay 100% clean (no Motion/Swap pills).
+        let text_caps = parse_eigna_model_capabilities("eigna-base", Some("base"), None);
+        assert!(!text_caps.video_edit);
+        assert!(text_caps.available_media_modes().is_empty());
+
+        // Wire mode mapping & supported reference video extensions.
+        assert_eq!(MediaGenMode::Video.video_wire_mode(), None);
+        assert_eq!(MediaGenMode::Motion.video_wire_mode(), Some("animate"));
+        assert_eq!(MediaGenMode::Swap.video_wire_mode(), Some("replace"));
+        assert_eq!(MediaGenMode::Image.video_wire_mode(), None);
+        assert!(is_supported_reference_video_extension("dance.MP4"));
+        assert!(is_supported_reference_video_extension("/tmp/clip.mov"));
+        assert!(is_supported_reference_video_extension("take.webm"));
+        assert!(!is_supported_reference_video_extension("notes.txt"));
+        assert!(!is_supported_reference_video_extension("movie.avi"));
     }
 }

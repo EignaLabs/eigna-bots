@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseEignaModelsResponse } from "../src/lib/gatewayApi";
 import {
   AUDIO_TRANSCRIPTION_NOTICE,
+  availableMediaModes,
   capabilitiesForModel,
   capabilityTags,
   composerPlaceholderForCapabilities,
@@ -13,8 +14,10 @@ import {
   textOnlyCapabilities,
   validateAttachment,
   validateLiveDuplex,
+  validateVideoEditSubmission,
   VIDEO_ASPECT_PRESETS,
   VIDEO_DURATION_OPTIONS,
+  videoWireModeForMediaMode,
 } from "../src/modelCapabilities";
 
 describe("Dynamic ModelCapabilities engine (mobile parity)", () => {
@@ -228,5 +231,122 @@ describe("Dynamic ModelCapabilities engine (mobile parity)", () => {
     expect(LIVE_DUPLEX_SELECTED_NOTICE).not.toContain("\u2014");
     expect(AUDIO_TRANSCRIPTION_NOTICE).not.toContain("--");
     expect(AUDIO_TRANSCRIPTION_NOTICE).not.toContain("\u2014");
+  });
+
+  it("parses video_edit capabilities, gates Motion and Swap modes, and fails closed without video or consent", () => {
+    const explicit = parseEignaModelCapabilities("roman-studio-v2", "media", {
+      video_generation: true,
+      image_generation: true,
+      image_input: true,
+      video_edit: true,
+    });
+    expect(explicit.videoEdit).toBe(true);
+    expect(capabilityTags(explicit)).toContain("Motion / Swap");
+    expect(availableMediaModes(explicit)).toEqual([
+      "video",
+      "motion",
+      "swap",
+      "image",
+    ]);
+    expect(effectiveMediaMode(explicit, "motion")).toBe("motion");
+    expect(effectiveMediaMode(explicit, "swap")).toBe("swap");
+    expect(
+      composerPlaceholderForCapabilities(explicit, "motion", "Message...")
+    ).toContain("Roman");
+    expect(
+      composerPlaceholderForCapabilities(explicit, "swap", "Message...")
+    ).toContain("Roman");
+
+    // Inferred from `video_gen && video_in`
+    const inferredVideoIn = parseEignaModelCapabilities("org-studio-edit", null, {
+      video_generation: true,
+      video_in: true,
+    });
+    expect(inferredVideoIn.videoEdit).toBe(true);
+    expect(inferredVideoIn.imageIn).toBe(true);
+    expect(availableMediaModes(inferredVideoIn)).toEqual([
+      "video",
+      "motion",
+      "swap",
+    ]);
+
+    // Inferred from nested or top-level `techniques`
+    for (const tech of [
+      "video_character_edit",
+      "motion_transfer",
+      "character_swap",
+    ]) {
+      const fromNested = parseEignaModelCapabilities("org-char-v1", null, {
+        techniques: [tech],
+      });
+      expect(fromNested.videoEdit).toBe(true);
+      expect(availableMediaModes(fromNested)).toEqual(["motion", "swap"]);
+    }
+
+    const fromTopLevel = parseEignaModelsResponse(
+      JSON.stringify({
+        object: "list",
+        data: [
+          {
+            id: "roman-studio-v2",
+            name: "Roman Studio",
+            business: "media",
+            readiness: "ready",
+            techniques: ["video_character_edit"],
+            capabilities: {
+              video_generation: true,
+              image_generation: true,
+            },
+          },
+        ],
+      })
+    );
+    expect(fromTopLevel[0].capabilities?.videoEdit).toBe(true);
+
+    // Explicit `video_edit: false` overrides inferred flags and hides Motion/Swap.
+    const disabled = parseEignaModelCapabilities("roman-video-only", "media", {
+      video_generation: true,
+      video_input: true,
+      video_edit: false,
+      techniques: ["motion_transfer"],
+    });
+    expect(disabled.videoEdit).toBe(false);
+    expect(availableMediaModes(disabled)).toEqual(["video", "image"]);
+    expect(effectiveMediaMode(disabled, "motion")).toBe("video");
+
+    // Wire mode mapping.
+    expect(videoWireModeForMediaMode("video")).toBeUndefined();
+    expect(videoWireModeForMediaMode("motion")).toBe("animate");
+    expect(videoWireModeForMediaMode("swap")).toBe("replace");
+    expect(videoWireModeForMediaMode("image")).toBeUndefined();
+
+    // Fail-closed submission guard.
+    const missingVideo = validateVideoEditSubmission({
+      mode: "motion",
+      referenceVideoB64: null,
+      consentConfirmed: true,
+    });
+    expect(missingVideo.ok).toBe(false);
+    if (!missingVideo.ok) {
+      expect(missingVideo.error).toContain("driving reference video");
+    }
+
+    const missingConsent = validateVideoEditSubmission({
+      mode: "swap",
+      referenceVideoB64: "AAAAHGZ0eXBpc29t",
+      consentConfirmed: false,
+    });
+    expect(missingConsent.ok).toBe(false);
+    if (!missingConsent.ok) {
+      expect(missingConsent.error).toContain("performer consent");
+    }
+
+    expect(
+      validateVideoEditSubmission({
+        mode: "motion",
+        referenceVideoB64: "AAAAHGZ0eXBpc29t",
+        consentConfirmed: true,
+      })
+    ).toEqual({ ok: true });
   });
 });

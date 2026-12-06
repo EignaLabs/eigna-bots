@@ -508,9 +508,9 @@ jobs:
 
           published_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           release_notes = (
-              f"Eigna Bots v{version}: multiline word-wrapped composer with inline caret and click-to-place cursor, "
-              "expanded API key prefix redaction, automatic image resizing for large reference images, "
-              "DICOM medical image support, improved model serving status parsing, "
+              f"Eigna Bots v{version}: consented Motion Transfer and Character Swap video modes across Desktop and Mobile, "
+              "driving reference video upload with optional character photo or trained company character resolution, "
+              "fail-closed performer consent gate, original audio preservation, "
               "and official Apple Developer ID signed and notarized macOS release."
           )
 
@@ -579,13 +579,12 @@ jobs:
         run: |
           set -euo pipefail
           cat > release-assets/RELEASE_NOTES.md <<EOF
-          Native GPU-accelerated Eigna Bots v${VERSION} patch release.
+          Native GPU-accelerated Eigna Bots v${VERSION} feature release.
 
           - Official Apple Developer ID signed, notarized, and stapled macOS Apple Silicon (.dmg)
-          - Multiline composer word wrapping, inline caret, single-line horizontal scroll, bounds clipping, and click-to-place cursor
-          - Expanded Privacy Shield redaction across all Eigna API key prefixes
-          - Automatic resizing for oversized reference images and DICOM medical imaging support
-          - Improved object-shaped model serving status parsing and clearer voice mode copy
+          - Consented Motion Transfer (Motion) and Character Swap (Swap) video modes across Desktop and Mobile
+          - Driving reference video upload with optional character photo or automatic trained company character resolution
+          - Fail-closed performer consent confirmation gate and original driving video audio preservation
           - Verified SHA-256 checksums in \`SHA256SUMS.txt\` and auto-updater \`manifest.json\`
           EOF
 
