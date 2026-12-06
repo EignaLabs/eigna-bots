@@ -483,6 +483,9 @@ fn parse_jsonl_session(source: &str, raw: &str, fallback_title: &str) -> ParsedS
             engine_label: Some(source.to_string()),
             routing_receipt: None,
             reasoning_content: None,
+            handoffs: Vec::new(),
+            sender_bot_id: None,
+            generated_media: None,
         });
     }
 
@@ -538,6 +541,9 @@ fn parse_json_or_markdown_session(source: &str, raw: &str, fallback_title: &str)
                             engine_label: Some(source.to_string()),
                             routing_receipt: None,
                             reasoning_content: None,
+                            handoffs: Vec::new(),
+                            sender_bot_id: None,
+                            generated_media: None,
                         });
                     }
                 }
@@ -580,6 +586,9 @@ fn parse_json_or_markdown_session(source: &str, raw: &str, fallback_title: &str)
                             engine_label: Some(source.to_string()),
                             routing_receipt: None,
                             reasoning_content: None,
+                            handoffs: Vec::new(),
+                            sender_bot_id: None,
+                            generated_media: None,
                         });
                     }
                 }
@@ -603,6 +612,9 @@ fn parse_json_or_markdown_session(source: &str, raw: &str, fallback_title: &str)
                     engine_label: Some(source.to_string()),
                     routing_receipt: None,
                     reasoning_content: None,
+                    handoffs: Vec::new(),
+                    sender_bot_id: None,
+                    generated_media: None,
                 });
             }
         }

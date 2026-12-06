@@ -1,16 +1,17 @@
 use crate::api::{
-    ApprovalItem, ChatMessage, CoWorker, ConversationSummary, EignaAccount, ModelItem, PluginItem,
+    ApprovalItem, BotGroup, ChatMessage, CoWorker, ConversationSummary, EignaAccount, ModelItem,
+    PluginItem,
 };
 use crate::devices::WorkspaceDevice;
 use crate::engines::{AgentEngineBinding, EngineAccount};
 use crate::mcp_client::DEFAULT_MARKETS_MCP_URL;
 use crate::pq_vault::{
-    open_legacy_v1_vault, vault_file_path, write_private_file_0600, HqEntitlementReceipt,
-    PqEnvelope, PqVaultIdentity, PqVaultStatus, EIGNA_SESSION_COOKIE_KEY, PQ_BACKUP_AAD,
-    PQ_VAULT_AAD,
+    legacy_identity_file_path, open_legacy_v1_vault, secure_zero_and_remove_file, vault_file_path,
+    write_private_file_0600, HqEntitlementReceipt, PqEnvelope, PqVaultIdentity, PqVaultStatus,
+    VaultKeyStore, EIGNA_SESSION_COOKIE_KEY, PQ_BACKUP_AAD, PQ_LOCAL_STATE_AAD, PQ_VAULT_AAD,
 };
 use crate::routines::RoutineSummary;
-use crate::theme::ThemeMode;
+use crate::theme::{ThemeMode, UiFontFamily};
 use crate::vm_runtime::SharedVmConfig;
 use eigna_sandboxd::QuotaState;
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,8 @@ pub struct PersistedAppState {
     pub user_name: String,
     pub company: String,
     pub theme_mode: ThemeMode,
+    #[serde(default)]
+    pub ui_font: UiFontFamily,
     #[serde(default = "default_eigna_api_base")]
     pub eigna_api_base: String,
     pub coworkers: Vec<CoWorker>,
@@ -69,7 +72,7 @@ pub struct PersistedAppState {
     pub eigna_only_mode: bool,
     #[serde(default = "default_true")]
     pub auto_router_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub learn_from_external_harnesses: bool,
     #[serde(default = "default_markets_mcp_url")]
     pub markets_mcp_url: String,
@@ -83,6 +86,10 @@ pub struct PersistedAppState {
     pub cloud_quota: QuotaState,
     #[serde(default)]
     pub known_devices: Vec<WorkspaceDevice>,
+    #[serde(default)]
+    pub groups: Vec<BotGroup>,
+    #[serde(default)]
+    pub active_group_id: Option<String>,
 }
 
 fn default_schema_version() -> u32 {
@@ -101,7 +108,7 @@ fn default_true() -> bool {
     true
 }
 
-/// Encrypted local routing policy episodic memory item stored inside `vault.pqc.json`.
+/// Encrypted local local routing policy episodic memory item stored inside `vault.pqc.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PersonalMemoryRecord {
@@ -262,8 +269,29 @@ pub fn default_config_dir() -> PathBuf {
     home_dir().join(".config").join("eigna-bots")
 }
 
+/// Resolves a Bot's local workspace folder (`<home>/.config/eigna/workspaces/<bot-id>`).
+pub fn bot_workspace_dir_in(home: &Path, bot_id: &str) -> Result<PathBuf, String> {
+    let clean = crate::vm_runtime::sanitize_coworker_workspace_id(bot_id)?;
+    Ok(home
+        .join(".config")
+        .join("eigna")
+        .join("workspaces")
+        .join(clean))
+}
+
+/// Resolves `~/.config/eigna/workspaces/<bot-id>` for the current user.
+pub fn bot_workspace_dir(bot_id: &str) -> Result<PathBuf, String> {
+    bot_workspace_dir_in(&home_dir(), bot_id)
+}
+
+/// Legacy plaintext state path (automatically migrated into encrypted `state.pqc.json`).
 pub fn state_file_path(dir: &Path) -> PathBuf {
     dir.join("state.json")
+}
+
+/// Post-quantum encrypted local app & chat state path (`eigna-envelope-v1`, mode `0600`).
+pub fn state_pqc_file_path(dir: &Path) -> PathBuf {
+    dir.join("state.pqc.json")
 }
 
 /// Legacy v0.2.0 plaintext secrets path (automatically migrated into `vault.pqc.json`).
@@ -275,20 +303,80 @@ pub fn pq_vault_file_path(dir: &Path) -> PathBuf {
     vault_file_path(dir)
 }
 
+fn save_state_with_identity(
+    dir: &Path,
+    identity: &PqVaultIdentity,
+    state: &PersistedAppState,
+) -> Result<(), String> {
+    let envelope = identity.seal_json(state, PQ_LOCAL_STATE_AAD)?;
+    let envelope_json = serde_json::to_vec_pretty(&envelope)
+        .map_err(|err| format!("Failed to encode PQ state envelope: {err}"))?;
+    let path = state_pqc_file_path(dir);
+    write_private_file_0600(dir, &path, &envelope_json)
+}
+
+fn load_state_with_identity(dir: &Path, identity: &PqVaultIdentity) -> Option<PersistedAppState> {
+    let pqc_path = state_pqc_file_path(dir);
+    if pqc_path.exists() {
+        let raw = fs::read_to_string(&pqc_path).ok()?;
+        let envelope: PqEnvelope = serde_json::from_str(&raw).ok()?;
+        let state: PersistedAppState = identity.open_json(&envelope, PQ_LOCAL_STATE_AAD).ok()?;
+        let legacy_path = state_file_path(dir);
+        if legacy_path.exists() {
+            let _ = fs::remove_file(legacy_path);
+        }
+        return Some(state);
+    }
+
+    // Seamless migration from legacy plaintext state.json -> encrypted state.pqc.json.
+    let legacy_path = state_file_path(dir);
+    if legacy_path.exists() {
+        let raw = fs::read_to_string(&legacy_path).ok()?;
+        let state: PersistedAppState = serde_json::from_str(&raw).ok()?;
+        if save_state_with_identity(dir, identity, &state).is_ok() {
+            // Verify decryption from disk before removing the legacy plaintext file.
+            if let Ok(written_raw) = fs::read_to_string(&pqc_path) {
+                if let Ok(env) = serde_json::from_str::<PqEnvelope>(&written_raw) {
+                    if identity
+                        .open_json::<PersistedAppState>(&env, PQ_LOCAL_STATE_AAD)
+                        .is_ok()
+                    {
+                        let _ = fs::remove_file(&legacy_path);
+                    }
+                }
+            }
+        }
+        return Some(state);
+    }
+
+    None
+}
+
 pub fn load_state_from_dir(dir: &Path) -> Option<PersistedAppState> {
-    let raw = fs::read_to_string(state_file_path(dir)).ok()?;
-    serde_json::from_str(&raw).ok()
+    let identity = PqVaultIdentity::load_or_create(dir).ok()?;
+    load_state_with_identity(dir, &identity)
+}
+
+pub fn load_state_from_dir_with_store(
+    dir: &Path,
+    store: &dyn VaultKeyStore,
+) -> Option<PersistedAppState> {
+    let identity = PqVaultIdentity::load_or_create_with_store(dir, store).ok()?;
+    load_state_with_identity(dir, &identity)
 }
 
 pub fn save_state_to_dir(dir: &Path, state: &PersistedAppState) -> Result<(), String> {
-    fs::create_dir_all(dir)
-        .map_err(|err| format!("Failed to create config directory {}: {err}", dir.display()))?;
-    let json = serde_json::to_string_pretty(state)
-        .map_err(|err| format!("Failed to serialize state: {err}"))?;
-    let path = state_file_path(dir);
-    let tmp = dir.join(format!(".state.json.tmp.{}", std::process::id()));
-    fs::write(&tmp, json).map_err(|err| format!("Failed to write {}: {err}", tmp.display()))?;
-    fs::rename(&tmp, &path).map_err(|err| format!("Failed to replace {}: {err}", path.display()))
+    let identity = PqVaultIdentity::load_or_create(dir)?;
+    save_state_with_identity(dir, &identity, state)
+}
+
+pub fn save_state_to_dir_with_store(
+    dir: &Path,
+    state: &PersistedAppState,
+    store: &dyn VaultKeyStore,
+) -> Result<(), String> {
+    let identity = PqVaultIdentity::load_or_create_with_store(dir, store)?;
+    save_state_with_identity(dir, &identity, state)
 }
 
 /// Loads secrets from the post-quantum encrypted vault (`vault.pqc.json`), seamlessly
@@ -318,7 +406,9 @@ pub fn load_secrets_with_status(dir: &Path) -> (SecretStore, PqVaultStatus) {
             // Backward-compatible upgrade from v0.3.x `eigna-pqc-env-v1` -> `eigna-envelope-v1`.
             if let Ok(legacy_plaintext) = open_legacy_v1_vault(dir, &raw) {
                 if let Ok(store) = serde_json::from_slice::<SecretStore>(&legacy_plaintext) {
-                    let _ = seal_store_with_identity(dir, &identity, &store);
+                    if seal_store_with_identity(dir, &identity, &store).is_ok() {
+                        secure_zero_and_remove_file(&legacy_identity_file_path(dir));
+                    }
                     return (store, identity.status(true, false));
                 }
             }
@@ -345,7 +435,7 @@ pub fn load_secrets_with_status(dir: &Path) -> (SecretStore, PqVaultStatus) {
     (empty, identity.status(sealed_ok, false))
 }
 
-/// Seals a composite-signed offline HQ entitlement receipt into `secrets` using the device identity.
+/// Seals a composite-signed offline workspace admin entitlement receipt into `secrets` using the device identity.
 pub fn issue_and_store_hq_entitlement(
     dir: &Path,
     secrets: &mut SecretStore,
@@ -364,7 +454,7 @@ pub fn issue_and_store_hq_entitlement(
     Ok(receipt)
 }
 
-/// Verifies that `secrets` holds a valid composite-signed (`Ed25519 + ML-DSA-87`) HQ entitlement
+/// Verifies that `secrets` holds a valid composite-signed (`Ed25519 + ML-DSA-87`) workspace admin entitlement
 /// receipt matching `account` for offline use. Fails closed on any missing or tampered receipt.
 pub fn verify_stored_hq_entitlement(
     dir: &Path,
@@ -441,7 +531,7 @@ pub fn export_encrypted_backup(dir: &Path, secrets: &SecretStore) -> Result<Path
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pq_vault::identity_file_path;
+    use crate::pq_vault::{identity_file_path, MemoryKeyStore};
     use eigna_sandboxd::{CloudVmPowerState, SandboxRuntimeMode};
 
     fn unique_temp_dir(label: &str) -> PathBuf {
@@ -460,13 +550,15 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_state_and_pq_sealed_vault_with_0600_permissions() {
+    fn round_trips_encrypted_state_pqc_and_pq_sealed_vault_with_0600_permissions() {
         let dir = unique_temp_dir("roundtrip");
+        let secret_chat_line = "TOP_SECRET_LOCAL_CHAT_PHRASE_94812";
         let persisted = PersistedAppState {
             schema_version: 2,
             user_name: "Alex".into(),
             company: "Alex's Workspace".into(),
             theme_mode: ThemeMode::Dark,
+            ui_font: UiFontFamily::Geist,
             eigna_api_base: DEFAULT_EIGNA_API_BASE.into(),
             coworkers: vec![CoWorker {
                 id: "cw-general".into(),
@@ -480,30 +572,37 @@ mod tests {
                 model_id: Some("eigna-base".into()),
                 harness_id: None,
                 reasoning_effort: crate::engines::ReasoningEffort::High,
+                speed_tier: crate::engines::SpeedTier::Standard,
                 runtime_mode: SandboxRuntimeMode::LocalFree,
                 cloud_vm_state: CloudVmPowerState::LocalOnly,
                 host_device_id: None,
+                is_orchestrator: true,
+                pinned: true,
             }],
             conversations: vec![ConversationSummary {
                 id: "conv-1".into(),
                 title: "First chat".into(),
                 coworker_id: "cw-general".into(),
-                preview: "Hello".into(),
+                preview: secret_chat_line.into(),
                 updated_at: "Now".into(),
                 has_unread: false,
                 engine_account_id: None,
                 model_override: None,
+                group_id: None,
             }],
             messages_by_conversation: HashMap::from([(
                 "conv-1".into(),
                 vec![ChatMessage {
                     id: "m-1".into(),
                     role: "user".into(),
-                    content: "Hello".into(),
+                    content: secret_chat_line.into(),
                     timestamp: "Now".into(),
                     engine_label: None,
                     routing_receipt: None,
                     reasoning_content: Some("Weighing greeting options.".into()),
+                    handoffs: Vec::new(),
+                    sender_bot_id: None,
+                    generated_media: None,
                 }],
             )]),
             engine_accounts: Vec::new(),
@@ -527,7 +626,7 @@ mod tests {
             show_plugins_notice: false,
             eigna_only_mode: true,
             auto_router_enabled: true,
-            learn_from_external_harnesses: true,
+            learn_from_external_harnesses: false,
             markets_mcp_url: DEFAULT_MARKETS_MCP_URL.into(),
             eigna_account: Some(EignaAccount {
                 user_id: "usr-1".into(),
@@ -545,9 +644,20 @@ mod tests {
             shared_vm_config: SharedVmConfig::default(),
             cloud_quota: QuotaState::default(),
             known_devices: Vec::new(),
+            groups: Vec::new(),
+            active_group_id: None,
         };
 
         save_state_to_dir(&dir, &persisted).unwrap();
+
+        // Plaintext state.json must NOT be written; chat text must NEVER appear in state.pqc.json!
+        assert!(!state_file_path(&dir).exists());
+        assert!(state_pqc_file_path(&dir).exists());
+        let state_pqc_raw = fs::read_to_string(state_pqc_file_path(&dir)).unwrap();
+        assert!(state_pqc_raw.contains("eigna-envelope-v1"));
+        assert!(!state_pqc_raw.contains(secret_chat_line));
+        assert!(!state_pqc_raw.contains("alex@acme.example"));
+
         let loaded = load_state_from_dir(&dir).unwrap();
         assert_eq!(loaded, persisted);
 
@@ -573,6 +683,8 @@ mod tests {
 
         let (mut loaded_secrets, status) = load_secrets_with_status(&dir);
         assert!(status.vault_encrypted);
+        assert!(status.vault_key_in_keychain);
+        assert!(!identity_file_path(&dir).exists());
         assert!(verify_stored_hq_entitlement(&dir, &loaded_secrets, acc_ref));
         assert_eq!(loaded_secrets.eigna_key(), Some("eigna_test_key_123"));
         assert_eq!(
@@ -599,8 +711,8 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let vault_meta = fs::metadata(pq_vault_file_path(&dir)).unwrap();
             assert_eq!(vault_meta.permissions().mode() & 0o777, 0o600);
-            let id_meta = fs::metadata(identity_file_path(&dir)).unwrap();
-            assert_eq!(id_meta.permissions().mode() & 0o777, 0o600);
+            let state_meta = fs::metadata(state_pqc_file_path(&dir)).unwrap();
+            assert_eq!(state_meta.permissions().mode() & 0o777, 0o600);
         }
 
         // Exported backup must be valid PQ ciphertext containing zero plaintext secrets.
@@ -631,6 +743,7 @@ mod tests {
         let (loaded, status) = load_secrets_with_status(&dir);
         assert!(status.vault_encrypted);
         assert!(status.migrated_from_plaintext);
+        assert!(status.vault_key_in_keychain);
         assert_eq!(loaded.eigna_key(), Some("eigna_sk_legacy_migrate_99"));
         assert_eq!(loaded.engine_key("eng-1"), Some("sk-legacy-abc"));
 
@@ -639,6 +752,71 @@ mod tests {
         assert!(pq_vault_file_path(&dir).exists());
         let vault_raw = fs::read_to_string(pq_vault_file_path(&dir)).unwrap();
         assert!(!vault_raw.contains("eigna_sk_legacy_migrate_99"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_plaintext_state_json_to_encrypted_state_pqc_and_deletes_plaintext() {
+        let dir = unique_temp_dir("migrate-state-pqc");
+        let legacy_secret_msg = "CONFIDENTIAL_BOARD_NOTES_XYZZY";
+        let legacy_state = format!(
+            r#"{{
+                "schemaVersion": 2,
+                "userName": "Alex",
+                "company": "Eigna",
+                "themeMode": "dark",
+                "coworkers": [],
+                "conversations": [{{
+                    "id": "conv-1",
+                    "title": "Board review",
+                    "coworker_id": "cw-general",
+                    "preview": "{legacy_secret_msg}",
+                    "updated_at": "Now"
+                }}],
+                "messagesByConversation": {{
+                    "conv-1": [{{
+                        "id": "m-1",
+                        "role": "user",
+                        "content": "{legacy_secret_msg}",
+                        "timestamp": "Now"
+                    }}]
+                }},
+                "engineAccounts": [],
+                "coworkerEngineBindings": [],
+                "routines": [],
+                "selectedCoworkerId": "cw-general",
+                "selectedConversationId": "conv-1"
+            }}"#
+        );
+        fs::write(state_file_path(&dir), &legacy_state).unwrap();
+        assert!(state_file_path(&dir).exists());
+        assert!(!state_pqc_file_path(&dir).exists());
+
+        let store = MemoryKeyStore::new();
+        let loaded = load_state_from_dir_with_store(&dir, &store)
+            .expect("legacy state.json should migrate cleanly");
+        assert_eq!(loaded.ui_font, UiFontFamily::System);
+        // Opt-in default: legacy state without learnFromExternalHarnesses MUST default to false.
+        assert!(!loaded.learn_from_external_harnesses);
+        assert_eq!(
+            loaded.messages_by_conversation["conv-1"][0].content,
+            legacy_secret_msg
+        );
+
+        // Plaintext state.json must be deleted and state.pqc.json must contain zero plaintext chat.
+        assert!(!state_file_path(&dir).exists());
+        assert!(state_pqc_file_path(&dir).exists());
+        let pqc_raw = fs::read_to_string(state_pqc_file_path(&dir)).unwrap();
+        assert!(pqc_raw.contains("eigna-envelope-v1"));
+        assert!(!pqc_raw.contains(legacy_secret_msg));
+
+        // Re-reading from encrypted state.pqc.json with the same keychain store restores exact chat.
+        let reloaded = load_state_from_dir_with_store(&dir, &store).unwrap();
+        assert_eq!(
+            reloaded.messages_by_conversation["conv-1"][0].content,
+            legacy_secret_msg
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -671,5 +849,30 @@ mod tests {
             resolve_home_dir_from(None, Some(""), None, Some("")),
             PathBuf::from(".")
         );
+    }
+
+    #[test]
+    fn legacy_state_json_without_ui_font_defaults_to_system_and_opt_in_learning_false() {
+        let dir = unique_temp_dir("legacy-font");
+        let legacy_state = r#"{
+            "schemaVersion": 2,
+            "userName": "Alex",
+            "company": "Eigna",
+            "themeMode": "dark",
+            "coworkers": [],
+            "conversations": [],
+            "engineAccounts": [],
+            "coworkerEngineBindings": [],
+            "routines": [],
+            "selectedCoworkerId": "cw-general",
+            "selectedConversationId": "conv-1"
+        }"#;
+        fs::write(state_file_path(&dir), legacy_state).unwrap();
+        let loaded = load_state_from_dir(&dir).expect("legacy state.json should deserialize");
+        assert_eq!(loaded.ui_font, UiFontFamily::System);
+        assert!(!loaded.learn_from_external_harnesses);
+        assert!(state_pqc_file_path(&dir).exists());
+        assert!(!state_file_path(&dir).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

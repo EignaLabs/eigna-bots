@@ -7,8 +7,8 @@ use crate::bot_spawner::{
 use crate::engines::{AuthMode, EngineAccount, EngineKind};
 use crate::harness_icons::render_harness_inline_icon;
 use crate::state::{
-    AppState, CloudVmPowerState, ForgeBindingChoice, QuotaDecision, Route, SandboxRuntimeMode,
-    SettingsTab, EIGNA_ACCOUNT_ENGINE_ID,
+    AppState, CloudVmPowerState, ForgeBindingChoice, QuotaDecision, SandboxRuntimeMode,
+    EIGNA_ACCOUNT_ENGINE_ID,
 };
 use crate::storage::SecretStore;
 use crate::theme::EignaBotsTheme;
@@ -356,9 +356,12 @@ pub fn forge_coworker_with_binding(
         model_id: None,
         harness_id: None,
         reasoning_effort: crate::engines::ReasoningEffort::default(),
+        speed_tier: crate::engines::SpeedTier::default(),
         runtime_mode,
         cloud_vm_state,
         host_device_id,
+        is_orchestrator: false,
+        pinned: true,
     };
     state.coworkers.push(coworker.clone());
     state.sync_cloud_quota_counts();
@@ -1490,6 +1493,7 @@ pub fn render_forge(
                                                             "Eigna Cloud requires a Pro Cloud ($29/mo) or Team plan. Local Bots on this computer remain free."
                                                                 .into(),
                                                         );
+                                                        this.state.open_cloud_subscribe_modal();
                                                     } else {
                                                         this.state.cloud_upgrade_notice = None;
                                                     }
@@ -1607,16 +1611,14 @@ pub fn render_forge(
                                                     .bg(theme.accent)
                                                     .text_color(theme.accent_ink)
                                                     .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .font_weight(FontWeight::SEMIBOLD)
                                                     .on_click(cx.listener(
                                                         |this, _ev, _window, cx| {
-                                                            this.state.route = Route::Settings;
-                                                            this.state.settings_tab =
-                                                                SettingsTab::General;
+                                                            this.state.open_cloud_subscribe_modal();
                                                             cx.notify();
                                                         },
                                                     ))
-                                                    .child("Cloud & credits"),
+                                                    .child("Subscribe"),
                                             ),
                                     )
                                 })
@@ -1651,49 +1653,6 @@ pub fn render_forge(
                                                 .child("Switch anytime"),
                                         ),
                                 )
-                                .when(state.eigna_only_mode, |el| {
-                                    el.child(
-                                        div()
-                                            .w_full()
-                                            .px_3p5()
-                                            .py_2()
-                                            .rounded_lg()
-                                            .bg(theme.warn_bg)
-                                            .border_1()
-                                            .border_color(theme.warn_ink)
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(theme.warn_ink)
-                                                    .child("Private mode is on. External harnesses are blocked."),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("forge-switch-copilot-fusion")
-                                                    .px_3()
-                                                    .py_1()
-                                                    .rounded_full()
-                                                    .cursor_pointer()
-                                                    .bg(theme.accent)
-                                                    .text_color(theme.accent_ink)
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .on_click(cx.listener(
-                                                        |this, _ev, _window, cx| {
-                                                            if this.state.eigna_only_mode {
-                                                                this.toggle_eigna_only_mode(cx);
-                                                            }
-                                                        },
-                                                    ))
-                                                    .child("Allow external"),
-                                            ),
-                                    )
-                                })
                                 .child(
                                     div()
                                         .flex()

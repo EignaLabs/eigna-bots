@@ -1,5 +1,130 @@
 export type ThemeMode = "light" | "dark";
 
+export type UiFontFamily =
+  | "system"
+  | "inter"
+  | "geist"
+  | "ibm-plex-sans"
+  | "onest"
+  | "mono";
+
+export interface UiFontOption {
+  id: UiFontFamily;
+  label: string;
+  subtitle: string;
+  sample: string;
+}
+
+export interface FontWeightSet {
+  regular?: string;
+  medium?: string;
+  semibold?: string;
+  bold?: string;
+}
+
+export const DEFAULT_UI_FONT: UiFontFamily = "system";
+
+export const UI_FONT_OPTIONS: readonly UiFontOption[] = [
+  {
+    id: "system",
+    label: "System",
+    subtitle: "Native OS UI",
+    sample: "Aa · Clean workspace",
+  },
+  {
+    id: "inter",
+    label: "Inter",
+    subtitle: "Crisp modern sans",
+    sample: "Aa · Clean workspace",
+  },
+  {
+    id: "geist",
+    label: "Geist",
+    subtitle: "Sharp neo-grotesque",
+    sample: "Aa · Clean workspace",
+  },
+  {
+    id: "ibm-plex-sans",
+    label: "IBM Plex Sans",
+    subtitle: "Swiss technical",
+    sample: "Aa · Clean workspace",
+  },
+  {
+    id: "onest",
+    label: "Onest",
+    subtitle: "Geometric humanist",
+    sample: "Aa · Clean workspace",
+  },
+  {
+    id: "mono",
+    label: "Mono",
+    subtitle: "Tabular monospace",
+    sample: "Aa · Clean workspace",
+  },
+] as const;
+
+export function isUiFontFamily(value: unknown): value is UiFontFamily {
+  return (
+    value === "system" ||
+    value === "inter" ||
+    value === "geist" ||
+    value === "ibm-plex-sans" ||
+    value === "onest" ||
+    value === "mono"
+  );
+}
+
+export function uiFontOptionFor(id: UiFontFamily): UiFontOption {
+  return UI_FONT_OPTIONS.find((item) => item.id === id) ?? UI_FONT_OPTIONS[0];
+}
+
+export function fontSetForFamily(
+  family: UiFontFamily,
+  platformOs = "ios"
+): FontWeightSet {
+  switch (family) {
+    case "system":
+      return {};
+    case "inter":
+      return {
+        regular: "Inter-Regular",
+        medium: "Inter-Medium",
+        semibold: "Inter-SemiBold",
+        bold: "Inter-Bold",
+      };
+    case "geist":
+      return {
+        regular: "Geist-Regular",
+        medium: "Geist-Medium",
+        semibold: "Geist-SemiBold",
+        bold: "Geist-Bold",
+      };
+    case "ibm-plex-sans":
+      return {
+        regular: "IBMPlexSans-Regular",
+        medium: "IBMPlexSans-Medium",
+        semibold: "IBMPlexSans-SemiBold",
+        bold: "IBMPlexSans-Bold",
+      };
+    case "onest":
+      return {
+        regular: "Onest-Regular",
+        medium: "Onest-Medium",
+        semibold: "Onest-SemiBold",
+        bold: "Onest-Bold",
+      };
+    case "mono": {
+      const mono = platformOs === "ios" ? "Menlo" : "monospace";
+      return {
+        regular: mono,
+        medium: mono,
+        semibold: mono,
+        bold: mono,
+      };
+    }
+  }
+}
+
 export interface EignaThemePalette {
   mode: ThemeMode;
   // 4-step surface elevation ladder (DESIGN.md Interference v1.0)

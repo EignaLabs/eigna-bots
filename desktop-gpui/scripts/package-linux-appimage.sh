@@ -47,9 +47,6 @@ chmod +x "$APPDIR/usr/bin/eigna-bots-desktop"
 strip --strip-unneeded "$APPDIR/usr/bin/eigna-bots-desktop" 2>/dev/null || true
 
 ICON_SRC="$ROOT_DIR/desktop-gpui/assets/icon.png"
-if [[ ! -f "$ICON_SRC" ]]; then
-  ICON_SRC="$ROOT_DIR/desktop/src-tauri/icons/icon.png"
-fi
 if [[ -f "$ICON_SRC" ]]; then
   cp "$ICON_SRC" "$APPDIR/eigna-bots.png"
   cp "$ICON_SRC" "$APPDIR/.DirIcon"

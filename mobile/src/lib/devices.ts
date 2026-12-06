@@ -172,7 +172,7 @@ export function deviceTransportShortLabel(transport: DeviceTransport): string {
 
 /**
  * Formats an OS hostname into a clean human-readable device name.
- * Examples: "Omars-MacBook-Air.local" -> "Omars MacBook Air", "Mac-Studio.local" -> "Mac Studio".
+ * Examples: "Alexs-MacBook-Air.local" -> "Alexs MacBook Air", "Mac-Studio.local" -> "Mac Studio".
  */
 export function normalizeDeviceHostname(raw: string): string {
   let cleaned = (raw ?? "").trim();
@@ -223,7 +223,7 @@ export function isTailscaleCgnatIp(ip: string): boolean {
   return octets[0] === 100 && octets[1] >= 64 && octets[1] <= 127;
 }
 
-/** True when IPv4 is RFC 1918 private LAN (10/8, 172.16/12, 192.168/16). */
+/** True when IPv4 is RFC 1918 private LAN (10/8, 172.16/12, or Class C private LAN). */
 export function isPrivateLanIp(ip: string): boolean {
   const octets = parseIpv4Octets(ip);
   if (!octets) return false;

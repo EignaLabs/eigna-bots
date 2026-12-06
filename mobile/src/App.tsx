@@ -1,10 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import {
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from "react-native";
 import { StatusBar } from "expo-status-bar";
 import { useFonts } from "expo-font";
 import * as Linking from "expo-linking";
 import * as WebBrowser from "expo-web-browser";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
+import { Avatar } from "./components/Avatar";
 import { Drawer } from "./components/Drawer";
 import { HarnessBrandIcon } from "./components/HarnessBrandIcon";
 import { PluginBrandIcon } from "./components/PluginBrandIcon";
@@ -23,12 +33,17 @@ import {
   applyBucketSyncIds,
   applyCoworkerPreferences,
   applyCurrentDevice,
+  applySyncedCloudPlan,
   applySyncedDevices,
   AppRoute,
   AppState,
+  BotHandoffEvent,
+  CloudSubscribePlan,
+  cloudSubscribeUrl,
   conversationUsesEignaModel,
   CoWorkerModelChoice,
   createBotFromSpawnProposal,
+  createBotGroup,
   createForgedCoworker,
   createInitialAppState,
   decideInlineApproval,
@@ -37,18 +52,27 @@ import {
   effectiveModelLabelForConversation,
   loadCoworkerPreferences,
   loadMorePlugins,
+  loadUiFontPreference,
   markLearningObservationFeedback,
+  openBotGroup,
+  openBotWorkspace,
   reasoningEffortForCoworker,
   recordSpawnProposal,
   resolvedHarnessKindForConversation,
+  resolveGroupTurnTarget,
   saveCoworkerPreferences,
+  saveUiFontPreference,
+  SandboxRuntimeMode,
   selectConversation,
   setConversationModelChoice,
   setCoworkerHostDevice,
   setCoworkerReasoningEffort,
   setCoworkerRuntimeMode,
+  setCoworkerSpeedTier,
   SettingsTab,
   startNewConversation,
+  toggleBotPin,
+  toggleGroupPin,
   toggleSpawnProposalChoice,
 } from "./lib/appState";
 import {
@@ -79,12 +103,14 @@ import {
   DEFAULT_EIGNA_MODEL_ID,
   exchangeEignaHandoff,
   fetchEignaModels,
+  fetchEignaSessionWithPlan,
   generatePkceS256,
   HANDOFF_POLL_INTERVAL_MS,
   normalizeGatewayUrl,
   ReasoningEffort,
   reasoningEffortLabel,
   sendEignaChatCompletion,
+  SpeedTier,
   startEignaHandoff,
   switchEignaOrg,
 } from "./lib/gatewayApi";
@@ -106,7 +132,7 @@ import { RoutinesScreen } from "./screens/RoutinesScreen";
 import { SettingsScreen } from "./screens/SettingsScreen";
 import { SharedVmScreen } from "./screens/SharedVmScreen";
 import { ThemeProvider, useTheme } from "./theme/ThemeContext";
-import { FONTS, ThemeMode } from "./theme/tokens";
+import { FONTS, ThemeMode, UiFontFamily } from "./theme/tokens";
 
 function readLocalVisualQaScene(): string | null {
   if (Platform.OS !== "web" || typeof window === "undefined") return null;
@@ -155,14 +181,12 @@ function applyLocalVisualQaScene(base: AppState, scene: string): AppState {
         ...approvedBase,
         route: "home",
         themeMode: "light",
-        eignaOnlyMode: true,
       };
     case "home-dark":
       return {
         ...approvedBase,
         route: "home",
         themeMode: "dark",
-        eignaOnlyMode: true,
       };
     case "drawer-unread":
       return {
@@ -170,7 +194,6 @@ function applyLocalVisualQaScene(base: AppState, scene: string): AppState {
         route: "home",
         themeMode: "light",
         drawerOpen: true,
-        eignaOnlyMode: true,
       };
     case "chat-approval":
       return {
@@ -178,7 +201,7 @@ function applyLocalVisualQaScene(base: AppState, scene: string): AppState {
         route: "chat",
         themeMode: "light",
         selectedConversationId: "conv-markets",
-        selectedCoworkerId: "cw-markets",
+        selectedCoworkerId: "cw-general",
       };
     case "chat-thinking":
     case "chat-picker":
@@ -187,9 +210,9 @@ function applyLocalVisualQaScene(base: AppState, scene: string): AppState {
         route: "chat",
         themeMode: "dark",
         selectedConversationId: "conv-coding",
-        selectedCoworkerId: "cw-coding",
+        selectedCoworkerId: "cw-general",
         coworkers: approvedBase.coworkers.map((c) =>
-          c.id === "cw-coding"
+          c.id === "cw-general"
             ? {
                 ...c,
                 modelChoice: { kind: "eigna", modelId: "mod-coding-v1" },
@@ -203,7 +226,6 @@ function applyLocalVisualQaScene(base: AppState, scene: string): AppState {
         ...approvedBase,
         route: "forge",
         themeMode: "light",
-        eignaOnlyMode: true,
       };
     case "plugins":
       return {
@@ -240,6 +262,18 @@ function applyLocalVisualQaScene(base: AppState, scene: string): AppState {
 
 export default function App() {
   const [fontsLoaded] = useFonts({
+    "Inter-Regular": require("../assets/fonts/Inter-Regular.ttf"),
+    "Inter-Medium": require("../assets/fonts/Inter-Medium.ttf"),
+    "Inter-SemiBold": require("../assets/fonts/Inter-SemiBold.ttf"),
+    "Inter-Bold": require("../assets/fonts/Inter-Bold.ttf"),
+    "Geist-Regular": require("../assets/fonts/Geist-Regular.ttf"),
+    "Geist-Medium": require("../assets/fonts/Geist-Medium.ttf"),
+    "Geist-SemiBold": require("../assets/fonts/Geist-SemiBold.ttf"),
+    "Geist-Bold": require("../assets/fonts/Geist-Bold.ttf"),
+    "IBMPlexSans-Regular": require("../assets/fonts/IBMPlexSans-Regular.ttf"),
+    "IBMPlexSans-Medium": require("../assets/fonts/IBMPlexSans-Medium.ttf"),
+    "IBMPlexSans-SemiBold": require("../assets/fonts/IBMPlexSans-SemiBold.ttf"),
+    "IBMPlexSans-Bold": require("../assets/fonts/IBMPlexSans-Bold.ttf"),
     "Onest-Regular": require("../assets/fonts/Onest-Regular.ttf"),
     "Onest-Medium": require("../assets/fonts/Onest-Medium.ttf"),
     "Onest-SemiBold": require("../assets/fonts/Onest-SemiBold.ttf"),
@@ -256,13 +290,22 @@ export default function App() {
     setState((prev) => ({ ...prev, themeMode: mode }));
   };
 
+  const setUiFont = (font: UiFontFamily) => {
+    setState((prev) => ({ ...prev, uiFont: font }));
+  };
+
   if (!fontsLoaded && Platform.OS !== "web") {
     return null;
   }
 
   return (
     <SafeAreaProvider>
-      <ThemeProvider mode={state.themeMode} setMode={setThemeMode}>
+      <ThemeProvider
+        mode={state.themeMode}
+        setMode={setThemeMode}
+        uiFont={state.uiFont}
+        setUiFont={setUiFont}
+      >
         <AppShell state={state} setState={setState} />
       </ThemeProvider>
     </SafeAreaProvider>
@@ -279,6 +322,176 @@ const AppShell: React.FC<{
   const pollRunRef = useRef(0);
   const qaScene = readLocalVisualQaScene();
   const [chatPickerOpen, setChatPickerOpen] = useState(qaScene === "chat-picker");
+  const [createGroupOpen, setCreateGroupOpen] = useState(false);
+  const [createGroupName, setCreateGroupName] = useState("");
+  const [createGroupMemberIds, setCreateGroupMemberIds] = useState<string[]>([]);
+  const [createGroupError, setCreateGroupError] = useState<string | null>(null);
+  const [cloudSubscribeOpen, setCloudSubscribeOpen] = useState(false);
+  const [selectedCloudPlan, setSelectedCloudPlan] =
+    useState<CloudSubscribePlan>("pro_cloud");
+  const [cloudSubscribeStatus, setCloudSubscribeStatus] = useState<
+    string | null
+  >(null);
+  const [refreshingCloudPlan, setRefreshingCloudPlan] = useState(false);
+
+  const openCloudSubscribeModal = () => {
+    setSelectedCloudPlan("pro_cloud");
+    setCloudSubscribeStatus(null);
+    setState((prev) => ({ ...prev, drawerOpen: false }));
+    setCloudSubscribeOpen(true);
+  };
+
+  const closeCloudSubscribeModal = () => {
+    setCloudSubscribeOpen(false);
+    setCloudSubscribeStatus(null);
+  };
+
+  const handleSetBotRuntimeMode = (
+    coworkerId: string,
+    mode: SandboxRuntimeMode
+  ) => {
+    let shouldOpenSubscribe = false;
+    setState((prev) => {
+      const res = setCoworkerRuntimeMode(prev, coworkerId, mode);
+      if (
+        mode === "eigna_cloud" &&
+        res.error &&
+        prev.cloudQuota.plan === "free_local"
+      ) {
+        shouldOpenSubscribe = true;
+      }
+      return res.nextState;
+    });
+    if (shouldOpenSubscribe) {
+      openCloudSubscribeModal();
+    }
+  };
+
+  const handleOpenCloudCheckout = () => {
+    const url = cloudSubscribeUrl(selectedCloudPlan, "eigna-bots-mobile");
+    setCloudSubscribeStatus(
+      "Finish checkout in your browser, then tap Refresh plan."
+    );
+    setState((prev) => ({
+      ...prev,
+      statusBanner: "Opened Eigna Cloud checkout on app.eigna.ai.",
+    }));
+    Linking.openURL(url).catch(() => {
+      setCloudSubscribeStatus(
+        "Could not open browser. Visit app.eigna.ai/billing/cloud."
+      );
+    });
+  };
+
+  const handleRefreshCloudPlan = async () => {
+    if (refreshingCloudPlan) return;
+    if (!state.sessionCookie) {
+      if (state.apiKey) {
+        await handleSyncModels(state.gatewayUrl, null, state.apiKey);
+        await handleSyncDevices(false);
+        setCloudSubscribeStatus(
+          "Workspace synced. Sign in with your Eigna account to sync plan billing."
+        );
+      } else {
+        setCloudSubscribeStatus(
+          "Sign in with your Eigna account first, then tap Refresh plan after checkout."
+        );
+      }
+      return;
+    }
+
+    setRefreshingCloudPlan(true);
+    setCloudSubscribeStatus("Checking your Eigna Cloud plan...");
+    try {
+      const { account, cloudPlan } = await fetchEignaSessionWithPlan(
+        state.gatewayUrl,
+        state.sessionCookie
+      );
+      await handleSyncModels(state.gatewayUrl, state.sessionCookie, state.apiKey);
+      void handleSyncDevices(false);
+      let unlocked = false;
+      setState((prev) => {
+        const withAcc = { ...prev, account };
+        if (!cloudPlan) return withAcc;
+        const applied = applySyncedCloudPlan(withAcc, cloudPlan);
+        unlocked = applied.unlocked;
+        return unlocked
+          ? {
+              ...applied.nextState,
+              statusBanner: "Eigna Cloud plan active. Isolated Cloud VMs unlocked.",
+            }
+          : applied.nextState;
+      });
+      if (unlocked) {
+        closeCloudSubscribeModal();
+      } else {
+        setCloudSubscribeStatus(
+          "Workspace synced. Plan is still Free Local. Finish Stripe checkout on app.eigna.ai, then tap Refresh plan again."
+        );
+      }
+    } catch (err) {
+      setCloudSubscribeStatus(
+        err instanceof Error
+          ? `Could not refresh plan right now (${err.message}).`
+          : "Could not refresh plan right now. Try again after checkout."
+      );
+    } finally {
+      setRefreshingCloudPlan(false);
+    }
+  };
+
+  const openCreateGroupModal = (preselectBotId?: string) => {
+    setCreateGroupName("");
+    setCreateGroupError(null);
+    setCreateGroupMemberIds(
+      preselectBotId && state.coworkers.some((c) => c.id === preselectBotId)
+        ? [preselectBotId]
+        : []
+    );
+    setState((prev) => ({ ...prev, drawerOpen: false }));
+    setCreateGroupOpen(true);
+  };
+
+  const toggleGroupMemberSelection = (botId: string) => {
+    setCreateGroupError(null);
+    setCreateGroupMemberIds((prev) =>
+      prev.includes(botId) ? prev.filter((id) => id !== botId) : [...prev, botId]
+    );
+  };
+
+  const handleSubmitCreateGroup = () => {
+    const res = createBotGroup(state, createGroupName, createGroupMemberIds);
+    if (res.error || !res.group) {
+      setCreateGroupError(res.error ?? "Could not create group.");
+      return;
+    }
+    const createdGroupId = res.group.id;
+    setCreateGroupOpen(false);
+    setCreateGroupName("");
+    setCreateGroupMemberIds([]);
+    setCreateGroupError(null);
+    setState((prev) => {
+      const created = createBotGroup(prev, createGroupName, createGroupMemberIds);
+      if (created.error || !created.group) return prev;
+      return openBotGroup(created.nextState, created.group.id);
+    });
+    void createdGroupId;
+  };
+
+  const handleOpenHandoffTarget = (event: BotHandoffEvent) => {
+    setState((prev) => {
+      if (event.targetGroupId) {
+        return openBotGroup(prev, event.targetGroupId);
+      }
+      if (event.targetConversationId) {
+        return selectConversation(prev, event.targetConversationId);
+      }
+      if (event.toBotId) {
+        return openBotWorkspace(prev, event.toBotId);
+      }
+      return prev;
+    });
+  };
 
   const stopPolling = () => {
     pollRunRef.current += 1;
@@ -288,7 +501,7 @@ const AppShell: React.FC<{
     }
   };
 
-  // Restore verified HQ-approved entitlement and per-Bot model/effort prefs on launch.
+  // Restore verified workspace-approved entitlement and per-Bot model/effort prefs on launch.
   useEffect(() => {
     if (readLocalVisualQaScene()) return;
     let mounted = true;
@@ -297,6 +510,7 @@ const AppShell: React.FC<{
         gate,
         storedKey,
         savedPrefs,
+        savedUiFont,
         savedObservations,
         savedLearnToggle,
         storedDevice,
@@ -304,6 +518,7 @@ const AppShell: React.FC<{
         restoreApprovedEntitlement(store),
         loadApiKey(store),
         loadCoworkerPreferences(store),
+        loadUiFontPreference(store),
         loadLearningObservations(store),
         loadLearningToggle(store),
         loadOrCreateStoredMobileDevice(store, { platformOs: Platform.OS }),
@@ -313,6 +528,7 @@ const AppShell: React.FC<{
         const withPrefs: AppState = applyCurrentDevice(
           {
             ...applyCoworkerPreferences(prev, savedPrefs),
+            uiFont: savedUiFont,
             learningObservations: savedObservations,
             learnFromExternalHarnesses: savedLearnToggle,
           },
@@ -789,6 +1005,14 @@ const AppShell: React.FC<{
   const handleSyncLearningBucket = async (
     overrideObs?: AppState["learningObservations"]
   ) => {
+    if (!state.learnFromExternalHarnesses) {
+      setState((prev) => ({
+        ...prev,
+        statusBanner:
+          "Cross-harness auto-learning is off. Turn it on in Settings to sync observations.",
+      }));
+      return;
+    }
     const list = overrideObs ?? state.learningObservations;
     setState((prev) => ({ ...prev, syncingLearningBucket: true }));
     const report = await syncObservationsToBucket(
@@ -812,7 +1036,13 @@ const AppShell: React.FC<{
   const handleSendMessage = async (text: string, targetConvId?: string) => {
     const convId = targetConvId ?? state.selectedConversationId;
     const conv = state.conversations.find((c) => c.id === convId);
-    const cwId = conv?.coworkerId ?? state.selectedCoworkerId;
+    const activeGroupId = state.activeGroupId ?? conv?.groupId ?? null;
+    const cwId =
+      (activeGroupId
+        ? resolveGroupTurnTarget(state, activeGroupId, text)
+        : null) ??
+      conv?.coworkerId ??
+      state.selectedCoworkerId;
     const cw = state.coworkers.find((c) => c.id === cwId) ?? state.coworkers[0];
 
     const userMsg = {
@@ -828,13 +1058,15 @@ const AppShell: React.FC<{
       content: m.content,
     }));
 
-    const spawnProposal = buildSpawnProposal(
-      convId,
-      text,
-      state.models,
-      `sp-${convId}-${Date.now()}`,
-      state.harnesses
-    );
+    const spawnProposal = cw.isOrchestrator
+      ? buildSpawnProposal(
+          convId,
+          text,
+          state.models,
+          `sp-${convId}-${Date.now()}`,
+          state.harnesses
+        )
+      : null;
 
     setState((prev) => {
       const withMsg = appendMessageToConversation(prev, convId, userMsg);
@@ -887,6 +1119,7 @@ const AppShell: React.FC<{
           ? sourceHarnessLabel
           : modelMeta?.name ?? result.modelId,
         routingReceipt: state.eignaOnlyMode ? "Private · Local" : "Shielded",
+        senderBotId: cw.id,
       };
 
       const capturedObs = captureExternalHarnessTurn(
@@ -1027,6 +1260,14 @@ const AppShell: React.FC<{
     });
   };
 
+  const handleSelectSpeedTier = (coworkerId: string, tier: SpeedTier) => {
+    setState((prev) => {
+      const next = setCoworkerSpeedTier(prev, coworkerId, tier);
+      saveCoworkerPreferences(store, next.coworkers).catch(() => {});
+      return next;
+    });
+  };
+
   const handleCreateRoutine = (draft: RoutineDraft) => {
     setState((prev) => {
       const cw =
@@ -1053,7 +1294,7 @@ const AppShell: React.FC<{
     });
   };
 
-  // Strict HQ Whitelist Gate (P0): unapproved sessions stay locked on OnboardingScreen.
+  // Strict Workspace Approval Gate (P0): unapproved sessions stay locked on OnboardingScreen.
   if (!state.hqApproved) {
     return (
       <SafeAreaView
@@ -1147,12 +1388,20 @@ const AppShell: React.FC<{
     </Pressable>
   );
 
+  const activeGroup = (state.activeGroupId ?? activeConv?.groupId)
+    ? state.groups.find(
+        (g) => g.id === (state.activeGroupId ?? activeConv?.groupId)
+      ) ?? null
+    : null;
+
   const topBarMeta = (() => {
     switch (state.route) {
       case "chat":
         return {
-          title: activeCw.name,
-          subtitle: undefined,
+          title: activeGroup ? activeGroup.name : activeCw.name,
+          subtitle: activeGroup
+            ? `${activeGroup.memberBotIds.length} bots`
+            : undefined,
           avatarOutfitId: activeCw.outfitId,
           rightAction: undefined,
           rightNode: chatModelEffortPill,
@@ -1204,10 +1453,7 @@ const AppShell: React.FC<{
       />
 
       {state.statusBanner ? (
-        <Pressable
-          onPress={() =>
-            setState((prev) => ({ ...prev, statusBanner: null }))
-          }
+        <View
           style={[
             styles.banner,
             { backgroundColor: theme.sunk, borderBottomColor: theme.line },
@@ -1219,28 +1465,43 @@ const AppShell: React.FC<{
           >
             {state.statusBanner}
           </Text>
-          <Text style={[styles.bannerDismiss, { color: theme.muted }]}>×</Text>
-        </Pressable>
+          {state.cloudUpgradeNotice && state.cloudQuota.plan === "free_local" ? (
+            <Pressable
+              onPress={openCloudSubscribeModal}
+              style={[
+                styles.bannerSubscribeBtn,
+                { backgroundColor: theme.accent },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.bannerSubscribeText,
+                  { color: theme.accentInk },
+                ]}
+              >
+                Subscribe
+              </Text>
+            </Pressable>
+          ) : null}
+          <Pressable
+            onPress={() =>
+              setState((prev) => ({ ...prev, statusBanner: null }))
+            }
+          >
+            <Text style={[styles.bannerDismiss, { color: theme.muted }]}>×</Text>
+          </Pressable>
+        </View>
       ) : null}
 
       <View style={styles.mainContent}>
         {state.route === "home" ? (
           <HomeScreen
             state={state}
-            onOpenPrivacySettings={() =>
-              setState((prev) => ({
-                ...prev,
-                route: "settings",
-                settingsTab: "general",
-              }))
-            }
             onSubmitPrompt={handleHomePrompt}
             onOpenCoworker={handleOpenCoworker}
-            onOpenForge={() =>
-              setState((prev) => ({ ...prev, route: "forge" }))
-            }
             onSelectModelChoice={handleSelectModelChoice}
             onSelectReasoningEffort={handleSelectReasoningEffort}
+            onSelectSpeedTier={handleSelectSpeedTier}
             onOpenHarnesses={() =>
               setState((prev) => ({
                 ...prev,
@@ -1274,6 +1535,7 @@ const AppShell: React.FC<{
             }
             onSelectModelChoice={handleSelectConversationModelChoice}
             onSelectReasoningEffort={handleSelectReasoningEffort}
+            onSelectSpeedTier={handleSelectSpeedTier}
             onOpenHarnesses={() =>
               setState((prev) => ({
                 ...prev,
@@ -1294,6 +1556,14 @@ const AppShell: React.FC<{
               }));
             }}
             onTriggerSpawnFromText={(raw) => {
+              if (!activeCw.isOrchestrator) {
+                setState((prev) => ({
+                  ...prev,
+                  statusBanner:
+                    "Only the Orchestrator Bot can create new Bots.",
+                }));
+                return;
+              }
               const prompt = detectSpawnIntent(raw)
                 ? raw
                 : `Create a ${raw} bot`;
@@ -1345,6 +1615,8 @@ const AppShell: React.FC<{
                 return next;
               });
             }}
+            onOpenHandoffTarget={handleOpenHandoffTarget}
+            onOpenCreateGroup={(preselectId) => openCreateGroupModal(preselectId)}
           />
         ) : null}
 
@@ -1355,16 +1627,8 @@ const AppShell: React.FC<{
             onOpenForge={() =>
               setState((prev) => ({ ...prev, route: "forge" }))
             }
-            onSetRuntimeMode={(coworkerId, mode) =>
-              setState((prev) => setCoworkerRuntimeMode(prev, coworkerId, mode).nextState)
-            }
-            onOpenCloudSettings={() =>
-              setState((prev) => ({
-                ...prev,
-                route: "settings",
-                settingsTab: "general",
-              }))
-            }
+            onSetRuntimeMode={handleSetBotRuntimeMode}
+            onOpenCloudSubscribe={openCloudSubscribeModal}
             onOpenDevices={handleOpenDevices}
             onDismissCloudNotice={() =>
               setState((prev) => ({ ...prev, cloudUpgradeNotice: null }))
@@ -1420,12 +1684,6 @@ const AppShell: React.FC<{
                 void dispatchSpecialistModelCreation(pendingReq);
               }
             }}
-            onToggleEignaOnly={() =>
-              setState((prev) => ({
-                ...prev,
-                eignaOnlyMode: !prev.eignaOnlyMode,
-              }))
-            }
             onOpenHarnesses={() =>
               setState((prev) => ({
                 ...prev,
@@ -1560,15 +1818,10 @@ const AppShell: React.FC<{
             onSetTheme={(mode: ThemeMode) =>
               setState((prev) => ({ ...prev, themeMode: mode }))
             }
-            onToggleEignaOnly={() =>
-              setState((prev) => ({
-                ...prev,
-                eignaOnlyMode: !prev.eignaOnlyMode,
-                statusBanner: !prev.eignaOnlyMode
-                  ? "Private mode on. Only your Eigna models run."
-                  : "Hybrid mode on. Sensitive data is masked automatically.",
-              }))
-            }
+            onSetUiFont={(font: UiFontFamily) => {
+              saveUiFontPreference(store, font).catch(() => {});
+              setState((prev) => ({ ...prev, uiFont: font }));
+            }}
             onToggleAutoRouter={() =>
               setState((prev) => ({
                 ...prev,
@@ -1716,9 +1969,8 @@ const AppShell: React.FC<{
               void handleSyncDevices(true);
             }}
             onAssignBotDevice={handleAssignBotDevice}
-            onSetBotRuntimeMode={(coworkerId, mode) =>
-              setState((prev) => setCoworkerRuntimeMode(prev, coworkerId, mode).nextState)
-            }
+            onSetBotRuntimeMode={handleSetBotRuntimeMode}
+            onOpenCloudSubscribe={openCloudSubscribeModal}
           />
         ) : null}
       </View>
@@ -1743,12 +1995,19 @@ const AppShell: React.FC<{
           }))
         }
         onOpenDevices={handleOpenDevices}
-        onSelectConversation={(convId) =>
-          setState((prev) => selectConversation(prev, convId))
+        onSelectBot={(botId) =>
+          setState((prev) => openBotWorkspace(prev, botId))
         }
-        onNewConversation={() =>
-          setState((prev) => startNewConversation(prev))
+        onSelectGroup={(groupId) =>
+          setState((prev) => openBotGroup(prev, groupId))
         }
+        onToggleBotPin={(botId) =>
+          setState((prev) => toggleBotPin(prev, botId))
+        }
+        onToggleGroupPin={(groupId) =>
+          setState((prev) => toggleGroupPin(prev, groupId))
+        }
+        onOpenCreateGroup={() => openCreateGroupModal()}
         onSearchChange={(q) =>
           setState((prev) => ({ ...prev, searchQuery: q }))
         }
@@ -1773,6 +2032,443 @@ const AppShell: React.FC<{
         }}
         onToggleTheme={toggleMode}
       />
+
+      <Modal
+        visible={createGroupOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setCreateGroupOpen(false)}
+      >
+        <View
+          style={[
+            styles.groupModalBackdrop,
+            { backgroundColor: theme.backdrop },
+          ]}
+        >
+          <View
+            style={[
+              styles.groupModalCard,
+              { backgroundColor: theme.surface, borderColor: theme.lineStrong },
+            ]}
+          >
+            <View style={styles.groupModalHead}>
+              <Text style={[styles.groupModalTitle, { color: theme.ink }]}>
+                Create Bot Group
+              </Text>
+              <Pressable onPress={() => setCreateGroupOpen(false)}>
+                <Text style={[styles.groupModalClose, { color: theme.muted }]}>
+                  ×
+                </Text>
+              </Pressable>
+            </View>
+
+            <View style={styles.groupModalField}>
+              <Text style={[styles.groupModalLabel, { color: theme.soft }]}>
+                Group name
+              </Text>
+              <TextInput
+                value={createGroupName}
+                onChangeText={(txt) => {
+                  setCreateGroupName(txt);
+                  setCreateGroupError(null);
+                }}
+                placeholder="e.g. Launch Squad"
+                placeholderTextColor={theme.muted}
+                style={[
+                  styles.groupModalInput,
+                  {
+                    backgroundColor: theme.canvas,
+                    borderColor: theme.line,
+                    color: theme.ink,
+                  },
+                ]}
+              />
+            </View>
+
+            <View style={styles.groupModalField}>
+              <View style={styles.groupModalHead}>
+                <Text style={[styles.groupModalLabel, { color: theme.soft }]}>
+                  Select existing Bots (at least 2)
+                </Text>
+                <Text style={[styles.groupModalCount, { color: theme.muted }]}>
+                  {createGroupMemberIds.length} selected
+                </Text>
+              </View>
+              <ScrollView style={styles.groupModalList}>
+                {state.coworkers.map((bot) => {
+                  const selected = createGroupMemberIds.includes(bot.id);
+                  return (
+                    <Pressable
+                      key={bot.id}
+                      accessibilityRole="checkbox"
+                      accessibilityState={{ checked: selected }}
+                      onPress={() => toggleGroupMemberSelection(bot.id)}
+                      style={[
+                        styles.groupBotRow,
+                        {
+                          backgroundColor: selected
+                            ? theme.surface3
+                            : theme.canvas,
+                          borderColor: selected ? theme.accent : theme.line,
+                        },
+                      ]}
+                    >
+                      <Avatar outfitId={bot.outfitId} size={28} />
+                      <View style={styles.groupBotInfo}>
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.groupBotName, { color: theme.ink }]}
+                        >
+                          {bot.name}
+                        </Text>
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.groupBotRole, { color: theme.muted }]}
+                        >
+                          {bot.role}
+                        </Text>
+                      </View>
+                      <View
+                        style={[
+                          styles.groupCheckBox,
+                          {
+                            backgroundColor: selected
+                              ? theme.accent
+                              : theme.canvas,
+                            borderColor: selected
+                              ? theme.accent
+                              : theme.lineStrong,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.groupCheckMark,
+                            { color: theme.accentInk },
+                          ]}
+                        >
+                          {selected ? "✓" : ""}
+                        </Text>
+                      </View>
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+            </View>
+
+            {createGroupError ? (
+              <View
+                style={[
+                  styles.groupErrorBox,
+                  { backgroundColor: theme.dangerBg },
+                ]}
+              >
+                <Text
+                  style={[styles.groupErrorText, { color: theme.dangerInk }]}
+                >
+                  {createGroupError}
+                </Text>
+              </View>
+            ) : null}
+
+            <View style={styles.groupModalActions}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => setCreateGroupOpen(false)}
+                style={[
+                  styles.groupModalCancelBtn,
+                  { backgroundColor: theme.sunk, borderColor: theme.line },
+                ]}
+              >
+                <Text style={[styles.groupModalBtnText, { color: theme.ink }]}>
+                  Cancel
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                onPress={handleSubmitCreateGroup}
+                style={[
+                  styles.groupModalSubmitBtn,
+                  { backgroundColor: theme.accent },
+                ]}
+              >
+                <Text
+                  style={[styles.groupModalBtnText, { color: theme.accentInk }]}
+                >
+                  Create group
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      <Modal
+        visible={cloudSubscribeOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={closeCloudSubscribeModal}
+      >
+        <View
+          style={[
+            styles.cloudModalBackdrop,
+            { backgroundColor: theme.backdrop },
+          ]}
+        >
+          <View
+            style={[
+              styles.cloudModalCard,
+              { backgroundColor: theme.surface, borderColor: theme.lineStrong },
+            ]}
+          >
+            <View style={styles.cloudModalHead}>
+              <View style={styles.cloudModalHeadLeft}>
+                <HarnessBrandIcon kind="eigna" size={34} />
+                <View style={styles.cloudModalHeadCopy}>
+                  <Text style={[styles.cloudModalTitle, { color: theme.ink }]}>
+                    Upgrade to Eigna Cloud
+                  </Text>
+                  <Text
+                    style={[styles.cloudModalSubtitle, { color: theme.soft }]}
+                  >
+                    Run isolated Firecracker microVMs for always-on Bots while
+                    your computer sleeps. Checkout is handled securely by Stripe
+                    on app.eigna.ai.
+                  </Text>
+                </View>
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                onPress={closeCloudSubscribeModal}
+              >
+                <Text style={[styles.groupModalClose, { color: theme.muted }]}>
+                  ×
+                </Text>
+              </Pressable>
+            </View>
+
+            <ScrollView
+              style={styles.cloudPlanScroll}
+              contentContainerStyle={styles.cloudPlanGrid}
+              showsVerticalScrollIndicator={false}
+            >
+              {(
+                [
+                  {
+                    id: "pro_cloud" as const,
+                    title: "Pro Cloud",
+                    badge: "Recommended",
+                    price: "$29",
+                    cadence: "/ month",
+                    features: [
+                      "1 isolated microVM per Bot",
+                      "Always-on routines",
+                      "Zero-knowledge encrypted disk",
+                      "Auto-pause + hard $0 spend cutoff",
+                    ],
+                  },
+                  {
+                    id: "team" as const,
+                    title: "Team",
+                    badge: null,
+                    price: "$79",
+                    cadence: "/ seat / month",
+                    features: [
+                      "Everything in Pro Cloud",
+                      "Shared org Bots",
+                      "Team permissions",
+                      "Audit log",
+                    ],
+                  },
+                ] as const
+              ).map((plan) => {
+                const selected = selectedCloudPlan === plan.id;
+                return (
+                  <Pressable
+                    key={plan.id}
+                    accessibilityRole="button"
+                    onPress={() => setSelectedCloudPlan(plan.id)}
+                    style={[
+                      styles.cloudPlanCard,
+                      {
+                        backgroundColor: selected
+                          ? theme.surface2
+                          : theme.surface1,
+                        borderColor: selected ? theme.accent : theme.line,
+                      },
+                    ]}
+                  >
+                    <View style={styles.cloudPlanTop}>
+                      <View style={styles.cloudPlanTitleRow}>
+                        <Text
+                          style={[styles.cloudPlanTitle, { color: theme.ink }]}
+                        >
+                          {plan.title}
+                        </Text>
+                        {plan.badge ? (
+                          <View
+                            style={[
+                              styles.cloudPlanBadge,
+                              { backgroundColor: theme.infoBg },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.cloudPlanBadgeText,
+                                { color: theme.infoInk },
+                              ]}
+                            >
+                              {plan.badge}
+                            </Text>
+                          </View>
+                        ) : null}
+                      </View>
+                      <View
+                        style={[
+                          styles.cloudPlanCheck,
+                          {
+                            backgroundColor: selected
+                              ? theme.accent
+                              : theme.canvas,
+                            borderColor: selected
+                              ? theme.accent
+                              : theme.lineStrong,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.cloudPlanCheckText,
+                            { color: theme.accentInk },
+                          ]}
+                        >
+                          {selected ? "✓" : ""}
+                        </Text>
+                      </View>
+                    </View>
+
+                    <View style={styles.cloudPlanPriceRow}>
+                      <Text
+                        style={[styles.cloudPlanPrice, { color: theme.ink }]}
+                      >
+                        {plan.price}
+                      </Text>
+                      <Text
+                        style={[styles.cloudPlanCadence, { color: theme.muted }]}
+                      >
+                        {plan.cadence}
+                      </Text>
+                    </View>
+
+                    <View
+                      style={[
+                        styles.cloudPlanFeatures,
+                        { borderTopColor: theme.hairlineSubtle },
+                      ]}
+                    >
+                      {plan.features.map((feat) => (
+                        <View key={feat} style={styles.cloudPlanFeatureRow}>
+                          <Text
+                            style={[
+                              styles.cloudPlanFeatureCheck,
+                              { color: theme.okInk },
+                            ]}
+                          >
+                            ✓
+                          </Text>
+                          <Text
+                            style={[
+                              styles.cloudPlanFeatureText,
+                              { color: theme.soft },
+                            ]}
+                          >
+                            {feat}
+                          </Text>
+                        </View>
+                      ))}
+                    </View>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+
+            {cloudSubscribeStatus ? (
+              <View
+                style={[
+                  styles.cloudStatusBox,
+                  { backgroundColor: theme.infoBg, borderColor: theme.line },
+                ]}
+              >
+                <Text
+                  style={[styles.cloudStatusText, { color: theme.infoInk }]}
+                >
+                  {cloudSubscribeStatus}
+                </Text>
+              </View>
+            ) : null}
+
+            <View
+              style={[
+                styles.cloudModalActions,
+                { borderTopColor: theme.hairlineSubtle },
+              ]}
+            >
+              <Pressable
+                accessibilityRole="button"
+                onPress={handleOpenCloudCheckout}
+                style={[
+                  styles.cloudPrimaryBtn,
+                  { backgroundColor: theme.accent },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.cloudPrimaryBtnText,
+                    { color: theme.accentInk },
+                  ]}
+                >
+                  Subscribe with Stripe on app.eigna.ai
+                </Text>
+              </Pressable>
+              <View style={styles.cloudSecondaryRow}>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    void handleRefreshCloudPlan();
+                  }}
+                  style={[
+                    styles.cloudSecondaryBtn,
+                    {
+                      backgroundColor: theme.surface2,
+                      borderColor: theme.line,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[styles.cloudSecondaryBtnText, { color: theme.ink }]}
+                  >
+                    {refreshingCloudPlan ? "Refreshing..." : "Refresh plan"}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={closeCloudSubscribeModal}
+                  style={[
+                    styles.cloudSecondaryBtn,
+                    { backgroundColor: theme.sunk, borderColor: theme.line },
+                  ]}
+                >
+                  <Text
+                    style={[styles.cloudSecondaryBtnText, { color: theme.ink }]}
+                  >
+                    Continue free (Local Bots)
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 };
@@ -1831,5 +2527,291 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.regular,
     fontSize: 11,
     flexShrink: 0,
+  },
+  groupModalBackdrop: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 20,
+  },
+  groupModalCard: {
+    width: "100%",
+    maxWidth: 400,
+    borderRadius: 18,
+    borderWidth: 1,
+    padding: 18,
+    gap: 14,
+  },
+  groupModalHead: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  groupModalTitle: {
+    fontFamily: FONTS.semibold,
+    fontSize: 16,
+  },
+  groupModalClose: {
+    fontSize: 18,
+    paddingHorizontal: 4,
+  },
+  groupModalField: {
+    gap: 6,
+  },
+  groupModalLabel: {
+    fontFamily: FONTS.medium,
+    fontSize: 12.5,
+  },
+  groupModalCount: {
+    fontFamily: FONTS.regular,
+    fontSize: 11.5,
+  },
+  groupModalInput: {
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    fontFamily: FONTS.regular,
+    fontSize: 14,
+  },
+  groupModalList: {
+    maxHeight: 220,
+  },
+  groupBotRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 11,
+    borderWidth: 1,
+    marginBottom: 6,
+  },
+  groupBotInfo: {
+    flex: 1,
+    minWidth: 0,
+  },
+  groupBotName: {
+    fontFamily: FONTS.semibold,
+    fontSize: 13,
+  },
+  groupBotRole: {
+    fontFamily: FONTS.regular,
+    fontSize: 11.5,
+  },
+  groupCheckBox: {
+    width: 18,
+    height: 18,
+    borderRadius: 5,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  groupCheckMark: {
+    fontFamily: FONTS.bold,
+    fontSize: 11,
+  },
+  groupErrorBox: {
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 8,
+  },
+  groupErrorText: {
+    fontFamily: FONTS.medium,
+    fontSize: 12,
+  },
+  groupModalActions: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    gap: 8,
+  },
+  groupModalCancelBtn: {
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  groupModalSubmitBtn: {
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+    borderRadius: 999,
+  },
+  groupModalBtnText: {
+    fontFamily: FONTS.semibold,
+    fontSize: 12.5,
+  },
+  bannerSubscribeBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  bannerSubscribeText: {
+    fontFamily: FONTS.semibold,
+    fontSize: 11.5,
+  },
+  cloudModalBackdrop: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 16,
+  },
+  cloudModalCard: {
+    width: "100%",
+    maxWidth: 640,
+    maxHeight: "90%",
+    borderRadius: 20,
+    borderWidth: 1,
+    padding: 18,
+    gap: 14,
+  },
+  cloudModalHead: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    gap: 12,
+  },
+  cloudModalHeadLeft: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 12,
+  },
+  cloudModalHeadCopy: {
+    flex: 1,
+    gap: 4,
+  },
+  cloudModalTitle: {
+    fontFamily: FONTS.semibold,
+    fontSize: 17,
+  },
+  cloudModalSubtitle: {
+    fontFamily: FONTS.regular,
+    fontSize: 12.5,
+    lineHeight: 18,
+  },
+  cloudPlanScroll: {
+    maxHeight: 360,
+  },
+  cloudPlanGrid: {
+    gap: 12,
+  },
+  cloudPlanCard: {
+    borderRadius: 16,
+    borderWidth: 1,
+    padding: 16,
+    gap: 10,
+  },
+  cloudPlanTop: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  cloudPlanTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  cloudPlanTitle: {
+    fontFamily: FONTS.semibold,
+    fontSize: 15,
+  },
+  cloudPlanBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  cloudPlanBadgeText: {
+    fontFamily: FONTS.semibold,
+    fontSize: 10.5,
+  },
+  cloudPlanCheck: {
+    width: 18,
+    height: 18,
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  cloudPlanCheckText: {
+    fontFamily: FONTS.bold,
+    fontSize: 11,
+  },
+  cloudPlanPriceRow: {
+    flexDirection: "row",
+    alignItems: "baseline",
+    gap: 4,
+  },
+  cloudPlanPrice: {
+    fontFamily: FONTS.bold,
+    fontSize: 22,
+  },
+  cloudPlanCadence: {
+    fontFamily: FONTS.regular,
+    fontSize: 12,
+  },
+  cloudPlanFeatures: {
+    borderTopWidth: 1,
+    paddingTop: 10,
+    gap: 6,
+  },
+  cloudPlanFeatureRow: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    gap: 7,
+  },
+  cloudPlanFeatureCheck: {
+    fontFamily: FONTS.semibold,
+    fontSize: 12,
+  },
+  cloudPlanFeatureText: {
+    flex: 1,
+    fontFamily: FONTS.regular,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  cloudStatusBox: {
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  cloudStatusText: {
+    fontFamily: FONTS.medium,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  cloudModalActions: {
+    borderTopWidth: 1,
+    paddingTop: 12,
+    gap: 8,
+  },
+  cloudPrimaryBtn: {
+    paddingHorizontal: 16,
+    paddingVertical: 11,
+    borderRadius: 999,
+    alignItems: "center",
+  },
+  cloudPrimaryBtnText: {
+    fontFamily: FONTS.semibold,
+    fontSize: 13,
+  },
+  cloudSecondaryRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  cloudSecondaryBtn: {
+    flex: 1,
+    minWidth: 130,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: "center",
+  },
+  cloudSecondaryBtnText: {
+    fontFamily: FONTS.medium,
+    fontSize: 12,
   },
 });

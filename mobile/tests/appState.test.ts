@@ -2,24 +2,37 @@ import { describe, expect, it } from "vitest";
 import {
   appendMessageToConversation,
   applyCoworkerPreferences,
+  applySyncedCloudPlan,
+  cloudSubscribeUrl,
   compactReceiptLabel,
   coworkerCloudStatusChip,
+  createBotFromSpawnProposal,
+  createBotGroup,
   createDefaultCloudQuota,
   createForgedCoworker,
   createInitialAppState,
   decideInlineApproval,
+  deleteBotGroup,
   DRAWER_NAV_ITEMS,
+  EIGNA_CLOUD_BILLING_URL,
   effectiveBindingForConversation,
   effectiveModelLabelForConversation,
   effectiveModelLabelForCoworker,
+  isOrchestratorBot,
   loadCoworkerPreferences,
   loadMorePlugins,
+  loadUiFontPreference,
   markConversationUnread,
+  openBotGroup,
+  openBotWorkspace,
   pendingApprovalsForConversation,
   profileLabelForState,
   reasoningEffortForCoworker,
+  recordSpawnProposal,
   resolvedHarnessKindForConversation,
+  resolveGroupTurnTarget,
   saveCoworkerPreferences,
+  saveUiFontPreference,
   selectConversation,
   setConversationEngine,
   setConversationModelChoice,
@@ -27,19 +40,30 @@ import {
   setCoworkerReasoningEffort,
   setCoworkerRuntimeMode,
   startNewConversation,
+  toggleBotPin,
+  toggleGroupPin,
   totalAttentionCount,
 } from "../src/lib/appState";
+import { buildSpawnProposal } from "../src/lib/botSpawner";
+import { parseCloudPlanFromSession } from "../src/lib/gatewayApi";
 import { MemoryStore } from "../src/lib/storage";
 import { readRoutineSentence } from "../src/lib/routines";
 import {
   canonicalPluginBrand,
   fallbackMonogram,
 } from "../src/lib/pluginBrands";
+import {
+  DEFAULT_UI_FONT,
+  fontSetForFamily,
+  isUiFontFamily,
+  UI_FONT_OPTIONS,
+  uiFontOptionFor,
+} from "../src/theme/tokens";
 
 describe("AppState: unread dots, inline approvals, nav, routines, plugins", () => {
-  it("keeps sidebar nav to Bots, Routines, Models, exposes unified Settings tabs, and tracks unread dots + inline approvals", () => {
+  it("keeps sidebar nav to Routines and Models, exposes unified Settings tabs, and tracks unread dots + inline approvals", () => {
     const labels = DRAWER_NAV_ITEMS.map((i) => i.label);
-    expect(labels).toEqual(["Bots", "Routines", "Models"]);
+    expect(labels).toEqual(["Routines", "Models"]);
 
     const lowerLabels = labels.map((l) => l.toLowerCase());
     expect(lowerLabels).not.toContain("needs you");
@@ -64,7 +88,7 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
     ).not.toContain("transcribe");
 
     let state = createInitialAppState();
-    state = startNewConversation(state, "cw-markets");
+    state = startNewConversation(state, "cw-research");
     const marketsConvId = state.selectedConversationId;
 
     state = { ...state, route: "home" };
@@ -79,7 +103,7 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
       approvals: [
         {
           id: "apr-1",
-          coworkerId: "cw-markets",
+          coworkerId: "cw-research",
           conversationId: marketsConvId,
           title: "Submit hedge draft",
           detail: "Size $2,500",
@@ -169,46 +193,80 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
 
   it("tracks and persists per-Bot model and reasoning effort independently", async () => {
     let state = createInitialAppState();
+    const forged = createForgedCoworker(state, {
+      name: "Specialist Bot",
+      role: "Engineering",
+      instructions: "Help with engineering tasks.",
+      outfitId: "b02",
+      modelChoice: { kind: "eigna", modelId: "eigna-base" },
+    });
+    state = forged.nextState;
+    const specialistId = forged.coworker.id;
+
     expect(reasoningEffortForCoworker(state, "cw-general")).toBe("medium");
-    expect(reasoningEffortForCoworker(state, "cw-coding")).toBe("medium");
+    expect(reasoningEffortForCoworker(state, specialistId)).toBe("medium");
     expect(effectiveModelLabelForCoworker(state, "cw-general")).toBe("Eigna Base");
 
-    state = setCoworkerReasoningEffort(state, "cw-coding", "high");
+    state = setCoworkerReasoningEffort(state, specialistId, "high");
+    // Legacy "none" clamps immediately to "low" (no Off stop on any harness).
     state = setCoworkerReasoningEffort(state, "cw-general", "none");
     state = {
       ...state,
       coworkers: state.coworkers.map((c) =>
-        c.id === "cw-coding"
+        c.id === specialistId
           ? { ...c, modelChoice: { kind: "eigna", modelId: "mod-coding-v1" } }
           : c
       ),
     };
 
-    expect(reasoningEffortForCoworker(state, "cw-coding")).toBe("high");
-    expect(reasoningEffortForCoworker(state, "cw-general")).toBe("none");
+    expect(reasoningEffortForCoworker(state, specialistId)).toBe("high");
+    expect(reasoningEffortForCoworker(state, "cw-general")).toBe("low");
 
     const store = new MemoryStore();
     await saveCoworkerPreferences(store, state.coworkers);
     const loaded = await loadCoworkerPreferences(store);
-    const restored = applyCoworkerPreferences(createInitialAppState(), loaded);
-    expect(reasoningEffortForCoworker(restored, "cw-coding")).toBe("high");
-    expect(reasoningEffortForCoworker(restored, "cw-general")).toBe("none");
+    const baseWithSpecialist = createForgedCoworker(createInitialAppState(), {
+      name: "Specialist Bot",
+      role: "Engineering",
+      instructions: "Help with engineering tasks.",
+      outfitId: "b02",
+      modelChoice: { kind: "eigna", modelId: "eigna-base" },
+    }).nextState;
+    // Align custom Bot ID to match persisted map key.
+    const alignedBase = {
+      ...baseWithSpecialist,
+      coworkers: baseWithSpecialist.coworkers.map((c) =>
+        c.isOrchestrator ? c : { ...c, id: specialistId }
+      ),
+    };
+    const restored = applyCoworkerPreferences(alignedBase, loaded);
+    expect(reasoningEffortForCoworker(restored, specialistId)).toBe("high");
+    expect(reasoningEffortForCoworker(restored, "cw-general")).toBe("low");
     expect(
-      restored.coworkers.find((c) => c.id === "cw-coding")?.modelChoice
+      restored.coworkers.find((c) => c.id === specialistId)?.modelChoice
     ).toEqual({ kind: "eigna", modelId: "mod-coding-v1" });
   });
 
   it("enforces Free Local cloud upgrade gate, Pro Cloud limits, and zero-credit cutoff", () => {
     let state = createInitialAppState();
-    expect(coworkerCloudStatusChip(state, "cw-coding").label).toBe("Local");
+    const forged = createForgedCoworker(state, {
+      name: "Cloud Worker",
+      role: "Automation",
+      instructions: "Run background tasks.",
+      outfitId: "b02",
+      modelChoice: { kind: "eigna", modelId: "eigna-base" },
+    });
+    state = forged.nextState;
+    const workerId = forged.coworker.id;
+    expect(coworkerCloudStatusChip(state, workerId).label).toBe("Local");
 
     // Free Local rejects cloud runtime mode with a clear non-blocking upgrade hint.
-    const freeRes = setCoworkerRuntimeMode(state, "cw-coding", "eigna_cloud");
+    const freeRes = setCoworkerRuntimeMode(state, workerId, "eigna_cloud");
     expect(freeRes.allowed).toBe(false);
     expect(freeRes.error).toContain("Pro Cloud");
     expect(freeRes.nextState.cloudUpgradeNotice).toContain("Pro Cloud");
     expect(
-      freeRes.nextState.coworkers.find((c) => c.id === "cw-coding")?.runtimeMode
+      freeRes.nextState.coworkers.find((c) => c.id === workerId)?.runtimeMode
     ).toBe("local_free");
 
     // Pro Cloud admits cloud Bots and transitions status chip to Cloud · Sleeping.
@@ -216,10 +274,10 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
       ...state,
       cloudQuota: createDefaultCloudQuota("pro_cloud"),
     };
-    const proRes = setCoworkerRuntimeMode(state, "cw-coding", "eigna_cloud");
+    const proRes = setCoworkerRuntimeMode(state, workerId, "eigna_cloud");
     expect(proRes.allowed).toBe(true);
     expect(proRes.nextState.cloudQuota.savedCloudBots).toBe(1);
-    expect(coworkerCloudStatusChip(proRes.nextState, "cw-coding").label).toBe(
+    expect(coworkerCloudStatusChip(proRes.nextState, workerId).label).toBe(
       "Cloud · Sleeping"
     );
 
@@ -347,5 +405,175 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
     });
     expect(effectiveModelLabelForConversation(state, conv1Id)).toBe("Eigna Base");
     expect(resolvedHarnessKindForConversation(state, conv1Id)).toBe("eigna");
+  });
+
+  it("defaults UI font to system, persists all six font options, and falls back safely on invalid values", async () => {
+    const initial = createInitialAppState();
+    expect(initial.uiFont).toBe("system");
+    expect(DEFAULT_UI_FONT).toBe("system");
+    expect(UI_FONT_OPTIONS.map((o) => o.id)).toEqual([
+      "system",
+      "inter",
+      "geist",
+      "ibm-plex-sans",
+      "onest",
+      "mono",
+    ]);
+
+    const store = new MemoryStore();
+    expect(await loadUiFontPreference(store)).toBe("system");
+
+    for (const option of UI_FONT_OPTIONS) {
+      expect(isUiFontFamily(option.id)).toBe(true);
+      expect(uiFontOptionFor(option.id).label).toBe(option.label);
+      await saveUiFontPreference(store, option.id);
+      expect(await loadUiFontPreference(store)).toBe(option.id);
+    }
+
+    expect(isUiFontFamily("comic-sans")).toBe(false);
+    await store.setItem("ui_font_pref_v1", "unknown-legacy-font");
+    expect(await loadUiFontPreference(store)).toBe("system");
+
+    expect(fontSetForFamily("system")).toEqual({});
+    expect(fontSetForFamily("inter")).toEqual({
+      regular: "Inter-Regular",
+      medium: "Inter-Medium",
+      semibold: "Inter-SemiBold",
+      bold: "Inter-Bold",
+    });
+    expect(fontSetForFamily("geist").semibold).toBe("Geist-SemiBold");
+    expect(fontSetForFamily("ibm-plex-sans").bold).toBe("IBMPlexSans-Bold");
+    expect(fontSetForFamily("onest").regular).toBe("Onest-Regular");
+    expect(fontSetForFamily("mono", "ios").regular).toBe("Menlo");
+    expect(fontSetForFamily("mono", "android").regular).toBe("monospace");
+  });
+
+  it("ships 1 default Orchestrator Bot with opt-in learning false, enforces orchestrator-only spawning, and validates Bot Groups", () => {
+    let state = createInitialAppState();
+    expect(state.learnFromExternalHarnesses).toBe(false);
+    expect(state.eignaOnlyMode).toBe(false);
+    expect(state.coworkers).toHaveLength(1);
+    expect(state.coworkers[0].id).toBe("cw-general");
+    expect(state.coworkers[0].name).toBe("Eigna");
+    expect(state.coworkers[0].pinned).toBe(true);
+    expect(isOrchestratorBot(state, "cw-general")).toBe(true);
+
+    // Orchestrator Bot spawns a specialist Bot (isOrchestrator = false, pinned = true).
+    const proposal = buildSpawnProposal(
+      "conv-1",
+      "Create a Rust billing bot",
+      state.models,
+      "sp-mob-1"
+    )!;
+    state = recordSpawnProposal(state, proposal);
+    const allowed = createBotFromSpawnProposal(state, "sp-mob-1", "cw-general");
+    expect(allowed.coworker).not.toBeNull();
+    expect(allowed.coworker?.isOrchestrator).toBe(false);
+    expect(allowed.coworker?.pinned).toBe(true);
+    const specialistA = allowed.coworker!.id;
+    state = allowed.nextState;
+    expect(isOrchestratorBot(state, specialistA)).toBe(false);
+
+    // Pin toggle on Bot works cleanly.
+    state = toggleBotPin(state, specialistA);
+    expect(state.coworkers.find((c) => c.id === specialistA)?.pinned).toBe(false);
+
+    // Non-orchestrator Bot cannot create a Bot from a spawn proposal.
+    const proposal2 = buildSpawnProposal(
+      "conv-1",
+      "Create a Research Scout bot",
+      state.models,
+      "sp-mob-2"
+    )!;
+    state = recordSpawnProposal(state, proposal2);
+    const refused = createBotFromSpawnProposal(state, "sp-mob-2", specialistA);
+    expect(refused.coworker).toBeNull();
+    expect(refused.refusal).toContain("Orchestrator");
+    expect(refused.nextState.coworkers).toHaveLength(2);
+
+    // Create a second specialist Bot so Bot Groups can be validated across specialists.
+    const forgedB = createForgedCoworker(state, {
+      name: "Research Scout",
+      role: "Research",
+      instructions: "Compare benchmarks and options.",
+      outfitId: "b06",
+      modelChoice: { kind: "eigna", modelId: "eigna-base" },
+    });
+    const specialistB = forgedB.coworker.id;
+    state = forgedB.nextState;
+
+    // Bot Groups reject empty names, <2 Bots, and nonexistent Bot IDs.
+    expect(createBotGroup(state, "  ", [specialistA, specialistB]).error).not.toBeNull();
+    expect(createBotGroup(state, "Solo", [specialistA]).error).not.toBeNull();
+    expect(
+      createBotGroup(state, "Ghost", [specialistA, "cw-missing"]).error
+    ).not.toBeNull();
+
+    // Valid group creation deduplicates IDs, opens chat, toggles pin, and deletes cleanly.
+    const created = createBotGroup(state, "Launch Crew", [
+      specialistA,
+      specialistB,
+      specialistA,
+    ]);
+    expect(created.error).toBeNull();
+    expect(created.group?.memberBotIds).toEqual([specialistA, specialistB]);
+    expect(created.group?.pinned).toBe(true);
+    state = openBotGroup(created.nextState, created.group!.id);
+    expect(state.activeGroupId).toBe(created.group!.id);
+    expect(
+      resolveGroupTurnTarget(state, created.group!.id, "@Research Scout verify benchmarks")
+    ).toBe(specialistB);
+    expect(
+      resolveGroupTurnTarget(state, created.group!.id, "Ship the patch")
+    ).toBe(specialistA);
+
+    // openBotWorkspace switches back to a single Bot and reuses existing conversation without duplicates.
+    state = openBotWorkspace(state, "cw-general");
+    expect(state.activeGroupId).toBeNull();
+    expect(state.selectedCoworkerId).toBe("cw-general");
+    const convCountBefore = state.conversations.length;
+    state = openBotWorkspace(state, "cw-general");
+    expect(state.conversations).toHaveLength(convCountBefore);
+
+    state = toggleGroupPin(state, created.group!.id);
+    expect(state.groups[0].pinned).toBe(false);
+    state = deleteBotGroup(state, created.group!.id);
+    expect(state.groups).toHaveLength(0);
+    expect(state.activeGroupId).toBeNull();
+  });
+
+  it("builds Stripe cloud subscription URLs and unlocks Cloud VMs on synced plan", () => {
+    expect(EIGNA_CLOUD_BILLING_URL).toBe("https://app.eigna.ai/billing/cloud");
+    expect(cloudSubscribeUrl("pro_cloud")).toBe(
+      "https://app.eigna.ai/billing/cloud?plan=pro_cloud&source=eigna-bots-mobile"
+    );
+    expect(cloudSubscribeUrl("team")).toBe(
+      "https://app.eigna.ai/billing/cloud?plan=team&source=eigna-bots-mobile"
+    );
+    expect(cloudSubscribeUrl("team_power", "eigna-bots-mobile")).toBe(
+      "https://app.eigna.ai/billing/cloud?plan=team&source=eigna-bots-mobile"
+    );
+    expect(cloudSubscribeUrl("free_local", "eigna-bots")).toBe(
+      "https://app.eigna.ai/billing/cloud?plan=pro_cloud&source=eigna-bots"
+    );
+
+    expect(parseCloudPlanFromSession('{"org_id":"o1"}')).toBeNull();
+    expect(parseCloudPlanFromSession('{"cloud_plan":"pro_cloud"}')).toBe("pro_cloud");
+    expect(parseCloudPlanFromSession('{"cloudQuota":{"plan":"team"}}')).toBe("team_power");
+
+    let state = createInitialAppState();
+    const blocked = setCoworkerRuntimeMode(state, "cw-general", "eigna_cloud");
+    expect(blocked.error).toContain("Pro Cloud");
+    state = blocked.nextState;
+    expect(state.cloudUpgradeNotice).not.toBeNull();
+
+    const stillFree = applySyncedCloudPlan(state, "free_local");
+    expect(stillFree.unlocked).toBe(false);
+    expect(stillFree.nextState.cloudUpgradeNotice).not.toBeNull();
+
+    const upgraded = applySyncedCloudPlan(state, "pro_cloud");
+    expect(upgraded.unlocked).toBe(true);
+    expect(upgraded.nextState.cloudQuota.plan).toBe("pro_cloud");
+    expect(upgraded.nextState.cloudUpgradeNotice).toBeNull();
   });
 });

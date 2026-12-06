@@ -409,6 +409,9 @@ mod tests {
                 engine_label: None,
                 routing_receipt: None,
                 reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
             },
             ChatMessage {
                 id: "2".into(),
@@ -418,6 +421,9 @@ mod tests {
                 engine_label: None,
                 routing_receipt: None,
                 reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
             },
         ];
         assert!(ends_on_step(&pending_tool));
@@ -432,6 +438,9 @@ mod tests {
             engine_label: None,
             routing_receipt: None,
             reasoning_content: None,
+            handoffs: Vec::new(),
+            sender_bot_id: None,
+            generated_media: None,
         });
         assert!(!ends_on_step(&answered));
         assert!(turn_answered(&answered));

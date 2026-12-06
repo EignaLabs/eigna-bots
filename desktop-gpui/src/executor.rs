@@ -1,27 +1,33 @@
 use crate::acp::{
     validate_plugin_mcp_server, AcpAgentAudience, AcpClient, AcpClientCapabilities,
-    AcpPermissionHandler, AcpPluginMcpServer, AcpSessionConfig, AcpTransport,
-    DefaultAcpPermissionPolicy, StdioAcpTransport,
+    AcpPermissionHandler, AcpPluginMcpServer, AcpSessionConfig, AcpSessionUpdate, AcpTransport,
+    AcpTurnReport, DefaultAcpPermissionPolicy, StdioAcpTransport,
 };
 use crate::api::{
-    eigna_model_uri, ApprovalItem, ChatMessage, EignaModelTier, ModelItem, DEFAULT_EIGNA_MODEL_ID,
-    EIGNA_ORIGIN_HEADER_VALUE, EIGNA_PROTOCOL_HEADER, EIGNA_PROTOCOL_HEADER_VALUE,
-    EIGNA_URI_HEADER,
+    eigna_model_uri, ApprovalItem, BotHandoffEvent, ChatMessage, EignaModelTier,
+    GeneratedMediaAsset, GeneratedMediaKind, HandoffKind, HandoffStatus, ModelItem,
+    DEFAULT_EIGNA_MODEL_ID, EIGNA_ORIGIN_HEADER_VALUE, EIGNA_PROTOCOL_HEADER,
+    EIGNA_PROTOCOL_HEADER_VALUE, EIGNA_URI_HEADER,
 };
-use crate::engines::{EngineAccount, EngineKind, ReasoningEffort};
+use crate::engines::{
+    clamp_effort_for, clamp_speed_tier_for, parse_eigna_model_capabilities,
+    resolve_antigravity_cli_model, EngineAccount, EngineKind, ReasoningEffort, SpeedTier,
+};
 use crate::local_detect::{enriched_path_env, resolve_command_path};
 use crate::mcp_client::{execute_markets_turn, StreamableHttpMcpClient};
 use crate::pq_auth::{is_pq_api_key, sign_pq_request};
 use crate::pq_vault::install_pq_tls_provider;
 use crate::privacy_shield::{evaluate_forbidden_actions, restore_tokens, scan_prompt};
 use crate::router::is_local_loopback_endpoint;
-use crate::storage::SecretStore;
+use crate::storage::{bot_workspace_dir, SecretStore};
+use base64::Engine as _;
 use eigna_sandboxd::{QuotaDecision, QuotaState, SandboxEndpoint, SandboxRuntimeMode};
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone)]
 pub enum ExecutionTarget {
@@ -293,6 +299,7 @@ pub struct ChatExecutionRequest {
     pub restore_token_map: Vec<(String, String)>,
     pub routing_receipt: Option<String>,
     pub reasoning_effort: ReasoningEffort,
+    pub speed_tier: SpeedTier,
     pub coworker_id: Option<String>,
     pub workspace_cwd: Option<String>,
     pub plugin_mcp_servers: Vec<AcpPluginMcpServer>,
@@ -335,12 +342,395 @@ pub struct ChatExecutionResult {
     pub pending_approval: Option<ApprovalItem>,
     pub warming_model_id: Option<String>,
     pub clear_stale_delegation: bool,
+    pub handoffs: Vec<BotHandoffEvent>,
 }
+
+/// Alias matching the turn-outcome naming for UI handoff rendering.
+pub type TurnExecutionOutcome = ChatExecutionResult;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedChatReply {
     pub content: String,
     pub reasoning_content: Option<String>,
+}
+
+fn is_claude_subagent_tool(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "agent" | "task" | "invoke_subagent" | "subagent"
+    )
+}
+
+fn is_codex_subagent_event(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "spawn_agent" | "collab_agent" | "subagent" | "collab_tool_call"
+    )
+}
+
+fn format_subagent_name(raw: Option<&str>, default_label: &str) -> String {
+    let clean = raw.map(str::trim).filter(|s| !s.is_empty());
+    let Some(name) = clean else {
+        return default_label.to_string();
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower == "explore" {
+        return "Explore Agent".into();
+    }
+    if lower == "plan" {
+        return "Plan Agent".into();
+    }
+    if lower == "research" {
+        return "Research Agent".into();
+    }
+    if lower == "general-purpose" || lower == "general" {
+        return "General Agent".into();
+    }
+    if lower.contains("agent")
+        || lower.contains("reviewer")
+        || lower.contains("researcher")
+        || lower.contains("auditor")
+        || lower.contains("runner")
+        || lower.contains("worker")
+        || lower.contains("scout")
+        || lower.contains("bot")
+        || name.contains(' ')
+    {
+        return name.to_string();
+    }
+    // Single token like "Explore" or "Debugger" -> "<Title> Agent"
+    let mut chars = name.chars();
+    let titled = match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => return default_label.to_string(),
+    };
+    format!("{titled} Agent")
+}
+
+fn extract_str_field<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    for key in keys {
+        if let Some(val) = obj.get(*key).and_then(Value::as_str) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed);
+            }
+        }
+    }
+    None
+}
+
+fn concise_handoff_summary(raw: Option<&str>, fallback: &str) -> String {
+    let text = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback);
+    let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = single_line.chars().take(120).collect();
+    if single_line.chars().count() > 120 {
+        out.push('…');
+    }
+    out
+}
+
+fn handoff_status_from_str(raw: Option<&str>) -> HandoffStatus {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("running" | "in_progress" | "pending" | "started") => HandoffStatus::Running,
+        Some("refused" | "denied" | "blocked" | "failed" | "error") => HandoffStatus::Refused,
+        _ => HandoffStatus::Completed,
+    }
+}
+
+fn push_tool_use_subagent(
+    tool_obj: &Value,
+    from_bot_id: &str,
+    from_bot_name: &str,
+    default_label: &str,
+    events: &mut Vec<BotHandoffEvent>,
+) {
+    let name = extract_str_field(tool_obj, &["name", "tool_name", "tool"]).unwrap_or("");
+    if !is_claude_subagent_tool(name) && !is_codex_subagent_event(name) {
+        return;
+    }
+    let input = tool_obj
+        .get("input")
+        .or_else(|| tool_obj.get("arguments"))
+        .or_else(|| tool_obj.get("params"))
+        .unwrap_or(tool_obj);
+    let role_raw = extract_str_field(
+        input,
+        &[
+            "Role",
+            "role",
+            "subagent_type",
+            "subagentType",
+            "agent_name",
+            "agentName",
+            "agent_type",
+            "TypeName",
+            "type_name",
+            "name",
+        ],
+    );
+    let summary_raw = extract_str_field(
+        input,
+        &[
+            "description",
+            "Prompt",
+            "prompt",
+            "task",
+            "summary",
+            "message",
+        ],
+    );
+    let to_name = format_subagent_name(role_raw, default_label);
+    let id = extract_str_field(tool_obj, &["id", "tool_use_id", "call_id"])
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("subagent-{}", events.len() + 1));
+    let status = handoff_status_from_str(extract_str_field(tool_obj, &["status"]));
+    events.push(BotHandoffEvent {
+        id,
+        from_bot_id: from_bot_id.to_string(),
+        from_bot_name: from_bot_name.to_string(),
+        to_bot_id: None,
+        to_name: to_name.clone(),
+        kind: HandoffKind::HarnessSubAgent,
+        status,
+        summary: concise_handoff_summary(summary_raw, &format!("Delegated task to {to_name}")),
+        target_conversation_id: None,
+        target_group_id: None,
+    });
+}
+
+fn parse_subagent_json_value(
+    val: &Value,
+    from_bot_id: &str,
+    from_bot_name: &str,
+    events: &mut Vec<BotHandoffEvent>,
+) {
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    let top_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+
+    // 1. Direct Claude Code `tool_use` object
+    if top_type == "tool_use" {
+        push_tool_use_subagent(val, from_bot_id, from_bot_name, "Sub-Agent", events);
+        return;
+    }
+
+    // 2. Claude Code `content_block_start` with `content_block: { type: "tool_use", ... }`
+    if let Some(block) = obj.get("content_block") {
+        if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+            push_tool_use_subagent(block, from_bot_id, from_bot_name, "Sub-Agent", events);
+        }
+    }
+
+    // 3. Claude Code `assistant` message / stream-json with `message.content[]` or `content[]`
+    let content_arr = obj
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(Value::as_array)
+        .or_else(|| obj.get("content").and_then(Value::as_array));
+    if let Some(blocks) = content_arr {
+        for block in blocks {
+            if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                push_tool_use_subagent(block, from_bot_id, from_bot_name, "Sub-Agent", events);
+            }
+        }
+    }
+
+    // 4. Codex / Antigravity sub-agent spawn events (`spawn_agent`, `collab_agent`, `subagent`)
+    let nested_candidates = [
+        Some(val),
+        obj.get("item"),
+        obj.get("payload"),
+        obj.get("event"),
+        obj.get("data"),
+    ];
+    for candidate in nested_candidates.into_iter().flatten() {
+        let cand_type =
+            extract_str_field(candidate, &["type", "event_type", "kind", "tool"]).unwrap_or("");
+        if is_codex_subagent_event(cand_type) {
+            let role_raw = extract_str_field(
+                candidate,
+                &[
+                    "role",
+                    "Role",
+                    "agent_name",
+                    "agentName",
+                    "subagent_type",
+                    "agent_type",
+                    "name",
+                ],
+            );
+            let default_name = if cand_type.eq_ignore_ascii_case("collab_agent")
+                || cand_type.eq_ignore_ascii_case("spawn_agent")
+                || cand_type.eq_ignore_ascii_case("collab_tool_call")
+            {
+                "Codex Sub-Agent"
+            } else {
+                "Sub-Agent"
+            };
+            let to_name = format_subagent_name(role_raw, default_name);
+            let summary_raw = extract_str_field(
+                candidate,
+                &[
+                    "summary",
+                    "task",
+                    "prompt",
+                    "Prompt",
+                    "description",
+                    "message",
+                ],
+            );
+            let id = extract_str_field(candidate, &["id", "call_id", "agent_id"])
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("subagent-{}", events.len() + 1));
+            let status = handoff_status_from_str(
+                extract_str_field(candidate, &["status"])
+                    .or_else(|| extract_str_field(val, &["status"])),
+            );
+            if !events.iter().any(|e| e.id == id && e.to_name == to_name) {
+                events.push(BotHandoffEvent {
+                    id,
+                    from_bot_id: from_bot_id.to_string(),
+                    from_bot_name: from_bot_name.to_string(),
+                    to_bot_id: None,
+                    to_name: to_name.clone(),
+                    kind: HandoffKind::HarnessSubAgent,
+                    status,
+                    summary: concise_handoff_summary(summary_raw, &format!("Spawned {to_name}")),
+                    target_conversation_id: None,
+                    target_group_id: None,
+                });
+            }
+        }
+    }
+}
+
+/// Parses Claude Code stream-json / JSON tool_use blocks (`Agent`, `Task`, `invoke_subagent`,
+/// `subagent`), Codex JSONL spawn events (`spawn_agent`, `collab_agent`, `subagent`), and
+/// Antigravity delegation JSON events into typed [`BotHandoffEvent`] items.
+pub fn extract_harness_subagent_handoffs(
+    raw_output: &str,
+    from_bot_id: &str,
+    from_bot_name: &str,
+) -> Vec<BotHandoffEvent> {
+    let mut events = Vec::new();
+    let trimmed = raw_output.trim();
+    if trimmed.is_empty() {
+        return events;
+    }
+
+    // Try full JSON payload first (single JSON object or array).
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(arr) = val.as_array() {
+            for item in arr {
+                parse_subagent_json_value(item, from_bot_id, from_bot_name, &mut events);
+            }
+        } else {
+            parse_subagent_json_value(&val, from_bot_id, from_bot_name, &mut events);
+        }
+        return events;
+    }
+
+    // Otherwise scan line-by-line (stream-json / JSONL).
+    for line in trimmed.lines() {
+        let clean = line.trim();
+        if !clean.starts_with('{') {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(clean) {
+            parse_subagent_json_value(&val, from_bot_id, from_bot_name, &mut events);
+        }
+    }
+    events
+}
+
+/// Extracts harness sub-agent spawn / delegation events from an [`AcpTurnReport`]
+/// (covering Claude Code ACP, Codex ACP, and Antigravity ACP tool calls and updates).
+pub fn extract_acp_subagent_handoffs(
+    report: &AcpTurnReport,
+    from_bot_id: &str,
+    from_bot_name: &str,
+) -> Vec<BotHandoffEvent> {
+    let mut events = Vec::new();
+
+    for tc in &report.tool_calls {
+        let title_low = tc.title.trim().to_ascii_lowercase();
+        let kind_low = tc.kind.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+        let is_subagent = is_claude_subagent_tool(&title_low)
+            || is_codex_subagent_event(&title_low)
+            || is_claude_subagent_tool(&kind_low)
+            || is_codex_subagent_event(&kind_low)
+            || title_low.contains("subagent")
+            || title_low.contains("sub-agent")
+            || title_low.contains("spawn_agent")
+            || title_low.contains("collab_agent")
+            || title_low.starts_with("delegate");
+        if !is_subagent {
+            continue;
+        }
+
+        let input_ref = tc.raw_input.as_ref();
+        let role_raw = input_ref.and_then(|v| {
+            extract_str_field(
+                v,
+                &[
+                    "Role",
+                    "role",
+                    "subagent_type",
+                    "subagentType",
+                    "agent_name",
+                    "agentName",
+                    "TypeName",
+                    "type_name",
+                    "name",
+                ],
+            )
+        });
+        let summary_raw = input_ref.and_then(|v| {
+            extract_str_field(
+                v,
+                &[
+                    "description",
+                    "Prompt",
+                    "prompt",
+                    "task",
+                    "summary",
+                    "message",
+                ],
+            )
+        });
+        let to_name = format_subagent_name(role_raw, "Sub-Agent");
+        let summary = concise_handoff_summary(summary_raw, &tc.title);
+        events.push(BotHandoffEvent {
+            id: tc.tool_call_id.clone(),
+            from_bot_id: from_bot_id.to_string(),
+            from_bot_name: from_bot_name.to_string(),
+            to_bot_id: None,
+            to_name,
+            kind: HandoffKind::HarnessSubAgent,
+            status: handoff_status_from_str(tc.status.as_deref()),
+            summary,
+            target_conversation_id: None,
+            target_group_id: None,
+        });
+    }
+
+    for update in &report.updates {
+        if let AcpSessionUpdate::Other { kind, raw } = update {
+            let kind_low = kind.trim().to_ascii_lowercase();
+            if is_codex_subagent_event(&kind_low)
+                || kind_low.contains("subagent")
+                || kind_low.contains("delegate")
+            {
+                parse_subagent_json_value(raw, from_bot_id, from_bot_name, &mut events);
+            }
+        }
+    }
+
+    events
 }
 
 /// Normalizes empty or legacy `"eigna-default"` model IDs to canonical `"eigna-base"`.
@@ -638,27 +1028,31 @@ pub fn build_openai_payload_folded_system(
     })
 }
 
-/// Builds the Eigna gateway `/v1/chat/completions` JSON body with explicit `reasoning_effort`.
+/// Builds the Eigna gateway `/v1/chat/completions` JSON body with explicit `reasoning_effort`
+/// clamped to Eigna's supported `[Low, Medium, High]` scale.
 pub fn build_eigna_payload(
     model_id: &str,
     system_prompt: Option<&str>,
     history: &[ChatMessage],
     reasoning_effort: ReasoningEffort,
 ) -> Value {
+    let clamped = clamp_effort_for(reasoning_effort, EngineKind::Eigna, model_id);
     let mut body = build_openai_payload(model_id, system_prompt, history);
-    body["reasoning_effort"] = Value::String(reasoning_effort.wire_value().to_string());
+    body["reasoning_effort"] = Value::String(clamped.wire_value().to_string());
     body
 }
 
-/// Builds the folded-system fallback Eigna `/v1/chat/completions` payload with `reasoning_effort`.
+/// Builds the folded-system fallback Eigna `/v1/chat/completions` payload with `reasoning_effort`
+/// clamped to Eigna's supported `[Low, Medium, High]` scale.
 pub fn build_eigna_payload_folded_system(
     model_id: &str,
     system_prompt: Option<&str>,
     history: &[ChatMessage],
     reasoning_effort: ReasoningEffort,
 ) -> Value {
+    let clamped = clamp_effort_for(reasoning_effort, EngineKind::Eigna, model_id);
     let mut body = build_openai_payload_folded_system(model_id, system_prompt, history);
-    body["reasoning_effort"] = Value::String(reasoning_effort.wire_value().to_string());
+    body["reasoning_effort"] = Value::String(clamped.wire_value().to_string());
     body
 }
 
@@ -1084,6 +1478,11 @@ pub fn parse_eigna_models_response(raw: &str) -> Result<Vec<ModelItem>, String> 
             });
 
         let protocol_uri = eigna_model_uri(owned_by, id, tier).map(|u| u.canonical());
+        let capabilities = Some(parse_eigna_model_capabilities(
+            id,
+            business.as_deref().or(Some(kind.as_str())),
+            item.get("capabilities"),
+        ));
 
         out.push(ModelItem {
             id: id.to_string(),
@@ -1101,6 +1500,7 @@ pub fn parse_eigna_models_response(raw: &str) -> Result<Vec<ModelItem>, String> 
             missing,
             serving_state,
             protocol_uri,
+            capabilities,
         });
     }
 
@@ -1143,9 +1543,31 @@ pub fn build_cli_prompt(system_prompt: Option<&str>, history: &[ChatMessage]) ->
     sections.join("\n\n")
 }
 
-/// Builds the non-interactive argv for each supported local CLI engine.
+/// Builds the non-interactive argv for each supported local CLI engine using default
+/// `Medium` reasoning effort and `Standard` speed tier.
 pub fn build_cli_args(kind: EngineKind, prompt: &str, model_id: Option<&str>) -> Vec<String> {
+    build_cli_args_with_options(
+        kind,
+        prompt,
+        model_id,
+        ReasoningEffort::Medium,
+        SpeedTier::Standard,
+    )
+}
+
+/// Builds the non-interactive argv for each supported local CLI engine, passing each harness's
+/// native reasoning effort and speed tier parameters clamped to the active model's real limits.
+pub fn build_cli_args_with_options(
+    kind: EngineKind,
+    prompt: &str,
+    model_id: Option<&str>,
+    effort: ReasoningEffort,
+    speed_tier: SpeedTier,
+) -> Vec<String> {
     let clean_model = model_id.map(str::trim).filter(|s| !s.is_empty());
+    let model_hint = clean_model.unwrap_or("");
+    let clamped_effort = clamp_effort_for(effort, kind, model_hint);
+    let clamped_speed = clamp_speed_tier_for(speed_tier, kind, model_hint);
     match kind {
         EngineKind::ClaudeCode => {
             let mut args = vec![
@@ -1153,6 +1575,8 @@ pub fn build_cli_args(kind: EngineKind, prompt: &str, model_id: Option<&str>) ->
                 prompt.into(),
                 "--output-format".into(),
                 "text".into(),
+                "--effort".into(),
+                clamped_effort.wire_value().into(),
             ];
             if let Some(m) = clean_model {
                 args.push("--model".into());
@@ -1161,7 +1585,15 @@ pub fn build_cli_args(kind: EngineKind, prompt: &str, model_id: Option<&str>) ->
             args
         }
         EngineKind::Codex => {
-            let mut args = vec!["exec".into()];
+            let mut args = vec![
+                "exec".into(),
+                "-c".into(),
+                format!("model_reasoning_effort=\"{}\"", clamped_effort.wire_value()),
+            ];
+            if let Some(service_tier) = clamped_speed.codex_service_tier() {
+                args.push("-c".into());
+                args.push(format!("service_tier=\"{service_tier}\""));
+            }
             if let Some(m) = clean_model {
                 args.push("--model".into());
                 args.push(m.into());
@@ -1175,6 +1607,8 @@ pub fn build_cli_args(kind: EngineKind, prompt: &str, model_id: Option<&str>) ->
                 args.push("--model".into());
                 args.push(m.into());
             }
+            args.push("--variant".into());
+            args.push(clamped_effort.wire_value().into());
             args.push(prompt.into());
             args
         }
@@ -1202,9 +1636,14 @@ pub fn build_cli_args(kind: EngineKind, prompt: &str, model_id: Option<&str>) ->
         EngineKind::Antigravity => {
             let mut args = vec!["-p".into(), prompt.into()];
             if let Some(m) = clean_model {
-                args.push("--model".into());
-                args.push(m.into());
+                let resolved_model = resolve_antigravity_cli_model(m, clamped_effort);
+                if !resolved_model.is_empty() {
+                    args.push("--model".into());
+                    args.push(resolved_model);
+                }
             }
+            args.push("--effort".into());
+            args.push(clamped_effort.wire_value().into());
             args
         }
         _ => vec![prompt.into()],
@@ -1467,6 +1906,7 @@ pub fn execute_chat_via_acp<T: AcpTransport>(
             pending_approval: None,
             warming_model_id: None,
             clear_stale_delegation: false,
+            handoffs: Vec::new(),
         });
     }
 
@@ -1515,8 +1955,12 @@ pub fn execute_chat_via_acp<T: AcpTransport>(
             pending_approval: None,
             warming_model_id: None,
             clear_stale_delegation: false,
+            handoffs: Vec::new(),
         });
     }
+
+    let from_bot_id = req.coworker_id.as_deref().unwrap_or("cw-general");
+    let handoffs = extract_acp_subagent_handoffs(&report, from_bot_id, &label);
 
     let routing_receipt = req.routing_receipt.clone().or(sandbox_receipt).or_else(|| {
         if is_external && report.masked_count > 0 {
@@ -1547,6 +1991,7 @@ pub fn execute_chat_via_acp<T: AcpTransport>(
         pending_approval: report.pending_approvals.into_iter().next(),
         warming_model_id: None,
         clear_stale_delegation: false,
+        handoffs,
     })
 }
 
@@ -1629,6 +2074,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
             pending_approval: None,
             warming_model_id: None,
             clear_stale_delegation: false,
+            handoffs: Vec::new(),
         });
     }
 
@@ -1657,6 +2103,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
             pending_approval: None,
             warming_model_id: None,
             clear_stale_delegation: false,
+            handoffs: Vec::new(),
         }),
         ExecutionTarget::LocalPrivacyBlocked { reason } => Ok(ChatExecutionResult {
             reply: reason,
@@ -1666,6 +2113,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
             pending_approval: None,
             warming_model_id: None,
             clear_stale_delegation: false,
+            handoffs: Vec::new(),
         }),
         ExecutionTarget::MarketsMcp { endpoint } => {
             let prompt = req
@@ -1684,6 +2132,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 pending_approval: out.pending_approval,
                 warming_model_id: None,
                 clear_stale_delegation: false,
+                handoffs: Vec::new(),
             })
         }
         ExecutionTarget::EignaApi {
@@ -1728,6 +2177,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                     pending_approval: None,
                     warming_model_id: Some(model_id),
                     clear_stale_delegation: outcome.cleared_stale_delegation,
+                    handoffs: Vec::new(),
                 });
             }
             Ok(ChatExecutionResult {
@@ -1740,6 +2190,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 pending_approval: None,
                 warming_model_id: None,
                 clear_stale_delegation: outcome.cleared_stale_delegation,
+                handoffs: Vec::new(),
             })
         }
         ExecutionTarget::OpenAiCompat {
@@ -1765,6 +2216,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 pending_approval: None,
                 warming_model_id: None,
                 clear_stale_delegation: false,
+                handoffs: Vec::new(),
             })
         }
         ExecutionTarget::Anthropic {
@@ -1798,6 +2250,8 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 let detail = parse_anthropic_reply(&body).err().unwrap_or(body);
                 return Err(format!("Anthropic HTTP {}: {}", status.as_u16(), detail));
             }
+            let from_bot_id = req.coworker_id.as_deref().unwrap_or("cw-general");
+            let handoffs = extract_harness_subagent_handoffs(&body, from_bot_id, &label);
             let reply = parse_anthropic_reply(&body)?;
             Ok(ChatExecutionResult {
                 reply: restore_tokens(&reply, &restore_map),
@@ -1807,6 +2261,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 pending_approval: None,
                 warming_model_id: None,
                 clear_stale_delegation: false,
+                handoffs,
             })
         }
         ExecutionTarget::GoogleGemini {
@@ -1844,6 +2299,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 pending_approval: None,
                 warming_model_id: None,
                 clear_stale_delegation: false,
+                handoffs: Vec::new(),
             })
         }
         ExecutionTarget::LocalCli {
@@ -1868,6 +2324,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 restore_token_map: req.restore_token_map.clone(),
                 routing_receipt: receipt.clone(),
                 reasoning_effort: req.reasoning_effort,
+                speed_tier: req.speed_tier,
                 coworker_id: req.coworker_id.clone(),
                 workspace_cwd: req.workspace_cwd.clone(),
                 plugin_mcp_servers: req.plugin_mcp_servers.clone(),
@@ -1886,8 +2343,12 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 model_id.as_deref(),
                 outbound_system.as_deref(),
                 &outbound_history,
+                req.reasoning_effort,
+                req.speed_tier,
                 &req.cancel,
             )?;
+            let from_bot_id = req.coworker_id.as_deref().unwrap_or("cw-general");
+            let handoffs = extract_harness_subagent_handoffs(&reply, from_bot_id, &label);
             Ok(ChatExecutionResult {
                 reply: restore_tokens(&reply, &restore_map),
                 reasoning_content: None,
@@ -1896,6 +2357,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 pending_approval: None,
                 warming_model_id: None,
                 clear_stale_delegation: false,
+                handoffs,
             })
         }
         ExecutionTarget::AcpSession {
@@ -1939,6 +2401,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 restore_token_map: req.restore_token_map,
                 routing_receipt: receipt,
                 reasoning_effort: req.reasoning_effort,
+                speed_tier: req.speed_tier,
                 coworker_id: req.coworker_id,
                 workspace_cwd: req.workspace_cwd,
                 plugin_mcp_servers: req.plugin_mcp_servers,
@@ -2082,7 +2545,7 @@ fn post_eigna_chat(
         });
     }
 
-    // If legacy gateway rejects system role with 400/502, retry once with CoWorker context folded into user turn.
+    // If legacy gateway rejects system role with 400/502, retry once with Bot context folded into user turn.
     if matches!(status, 400 | 502) {
         let lower = body.to_ascii_lowercase();
         if let Some(folded) = folded_payload {
@@ -2150,12 +2613,15 @@ fn post_openai_compat(
     parse_openai_chat_response(&body)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_local_cli(
     kind: EngineKind,
     command: &str,
     model_id: Option<&str>,
     system_prompt: Option<&str>,
     history: &[ChatMessage],
+    effort: ReasoningEffort,
+    speed_tier: SpeedTier,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, String> {
     let binary = resolve_command_path(command)
@@ -2173,7 +2639,7 @@ fn run_local_cli(
         })?;
 
     let prompt = build_cli_prompt(system_prompt, history);
-    let args = build_cli_args(kind, &prompt, model_id);
+    let args = build_cli_args_with_options(kind, &prompt, model_id, effort, speed_tier);
     let enriched_path = enriched_path_env();
 
     let mut child = Command::new(&binary)
@@ -2453,6 +2919,607 @@ pub fn test_engine_target(target: &ExecutionTarget) -> Result<String, String> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaHttpResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+pub trait MediaHttpTransport {
+    fn post_json(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body_bytes: &[u8],
+    ) -> Result<MediaHttpResponse, String>;
+
+    fn get_json(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+    ) -> Result<MediaHttpResponse, String>;
+}
+
+pub struct ReqwestMediaTransport {
+    client: reqwest::blocking::Client,
+}
+
+impl ReqwestMediaTransport {
+    pub fn new() -> Result<Self, String> {
+        install_pq_tls_provider();
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|e| format!("HTTP client error: {e}"))?;
+        Ok(Self { client })
+    }
+}
+
+impl MediaHttpTransport for ReqwestMediaTransport {
+    fn post_json(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body_bytes: &[u8],
+    ) -> Result<MediaHttpResponse, String> {
+        let mut req = self.client.post(url);
+        for (name, value) in headers {
+            req = req.header(name.as_str(), value.as_str());
+        }
+        let resp = req
+            .body(body_bytes.to_vec())
+            .send()
+            .map_err(|e| format!("Request to {url} failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let body = resp
+            .text()
+            .map_err(|e| format!("Failed reading response body from {url}: {e}"))?;
+        Ok(MediaHttpResponse { status, body })
+    }
+
+    fn get_json(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+    ) -> Result<MediaHttpResponse, String> {
+        let mut req = self.client.get(url);
+        for (name, value) in headers {
+            req = req.header(name.as_str(), value.as_str());
+        }
+        let resp = req
+            .send()
+            .map_err(|e| format!("Request to {url} failed: {e}"))?;
+        let status = resp.status().as_u16();
+        let body = resp
+            .text()
+            .map_err(|e| format!("Failed reading response body from {url}: {e}"))?;
+        Ok(MediaHttpResponse { status, body })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EignaVideoGenerationRequest {
+    pub gateway_url: String,
+    pub model_id: String,
+    pub prompt: String,
+    pub size: String,
+    pub seconds: u32,
+    pub reference_image_b64: Option<String>,
+    pub bot_id: String,
+    pub workspace_dir: Option<PathBuf>,
+    pub api_key: Option<String>,
+    pub session_cookie: Option<String>,
+    pub delegation_token: Option<String>,
+    pub eigna_uri: Option<String>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EignaImageGenerationRequest {
+    pub gateway_url: String,
+    pub model_id: String,
+    pub prompt: String,
+    pub size: String,
+    pub bot_id: String,
+    pub workspace_dir: Option<PathBuf>,
+    pub api_key: Option<String>,
+    pub session_cookie: Option<String>,
+    pub delegation_token: Option<String>,
+    pub eigna_uri: Option<String>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+fn encode_url_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+pub fn eigna_videos_url(gateway_url: &str) -> String {
+    let clean = normalize_base_url(gateway_url);
+    if clean.ends_with("/v1") {
+        format!("{clean}/videos")
+    } else {
+        format!("{clean}/v1/videos")
+    }
+}
+
+pub fn eigna_video_poll_url(gateway_url: &str, job_id: &str, model_id: &str) -> String {
+    let base = eigna_videos_url(gateway_url);
+    let id_enc = encode_url_segment(job_id.trim());
+    let model_enc = encode_url_segment(model_id.trim());
+    format!("{base}/{id_enc}?model={model_enc}")
+}
+
+pub fn eigna_images_url(gateway_url: &str) -> String {
+    let clean = normalize_base_url(gateway_url);
+    if clean.ends_with("/v1") {
+        format!("{clean}/images/generations")
+    } else {
+        format!("{clean}/v1/images/generations")
+    }
+}
+
+pub fn validate_mp4_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.get(4..8) == Some(b"ftyp") {
+        Ok(())
+    } else {
+        Err("Invalid MP4 payload: missing ftyp header.".into())
+    }
+}
+
+pub fn validate_png_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Ok(())
+    } else {
+        Err("Invalid PNG payload: missing PNG signature.".into())
+    }
+}
+
+fn sanitize_media_filename_id(raw: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
+        .collect();
+    if clean.is_empty() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        format!("{ts}")
+    } else {
+        clean
+    }
+}
+
+fn format_video_progress_status(status: &str, progress: Option<u64>) -> String {
+    if let Some(pct) = progress {
+        let clamped = pct.min(100);
+        format!("Generating video... {clamped}%")
+    } else if status.eq_ignore_ascii_case("queued") {
+        "Generating video... queued".into()
+    } else {
+        "Generating video...".into()
+    }
+}
+
+fn extract_media_error_message(body: &str, status: u16) -> String {
+    if status == 503 {
+        let lower = body.to_ascii_lowercase();
+        if lower.contains("warm") || lower.contains("asleep") || lower.contains("not_ready") {
+            return "Media model is warming up. Please retry in a moment.".into();
+        }
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        let msg = val
+            .get("error")
+            .and_then(|e| {
+                e.get("message")
+                    .and_then(|m| m.as_str())
+                    .or_else(|| e.as_str())
+                    .or_else(|| e.get("code").and_then(|c| c.as_str()))
+            })
+            .or_else(|| val.get("message").and_then(|m| m.as_str()));
+        if let Some(clean) = msg.map(str::trim).filter(|s| !s.is_empty()) {
+            return clean.to_string();
+        }
+    }
+    format!("Media generation failed (HTTP {status}).")
+}
+
+fn resolve_eigna_media_auth<'a>(
+    api_key: Option<&'a str>,
+    session_cookie: Option<&'a str>,
+    delegation_token: Option<&'a str>,
+) -> Result<(Option<&'a str>, Option<&'a str>), String> {
+    let explicit_key = api_key.map(str::trim).filter(|s| !s.is_empty());
+    let clean_cookie = session_cookie.map(str::trim).filter(|s| !s.is_empty());
+    let clean_delegation = delegation_token.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(k) = explicit_key {
+        Ok((Some(k), None))
+    } else if let Some(c) = clean_cookie {
+        Ok((None, Some(c)))
+    } else if let Some(d) = clean_delegation {
+        Ok((Some(d), None))
+    } else {
+        Err("Sign in with Eigna to generate media with your Eigna models.".into())
+    }
+}
+
+fn build_eigna_media_headers(
+    method: &str,
+    url: &str,
+    body_bytes: &[u8],
+    auth_bearer: Option<&str>,
+    cookie: Option<&str>,
+    eigna_uri: Option<&str>,
+) -> Result<Vec<(String, String)>, String> {
+    let mut headers = vec![
+        ("Accept".to_string(), "application/json".to_string()),
+        ("Origin".to_string(), EIGNA_ORIGIN_HEADER_VALUE.to_string()),
+        (
+            EIGNA_PROTOCOL_HEADER.to_string(),
+            EIGNA_PROTOCOL_HEADER_VALUE.to_string(),
+        ),
+    ];
+    if method == "POST" {
+        headers.push(("Content-Type".to_string(), "application/json".to_string()));
+    }
+    let auth_headers =
+        build_eigna_gateway_auth_headers(method, url, body_bytes, auth_bearer, cookie, eigna_uri)?;
+    headers.extend(auth_headers);
+    Ok(headers)
+}
+
+fn save_generated_mp4(
+    workspace_dir: &std::path::Path,
+    job_id: &str,
+    b64_json: &str,
+) -> Result<PathBuf, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64_json.trim())
+        .map_err(|e| format!("Failed decoding base64 MP4 response: {e}"))?;
+    validate_mp4_bytes(&bytes)?;
+    std::fs::create_dir_all(workspace_dir)
+        .map_err(|e| format!("Failed creating Bot workspace directory: {e}"))?;
+    let safe_id = sanitize_media_filename_id(job_id);
+    let path = workspace_dir.join(format!("video-{safe_id}.mp4"));
+    std::fs::write(&path, &bytes)
+        .map_err(|e| format!("Failed saving generated video to {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+fn save_generated_png(workspace_dir: &std::path::Path, b64_json: &str) -> Result<PathBuf, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64_json.trim())
+        .map_err(|e| format!("Failed decoding base64 PNG response: {e}"))?;
+    validate_png_bytes(&bytes)?;
+    std::fs::create_dir_all(workspace_dir)
+        .map_err(|e| format!("Failed creating Bot workspace directory: {e}"))?;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = workspace_dir.join(format!("image-{ts}.png"));
+    std::fs::write(&path, &bytes)
+        .map_err(|e| format!("Failed saving generated image to {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+fn sleep_with_cancel(duration: Duration, cancel: &AtomicBool) -> bool {
+    if duration.is_zero() {
+        return !cancel.load(Ordering::Relaxed);
+    }
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(150)));
+    }
+    !cancel.load(Ordering::Relaxed)
+}
+
+/// Generates a video via `POST {gateway}/v1/videos` (sync `200 OK` or async `202 Accepted` +
+/// `GET /v1/videos/{id}?model=...` polling), validates the MP4 `ftyp` header, and saves `.mp4`
+/// into the Bot's workspace (`~/.config/eigna/workspaces/<bot-id>/video-<id>.mp4`).
+pub fn generate_eigna_video_with_transport<T, F>(
+    req: &EignaVideoGenerationRequest,
+    transport: &T,
+    poll_interval: Duration,
+    max_polls: usize,
+    mut on_progress: F,
+) -> Result<GeneratedMediaAsset, String>
+where
+    T: MediaHttpTransport,
+    F: FnMut(String),
+{
+    let prompt = req.prompt.trim();
+    if prompt.is_empty() {
+        return Err("Enter a prompt describing the video to generate.".into());
+    }
+    if req.cancel.load(Ordering::Relaxed) {
+        return Err("Video generation cancelled.".into());
+    }
+
+    let (auth_bearer, cookie) = resolve_eigna_media_auth(
+        req.api_key.as_deref(),
+        req.session_cookie.as_deref(),
+        req.delegation_token.as_deref(),
+    )?;
+    let workspace_dir = match &req.workspace_dir {
+        Some(dir) => dir.clone(),
+        None => bot_workspace_dir(&req.bot_id)?,
+    };
+
+    let mut payload = json!({
+        "model": req.model_id,
+        "prompt": prompt,
+        "size": req.size,
+        "seconds": req.seconds,
+        "response_format": "b64_json",
+    });
+    if let Some(ref_b64) = req
+        .reference_image_b64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        payload["reference_image_b64"] = json!(ref_b64);
+    }
+
+    let url = eigna_videos_url(&req.gateway_url);
+    let body_bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("Failed serializing video request: {e}"))?;
+    let headers = build_eigna_media_headers(
+        "POST",
+        &url,
+        &body_bytes,
+        auth_bearer,
+        cookie,
+        req.eigna_uri.as_deref(),
+    )?;
+
+    on_progress("Generating video...".into());
+    let resp = transport.post_json(&url, &headers, &body_bytes)?;
+    if resp.status != 200 && resp.status != 202 {
+        return Err(extract_media_error_message(&resp.body, resp.status));
+    }
+
+    let val: Value = serde_json::from_str(&resp.body)
+        .map_err(|e| format!("Invalid JSON from /v1/videos: {e}"))?;
+    let status = val
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or(if resp.status == 202 {
+            "queued"
+        } else {
+            "completed"
+        })
+        .trim()
+        .to_ascii_lowercase();
+
+    if status == "failed" || status == "error" || status == "cancelled" {
+        return Err(extract_media_error_message(&resp.body, resp.status));
+    }
+
+    if resp.status == 200 && status == "completed" {
+        let job_id = val.get("id").and_then(|v| v.as_str()).unwrap_or("");
+        let b64 = val
+            .get("b64_json")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "Completed video response missed b64_json.".to_string())?;
+        let path = save_generated_mp4(&workspace_dir, job_id, b64)?;
+        let out_size = val
+            .get("size")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&req.size)
+            .to_string();
+        let out_seconds = val
+            .get("seconds")
+            .and_then(|v| v.as_u64())
+            .map(|s| s as u32)
+            .unwrap_or(req.seconds);
+        return Ok(GeneratedMediaAsset {
+            kind: GeneratedMediaKind::Video,
+            path: path.to_string_lossy().to_string(),
+            size: out_size,
+            seconds: Some(out_seconds),
+            prompt: prompt.to_string(),
+            model_id: req.model_id.clone(),
+        });
+    }
+
+    // Async job accepted (`202 Accepted` or `queued` / `in_progress`): poll until completed/failed.
+    let job_id = val
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Async video response missed job id.".to_string())?
+        .to_string();
+    on_progress(format_video_progress_status(
+        &status,
+        val.get("progress").and_then(|v| v.as_u64()),
+    ));
+
+    let poll_url = eigna_video_poll_url(&req.gateway_url, &job_id, &req.model_id);
+    for _ in 0..max_polls {
+        if !sleep_with_cancel(poll_interval, &req.cancel) {
+            return Err("Video generation cancelled.".into());
+        }
+        let poll_headers = build_eigna_media_headers(
+            "GET",
+            &poll_url,
+            &[],
+            auth_bearer,
+            cookie,
+            req.eigna_uri.as_deref(),
+        )?;
+        let poll_resp = transport.get_json(&poll_url, &poll_headers)?;
+        if poll_resp.status != 200 && poll_resp.status != 202 {
+            return Err(extract_media_error_message(
+                &poll_resp.body,
+                poll_resp.status,
+            ));
+        }
+        let poll_val: Value = serde_json::from_str(&poll_resp.body)
+            .map_err(|e| format!("Invalid JSON from video poll: {e}"))?;
+        let poll_status = poll_val
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("in_progress")
+            .trim()
+            .to_ascii_lowercase();
+
+        match poll_status.as_str() {
+            "completed" | "succeeded" => {
+                let b64 = poll_val
+                    .get("b64_json")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Completed video poll missed b64_json.".to_string())?;
+                let path = save_generated_mp4(&workspace_dir, &job_id, b64)?;
+                let out_size = poll_val
+                    .get("size")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&req.size)
+                    .to_string();
+                let out_seconds = poll_val
+                    .get("seconds")
+                    .and_then(|v| v.as_u64())
+                    .map(|s| s as u32)
+                    .unwrap_or(req.seconds);
+                return Ok(GeneratedMediaAsset {
+                    kind: GeneratedMediaKind::Video,
+                    path: path.to_string_lossy().to_string(),
+                    size: out_size,
+                    seconds: Some(out_seconds),
+                    prompt: prompt.to_string(),
+                    model_id: req.model_id.clone(),
+                });
+            }
+            "failed" | "error" | "cancelled" => {
+                return Err(extract_media_error_message(
+                    &poll_resp.body,
+                    poll_resp.status,
+                ));
+            }
+            _ => {
+                on_progress(format_video_progress_status(
+                    &poll_status,
+                    poll_val.get("progress").and_then(|v| v.as_u64()),
+                ));
+            }
+        }
+    }
+
+    Err("Video generation timed out after 10 minutes.".into())
+}
+
+/// Live entry point calling `POST /v1/videos` and polling every 2s up to 10 minutes.
+pub fn generate_eigna_video<F>(
+    req: &EignaVideoGenerationRequest,
+    on_progress: F,
+) -> Result<GeneratedMediaAsset, String>
+where
+    F: FnMut(String),
+{
+    let transport = ReqwestMediaTransport::new()?;
+    generate_eigna_video_with_transport(req, &transport, Duration::from_secs(2), 300, on_progress)
+}
+
+/// Generates an image via `POST {gateway}/v1/images/generations`, validates PNG magic bytes,
+/// and saves `.png` into the Bot's workspace (`~/.config/eigna/workspaces/<bot-id>/image-<ts>.png`).
+pub fn generate_eigna_image_with_transport<T: MediaHttpTransport>(
+    req: &EignaImageGenerationRequest,
+    transport: &T,
+) -> Result<GeneratedMediaAsset, String> {
+    let prompt = req.prompt.trim();
+    if prompt.is_empty() {
+        return Err("Enter a prompt describing the image to generate.".into());
+    }
+    if req.cancel.load(Ordering::Relaxed) {
+        return Err("Image generation cancelled.".into());
+    }
+
+    let (auth_bearer, cookie) = resolve_eigna_media_auth(
+        req.api_key.as_deref(),
+        req.session_cookie.as_deref(),
+        req.delegation_token.as_deref(),
+    )?;
+    let workspace_dir = match &req.workspace_dir {
+        Some(dir) => dir.clone(),
+        None => bot_workspace_dir(&req.bot_id)?,
+    };
+
+    let size = if req.size.trim().is_empty() {
+        "1024x1024"
+    } else {
+        req.size.trim()
+    };
+    let payload = json!({
+        "model": req.model_id,
+        "prompt": prompt,
+        "n": 1,
+        "size": size,
+        "response_format": "b64_json",
+    });
+    let url = eigna_images_url(&req.gateway_url);
+    let body_bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("Failed serializing image request: {e}"))?;
+    let headers = build_eigna_media_headers(
+        "POST",
+        &url,
+        &body_bytes,
+        auth_bearer,
+        cookie,
+        req.eigna_uri.as_deref(),
+    )?;
+
+    let resp = transport.post_json(&url, &headers, &body_bytes)?;
+    if resp.status != 200 {
+        return Err(extract_media_error_message(&resp.body, resp.status));
+    }
+
+    let val: Value = serde_json::from_str(&resp.body)
+        .map_err(|e| format!("Invalid JSON from /v1/images/generations: {e}"))?;
+    let b64 = val
+        .get("data")
+        .and_then(|d| d.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("b64_json"))
+        .and_then(|v| v.as_str())
+        .or_else(|| val.get("b64_json").and_then(|v| v.as_str()))
+        .ok_or_else(|| "Image response missed data[0].b64_json.".to_string())?;
+    let path = save_generated_png(&workspace_dir, b64)?;
+
+    Ok(GeneratedMediaAsset {
+        kind: GeneratedMediaKind::Image,
+        path: path.to_string_lossy().to_string(),
+        size: size.to_string(),
+        seconds: None,
+        prompt: prompt.to_string(),
+        model_id: req.model_id.clone(),
+    })
+}
+
+/// Live entry point calling `POST /v1/images/generations`.
+pub fn generate_eigna_image(
+    req: &EignaImageGenerationRequest,
+) -> Result<GeneratedMediaAsset, String> {
+    let transport = ReqwestMediaTransport::new()?;
+    generate_eigna_image_with_transport(req, &transport)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2467,6 +3534,9 @@ mod tests {
                 engine_label: None,
                 routing_receipt: None,
                 reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
             },
             ChatMessage {
                 id: "m2".into(),
@@ -2476,6 +3546,9 @@ mod tests {
                 engine_label: None,
                 routing_receipt: None,
                 reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
             },
             ChatMessage {
                 id: "m3".into(),
@@ -2485,6 +3558,9 @@ mod tests {
                 engine_label: None,
                 routing_receipt: None,
                 reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
             },
         ]
     }
@@ -2525,21 +3601,54 @@ mod tests {
         let claude_args = build_cli_args(EngineKind::ClaudeCode, "Hi", Some("sonnet"));
         assert_eq!(
             claude_args,
-            vec!["-p", "Hi", "--output-format", "text", "--model", "sonnet"]
+            vec![
+                "-p",
+                "Hi",
+                "--output-format",
+                "text",
+                "--effort",
+                "medium",
+                "--model",
+                "sonnet"
+            ]
         );
         let codex_args = build_cli_args(EngineKind::Codex, "Hi", None);
-        assert_eq!(codex_args, vec!["exec", "Hi"]);
+        assert_eq!(
+            codex_args,
+            vec!["exec", "-c", "model_reasoning_effort=\"medium\"", "Hi"]
+        );
         assert_eq!(
             build_cli_args(EngineKind::Codex, "Hi", Some("gpt-6.2-sol")),
-            vec!["exec", "--model", "gpt-6.2-sol", "Hi"]
+            vec![
+                "exec",
+                "-c",
+                "model_reasoning_effort=\"medium\"",
+                "--model",
+                "gpt-6.2-sol",
+                "Hi"
+            ]
         );
         assert_eq!(
             build_cli_args(EngineKind::Antigravity, "Hi", Some("gemini-4-neon-medium")),
-            vec!["-p", "Hi", "--model", "gemini-4-neon-medium"]
+            vec![
+                "-p",
+                "Hi",
+                "--model",
+                "gemini-4-neon-medium",
+                "--effort",
+                "medium"
+            ]
         );
         assert_eq!(
             build_cli_args(EngineKind::OpenCode, "Hi", Some("opencode/claude-opus-5")),
-            vec!["run", "--model", "opencode/claude-opus-5", "Hi"]
+            vec![
+                "run",
+                "--model",
+                "opencode/claude-opus-5",
+                "--variant",
+                "medium",
+                "Hi"
+            ]
         );
         assert_eq!(
             build_cli_args(EngineKind::GeminiCli, "Hi", Some("gemini-2.5-pro")),
@@ -2548,6 +3657,150 @@ mod tests {
         assert_eq!(
             build_cli_args(EngineKind::Cursor, "Hi", Some("sonnet-4")),
             vec!["-p", "Hi", "--output-format", "text", "--model", "sonnet-4"]
+        );
+
+        // Real harness-specific effort & Codex service_tier CLI flags + clamping.
+        assert_eq!(
+            build_cli_args_with_options(
+                EngineKind::ClaudeCode,
+                "Hi",
+                Some("opus"),
+                ReasoningEffort::Ultra,
+                SpeedTier::Ultrafast,
+            ),
+            vec![
+                "-p",
+                "Hi",
+                "--output-format",
+                "text",
+                "--effort",
+                "max",
+                "--model",
+                "opus"
+            ]
+        );
+        assert_eq!(
+            build_cli_args_with_options(
+                EngineKind::Codex,
+                "Hi",
+                Some("gpt-6.2-sol"),
+                ReasoningEffort::Ultra,
+                SpeedTier::Ultrafast,
+            ),
+            vec![
+                "exec",
+                "-c",
+                "model_reasoning_effort=\"ultra\"",
+                "-c",
+                "service_tier=\"ultrafast\"",
+                "--model",
+                "gpt-6.2-sol",
+                "Hi"
+            ]
+        );
+        assert_eq!(
+            build_cli_args_with_options(
+                EngineKind::Codex,
+                "Hi",
+                Some("gpt-6.2-astra"),
+                ReasoningEffort::High,
+                SpeedTier::Ultrafast,
+            ),
+            vec![
+                "exec",
+                "-c",
+                "model_reasoning_effort=\"high\"",
+                "-c",
+                "service_tier=\"priority\"",
+                "--model",
+                "gpt-6.2-astra",
+                "Hi"
+            ]
+        );
+        assert_eq!(
+            build_cli_args_with_options(
+                EngineKind::Codex,
+                "Hi",
+                Some("gpt-6-luna"),
+                ReasoningEffort::Ultra,
+                SpeedTier::Fast,
+            ),
+            vec![
+                "exec",
+                "-c",
+                "model_reasoning_effort=\"max\"",
+                "--model",
+                "gpt-6-luna",
+                "Hi"
+            ]
+        );
+        assert_eq!(
+            build_cli_args_with_options(
+                EngineKind::Antigravity,
+                "Hi",
+                Some("gemini-4-neon"),
+                ReasoningEffort::Ultra,
+                SpeedTier::Standard,
+            ),
+            vec![
+                "-p",
+                "Hi",
+                "--model",
+                "gemini-4-neon-xhigh",
+                "--effort",
+                "xhigh"
+            ]
+        );
+        assert_eq!(
+            build_cli_args_with_options(
+                EngineKind::Antigravity,
+                "Hi",
+                Some("gemini-4-carbon"),
+                ReasoningEffort::XHigh,
+                SpeedTier::Standard,
+            ),
+            vec![
+                "-p",
+                "Hi",
+                "--model",
+                "gemini-4-carbon-high",
+                "--effort",
+                "high"
+            ]
+        );
+        assert_eq!(
+            build_cli_args_with_options(
+                EngineKind::Antigravity,
+                "Hi",
+                Some("gemini-pro-orchestrator-neon"),
+                ReasoningEffort::XHigh,
+                SpeedTier::Standard,
+            ),
+            vec![
+                "-p",
+                "Hi",
+                "--model",
+                "gemini-pro-orchestrator-neon",
+                "--effort",
+                "xhigh"
+            ]
+        );
+        assert_eq!(
+            build_cli_args_with_options(
+                EngineKind::OpenCode,
+                "Hi",
+                Some("opencode/claude-opus-5"),
+                ReasoningEffort::Max,
+                SpeedTier::Standard,
+            ),
+            vec![
+                "run",
+                "--model",
+                "opencode/claude-opus-5",
+                "--variant",
+                "max",
+                "Hi"
+            ]
         );
     }
 
@@ -2591,6 +3844,7 @@ mod tests {
             restore_token_map: Vec::new(),
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
             coworker_id: None,
             workspace_cwd: None,
             plugin_mcp_servers: Vec::new(),
@@ -2655,6 +3909,7 @@ mod tests {
                 restore_token_map: Vec::new(),
                 routing_receipt: None,
                 reasoning_effort: ReasoningEffort::Medium,
+                speed_tier: SpeedTier::Standard,
                 coworker_id: None,
                 workspace_cwd: None,
                 plugin_mcp_servers: Vec::new(),
@@ -2790,10 +4045,11 @@ mod tests {
     fn builds_eigna_payload_with_reasoning_effort_and_parses_json_and_sse_reasoning_content() {
         let history = sample_history();
         for (effort, expected) in [
-            (ReasoningEffort::None, "none"),
+            (ReasoningEffort::None, "low"),
             (ReasoningEffort::Low, "low"),
             (ReasoningEffort::Medium, "medium"),
             (ReasoningEffort::High, "high"),
+            (ReasoningEffort::Ultra, "high"),
         ] {
             let payload = build_eigna_payload("eigna-base", Some("Be brief."), &history, effort);
             assert_eq!(payload["model"], "eigna-base");
@@ -2845,6 +4101,9 @@ mod tests {
                 engine_label: None,
                 routing_receipt: None,
                 reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
             },
             ChatMessage {
                 id: "m-2".into(),
@@ -2854,6 +4113,9 @@ mod tests {
                 engine_label: None,
                 routing_receipt: None,
                 reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
             },
         ];
 
@@ -2895,6 +4157,9 @@ mod tests {
             engine_label: None,
             routing_receipt: None,
             reasoning_content: None,
+            handoffs: Vec::new(),
+            sender_bot_id: None,
+            generated_media: None,
         }];
         let blocked_phi = execute_chat(ChatExecutionRequest {
             target: codex.clone(),
@@ -2905,6 +4170,7 @@ mod tests {
             restore_token_map: Vec::new(),
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
             coworker_id: None,
             workspace_cwd: None,
             plugin_mcp_servers: Vec::new(),
@@ -2927,6 +4193,9 @@ mod tests {
             engine_label: None,
             routing_receipt: None,
             reasoning_content: None,
+            handoffs: Vec::new(),
+            sender_bot_id: None,
+            generated_media: None,
         }];
         let blocked_wipe = execute_chat(ChatExecutionRequest {
             target: ExecutionTarget::Anthropic {
@@ -2942,6 +4211,7 @@ mod tests {
             restore_token_map: Vec::new(),
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
             coworker_id: None,
             workspace_cwd: None,
             plugin_mcp_servers: Vec::new(),
@@ -3101,6 +4371,7 @@ mod tests {
             restore_token_map: Vec::new(),
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
             coworker_id: Some("cw-coding".into()),
             workspace_cwd: Some("/workspace/demo".into()),
             plugin_mcp_servers: vec![github_plugin.clone()],
@@ -3139,12 +4410,16 @@ mod tests {
                 engine_label: None,
                 routing_receipt: None,
                 reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
             }],
             cancel: Arc::new(AtomicBool::new(false)),
             eigna_only_mode: false,
             restore_token_map: Vec::new(),
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
             coworker_id: Some("cw-coding".into()),
             workspace_cwd: Some("/workspace/demo".into()),
             plugin_mcp_servers: vec![github_plugin.clone()],
@@ -3239,6 +4514,7 @@ mod tests {
             restore_token_map: Vec::new(),
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
             coworker_id: Some("cw-coding".into()),
             workspace_cwd: Some("/workspace/demo".into()),
             plugin_mcp_servers: Vec::new(),
@@ -3275,6 +4551,7 @@ mod tests {
             restore_token_map: Vec::new(),
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
             coworker_id: Some("cw-coding".into()),
             workspace_cwd: None,
             plugin_mcp_servers: Vec::new(),
@@ -3297,6 +4574,7 @@ mod tests {
             restore_token_map: Vec::new(),
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
             coworker_id: Some("cw-coding".into()),
             workspace_cwd: None,
             plugin_mcp_servers: Vec::new(),
@@ -3318,6 +4596,7 @@ mod tests {
             restore_token_map: Vec::new(),
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
             coworker_id: Some("cw-coding".into()),
             workspace_cwd: None,
             plugin_mcp_servers: Vec::new(),
@@ -3330,5 +4609,474 @@ mod tests {
             ok_res.routing_receipt.as_deref(),
             Some("Eigna Cloud · Isolated VM · eigna://bot/cw-coding")
         );
+    }
+
+    #[test]
+    fn parses_claude_code_codex_and_acp_subagent_events_into_handoffs() {
+        // 1. Claude Code stream-json NDJSON with Agent, Task, and invoke_subagent tool_use blocks.
+        let claude_stream = concat!(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Agent","input":{"subagent_type":"Explore","description":"Locate PQ vault callers across desktop-gpui"}}]}}"#,
+            "\n",
+            r#"{"type":"content_block_start","content_block":{"type":"tool_use","id":"toolu_2","name":"Task","input":{"role":"Code Reviewer","prompt":"Verify 0600 file permissions on state.pqc.json"}}}"#,
+            "\n",
+            r#"{"type":"tool_use","id":"toolu_3","name":"invoke_subagent","input":{"Role":"Security Auditor","Prompt":"Check keychain fallback"}}"#
+        );
+        let claude_events =
+            extract_harness_subagent_handoffs(claude_stream, "cw-coding", "Coding Bot");
+        assert_eq!(claude_events.len(), 3);
+        assert_eq!(claude_events[0].kind, HandoffKind::HarnessSubAgent);
+        assert_eq!(claude_events[0].from_bot_id, "cw-coding");
+        assert_eq!(claude_events[0].from_bot_name, "Coding Bot");
+        assert_eq!(claude_events[0].to_name, "Explore Agent");
+        assert!(claude_events[0].summary.contains("Locate PQ vault callers"));
+        assert_eq!(claude_events[1].to_name, "Code Reviewer");
+        assert!(claude_events[1].summary.contains("0600"));
+        assert_eq!(claude_events[2].to_name, "Security Auditor");
+        assert!(claude_events[2].summary.contains("keychain fallback"));
+
+        // 2. Codex JSONL collab_agent & spawn_agent events.
+        let codex_stream = concat!(
+            r#"{"type":"item.completed","item":{"id":"it_1","type":"collab_agent","prompt":"Run workspace clippy and unit tests","status":"completed"}}"#,
+            "\n",
+            r#"{"type":"event_msg","payload":{"id":"ev_2","type":"spawn_agent","role":"Test Runner","task":"Verify migration fixtures","status":"running"}}"#
+        );
+        let codex_events =
+            extract_harness_subagent_handoffs(codex_stream, "cw-coding", "Coding Bot");
+        assert_eq!(codex_events.len(), 2);
+        assert_eq!(codex_events[0].kind, HandoffKind::HarnessSubAgent);
+        assert_eq!(codex_events[0].to_name, "Codex Sub-Agent");
+        assert_eq!(codex_events[0].status, HandoffStatus::Completed);
+        assert_eq!(codex_events[1].to_name, "Test Runner");
+        assert_eq!(codex_events[1].status, HandoffStatus::Running);
+
+        // 3. ACP TurnReport with Antigravity/Claude/Codex sub-agent tool_call and Other update.
+        let report = AcpTurnReport {
+            session_id: "sess-1".into(),
+            stop_reason: crate::acp::AcpStopReason::EndTurn,
+            reply: "Done.".into(),
+            reasoning_content: None,
+            plan: Vec::new(),
+            tool_calls: vec![crate::acp::AcpToolCallRecord {
+                tool_call_id: "tc-sub-1".into(),
+                title: "invoke_subagent".into(),
+                kind: Some("subagent".into()),
+                status: Some("completed".into()),
+                locations: Vec::new(),
+                raw_input: Some(json!({
+                    "Role": "Database Reviewer",
+                    "Prompt": "Inspect schema migrations"
+                })),
+            }],
+            diffs: Vec::new(),
+            updates: vec![AcpSessionUpdate::Other {
+                kind: "spawn_agent".into(),
+                raw: json!({
+                    "type": "spawn_agent",
+                    "id": "acp-sub-2",
+                    "agent_name": "Codex Sub-Agent",
+                    "summary": "Check mobile TypeScript parity"
+                }),
+            }],
+            permission_audit: Vec::new(),
+            pending_approvals: Vec::new(),
+            masked_count: 0,
+            blocked_reason: None,
+            blocked_receipt: None,
+            transport_kind: "stdio-acp",
+            eigna_uri: None,
+        };
+        let acp_events = extract_acp_subagent_handoffs(&report, "cw-general", "General Assistant");
+        assert_eq!(acp_events.len(), 2);
+        assert_eq!(acp_events[0].to_name, "Database Reviewer");
+        assert_eq!(acp_events[0].summary, "Inspect schema migrations");
+        assert_eq!(acp_events[1].to_name, "Codex Sub-Agent");
+        assert_eq!(acp_events[1].summary, "Check mobile TypeScript parity");
+    }
+
+    struct RecordedMediaPost {
+        url: String,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    struct RecordedMediaGet {
+        url: String,
+        _headers: Vec<(String, String)>,
+    }
+
+    struct MockMediaTransport {
+        post_responses: std::sync::Mutex<std::collections::VecDeque<MediaHttpResponse>>,
+        get_responses: std::sync::Mutex<std::collections::VecDeque<MediaHttpResponse>>,
+        recorded_posts: std::sync::Mutex<Vec<RecordedMediaPost>>,
+        recorded_gets: std::sync::Mutex<Vec<RecordedMediaGet>>,
+    }
+
+    impl MockMediaTransport {
+        fn new(posts: Vec<MediaHttpResponse>, gets: Vec<MediaHttpResponse>) -> Self {
+            Self {
+                post_responses: std::sync::Mutex::new(posts.into()),
+                get_responses: std::sync::Mutex::new(gets.into()),
+                recorded_posts: std::sync::Mutex::new(Vec::new()),
+                recorded_gets: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl MediaHttpTransport for MockMediaTransport {
+        fn post_json(
+            &self,
+            url: &str,
+            headers: &[(String, String)],
+            body_bytes: &[u8],
+        ) -> Result<MediaHttpResponse, String> {
+            self.recorded_posts.lock().unwrap().push(RecordedMediaPost {
+                url: url.to_string(),
+                headers: headers.to_vec(),
+                body: String::from_utf8_lossy(body_bytes).to_string(),
+            });
+            self.post_responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| "Unexpected POST in MockMediaTransport".into())
+        }
+
+        fn get_json(
+            &self,
+            url: &str,
+            headers: &[(String, String)],
+        ) -> Result<MediaHttpResponse, String> {
+            self.recorded_gets.lock().unwrap().push(RecordedMediaGet {
+                url: url.to_string(),
+                _headers: headers.to_vec(),
+            });
+            self.get_responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| "Unexpected GET in MockMediaTransport".into())
+        }
+    }
+
+    #[test]
+    fn parses_eigna_models_response_capabilities_for_media_duplex_and_base() {
+        let recorded = r#"{
+            "object": "list",
+            "data": [
+                {
+                    "id": "eigna-base",
+                    "name": "Eigna Base",
+                    "variant": "base",
+                    "readiness": "ready",
+                    "capabilities": {"image": false, "video": false}
+                },
+                {
+                    "id": "studio-video-v1",
+                    "name": "Acme Studio Video",
+                    "business": "media",
+                    "readiness": "ready",
+                    "capabilities": {
+                        "text_input": true,
+                        "text_output": true,
+                        "image_input": true,
+                        "image_generation": true,
+                        "video_generation": true,
+                        "audio_duplex": false
+                    }
+                },
+                {
+                    "id": "acme-media-auto",
+                    "name": "Acme Auto Media",
+                    "business": "media",
+                    "readiness": "ready"
+                },
+                {
+                    "id": "eigna-duplex-v1",
+                    "name": "Eigna Voice Duplex",
+                    "business": "voice",
+                    "readiness": "ready",
+                    "capabilities": {"audio_duplex": true}
+                }
+            ]
+        }"#;
+        let models = parse_eigna_models_response(recorded).unwrap();
+        assert_eq!(models.len(), 4);
+
+        let base = models.iter().find(|m| m.id == "eigna-base").unwrap();
+        let base_caps = base.effective_capabilities();
+        assert!(!base_caps.video_gen && !base_caps.image_gen && !base_caps.image_in);
+        assert!(!base_caps.audio_duplex_live);
+
+        let studio = models.iter().find(|m| m.id == "studio-video-v1").unwrap();
+        let studio_caps = studio.effective_capabilities();
+        assert!(studio_caps.video_gen && studio_caps.image_gen && studio_caps.image_in);
+
+        let auto_media = models.iter().find(|m| m.id == "acme-media-auto").unwrap();
+        let auto_caps = auto_media.effective_capabilities();
+        assert!(auto_caps.video_gen && auto_caps.image_gen && auto_caps.image_in);
+
+        let duplex = models.iter().find(|m| m.id == "eigna-duplex-v1").unwrap();
+        let duplex_caps = duplex.effective_capabilities();
+        assert!(duplex_caps.audio_duplex_live && duplex_caps.audio_file_in);
+    }
+
+    #[test]
+    fn generates_sync_200_video_validates_mp4_ftyp_and_saves_to_bot_workspace() {
+        let tmp = std::env::temp_dir().join(format!(
+            "eigna-video-sync-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mp4_bytes = b"\x00\x00\x00\x1cftypisom\x00\x00\x02\x00isommp41";
+        let mp4_b64 = base64::engine::general_purpose::STANDARD.encode(mp4_bytes);
+        let sync_body = json!({
+            "id": "vid_sync_42",
+            "object": "video",
+            "status": "completed",
+            "seconds": 3,
+            "size": "480x832",
+            "b64_json": mp4_b64,
+        })
+        .to_string();
+
+        let transport = MockMediaTransport::new(
+            vec![MediaHttpResponse {
+                status: 200,
+                body: sync_body,
+            }],
+            vec![],
+        );
+        let req = EignaVideoGenerationRequest {
+            gateway_url: "https://api.eigna.ai".into(),
+            model_id: "studio-video-v1".into(),
+            prompt: "Golden hour ocean wave rolling onto volcanic sand".into(),
+            size: "480x832".into(),
+            seconds: 3,
+            reference_image_b64: Some("iVBORw0KGgo=".into()),
+            bot_id: "cw-media".into(),
+            workspace_dir: Some(tmp.clone()),
+            api_key: None,
+            session_cookie: Some("__Host-eigna=sess_tok".into()),
+            delegation_token: None,
+            eigna_uri: Some("eigna://org/acme/model/studio-video-v1".into()),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+
+        let mut progress = Vec::new();
+        let asset =
+            generate_eigna_video_with_transport(&req, &transport, Duration::ZERO, 5, |line| {
+                progress.push(line)
+            })
+            .unwrap();
+
+        assert_eq!(asset.kind, GeneratedMediaKind::Video);
+        assert_eq!(asset.size, "480x832");
+        assert_eq!(asset.seconds, Some(3));
+        assert_eq!(asset.model_id, "studio-video-v1");
+        assert!(asset.path.ends_with("video-vid_sync_42.mp4"));
+        assert_eq!(std::fs::read(&asset.path).unwrap(), mp4_bytes);
+
+        let posts = transport.recorded_posts.lock().unwrap();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].url, "https://api.eigna.ai/v1/videos");
+        assert!(posts[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == EIGNA_PROTOCOL_HEADER && v == EIGNA_PROTOCOL_HEADER_VALUE));
+        assert!(posts[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Origin" && v == EIGNA_ORIGIN_HEADER_VALUE));
+        let sent_json: Value = serde_json::from_str(&posts[0].body).unwrap();
+        assert_eq!(sent_json["model"], "studio-video-v1");
+        assert_eq!(sent_json["size"], "480x832");
+        assert_eq!(sent_json["seconds"], 3);
+        assert_eq!(sent_json["response_format"], "b64_json");
+        assert_eq!(sent_json["reference_image_b64"], "iVBORw0KGgo=");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn polls_async_202_video_until_completed_and_handles_failed_and_corrupt_mp4() {
+        let tmp = std::env::temp_dir().join(format!(
+            "eigna-video-async-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42";
+        let mp4_b64 = base64::engine::general_purpose::STANDARD.encode(mp4_bytes);
+
+        let transport = MockMediaTransport::new(
+            vec![MediaHttpResponse {
+                status: 202,
+                body: json!({"id": "vid_async_9", "status": "queued", "progress": 10}).to_string(),
+            }],
+            vec![
+                MediaHttpResponse {
+                    status: 200,
+                    body: json!({"id": "vid_async_9", "status": "in_progress", "progress": 55})
+                        .to_string(),
+                },
+                MediaHttpResponse {
+                    status: 200,
+                    body: json!({
+                        "id": "vid_async_9",
+                        "object": "video",
+                        "status": "completed",
+                        "seconds": 5,
+                        "size": "1280x720",
+                        "b64_json": mp4_b64
+                    })
+                    .to_string(),
+                },
+            ],
+        );
+
+        let req = EignaVideoGenerationRequest {
+            gateway_url: "https://api.eigna.ai".into(),
+            model_id: "media".into(),
+            prompt: "Drone glide above snow-capped alpine ridge".into(),
+            size: "1280x720".into(),
+            seconds: 5,
+            reference_image_b64: None,
+            bot_id: "cw-general".into(),
+            workspace_dir: Some(tmp.clone()),
+            api_key: Some("eigna_live_key".into()),
+            session_cookie: None,
+            delegation_token: None,
+            eigna_uri: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+
+        let mut progress = Vec::new();
+        let asset =
+            generate_eigna_video_with_transport(&req, &transport, Duration::ZERO, 10, |line| {
+                progress.push(line)
+            })
+            .unwrap();
+
+        assert!(progress.iter().any(|p| p == "Generating video... 10%"));
+        assert!(progress.iter().any(|p| p == "Generating video... 55%"));
+        assert!(asset.path.ends_with("video-vid_async_9.mp4"));
+        assert_eq!(asset.seconds, Some(5));
+        assert_eq!(std::fs::read(&asset.path).unwrap(), mp4_bytes);
+
+        let gets = transport.recorded_gets.lock().unwrap();
+        assert_eq!(gets.len(), 2);
+        assert_eq!(
+            gets[0].url,
+            "https://api.eigna.ai/v1/videos/vid_async_9?model=media"
+        );
+
+        // Failed job during poll returns clean error.
+        let fail_transport = MockMediaTransport::new(
+            vec![MediaHttpResponse {
+                status: 202,
+                body: json!({"id": "vid_fail_1", "status": "queued"}).to_string(),
+            }],
+            vec![MediaHttpResponse {
+                status: 200,
+                body: json!({
+                    "id": "vid_fail_1",
+                    "status": "failed",
+                    "error": {"message": "Prompt violated safety policy."}
+                })
+                .to_string(),
+            }],
+        );
+        let fail_err =
+            generate_eigna_video_with_transport(&req, &fail_transport, Duration::ZERO, 5, |_| {})
+                .unwrap_err();
+        assert_eq!(fail_err, "Prompt violated safety policy.");
+
+        // Corrupt MP4 (missing ftyp header) is rejected cleanly.
+        let bad_mp4_b64 = base64::engine::general_purpose::STANDARD.encode(b"NOT_AN_MP4_FILE");
+        let corrupt_transport = MockMediaTransport::new(
+            vec![MediaHttpResponse {
+                status: 200,
+                body: json!({
+                    "id": "vid_bad_1",
+                    "status": "completed",
+                    "b64_json": bad_mp4_b64
+                })
+                .to_string(),
+            }],
+            vec![],
+        );
+        let bad_err = generate_eigna_video_with_transport(
+            &req,
+            &corrupt_transport,
+            Duration::ZERO,
+            5,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(bad_err.contains("ftyp"));
+        assert!(!tmp.join("video-vid_bad_1.mp4").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn generates_image_validates_png_signature_and_saves_to_bot_workspace() {
+        let tmp = std::env::temp_dir().join(format!(
+            "eigna-image-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+        let transport = MockMediaTransport::new(
+            vec![MediaHttpResponse {
+                status: 200,
+                body: json!({
+                    "created": 1733443200,
+                    "data": [{"b64_json": png_b64}]
+                })
+                .to_string(),
+            }],
+            vec![],
+        );
+        let req = EignaImageGenerationRequest {
+            gateway_url: "https://api.eigna.ai".into(),
+            model_id: "media".into(),
+            prompt: "Minimalist graphite monolith studio render".into(),
+            size: "1024x1024".into(),
+            bot_id: "cw-media".into(),
+            workspace_dir: Some(tmp.clone()),
+            api_key: None,
+            session_cookie: Some("__Host-eigna=ok".into()),
+            delegation_token: None,
+            eigna_uri: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+
+        let asset = generate_eigna_image_with_transport(&req, &transport).unwrap();
+        assert_eq!(asset.kind, GeneratedMediaKind::Image);
+        assert_eq!(asset.size, "1024x1024");
+        assert!(asset.seconds.is_none());
+        assert!(asset.path.ends_with(".png"));
+        assert_eq!(std::fs::read(&asset.path).unwrap(), png_bytes);
+
+        // Rejects non-PNG magic bytes cleanly.
+        let bad_b64 = base64::engine::general_purpose::STANDARD.encode(b"JFIF_NOT_PNG");
+        let bad_transport = MockMediaTransport::new(
+            vec![MediaHttpResponse {
+                status: 200,
+                body: json!({"created": 1, "data": [{"b64_json": bad_b64}]}).to_string(),
+            }],
+            vec![],
+        );
+        let err = generate_eigna_image_with_transport(&req, &bad_transport).unwrap_err();
+        assert!(err.contains("PNG"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

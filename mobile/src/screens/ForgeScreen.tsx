@@ -38,19 +38,17 @@ interface ForgeScreenProps {
       modality: BotModality;
     } | null;
   }) => void;
-  onToggleEignaOnly: () => void;
   onOpenHarnesses: () => void;
 }
 
 /**
  * New Bot (Forge) matching desktop forge.png:
- * Roman's 10 3D graphite looks (Figure..Twin), Name/Role/Instructions,
+ * The 10 3D graphite looks (Figure..Twin), Name/Role/Instructions,
  * Model selector (Auto, Eigna Base / Company / Custom, Harnesses).
  */
 export const ForgeScreen: React.FC<ForgeScreenProps> = ({
   state,
   onCreateCoworker,
-  onToggleEignaOnly,
   onOpenHarnesses,
 }) => {
   const { theme } = useTheme();
@@ -131,7 +129,7 @@ export const ForgeScreen: React.FC<ForgeScreenProps> = ({
         </Text>
       </View>
 
-      {/* Look picker card (Roman's 10 3D graphite avatars) */}
+      {/* Look picker card (The 10 3D graphite avatars) */}
       <View
         style={[
           styles.card,
@@ -391,27 +389,6 @@ export const ForgeScreen: React.FC<ForgeScreenProps> = ({
             Switch anytime
           </Text>
         </View>
-
-        {state.eignaOnlyMode ? (
-          <View
-            style={[
-              styles.eignaOnlyBanner,
-              { backgroundColor: theme.warnBg, borderColor: theme.warnInk },
-            ]}
-          >
-            <Text style={[styles.eignaOnlyText, { color: theme.warnInk }]}>
-              Private mode is on. External harnesses are blocked.
-            </Text>
-            <Pressable
-              onPress={onToggleEignaOnly}
-              style={[styles.bannerBtn, { backgroundColor: theme.accent }]}
-            >
-              <Text style={[styles.bannerBtnText, { color: theme.accentInk }]}>
-                Allow external
-              </Text>
-            </Pressable>
-          </View>
-        ) : null}
 
         <Text style={[styles.subGroupLabel, { color: theme.muted }]}>
           Routing
@@ -758,29 +735,6 @@ const styles = StyleSheet.create({
   },
   switchHint: {
     fontFamily: FONTS.regular,
-    fontSize: 12,
-  },
-  eignaOnlyBanner: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    paddingHorizontal: 12,
-    paddingVertical: 9,
-    borderRadius: RADII.md,
-    borderWidth: 1,
-    gap: 10,
-  },
-  eignaOnlyText: {
-    fontFamily: FONTS.medium,
-    fontSize: 12.5,
-  },
-  bannerBtn: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 999,
-  },
-  bannerBtnText: {
-    fontFamily: FONTS.medium,
     fontSize: 12,
   },
   subGroupLabel: {

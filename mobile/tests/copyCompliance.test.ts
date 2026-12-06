@@ -75,8 +75,20 @@ describe("Design tokens, assets, and Eigna public copy compliance", () => {
     expect(DARK_PALETTE.dangerInk).toBe("#c08e85");
   });
 
-  it("bundles all 4 static Onest TTF fonts and all 10 Roman 3D graphite avatars", () => {
+  it("bundles all 16 static UI TTF fonts (Inter, Geist, IBM Plex Sans, Onest) and all 10 3D graphite avatars", () => {
     const fonts = [
+      "Inter-Regular.ttf",
+      "Inter-Medium.ttf",
+      "Inter-SemiBold.ttf",
+      "Inter-Bold.ttf",
+      "Geist-Regular.ttf",
+      "Geist-Medium.ttf",
+      "Geist-SemiBold.ttf",
+      "Geist-Bold.ttf",
+      "IBMPlexSans-Regular.ttf",
+      "IBMPlexSans-Medium.ttf",
+      "IBMPlexSans-SemiBold.ttf",
+      "IBMPlexSans-Bold.ttf",
       "Onest-Regular.ttf",
       "Onest-Medium.ttf",
       "Onest-SemiBold.ttf",
@@ -148,7 +160,7 @@ describe("Design tokens, assets, and Eigna public copy compliance", () => {
     const forbidden = /\bcoworker(s)?\b/i;
 
     const navLabels = DRAWER_NAV_ITEMS.map((item) => item.label);
-    expect(navLabels).toEqual(["Bots", "Routines", "Models"]);
+    expect(navLabels).toEqual(["Routines", "Models"]);
     for (const label of navLabels) {
       expect(label).not.toMatch(forbidden);
     }
@@ -168,7 +180,11 @@ describe("Design tokens, assets, and Eigna public copy compliance", () => {
       expect(label).not.toMatch(forbidden);
     }
 
-    expect(DEFAULT_COWORKERS.some((b) => b.name === "Coding Bot")).toBe(true);
+    expect(DEFAULT_COWORKERS).toHaveLength(1);
+    expect(DEFAULT_COWORKERS[0].id).toBe("cw-general");
+    expect(DEFAULT_COWORKERS[0].name).toBe("Eigna");
+    expect(DEFAULT_COWORKERS[0].isOrchestrator).toBe(true);
+    expect(DEFAULT_COWORKERS[0].pinned).toBe(true);
     for (const bot of DEFAULT_COWORKERS) {
       expect(bot.name).not.toMatch(forbidden);
       expect(bot.role).not.toMatch(forbidden);
@@ -179,7 +195,7 @@ describe("Design tokens, assets, and Eigna public copy compliance", () => {
     expect(INITIAL_SHARED_VM.detail).not.toMatch(forbidden);
 
     const state = createInitialAppState();
-    const freeErr = setCoworkerRuntimeMode(state, "cw-coding", "eigna_cloud").error ?? "";
+    const freeErr = setCoworkerRuntimeMode(state, "cw-general", "eigna_cloud").error ?? "";
     expect(freeErr).toContain("Local Bots");
     expect(freeErr).not.toMatch(forbidden);
     const missingErr = setCoworkerRuntimeMode(state, "cw-missing", "local_free").error ?? "";
@@ -202,7 +218,7 @@ describe("Design tokens, assets, and Eigna public copy compliance", () => {
       const src = fs.readFileSync(file, "utf8");
       const rel = path.relative(MOBILE_ROOT, file);
 
-      // 1. Forbid user-facing JSX <Text> content containing CoWorker / CoWorkers.
+      // 1. Forbid user-facing JSX <Text> content containing Bot / Bots.
       const textNodeMatches = src.matchAll(/<Text\b[^>]*>([\s\S]*?)<\/Text>/g);
       for (const match of textNodeMatches) {
         const staticText = (match[1] ?? "").replace(/\{[^{}]*\}/g, " ");
@@ -212,7 +228,7 @@ describe("Design tokens, assets, and Eigna public copy compliance", () => {
         ).not.toMatch(forbidden);
       }
 
-      // 2. Forbid user-facing quoted string literals containing CoWorker / CoWorkers.
+      // 2. Forbid user-facing quoted string literals containing Bot / Bots.
       const stringMatches = src.match(/(["'`])(?:\\.|(?!\1)[^\\])*\1/g) ?? [];
       for (const literal of stringMatches) {
         if (allowedInternalLiterals.has(literal)) continue;
@@ -226,9 +242,31 @@ describe("Design tokens, assets, and Eigna public copy compliance", () => {
       }
     }
 
-    // 3. Enforce DESIGN.md uses Bots rather than CoWorkers.
+    // 3. Enforce DESIGN.md uses Bots rather than Bots.
     const designDoc = fs.readFileSync(path.resolve(MOBILE_ROOT, "..", "DESIGN.md"), "utf8");
     expect(designDoc).toContain("Eigna Bots");
     expect(designDoc).not.toMatch(forbidden);
+  });
+
+  it("removes 'Private · Eigna models only' / 'Private · Eigna' UI clutter across mobile screens", () => {
+    const screens = [
+      "src/screens/HomeScreen.tsx",
+      "src/screens/ChatScreen.tsx",
+      "src/screens/SettingsScreen.tsx",
+      "src/screens/ForgeScreen.tsx",
+    ];
+    const forbiddenClutter = [
+      "Private · Eigna models only",
+      "Private · Eigna",
+      "Only your Eigna models run",
+      "Hybrid · Sensitive data masked",
+      "Hybrid · Private in Eigna",
+    ];
+    for (const rel of screens) {
+      const src = fs.readFileSync(path.join(MOBILE_ROOT, rel), "utf8");
+      for (const phrase of forbiddenClutter) {
+        expect(src, `${rel} must not render '${phrase}'`).not.toContain(phrase);
+      }
+    }
   });
 });

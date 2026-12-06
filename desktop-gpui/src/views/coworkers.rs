@@ -471,13 +471,12 @@ pub fn render_coworkers(
                                             .bg(theme.accent)
                                             .text_color(theme.accent_ink)
                                             .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                this.state.route = Route::Settings;
-                                                this.state.settings_tab = SettingsTab::General;
+                                                this.state.open_cloud_subscribe_modal();
                                                 cx.notify();
                                             }))
-                                            .child("Cloud & credits"),
+                                            .child("Subscribe"),
                                     )
                                     .child(
                                         div()
@@ -523,8 +522,8 @@ mod tests {
     #[test]
     fn open_coworker_chat_selects_coworker_and_routes_to_chat() {
         let mut state = AppState::bootstrap();
-        assert!(open_coworker_chat(&mut state, "cw-coding"));
-        assert_eq!(state.selected_coworker_id, "cw-coding");
+        assert!(open_coworker_chat(&mut state, "cw-general"));
+        assert_eq!(state.selected_coworker_id, "cw-general");
         assert_eq!(state.route, Route::Chat);
     }
 

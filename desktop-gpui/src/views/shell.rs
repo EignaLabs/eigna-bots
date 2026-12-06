@@ -1,17 +1,18 @@
 use crate::acp::plugin_mcp_servers_from_enabled;
 use crate::api::{
     exchange_eigna_handoff, fetch_eigna_models_with_session, fetch_eigna_session,
-    generate_pkce_s256, resolve_eigna_gateway_url, start_eigna_handoff, switch_eigna_org,
-    ChatMessage, HandoffExchangeOutcome,
+    fetch_eigna_session_with_plan, generate_pkce_s256, resolve_eigna_gateway_url,
+    start_eigna_handoff, switch_eigna_org, ChatMessage, GeneratedMediaKind, HandoffExchangeOutcome,
 };
 use crate::avatar::derive_coworker_bot_dna;
 use crate::bot_spawner::{
-    build_bot_spawn_proposal, submit_specialist_model_creation, ReqwestSpecialistTransport,
-    SpecialistModelCreationOutcome, SpecialistModelCreationRequest,
+    build_bot_spawn_proposal_for_caller, detect_create_group_intent,
+    submit_specialist_model_creation, ReqwestSpecialistTransport, SpecialistModelCreationOutcome,
+    SpecialistModelCreationRequest,
 };
 use crate::cross_harness_learning::{
     append_observation_jsonl, capture_external_harness_turn, clear_observations_jsonl,
-    default_learning_queue_path, save_observations_jsonl, sync_observations_to_bucket,
+    default_learning_queue_path, save_observations_jsonl, sync_observations_to_bucket_if_opted_in,
     CaptureTurnInput, ReqwestBucketTransport,
 };
 use crate::devices::{
@@ -19,16 +20,20 @@ use crate::devices::{
     fetch_workspace_devices, send_device_heartbeat, DeviceHeartbeatPayload, DeviceMeshAuth,
     RemoteBotPromptPayload, ReqwestDeviceMeshTransport,
 };
-use crate::engines::{discover_provider_models, AuthMode, EngineAccount, EngineKind};
+use crate::engines::{
+    discover_provider_models, is_image_attachment, AttachmentRoute, AuthMode, EngineAccount,
+    EngineKind, MediaGenMode, VideoAspectPreset,
+};
 use crate::executor::{
-    execute_chat, resolve_execution_target, sync_eigna_models, test_engine_target,
-    ChatExecutionRequest, ExecutionTarget,
+    execute_chat, generate_eigna_image, generate_eigna_video, resolve_execution_target,
+    sync_eigna_models, test_engine_target, ChatExecutionRequest, EignaImageGenerationRequest,
+    EignaVideoGenerationRequest, ExecutionTarget,
 };
 use crate::handoff_callback::{
     plan_a_initial_wait_ms, wait_for_callback_or_cancel, CallbackWaitOutcome,
     LoopbackCallbackListener, DEFAULT_CALLBACK_ADDR, PLAN_B_POLL_INTERVAL_MS,
 };
-use crate::harness_icons::render_harness_avatar_badge;
+use crate::harness_icons::{render_harness_avatar_badge, render_harness_logo_tile};
 use crate::local_detect::detect_all_local_engines;
 use crate::local_sessions::scan_local_sessions;
 use crate::permissions::open_target;
@@ -37,15 +42,15 @@ use crate::permissions::{prompt_accessibility_access, PermissionKind, Permission
 use crate::pq_vault::PqVaultIdentity;
 use crate::router::{route_turn, RouteRequest};
 use crate::state::{
-    initials_for_name, sidebar_profile_lines, AppState, CloudVmPowerState, EignaSignInState, Route,
-    SandboxRuntimeMode, SettingsTab,
+    cloud_subscribe_url, initials_for_name, sidebar_profile_lines, AppState, CloudPlanTier,
+    CloudVmPowerState, EignaSignInState, QuotaError, Route, SandboxRuntimeMode, SettingsTab,
 };
 use crate::storage::{
     default_config_dir, export_encrypted_backup, issue_and_store_hq_entitlement,
     load_secrets_with_status, save_secrets_to_dir, verify_stored_hq_entitlement, SecretStore,
 };
 use crate::text_input::{TextInput, TextInputEvent};
-use crate::theme::{EignaBotsTheme, ThemeMode};
+use crate::theme::{EignaBotsTheme, ThemeMode, UiFontFamily};
 use crate::updater::{
     check_for_updates, download_and_stage_update, resolve_current_macos_app_bundle,
     resolve_manifest_url, spawn_swap_and_relaunch_helper, UpdateState, CURRENT_APP_VERSION,
@@ -63,10 +68,11 @@ use crate::vm_runtime::{
 use crate::zk_data::{
     reveal_recovery_secret_from_dir, SystemPasskeyVerifier, ZkRecordKind, REVEALED_SECRET_TTL_SECS,
 };
+use base64::Engine as _;
 use gpui::{
-    div, img, prelude::*, px, rgba, ClipboardItem, Context, Entity, FocusHandle, Focusable,
-    FontWeight, IntoElement, KeyDownEvent, ObjectFit, PathPromptOptions, Render, SharedString,
-    Subscription, Window,
+    div, img, prelude::*, px, rgba, svg, AnyElement, ClipboardItem, Context, Entity, FocusHandle,
+    Focusable, FontWeight, IntoElement, KeyDownEvent, ObjectFit, PathPromptOptions, Render, Rgba,
+    SharedString, Subscription, Window,
 };
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,6 +99,7 @@ pub struct EignaBotsShell {
     pub settings_eigna_key_input: Entity<TextInput>,
     pub settings_markets_mcp_input: Entity<TextInput>,
     pub vm_ssh_host_input: Entity<TextInput>,
+    pub create_group_name_input: Entity<TextInput>,
     // Active execution, auto-updater & browser sign-in cancellation tracking
     active_run_cancel: Option<Arc<AtomicBool>>,
     active_run_id: u64,
@@ -226,7 +233,7 @@ impl EignaBotsShell {
             state.hq_entitlement_verified =
                 verify_stored_hq_entitlement(&config_dir, &secrets, account);
         }
-        // Strict HQ Whitelist / Approval Gate: lock the app until HQ-approved.
+        // Strict Workspace Admin Approval Gate: lock the app until workspace-approved.
         if !state.is_hq_approved() {
             state.route = Route::Onboarding;
         } else if let Some((route, settings_tab)) = parse_start_route() {
@@ -356,9 +363,12 @@ impl EignaBotsShell {
             .compact(true)
         });
         let vm_ssh_host_input = cx.new(|cx| {
-            TextInput::new("vm-ssh-host-input", "omardgx@100.125.204.119", cx)
+            TextInput::new("vm-ssh-host-input", "dev@workstation.local", cx)
                 .with_initial(initial_vm_ssh_host)
                 .compact(true)
+        });
+        let create_group_name_input = cx.new(|cx| {
+            TextInput::new("create-group-name-input", "e.g. Launch Squad", cx).compact(true)
         });
 
         let mut subscriptions = Vec::new();
@@ -417,6 +427,14 @@ impl EignaBotsShell {
             }
         }));
 
+        subscriptions.push(
+            cx.subscribe(&create_group_name_input, |this, _, event, cx| {
+                if let TextInputEvent::Submit(_) = event {
+                    this.submit_create_group_modal(cx);
+                }
+            }),
+        );
+
         let mut shell = Self {
             state,
             secrets,
@@ -437,6 +455,7 @@ impl EignaBotsShell {
             settings_eigna_key_input,
             settings_markets_mcp_input,
             vm_ssh_host_input,
+            create_group_name_input,
             active_run_cancel: None,
             active_run_id: 0,
             sign_in_cancel: None,
@@ -477,19 +496,9 @@ impl EignaBotsShell {
         cx.notify();
     }
 
-    pub fn toggle_eigna_only_mode(&mut self, cx: &mut Context<Self>) {
-        self.state.eigna_only_mode = !self.state.eigna_only_mode;
+    pub fn set_ui_font(&mut self, font: UiFontFamily, cx: &mut Context<Self>) {
+        self.state.ui_font = font;
         self.persist_state();
-        self.state.status_banner = Some(if self.state.eigna_only_mode {
-            "Private mode on. Only your Eigna models run.".into()
-        } else {
-            "Hybrid mode on. Sensitive data is masked automatically.".into()
-        });
-        self.state.record_event(if self.state.eigna_only_mode {
-            "Private mode enabled"
-        } else {
-            "Hybrid mode enabled"
-        });
         cx.notify();
     }
 
@@ -1333,10 +1342,97 @@ impl EignaBotsShell {
                 self.trigger_sync_devices(false, cx);
             }
             Err(err) => {
+                let needs_subscription =
+                    matches!(err, QuotaError::CloudRequiresSubscription { .. })
+                        || !self.state.cloud_quota.plan.allows_cloud();
                 self.state.status_banner = Some(err.to_string());
+                if mode == SandboxRuntimeMode::EignaCloud && needs_subscription {
+                    self.state.open_cloud_subscribe_modal();
+                }
             }
         }
         cx.notify();
+    }
+
+    /// Refreshes the signed-in Eigna workspace session and cloud plan tier after checkout on `app.eigna.ai`.
+    pub fn trigger_refresh_cloud_plan(&mut self, cx: &mut Context<Self>) {
+        if self.state.refreshing_cloud_plan {
+            return;
+        }
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let session_cookie = self.secrets.eigna_session_cookie().map(str::to_string);
+        let has_api_key = self.secrets.eigna_key().is_some();
+
+        let Some(cookie) = session_cookie else {
+            if has_api_key {
+                self.trigger_sync_eigna_models(cx);
+                self.trigger_sync_devices(false, cx);
+                self.state.cloud_subscribe_status = Some(
+                    "Workspace synced. Sign in with your Eigna account to sync plan billing."
+                        .into(),
+                );
+            } else {
+                self.state.cloud_subscribe_status = Some(
+                    "Sign in with your Eigna account first, then click Refresh plan after checkout."
+                        .into(),
+                );
+            }
+            cx.notify();
+            return;
+        };
+
+        self.state.refreshing_cloud_plan = true;
+        self.state.cloud_subscribe_status = Some("Checking your Eigna Cloud plan…".into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { fetch_eigna_session_with_plan(&gateway_url, &cookie) })
+                .await;
+
+            this.update(cx, |shell, cx| {
+                shell.state.refreshing_cloud_plan = false;
+                match res {
+                    Ok((account, maybe_plan)) => {
+                        let email = account.email.clone();
+                        let org = account.org_name.clone();
+                        shell.state.eigna_account = Some(account);
+                        shell.trigger_sync_eigna_models(cx);
+                        shell.trigger_sync_devices(false, cx);
+
+                        if let Some(plan) = maybe_plan {
+                            if shell.state.apply_synced_cloud_plan(plan) {
+                                shell.persist_state();
+                                shell.state.record_event(format!(
+                                    "Activated {} cloud plan for {email} ({org})",
+                                    plan.display_name()
+                                ));
+                                shell.state.status_banner = Some(format!(
+                                    "{} plan active. Isolated Cloud VMs unlocked.",
+                                    plan.display_name()
+                                ));
+                                cx.notify();
+                                return;
+                            }
+                        }
+
+                        shell.persist_state();
+                        shell.state.cloud_subscribe_status = Some(
+                            "Workspace synced. Plan is still Free Local. Finish Stripe checkout on app.eigna.ai, then click Refresh plan again.".into(),
+                        );
+                    }
+                    Err(err) => {
+                        shell.state.cloud_subscribe_status = Some(format!(
+                            "Could not refresh plan right now ({err}). Try again after checkout."
+                        ));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn assign_coworker_host_device(
@@ -1498,14 +1594,158 @@ impl EignaBotsShell {
     }
 
     pub fn update_composer_placeholder(&mut self, cx: &mut Context<Self>) {
-        let cw_name = self
+        let chat_placeholder = self
             .state
-            .coworker_by_id(&self.state.selected_coworker_id)
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| "Bot".into());
+            .composer_placeholder_for_conversation(&self.state.selected_conversation_id);
+        let home_placeholder = self.state.composer_placeholder_for_home();
         self.chat_composer.update(cx, |input, cx| {
-            input.set_placeholder(format!("Message {cw_name}..."), cx);
+            input.set_placeholder(chat_placeholder, cx);
         });
+        self.home_composer.update(cx, |input, cx| {
+            input.set_placeholder(home_placeholder, cx);
+        });
+    }
+
+    pub fn set_media_gen_mode(&mut self, mode: MediaGenMode, cx: &mut Context<Self>) {
+        self.state.media_gen_mode = mode;
+        self.state.composer_notice = None;
+        self.update_composer_placeholder(cx);
+        cx.notify();
+    }
+
+    pub fn set_video_aspect_preset(&mut self, preset: VideoAspectPreset, cx: &mut Context<Self>) {
+        self.state.video_aspect_preset = preset;
+        cx.notify();
+    }
+
+    pub fn set_video_duration_secs(&mut self, seconds: u32, cx: &mut Context<Self>) {
+        self.state.video_duration_secs = if seconds == 5 { 5 } else { 3 };
+        cx.notify();
+    }
+
+    pub fn toggle_live_duplex_action(&mut self, cx: &mut Context<Self>) {
+        let caps = self.state.active_composer_capabilities();
+        match self.state.toggle_live_duplex(&caps) {
+            Ok(true) => {
+                self.state.status_banner = Some("Live Duplex audio session active.".into());
+            }
+            Ok(false) => {
+                self.state.status_banner = Some("Live Duplex audio paused.".into());
+            }
+            Err(err) => {
+                self.state.status_banner = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_dictation_action(&mut self, cx: &mut Context<Self>) {
+        self.state.voice_dictation_active = !self.state.voice_dictation_active;
+        if self.state.voice_dictation_active {
+            self.state.live_duplex_active = false;
+            self.state.status_banner =
+                Some("Mic dictation ready (/v1/audio/transcriptions).".into());
+        } else {
+            self.state.status_banner = Some("Mic dictation stopped.".into());
+        }
+        cx.notify();
+    }
+
+    pub fn open_bot_workspace(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        self.state.open_bot_workspace(bot_id);
+        self.state.engine_picker_open = false;
+        self.state.sidebar_create_menu_open = false;
+        self.state.user_menu_open = false;
+        self.update_composer_placeholder(cx);
+        self.persist_state();
+        cx.notify();
+    }
+
+    pub fn open_bot_group(&mut self, group_id: &str, cx: &mut Context<Self>) {
+        if self.state.open_bot_group(group_id).is_some() {
+            self.state.engine_picker_open = false;
+            self.state.sidebar_create_menu_open = false;
+            self.state.user_menu_open = false;
+            self.update_composer_placeholder(cx);
+            self.persist_state();
+            cx.notify();
+        }
+    }
+
+    pub fn start_new_group_conversation(
+        &mut self,
+        group_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.create_group_conversation(group_id).is_some() {
+            self.state.engine_picker_open = false;
+            self.state.clear_attachment();
+            self.chat_composer.update(cx, |input, cx| input.clear(cx));
+            self.update_composer_placeholder(cx);
+            let composer = self.chat_composer.clone();
+            composer.read(cx).focus(window);
+            self.persist_state();
+            cx.notify();
+        }
+    }
+
+    pub fn open_create_group_modal(
+        &mut self,
+        preselect_bot_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.open_create_group_modal(preselect_bot_id);
+        self.create_group_name_input
+            .update(cx, |input, cx| input.clear(cx));
+        let name_input = self.create_group_name_input.clone();
+        name_input.read(cx).focus(window);
+        cx.notify();
+    }
+
+    pub fn submit_create_group_modal(&mut self, cx: &mut Context<Self>) {
+        let name = self.create_group_name_input.read(cx).text().to_string();
+        let members = self.state.create_group_selected_bot_ids.clone();
+        match self.state.create_bot_group(name, members) {
+            Ok(group) => {
+                self.state.create_group_modal_open = false;
+                self.state.create_group_error = None;
+                self.state.create_group_selected_bot_ids.clear();
+                self.create_group_name_input
+                    .update(cx, |input, cx| input.clear(cx));
+                self.state.open_bot_group(&group.id);
+                self.update_composer_placeholder(cx);
+                self.persist_state();
+                cx.notify();
+            }
+            Err(err) => {
+                self.state.create_group_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn insert_group_mention(
+        &mut self,
+        mention: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.chat_composer.read(cx).text().to_string();
+        let next = if current.trim().is_empty() {
+            mention.to_string()
+        } else if current.contains(mention.trim()) {
+            current
+        } else {
+            format!("{mention}{current}")
+        };
+        self.chat_composer
+            .update(cx, |input, cx| input.set_text(next.clone(), cx));
+        self.state.composer_draft = next;
+        let composer = self.chat_composer.clone();
+        composer.read(cx).focus(window);
+        cx.notify();
     }
 
     pub fn start_new_conversation(
@@ -1518,7 +1758,7 @@ impl EignaBotsShell {
         self.state.create_conversation(&cw_id, None);
         self.state.route = Route::Chat;
         self.state.engine_picker_open = false;
-        self.state.attached_file = None;
+        self.state.clear_attachment();
         self.chat_composer.update(cx, |input, cx| input.clear(cx));
         self.update_composer_placeholder(cx);
         let composer = self.chat_composer.clone();
@@ -1541,7 +1781,9 @@ impl EignaBotsShell {
     }
 
     pub fn send_chat_message(&mut self, raw_text: String, cx: &mut Context<Self>) {
-        let mut combined = raw_text.trim().to_string();
+        let raw_prompt = raw_text.trim().to_string();
+        let attached_meta = self.state.attached_file_meta.take();
+        let mut combined = raw_prompt.clone();
         if let Some((filename, snippet)) = self.state.attached_file.take() {
             let attachment_block = format!("[Attached file: {filename}]\n{snippet}");
             if combined.is_empty() {
@@ -1553,6 +1795,7 @@ impl EignaBotsShell {
         if combined.is_empty() {
             return;
         }
+        self.state.composer_notice = None;
 
         // Cancel any previous in-flight run before starting a new one.
         if let Some(prev_cancel) = self.active_run_cancel.take() {
@@ -1560,15 +1803,38 @@ impl EignaBotsShell {
         }
 
         let conv_id = self.state.selected_conversation_id.clone();
-        let cw_id = self.state.selected_coworker_id.clone();
+        let active_group_ctx = self.state.active_group_id.clone().or_else(|| {
+            self.state
+                .conversation_by_id(&conv_id)
+                .and_then(|c| c.group_id.clone())
+        });
+        let cw_id = if let Some(ref gid) = active_group_ctx {
+            let target = self
+                .state
+                .resolve_group_turn_target(gid, &combined)
+                .unwrap_or_else(|| self.state.selected_coworker_id.clone());
+            self.state.selected_coworker_id = target.clone();
+            if let Some(conv) = self
+                .state
+                .conversations
+                .iter_mut()
+                .find(|c| c.id == conv_id)
+            {
+                conv.coworker_id = target.clone();
+            }
+            target
+        } else {
+            self.state.selected_coworker_id.clone()
+        };
 
         if chat::append_user_message(&mut self.state, &combined).is_none() {
             return;
         }
-        // Conversational Bot-Spawns-Bot: if the user asked to create/spawn a new Bot, surface an
-        // inline Harness / Model Reuse / New Own-Weight Specialist proposal card right inside this thread.
+        // Conversational Bot-Spawns-Bot (strictly orchestrator-only!) and autonomous Group creation (ANY Bot).
         let proposal_id = format!("sp-{}-{}", conv_id, self.state.spawn_proposals.len() + 1);
-        if let Some(proposal) = build_bot_spawn_proposal(
+        match build_bot_spawn_proposal_for_caller(
+            &cw_id,
+            &self.state.coworkers,
             &conv_id,
             &combined,
             &self.state.models,
@@ -1576,7 +1842,19 @@ impl EignaBotsShell {
             &self.state.detected_local_engines,
             proposal_id,
         ) {
-            self.state.record_spawn_proposal(proposal);
+            Ok(Some(proposal)) => {
+                self.state.record_spawn_proposal(proposal);
+            }
+            Ok(None) => {}
+            Err(refusal) => {
+                self.state
+                    .record_policy_refusal_handoff(&cw_id, &conv_id, "New Bot", &refusal);
+            }
+        }
+        if let Some(group_dir) = detect_create_group_intent(&combined, &self.state.coworkers) {
+            let _ = self
+                .state
+                .create_group_from_directive(&cw_id, &conv_id, group_dir);
         }
         if let Some(last_msg) = self.state.messages_for(&conv_id).last().cloned() {
             if let Ok(payload) = serde_json::to_vec(&serde_json::json!({
@@ -1635,7 +1913,238 @@ impl EignaBotsShell {
             markets_mcp_url: &self.state.markets_mcp_url,
         });
 
-        let effective_cw_id = decision.effective_coworker_id.clone();
+        let effective_cw_id = if matches!(decision.target, ExecutionTarget::MarketsMcp { .. })
+            || self
+                .state
+                .coworker_by_id(&decision.effective_coworker_id)
+                .is_some()
+        {
+            decision.effective_coworker_id.clone()
+        } else {
+            cw_id.clone()
+        };
+
+        // Direct Media Generation dispatch (`POST /v1/videos` + polling or `POST /v1/images/generations`)
+        // when the selected Eigna model supports `video_gen` or `image_gen`.
+        let active_caps = self.state.active_capabilities_for_conversation(&conv_id);
+        if let (
+            ExecutionTarget::EignaApi {
+                base_url,
+                api_key,
+                session_cookie,
+                delegation_token,
+                model_id,
+                eigna_uri,
+            },
+            Some(media_mode),
+        ) = (
+            &decision.target,
+            self.state.effective_media_mode(&active_caps),
+        ) {
+            let media_prompt = if raw_prompt.is_empty() {
+                combined.clone()
+            } else {
+                raw_prompt.clone()
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.active_run_cancel = Some(Arc::clone(&cancel));
+            self.active_run_id = self.active_run_id.wrapping_add(1);
+            let run_id = self.active_run_id;
+            let shared_progress = Arc::new(Mutex::new(Some(match media_mode {
+                MediaGenMode::Video => "Generating video...".to_string(),
+                MediaGenMode::Image => "Generating image...".to_string(),
+            })));
+            let finished = Arc::new(AtomicBool::new(false));
+            self.state.media_gen_progress = Some(match media_mode {
+                MediaGenMode::Video => "Generating video...".into(),
+                MediaGenMode::Image => "Generating image...".into(),
+            });
+            cx.notify();
+
+            let gateway_url = base_url.clone();
+            let model_id_bg = model_id.clone();
+            let model_label = self
+                .state
+                .models
+                .iter()
+                .find(|m| m.id == *model_id)
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| model_id.clone());
+            let api_key_bg = api_key.clone();
+            let cookie_bg = session_cookie.clone();
+            let delegation_bg = delegation_token.clone();
+            let uri_bg = eigna_uri.clone();
+            let bot_id_bg = effective_cw_id.clone();
+            let video_size = self.state.video_aspect_preset.wire_size().to_string();
+            let video_seconds = self.state.video_duration_secs;
+            let ref_image_b64 = attached_meta.and_then(|m| m.reference_image_b64);
+
+            let worker_progress = Arc::clone(&shared_progress);
+            let worker_done = Arc::clone(&finished);
+            let worker_cancel = Arc::clone(&cancel);
+            let media_task = cx.background_executor().spawn(async move {
+                let res = match media_mode {
+                    MediaGenMode::Video => {
+                        let req = EignaVideoGenerationRequest {
+                            gateway_url,
+                            model_id: model_id_bg,
+                            prompt: media_prompt,
+                            size: video_size,
+                            seconds: video_seconds,
+                            reference_image_b64: ref_image_b64,
+                            bot_id: bot_id_bg,
+                            workspace_dir: None,
+                            api_key: api_key_bg,
+                            session_cookie: cookie_bg,
+                            delegation_token: delegation_bg,
+                            eigna_uri: uri_bg,
+                            cancel: worker_cancel,
+                        };
+                        generate_eigna_video(&req, |status_line| {
+                            if let Ok(mut guard) = worker_progress.lock() {
+                                *guard = Some(status_line);
+                            }
+                        })
+                    }
+                    MediaGenMode::Image => {
+                        let req = EignaImageGenerationRequest {
+                            gateway_url,
+                            model_id: model_id_bg,
+                            prompt: media_prompt,
+                            size: "1024x1024".into(),
+                            bot_id: bot_id_bg,
+                            workspace_dir: None,
+                            api_key: api_key_bg,
+                            session_cookie: cookie_bg,
+                            delegation_token: delegation_bg,
+                            eigna_uri: uri_bg,
+                            cancel: worker_cancel,
+                        };
+                        generate_eigna_image(&req)
+                    }
+                };
+                worker_done.store(true, Ordering::Release);
+                res
+            });
+
+            // Live progress ticker updating UI while video generation polls `/v1/videos/{id}`.
+            let poll_progress = Arc::clone(&shared_progress);
+            let poll_done = Arc::clone(&finished);
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor()
+                    .spawn(async move {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    })
+                    .await;
+                let latest = poll_progress.lock().ok().and_then(|g| g.clone());
+                let is_done = poll_done.load(Ordering::Acquire);
+                let keep = this
+                    .update(cx, |shell, cx| {
+                        if shell.active_run_id != run_id {
+                            return false;
+                        }
+                        if shell.state.media_gen_progress != latest {
+                            shell.state.media_gen_progress = latest;
+                            cx.notify();
+                        }
+                        !is_done
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            })
+            .detach();
+
+            let conv_id_bg = conv_id.clone();
+            let sender_bot_bg = effective_cw_id.clone();
+            cx.spawn(async move |this, cx| {
+                let outcome = media_task.await;
+                let _ = this.update(cx, |shell, cx| {
+                    if shell.active_run_id != run_id {
+                        return;
+                    }
+                    shell.active_run_cancel = None;
+                    shell.state.media_gen_progress = None;
+                    shell.state.ack_turn_started(&conv_id_bg);
+                    shell.state.mark_turn_stopped();
+
+                    let next_num = shell.state.messages_for(&conv_id_bg).len() + 1;
+                    let assistant_msg = match outcome {
+                        Ok(asset) => {
+                            let summary = match asset.kind {
+                                GeneratedMediaKind::Video => {
+                                    let aspect = VideoAspectPreset::badge_for_size(&asset.size);
+                                    let secs = asset.seconds.unwrap_or(3);
+                                    format!("Generated {aspect} · {secs}s video saved to your Bot workspace.")
+                                }
+                                GeneratedMediaKind::Image => {
+                                    format!("Generated {} image saved to your Bot workspace.", asset.size)
+                                }
+                            };
+                            let receipt = match asset.kind {
+                                GeneratedMediaKind::Video => {
+                                    Some(format!("{model_label} · Video"))
+                                }
+                                GeneratedMediaKind::Image => {
+                                    Some(format!("{model_label} · Image"))
+                                }
+                            };
+                            shell.state.status_banner = Some(summary.clone());
+                            ChatMessage {
+                                id: format!("m-{next_num}"),
+                                role: "assistant".into(),
+                                content: summary,
+                                timestamp: "Just now".into(),
+                                engine_label: Some(model_label),
+                                routing_receipt: receipt,
+                                reasoning_content: None,
+                                handoffs: Vec::new(),
+                                sender_bot_id: Some(sender_bot_bg),
+                                generated_media: Some(asset),
+                            }
+                        }
+                        Err(err) => {
+                            shell.state.status_banner = Some(err.clone());
+                            ChatMessage {
+                                id: format!("m-{next_num}"),
+                                role: "assistant".into(),
+                                content: format!("Error: {err}"),
+                                timestamp: "Just now".into(),
+                                engine_label: Some("Error".into()),
+                                routing_receipt: None,
+                                reasoning_content: None,
+                                handoffs: Vec::new(),
+                                sender_bot_id: Some(sender_bot_bg),
+                                generated_media: None,
+                            }
+                        }
+                    };
+                    let msg_for_sync = assistant_msg.clone();
+                    shell.state.push_message(&conv_id_bg, assistant_msg);
+                    if let Ok(payload) = serde_json::to_vec(&serde_json::json!({
+                        "conversation_id": conv_id_bg,
+                        "message": msg_for_sync,
+                    })) {
+                        let rec_id = sanitize_vault_record_id(
+                            "chat",
+                            &format!("{conv_id_bg}-{}", msg_for_sync.id),
+                        );
+                        shell.trigger_seal_and_sync_record(
+                            rec_id,
+                            ZkRecordKind::ChatText,
+                            "application/json",
+                            payload,
+                            cx,
+                        );
+                    }
+                    shell.persist_state();
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
 
         // If this Bot is pinned to a remote peer device (e.g. Mac Studio / DGX Spark), seal the
         // prompt in an `eigna://` PQ envelope and dispatch over TailscaleDirect / LanDirect /
@@ -1679,6 +2188,7 @@ impl EignaBotsShell {
                 self.active_run_id = self.active_run_id.wrapping_add(1);
                 let run_id = self.active_run_id;
                 let conv_id_bg = conv_id.clone();
+                let remote_sender_id = effective_cw_id.clone();
                 cx.notify();
 
                 cx.spawn(async move |this, cx| {
@@ -1738,6 +2248,9 @@ impl EignaBotsShell {
                                 engine_label: Some(host_placement.label.clone()),
                                 routing_receipt: receipt,
                                 reasoning_content: None,
+                                handoffs: Vec::new(),
+                                sender_bot_id: Some(remote_sender_id),
+                                generated_media: None,
                             },
                         );
                         shell.persist_state();
@@ -1749,10 +2262,33 @@ impl EignaBotsShell {
             }
         }
 
-        let system_prompt = self
+        let mut system_prompt = self
             .state
             .coworker_by_id(&effective_cw_id)
             .and_then(|c| c.system_prompt.clone());
+        if let Some(ref gid) = active_group_ctx {
+            if let Some(group) = self.state.group_by_id(gid) {
+                let teammates: Vec<String> = group
+                    .member_bot_ids
+                    .iter()
+                    .filter(|id| id.as_str() != effective_cw_id.as_str())
+                    .filter_map(|id| {
+                        self.state
+                            .coworker_by_id(id)
+                            .map(|c| format!("{} ({})", c.name, c.role))
+                    })
+                    .collect();
+                let group_hint = format!(
+                    "You are participating in Bot Group '{}' with teammates: {}. To ask another teammate, you may include [ASK_BOT: {{\"to\": \"Bot Name\", \"message\": \"...\"}}].",
+                    group.name,
+                    teammates.join(", ")
+                );
+                system_prompt = Some(match system_prompt {
+                    Some(base) => format!("{base}\n\n{group_hint}"),
+                    None => group_hint,
+                });
+            }
+        }
 
         let mut outbound_history = self.state.messages_for(&conv_id).to_vec();
         if decision.sent_redacted {
@@ -1766,7 +2302,10 @@ impl EignaBotsShell {
         self.active_run_id = self.active_run_id.wrapping_add(1);
         let run_id = self.active_run_id;
 
-        let reasoning_effort = self.state.coworker_reasoning_effort(&cw_id);
+        let reasoning_effort = self
+            .state
+            .coworker_reasoning_effort_for_conversation(&conv_id);
+        let speed_tier = self.state.coworker_speed_tier_for_conversation(&conv_id);
 
         let workspace_cwd = std::env::current_dir()
             .ok()
@@ -1795,6 +2334,9 @@ impl EignaBotsShell {
                         engine_label: Some("Eigna Cloud".into()),
                         routing_receipt: Some("Cloud quota · Upgrade required".into()),
                         reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: Some(effective_cw_id.clone()),
+                        generated_media: None,
                     },
                 );
                 self.persist_state();
@@ -1815,6 +2357,7 @@ impl EignaBotsShell {
             .or_else(|| self.state.models.first().map(|m| m.id.clone()))
             .unwrap_or_else(|| crate::api::DEFAULT_EIGNA_MODEL_ID.to_string());
 
+        let active_bot_id_for_handoffs = effective_cw_id.clone();
         let req = ChatExecutionRequest {
             target: decision.target,
             system_prompt,
@@ -1824,6 +2367,7 @@ impl EignaBotsShell {
             restore_token_map: decision.verdict.token_map,
             routing_receipt: Some(decision.receipt_pill),
             reasoning_effort,
+            speed_tier,
             coworker_id: Some(effective_cw_id),
             workspace_cwd,
             plugin_mcp_servers,
@@ -1854,6 +2398,7 @@ impl EignaBotsShell {
                     engine_label,
                     routing_receipt,
                     pending_approval,
+                    mut turn_handoffs,
                     succeeded,
                 ) = match outcome {
                     Ok(res) => {
@@ -1868,6 +2413,7 @@ impl EignaBotsShell {
                             Some(res.engine_label),
                             res.routing_receipt,
                             res.pending_approval,
+                            res.handoffs,
                             true,
                         )
                     }
@@ -1877,9 +2423,21 @@ impl EignaBotsShell {
                         Some("Error".into()),
                         None,
                         None,
+                        Vec::new(),
                         false,
                     ),
                 };
+
+                if let Some(active_bot) = shell
+                    .state
+                    .coworker_by_id(&active_bot_id_for_handoffs)
+                    .cloned()
+                {
+                    for ev in &mut turn_handoffs {
+                        ev.from_bot_id = active_bot.id.clone();
+                        ev.from_bot_name = active_bot.name.clone();
+                    }
+                }
 
                 let has_pending_card = pending_approval.is_some();
                 if let Some(mut card) = pending_approval {
@@ -1906,8 +2464,14 @@ impl EignaBotsShell {
                     engine_label,
                     routing_receipt,
                     reasoning_content,
+                    handoffs: turn_handoffs,
+                    sender_bot_id: Some(active_bot_id_for_handoffs.clone()),
+                    generated_media: None,
                 };
-                if succeeded && target_is_external_harness {
+                if succeeded
+                    && target_is_external_harness
+                    && shell.state.learn_from_external_harnesses
+                {
                     let org_id = shell
                         .state
                         .eigna_account
@@ -1957,6 +2521,16 @@ impl EignaBotsShell {
                     );
                 }
                 shell.state.push_message(&conv_id, assistant_msg);
+                if succeeded {
+                    let directive_events = shell.state.process_bot_response_directives(
+                        &active_bot_id_for_handoffs,
+                        &conv_id,
+                        &content,
+                    );
+                    for ev in directive_events {
+                        shell.state.attach_handoff_to_conversation(&conv_id, ev);
+                    }
+                }
 
                 let viewing_this_conv = shell.state.route == Route::Chat
                     && shell.state.selected_conversation_id == conv_id;
@@ -1987,6 +2561,7 @@ impl EignaBotsShell {
             cancel.store(true, Ordering::Relaxed);
         }
         self.active_run_id = self.active_run_id.wrapping_add(1);
+        self.state.media_gen_progress = None;
         chat::stop_active_turn(&mut self.state);
         cx.notify();
     }
@@ -2027,7 +2602,10 @@ impl EignaBotsShell {
             } else {
                 "Kept queued for next-version training.".into()
             });
-            if updated.accepted && self.secrets.has_eigna_auth() {
+            if updated.accepted
+                && self.state.learn_from_external_harnesses
+                && self.secrets.has_eigna_auth()
+            {
                 self.trigger_sync_learning_bucket(cx);
             }
             cx.notify();
@@ -2035,9 +2613,18 @@ impl EignaBotsShell {
     }
 
     pub fn trigger_sync_learning_bucket(&mut self, cx: &mut Context<Self>) {
+        if !self.state.learn_from_external_harnesses {
+            self.state.status_banner = Some(
+                "Cross-harness auto-learning is off. Turn it on in Settings to sync observations."
+                    .into(),
+            );
+            cx.notify();
+            return;
+        }
         if self.state.syncing_learning_bucket {
             return;
         }
+        let opt_in_enabled = self.state.learn_from_external_harnesses;
         let observations = self.state.learning_observations.clone();
         let gateway_url = self.state.eigna_api_base.clone();
         let session_cookie = self.secrets.eigna_session_cookie().map(str::to_string);
@@ -2051,7 +2638,8 @@ impl EignaBotsShell {
                 .background_executor()
                 .spawn(async move {
                     match ReqwestBucketTransport::new() {
-                        Ok(transport) => sync_observations_to_bucket(
+                        Ok(transport) => sync_observations_to_bucket_if_opted_in(
+                            opt_in_enabled,
                             &gateway_url,
                             session_cookie.as_deref(),
                             api_key.as_deref(),
@@ -2100,12 +2688,23 @@ impl EignaBotsShell {
     }
 
     /// Triggered by the subtle inline "Spawn Bot" pill in Chat composer:
-    /// evaluates the current draft immediately if non-empty, or prefills a Bot spawn prompt.
+    /// enforces orchestrator-only spawning, evaluates the current draft if non-empty,
+    /// or prefills a Bot spawn prompt.
     pub fn trigger_inline_spawn_from_composer(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let conv_id = self.state.selected_conversation_id.clone();
+        let cw_id = self.state.selected_coworker_id.clone();
+        if let Err(refusal) =
+            crate::bot_spawner::verify_orchestrator_caller(&self.state.coworkers, &cw_id)
+        {
+            self.state
+                .record_policy_refusal_handoff(&cw_id, &conv_id, "New Bot", &refusal);
+            cx.notify();
+            return;
+        }
         let draft = self.chat_composer.read(cx).text().trim().to_string();
         if draft.is_empty() {
             self.chat_composer
@@ -2118,14 +2717,15 @@ impl EignaBotsShell {
             cx.notify();
             return;
         }
-        let conv_id = self.state.selected_conversation_id.clone();
         let prompt = if crate::bot_spawner::detect_spawn_intent(&draft) {
             draft
         } else {
             format!("Create a {draft} bot")
         };
         let proposal_id = format!("sp-{}-{}", conv_id, self.state.spawn_proposals.len() + 1);
-        if let Some(proposal) = build_bot_spawn_proposal(
+        match build_bot_spawn_proposal_for_caller(
+            &cw_id,
+            &self.state.coworkers,
             &conv_id,
             &prompt,
             &self.state.models,
@@ -2133,18 +2733,25 @@ impl EignaBotsShell {
             &self.state.detected_local_engines,
             proposal_id,
         ) {
-            let banner = if proposal.effective_decision().is_harness() {
-                format!(
-                    "Prepared {} ({}).",
-                    proposal.proposed_name,
-                    proposal.effective_decision().badge_label()
-                )
-            } else {
-                "Evaluated your org models for the new Bot.".into()
-            };
-            self.state.record_spawn_proposal(proposal);
-            self.chat_composer.update(cx, |input, cx| input.clear(cx));
-            self.state.status_banner = Some(banner);
+            Ok(Some(proposal)) => {
+                let banner = if proposal.effective_decision().is_harness() {
+                    format!(
+                        "Prepared {} ({}).",
+                        proposal.proposed_name,
+                        proposal.effective_decision().badge_label()
+                    )
+                } else {
+                    "Evaluated your org models for the new Bot.".into()
+                };
+                self.state.record_spawn_proposal(proposal);
+                self.chat_composer.update(cx, |input, cx| input.clear(cx));
+                self.state.status_banner = Some(banner);
+            }
+            Ok(None) => {}
+            Err(refusal) => {
+                self.state
+                    .record_policy_refusal_handoff(&cw_id, &conv_id, "New Bot", &refusal);
+            }
         }
         cx.notify();
     }
@@ -2155,16 +2762,27 @@ impl EignaBotsShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((created, specialist_req)) =
-            self.state.create_bot_from_spawn_proposal(&proposal_id)
+        let caller_bot_id = self.state.selected_coworker_id.clone();
+        let Ok((created, specialist_req, handoff)) = self
+            .state
+            .create_bot_from_spawn_proposal_for_caller(&caller_bot_id, &proposal_id)
         else {
+            cx.notify();
             return;
         };
         self.persist_state();
         if let Some(req) = specialist_req {
             self.trigger_specialist_model_creation(req, cx);
         }
-        self.start_new_conversation(Some(created.id), window, cx);
+        if let Some(target_conv_id) = handoff.target_conversation_id {
+            self.state.selected_coworker_id = created.id;
+            self.state.selected_conversation_id = target_conv_id;
+            self.state.active_group_id = None;
+            self.state.route = Route::Chat;
+            cx.notify();
+        } else {
+            self.start_new_conversation(Some(created.id), window, cx);
+        }
     }
 
     pub fn trigger_specialist_model_creation(
@@ -2400,7 +3018,7 @@ impl EignaBotsShell {
                 Ok(Ok(Some(paths))) => match paths.into_iter().next() {
                     Some(path) => cx
                         .background_executor()
-                        .spawn(async move { read_attached_file_snippet(&path) })
+                        .spawn(async move { read_attached_file_for_composer(&path) })
                         .await
                         .map(Some),
                     None => Ok(None),
@@ -2410,12 +3028,35 @@ impl EignaBotsShell {
             };
             this.update(cx, |shell, cx| {
                 match picked {
-                    Ok(Some((name, snippet))) => {
-                        shell.state.status_banner = Some(format!("Attached {name} to draft."));
-                        shell.state.attached_file = Some((name, snippet));
+                    Ok(Some((name, snippet, path_str, ref_image_b64))) => {
+                        let caps = shell.state.active_composer_capabilities();
+                        match shell.state.stage_attachment_with_capabilities(
+                            name.clone(),
+                            snippet,
+                            Some(path_str),
+                            ref_image_b64,
+                            &caps,
+                        ) {
+                            Ok(AttachmentRoute::ViaTools) => {
+                                shell.state.status_banner =
+                                    Some(format!("Attached {name} (Video · tools)."));
+                            }
+                            Ok(AttachmentRoute::Direct) => {
+                                let in_video_mode = shell.state.effective_media_mode(&caps)
+                                    == Some(MediaGenMode::Video)
+                                    && is_image_attachment(&name);
+                                shell.state.status_banner = Some(if in_video_mode {
+                                    format!("Attached {name} as reference frame.")
+                                } else {
+                                    format!("Attached {name} to draft.")
+                                });
+                            }
+                            Err(_) => {}
+                        }
                     }
                     Ok(None) => {}
                     Err(err) => {
+                        shell.state.composer_notice = Some(err.clone());
                         shell.state.status_banner = Some(err);
                     }
                 }
@@ -3082,6 +3723,26 @@ pub fn read_attached_file_snippet(path: &Path) -> Result<(String, String), Strin
     Ok((name, snippet))
 }
 
+/// Reads an attached file for the composer, also encoding image files (<= 12 MiB) to base64
+/// for Image-to-Video reference frames.
+pub fn read_attached_file_for_composer(
+    path: &Path,
+) -> Result<(String, String, String, Option<String>), String> {
+    let (name, snippet) = read_attached_file_snippet(path)?;
+    let path_str = path.to_string_lossy().to_string();
+    let ref_b64 = if is_image_attachment(&name) {
+        let bytes = std::fs::read(path).map_err(|err| format!("Could not read {name}: {err}"))?;
+        if bytes.len() <= 12 * 1024 * 1024 {
+            Some(base64::engine::general_purpose::STANDARD.encode(&bytes))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok((name, snippet, path_str, ref_b64))
+}
+
 impl Render for EignaBotsShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.state.revealed_pq_secret.is_some()
@@ -3093,7 +3754,7 @@ impl Render for EignaBotsShell {
         }
         let theme = EignaBotsTheme::for_mode(self.state.theme_mode);
 
-        // Strict HQ Whitelist / Approval Gate: lock the entire workspace until HQ-approved!
+        // Strict Workspace Admin Approval Gate: lock the entire workspace until workspace-approved!
         if !self.state.is_hq_approved() {
             let status_banner = self.state.status_banner.clone();
             #[cfg(target_os = "macos")]
@@ -3104,7 +3765,7 @@ impl Render for EignaBotsShell {
             return div()
                 .id("eigna-bots-locked-gate")
                 .track_focus(&self.root_focus)
-                .font_family(crate::theme::ui_font_family())
+                .font_family(self.state.ui_font.gpui_family())
                 .size_full()
                 .bg(theme.canvas)
                 .text_color(theme.ink)
@@ -3190,209 +3851,510 @@ impl Render for EignaBotsShell {
         let unread_dot_color = theme.info_ink;
         let amber_dot_color = theme.warn_ink;
 
-        let recent_convs: Vec<_> = self
-            .state
-            .conversations
-            .iter()
-            .filter(|conv| {
-                if query.is_empty() {
-                    return true;
-                }
-                let cw_name = self
-                    .state
-                    .coworker_by_id(&conv.coworker_id)
-                    .map(|c| c.name.as_str())
-                    .unwrap_or("");
-                conv.title.to_ascii_lowercase().contains(&query)
-                    || conv.preview.to_ascii_lowercase().contains(&query)
-                    || cw_name.to_ascii_lowercase().contains(&query)
-            })
-            .map(|conv| {
-                let is_selected =
-                    active_route == Route::Chat && conv.id == self.state.selected_conversation_id;
-                let cw = self.state.coworker_by_id(&conv.coworker_id);
-                let outfit_override = cw.and_then(|c| c.outfit_id.as_deref());
-                let bot = derive_coworker_bot_dna(
-                    &self.state.company,
-                    &conv.coworker_id,
-                    outfit_override,
-                );
-                let cw_name = cw.map(|c| c.name.clone()).unwrap_or_else(|| "Bot".into());
-                let harness_kind = self.state.resolved_engine_kind_for_conversation(&conv.id);
-                let active_model_label = self.state.conversation_picker_model_label(&conv.id);
-                let ring_bg = if is_selected {
+        // Build Bots & Groups ONLY roster: pinned items first, then unpinned items.
+        // Each Bot and each Group renders as EXACTLY ONE clean row (zero duplicate threads).
+        let build_group_row = |group: &crate::api::BotGroup, cx: &mut Context<Self>| {
+            let is_selected = active_route == Route::Chat
+                && self.state.active_group_id.as_deref() == Some(group.id.as_str());
+            let ring_bg = if is_selected {
+                theme.surface_3
+            } else {
+                theme.surface_1
+            };
+            let members: Vec<&crate::api::CoWorker> = group
+                .member_bot_ids
+                .iter()
+                .filter_map(|id| self.state.coworker_by_id(id))
+                .collect();
+            let first_img = members.first().map(|m| {
+                derive_coworker_bot_dna(&self.state.company, &m.id, m.outfit_id.as_deref()).image()
+            });
+            let second_img = members.get(1).map(|m| {
+                derive_coworker_bot_dna(&self.state.company, &m.id, m.outfit_id.as_deref()).image()
+            });
+            let latest_conv = group
+                .active_conversation_id
+                .as_deref()
+                .and_then(|cid| self.state.conversation_by_id(cid))
+                .or_else(|| {
+                    self.state
+                        .conversations_for_group(&group.id)
+                        .into_iter()
+                        .next()
+                });
+            let preview_line = latest_conv
+                .map(|c| c.preview.clone())
+                .filter(|p| !p.trim().is_empty())
+                .unwrap_or_else(|| {
+                    members
+                        .iter()
+                        .map(|m| m.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" · ")
+                });
+            let has_unread = latest_conv.is_some_and(|c| c.has_unread);
+            let group_id_open = group.id.clone();
+            let group_id_pin = group.id.clone();
+            let is_pinned = group.pinned;
+            let member_count = group.member_bot_ids.len();
+
+            div()
+                .id(SharedString::from(format!("rail-group-{}", group.id)))
+                .w_full()
+                .px_2p5()
+                .py_2()
+                .rounded(px(10.0))
+                .cursor_pointer()
+                .bg(if is_selected {
                     theme.surface_3
                 } else {
-                    theme.surface_1
-                };
-                let conv_id = conv.id.clone();
-                let inspect_cw_id = conv.coworker_id.clone();
-                let conv_pending = self.state.pending_approval_count_for_conversation(&conv.id);
-                let has_unread = conv.has_unread;
-
-                div()
-                    .id(SharedString::from(format!("rail-conv-{}", conv.id)))
-                    .w_full()
-                    .px_2p5()
-                    .py_2()
-                    .rounded(px(10.0))
-                    .cursor_pointer()
-                    .bg(if is_selected {
-                        theme.surface_3
+                    rgba(0x00000000)
+                })
+                .border_1()
+                .border_color(if is_selected {
+                    theme.hairline_subtle
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(|s| {
+                    if is_selected {
+                        s
                     } else {
-                        rgba(0x00000000)
-                    })
-                    .border_1()
-                    .border_color(if is_selected {
-                        theme.hairline_subtle
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .hover(|s| {
-                        if is_selected {
-                            s
-                        } else {
-                            s.bg(theme.surface_2)
-                        }
-                    })
-                    .flex()
-                    .items_center()
-                    .gap_2p5()
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        chat::select_conversation(&mut this.state, &conv_id);
-                        this.state.route = Route::Chat;
-                        this.update_composer_placeholder(cx);
-                        this.persist_state();
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("rail-face-{}", conv.id)))
-                            .relative()
-                            .size(px(34.0))
-                            .flex_shrink_0()
-                            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                cx.stop_propagation();
-                                this.state.inspected_coworker_id = Some(inspect_cw_id.clone());
-                                cx.notify();
-                            }))
-                            .child(
+                        s.bg(theme.surface_2)
+                    }
+                })
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.open_bot_group(&group_id_open, cx);
+                }))
+                // Dual stacked mini-avatar cluster (first 2 member Bots)
+                .child(
+                    div()
+                        .relative()
+                        .size(px(34.0))
+                        .flex_shrink_0()
+                        .when_some(first_img, |el, src| {
+                            el.child(
                                 div()
-                                    .size_full()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size(px(23.0))
                                     .rounded_full()
                                     .overflow_hidden()
                                     .bg(theme.sunk)
-                                    .border_1()
-                                    .border_color(theme.line)
+                                    .border_2()
+                                    .border_color(ring_bg)
                                     .child(
-                                        img(bot.image())
+                                        img(src)
                                             .size_full()
                                             .rounded_full()
                                             .object_fit(ObjectFit::Cover),
                                     ),
                             )
-                            .child(render_harness_avatar_badge(
-                                harness_kind,
-                                &theme,
-                                self.state.theme_mode,
-                                ring_bg,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.0))
-                            .child(
+                        })
+                        .when_some(second_img, |el, src| {
+                            el.child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
+                                    .absolute()
+                                    .bottom_0()
+                                    .right_0()
+                                    .size(px(23.0))
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .bg(theme.sunk)
+                                    .border_2()
+                                    .border_color(ring_bg)
                                     .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(theme.soft)
-                                            .child(cw_name),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .when(conv_pending > 0, |el| {
-                                                el.child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py(px(1.0))
-                                                        .rounded_full()
-                                                        .bg(theme.warn_bg)
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_1()
-                                                        .child(
-                                                            div()
-                                                                .size(px(6.0))
-                                                                .rounded_full()
-                                                                .bg(amber_dot_color),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(10.5))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(theme.warn_ink)
-                                                                .child(conv_pending.to_string()),
-                                                        ),
-                                                )
-                                            })
-                                            .when(conv_pending == 0 && has_unread, |el| {
-                                                el.child(
-                                                    div()
-                                                        .size(px(8.0))
-                                                        .rounded_full()
-                                                        .bg(unread_dot_color),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(theme.muted)
-                                                    .child(conv.updated_at.clone()),
-                                            ),
+                                        img(src)
+                                            .size_full()
+                                            .rounded_full()
+                                            .object_fit(ObjectFit::Cover),
                                     ),
                             )
-                            .child(
-                                div().w_full().flex().items_center().child(
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.5))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1p5()
+                                .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .font_weight(if has_unread || conv_pending > 0 {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(theme.ink)
-                                        .child(conv.title.clone()),
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink)
+                                                .child(group.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(theme.surface_2)
+                                                .border_1()
+                                                .border_color(theme.hairline_subtle)
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.muted)
+                                                .child(format!("{member_count} bots")),
+                                        ),
+                                )
+                                .when(has_unread, |el| {
+                                    el.child(
+                                        div()
+                                            .size(px(7.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(unread_dot_color),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(theme.muted)
+                                .child(preview_line),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("rail-pin-group-{}", group.id)))
+                        .size(px(22.0))
+                        .flex_shrink_0()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.surface_3))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            cx.stop_propagation();
+                            this.state.toggle_group_pin(&group_id_pin);
+                            this.persist_state();
+                            cx.notify();
+                        }))
+                        .child(svg().path("icons/pin.svg").size(px(12.0)).text_color(
+                            if is_pinned {
+                                theme.soft
+                            } else {
+                                theme.ink_faint
+                            },
+                        )),
+                )
+                .into_any_element()
+        };
+
+        let build_bot_row = |cw: &crate::api::CoWorker, cx: &mut Context<Self>| {
+            let is_selected = active_route == Route::Chat
+                && self.state.active_group_id.is_none()
+                && self.state.selected_coworker_id == cw.id;
+            let ring_bg = if is_selected {
+                theme.surface_3
+            } else {
+                theme.surface_1
+            };
+            let bot = derive_coworker_bot_dna(&self.state.company, &cw.id, cw.outfit_id.as_deref());
+            let bot_convs = self.state.conversations_for_bot(&cw.id);
+            let latest_conv = bot_convs
+                .iter()
+                .copied()
+                .find(|c| c.id == self.state.selected_conversation_id)
+                .or_else(|| bot_convs.first().copied());
+            let harness_kind = latest_conv
+                .map(|c| self.state.resolved_engine_kind_for_conversation(&c.id))
+                .unwrap_or_else(|| self.state.resolved_engine_kind_for(&cw.id));
+            let active_model_label = latest_conv
+                .map(|c| self.state.conversation_picker_model_label(&c.id))
+                .unwrap_or_else(|| self.state.coworker_picker_model_label(&cw.id));
+            let conv_pending: usize = bot_convs
+                .iter()
+                .map(|c| self.state.pending_approval_count_for_conversation(&c.id))
+                .sum();
+            let has_unread = bot_convs.iter().any(|c| c.has_unread);
+            let role_fallback = cw
+                .responsibilities
+                .first()
+                .cloned()
+                .unwrap_or_else(|| cw.role.clone());
+            let preview_line = latest_conv
+                .and_then(|c| {
+                    let p = c.preview.trim();
+                    if p.is_empty() || p == "Ready when you are." {
+                        None
+                    } else {
+                        Some(p.to_string())
+                    }
+                })
+                .unwrap_or(role_fallback);
+
+            let bot_id_open = cw.id.clone();
+            let inspect_cw_id = cw.id.clone();
+            let bot_id_pin = cw.id.clone();
+            let is_pinned = cw.pinned;
+            let is_orchestrator = cw.is_orchestrator;
+
+            div()
+                .id(SharedString::from(format!("rail-bot-{}", cw.id)))
+                .w_full()
+                .px_2p5()
+                .py_2()
+                .rounded(px(10.0))
+                .cursor_pointer()
+                .bg(if is_selected {
+                    theme.surface_3
+                } else {
+                    rgba(0x00000000)
+                })
+                .border_1()
+                .border_color(if is_selected {
+                    theme.hairline_subtle
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(|s| {
+                    if is_selected {
+                        s
+                    } else {
+                        s.bg(theme.surface_2)
+                    }
+                })
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.open_bot_workspace(&bot_id_open, cx);
+                }))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("rail-face-{}", cw.id)))
+                        .relative()
+                        .size(px(34.0))
+                        .flex_shrink_0()
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            cx.stop_propagation();
+                            this.state.inspected_coworker_id = Some(inspect_cw_id.clone());
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .size_full()
+                                .rounded_full()
+                                .overflow_hidden()
+                                .bg(theme.sunk)
+                                .border_1()
+                                .border_color(theme.line)
+                                .child(
+                                    img(bot.image())
+                                        .size_full()
+                                        .rounded_full()
+                                        .object_fit(ObjectFit::Cover),
                                 ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .truncate()
-                                    .text_size(px(10.5))
-                                    .text_color(theme.muted)
-                                    .child(active_model_label),
-                            ),
-                    )
-            })
-            .collect();
+                        )
+                        .child(render_harness_avatar_badge(
+                            harness_kind,
+                            &theme,
+                            self.state.theme_mode,
+                            ring_bg,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_weight(if has_unread || conv_pending > 0 {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(theme.ink)
+                                                .child(cw.name.clone()),
+                                        )
+                                        .when(is_orchestrator, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px_1p5()
+                                                    .py(px(0.5))
+                                                    .rounded_full()
+                                                    .bg(theme.info_bg)
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.info_ink)
+                                                    .child("Orchestrator"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .when(conv_pending > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(theme.warn_bg)
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .size(px(5.5))
+                                                            .rounded_full()
+                                                            .bg(amber_dot_color),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(theme.warn_ink)
+                                                            .child(conv_pending.to_string()),
+                                                    ),
+                                            )
+                                        })
+                                        .when(conv_pending == 0 && has_unread, |el| {
+                                            el.child(
+                                                div()
+                                                    .size(px(7.0))
+                                                    .rounded_full()
+                                                    .bg(unread_dot_color),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(theme.soft)
+                                .child(preview_line),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(px(10.5))
+                                .text_color(theme.muted)
+                                .child(active_model_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("rail-pin-bot-{}", cw.id)))
+                        .size(px(22.0))
+                        .flex_shrink_0()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.surface_3))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            cx.stop_propagation();
+                            this.state.toggle_bot_pin(&bot_id_pin);
+                            this.persist_state();
+                            cx.notify();
+                        }))
+                        .child(svg().path("icons/pin.svg").size(px(12.0)).text_color(
+                            if is_pinned {
+                                theme.soft
+                            } else {
+                                theme.ink_faint
+                            },
+                        )),
+                )
+                .into_any_element()
+        };
+
+        let mut pinned_roster_rows: Vec<AnyElement> = Vec::new();
+        let mut unpinned_roster_rows: Vec<AnyElement> = Vec::new();
+
+        for group in &self.state.groups {
+            let matches = query.is_empty()
+                || group.name.to_ascii_lowercase().contains(&query)
+                || group.member_bot_ids.iter().any(|id| {
+                    self.state
+                        .coworker_by_id(id)
+                        .is_some_and(|c| c.name.to_ascii_lowercase().contains(&query))
+                });
+            if !matches {
+                continue;
+            }
+            let row = build_group_row(group, cx);
+            if group.pinned {
+                pinned_roster_rows.push(row);
+            } else {
+                unpinned_roster_rows.push(row);
+            }
+        }
+
+        for cw in &self.state.coworkers {
+            let matches = query.is_empty()
+                || cw.name.to_ascii_lowercase().contains(&query)
+                || cw.role.to_ascii_lowercase().contains(&query)
+                || self.state.conversations_for_bot(&cw.id).iter().any(|c| {
+                    c.title.to_ascii_lowercase().contains(&query)
+                        || c.preview.to_ascii_lowercase().contains(&query)
+                });
+            if !matches {
+                continue;
+            }
+            let row = build_bot_row(cw, cx);
+            if cw.pinned {
+                pinned_roster_rows.push(row);
+            } else {
+                unpinned_roster_rows.push(row);
+            }
+        }
+
+        let has_both_pin_sections =
+            !pinned_roster_rows.is_empty() && !unpinned_roster_rows.is_empty();
+        let roster_empty = pinned_roster_rows.is_empty() && unpinned_roster_rows.is_empty();
 
         let routines_count = self.state.routines.len();
         let models_count = self.state.models.len();
@@ -3535,7 +4497,7 @@ impl Render for EignaBotsShell {
             .id("eigna-bots-shell-root")
             .track_focus(&self.root_focus)
             .on_key_down(cx.listener(Self::on_global_key_down))
-            .font_family(crate::theme::ui_font_family())
+            .font_family(self.state.ui_font.gpui_family())
             .relative()
             .flex()
             .size_full()
@@ -3563,7 +4525,7 @@ impl Render for EignaBotsShell {
                             .flex()
                             .flex_col()
                             .gap_3()
-                            // Brand header + unmistakable New chat action
+                            // Brand header + crisp `+` trigger (New Bot / New Group)
                             .child(
                                 div()
                                     .px_2()
@@ -3581,6 +4543,7 @@ impl Render for EignaBotsShell {
                                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                                 this.state.route = Route::Home;
                                                 this.state.engine_picker_open = false;
+                                                this.state.sidebar_create_menu_open = false;
                                                 cx.notify();
                                             }))
                                             .child(
@@ -3591,31 +4554,45 @@ impl Render for EignaBotsShell {
                                                     .child("Eigna Bots"),
                                             ),
                                     )
-                                    .child(
+                                    .child({
+                                        let create_open = self.state.sidebar_create_menu_open;
                                         div()
-                                            .id("new-chat-btn")
-                                            .px_2p5()
-                                            .py(px(4.0))
+                                            .id("sidebar-create-trigger")
+                                            .size(px(28.0))
                                             .rounded_full()
                                             .cursor_pointer()
-                                            .bg(theme.surface_2)
+                                            .bg(if create_open {
+                                                theme.surface_3
+                                            } else {
+                                                theme.surface_2
+                                            })
                                             .border_1()
-                                            .border_color(theme.line)
+                                            .border_color(if create_open {
+                                                theme.line_strong
+                                            } else {
+                                                theme.line
+                                            })
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.ink)
                                             .hover(|s| {
                                                 s.bg(theme.surface_3)
                                                     .border_color(theme.line_strong)
                                             })
-                                            .on_click(cx.listener(|this, _ev, window, cx| {
-                                                this.start_new_conversation(None, window, cx);
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                let next = !this.state.sidebar_create_menu_open;
+                                                this.state.user_menu_open = false;
+                                                this.state.company_switcher_open = false;
+                                                this.state.sidebar_create_menu_open = next;
+                                                cx.notify();
                                             }))
-                                            .child("New chat"),
-                                    ),
+                                            .child(
+                                                svg()
+                                                    .path("icons/plus.svg")
+                                                    .size(px(15.0))
+                                                    .text_color(theme.ink),
+                                            )
+                                    }),
                             )
                             // Live interactive Search... ⌘K input
                             .child(
@@ -3665,7 +4642,7 @@ impl Render for EignaBotsShell {
                                             .into_any_element()
                                     }),
                             )
-                            // Scrollable recent conversations list
+                            // Scrollable Bots & Groups roster (pinned first, zero duplicate threads)
                             .child(
                                 div()
                                     .id("rail-conv-scroll")
@@ -3676,14 +4653,14 @@ impl Render for EignaBotsShell {
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
-                                    .child(if recent_convs.is_empty() {
+                                    .child(if roster_empty {
                                         div()
                                             .w_full()
                                             .px_2p5()
                                             .py_3()
                                             .text_xs()
                                             .text_color(theme.muted)
-                                            .child("No chats")
+                                            .child("No matching Bots or Groups")
                                             .into_any_element()
                                     } else {
                                         div()
@@ -3691,12 +4668,25 @@ impl Render for EignaBotsShell {
                                             .flex()
                                             .flex_col()
                                             .gap(px(2.0))
-                                            .children(recent_convs)
+                                            .children(pinned_roster_rows)
+                                            .when(has_both_pin_sections, |el| {
+                                                el.child(
+                                                    div()
+                                                        .px_2p5()
+                                                        .pt_2()
+                                                        .pb_1()
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.ink_faint)
+                                                        .child("Other"),
+                                                )
+                                            })
+                                            .children(unpinned_roster_rows)
                                             .into_any_element()
                                     }),
                             ),
                     )
-                    // Bottom navigation (Bots, Routines, Models) + Org switcher + User pill
+                    // Bottom navigation (Routines, Models) + Org switcher + User pill
                     .child(
                         div()
                             .flex()
@@ -3783,7 +4773,7 @@ impl Render for EignaBotsShell {
                                                         .child(if can_switch_org {
                                                             "Switch ▾"
                                                         } else {
-                                                            "HQ"
+                                                            "Org"
                                                         }),
                                                 ),
                                         )
@@ -4250,6 +5240,8 @@ impl Render for EignaBotsShell {
                     .flex()
                     .flex_col()
                     .when_some(status_banner, |el, message| {
+                        let show_subscribe_cta = self.state.cloud_upgrade_notice.is_some()
+                            && !self.state.cloud_quota.plan.allows_cloud();
                         el.child(
                             div()
                                 .px_5()
@@ -4261,22 +5253,57 @@ impl Render for EignaBotsShell {
                                 .items_center()
                                 .justify_between()
                                 .gap_3()
-                                .child(div().text_xs().text_color(theme.ink).child(message))
                                 .child(
                                     div()
-                                        .id("dismiss-banner")
-                                        .px_2()
-                                        .py_1()
-                                        .rounded_md()
-                                        .cursor_pointer()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_xs()
-                                        .text_color(theme.muted)
-                                        .hover(|s| s.text_color(theme.ink))
-                                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                                            this.state.status_banner = None;
-                                            cx.notify();
-                                        }))
-                                        .child("Dismiss"),
+                                        .text_color(theme.ink)
+                                        .child(message),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .flex_shrink_0()
+                                        .when(show_subscribe_cta, |row| {
+                                            row.child(
+                                                div()
+                                                    .id("banner-cloud-subscribe")
+                                                    .px_3()
+                                                    .py(px(3.5))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(theme.accent)
+                                                    .text_color(theme.accent_ink)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .on_click(cx.listener(
+                                                        |this, _ev, _window, cx| {
+                                                            this.state.open_cloud_subscribe_modal();
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child("Subscribe"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id("dismiss-banner")
+                                                .px_2()
+                                                .py_1()
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .text_color(theme.muted)
+                                                .hover(|s| s.text_color(theme.ink))
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.state.status_banner = None;
+                                                    cx.notify();
+                                                }))
+                                                .child("Dismiss"),
+                                        ),
                                 ),
                         )
                     })
@@ -4654,13 +5681,45 @@ impl Render for EignaBotsShell {
                                                 el.child(
                                                     div()
                                                         .px_2p5()
-                                                        .py_1p5()
+                                                        .py_2()
                                                         .rounded_lg()
                                                         .bg(theme.warn_bg)
-                                                        .text_size(px(11.0))
-                                                        .line_height(px(15.0))
-                                                        .text_color(theme.warn_ink)
-                                                        .child(note),
+                                                        .border_1()
+                                                        .border_color(theme.warn_ink)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_size(px(11.0))
+                                                                .line_height(px(15.0))
+                                                                .text_color(theme.warn_ink)
+                                                                .child(note),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("inspector-cloud-subscribe")
+                                                                .flex_shrink_0()
+                                                                .px_2p5()
+                                                                .py(px(4.5))
+                                                                .rounded_full()
+                                                                .cursor_pointer()
+                                                                .bg(theme.accent)
+                                                                .text_color(theme.accent_ink)
+                                                                .text_size(px(11.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .on_click(cx.listener(
+                                                                    |this, _ev, _window, cx| {
+                                                                        this.state
+                                                                            .open_cloud_subscribe_modal();
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child("Subscribe"),
+                                                        ),
                                                 )
                                             }),
                                     )
@@ -4718,9 +5777,9 @@ impl Render for EignaBotsShell {
             // Floating upward mini-dropdown above bottom-left User row (never clipped by sidebar overflow)
             .when(self.state.user_menu_open, |el| {
                 let is_signed_in = self.state.eigna_account.is_some();
-                let next_theme_label = match self.state.theme_mode {
-                    ThemeMode::Light => "Switch to Dark",
-                    ThemeMode::Dark => "Switch to Light",
+                let (next_theme_label, theme_icon_path) = match self.state.theme_mode {
+                    ThemeMode::Light => ("Switch to Dark", "icons/moon.svg"),
+                    ThemeMode::Dark => ("Switch to Light", "icons/sun.svg"),
                 };
                 let update_menu_label = self.state.user_menu_update_label();
                 let update_has_badge = self.state.update_state.has_actionable_update();
@@ -4730,6 +5789,16 @@ impl Render for EignaBotsShell {
                 let settings_hint = "⌘,";
                 #[cfg(not(target_os = "macos"))]
                 let settings_hint = "Ctrl+,";
+
+                let menu_icon_slot = |icon_path: &'static str, color: Rgba| {
+                    div()
+                        .w(px(16.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(svg().path(icon_path).size(px(14.5)).text_color(color))
+                };
 
                 el.child(
                     div()
@@ -4746,7 +5815,7 @@ impl Render for EignaBotsShell {
                                 .absolute()
                                 .bottom(px(58.0))
                                 .left(px(12.0))
-                                .w(px(256.0))
+                                .w(px(276.0))
                                 .p_1p5()
                                 .rounded(px(14.0))
                                 .bg(theme.raised)
@@ -4761,7 +5830,7 @@ impl Render for EignaBotsShell {
                                 .child(
                                     div()
                                         .id("user-menu-settings")
-                                        .px_3()
+                                        .px_2p5()
                                         .py_2()
                                         .rounded_lg()
                                         .cursor_pointer()
@@ -4776,13 +5845,25 @@ impl Render for EignaBotsShell {
                                         }))
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.ink)
-                                                .child("Settings"),
+                                                .flex()
+                                                .items_center()
+                                                .gap_2p5()
+                                                .min_w_0()
+                                                .child(menu_icon_slot(
+                                                    "icons/settings.svg",
+                                                    theme.soft,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.ink)
+                                                        .child("Settings"),
+                                                ),
                                         )
                                         .child(
                                             div()
+                                                .flex_shrink_0()
                                                 .font_family(crate::theme::ui_mono_font_family())
                                                 .text_size(px(11.0))
                                                 .text_color(theme.muted)
@@ -4792,7 +5873,7 @@ impl Render for EignaBotsShell {
                                 .child(
                                     div()
                                         .id("user-menu-devices")
-                                        .px_3()
+                                        .px_2p5()
                                         .py_2()
                                         .rounded_lg()
                                         .cursor_pointer()
@@ -4810,27 +5891,38 @@ impl Render for EignaBotsShell {
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .gap_1p5()
-                                                .min_w_0()
+                                                .gap_2p5()
+                                                .flex_shrink_0()
+                                                .child(menu_icon_slot(
+                                                    "icons/laptop.svg",
+                                                    theme.soft,
+                                                ))
                                                 .child(
                                                     div()
-                                                        .size(px(6.5))
-                                                        .rounded_full()
-                                                        .bg(theme.ok_ink)
-                                                        .flex_shrink_0(),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(theme.ink)
-                                                        .child(devices_menu_label),
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme.ink)
+                                                                .child(devices_menu_label),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .size(px(6.0))
+                                                                .rounded_full()
+                                                                .bg(theme.ok_ink)
+                                                                .flex_shrink_0(),
+                                                        ),
                                                 ),
                                         )
                                         .child(
                                             div()
-                                                .max_w(px(96.0))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_right()
                                                 .truncate()
                                                 .text_size(px(10.5))
                                                 .text_color(theme.muted)
@@ -4840,7 +5932,7 @@ impl Render for EignaBotsShell {
                                 .child(
                                     div()
                                         .id("user-menu-updates")
-                                        .px_3()
+                                        .px_2p5()
                                         .py_2()
                                         .rounded_lg()
                                         .cursor_pointer()
@@ -4870,17 +5962,30 @@ impl Render for EignaBotsShell {
                                         }))
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if update_has_badge {
-                                                    theme.info_ink
-                                                } else {
-                                                    theme.ink
-                                                })
-                                                .child(update_menu_label),
+                                                .flex()
+                                                .items_center()
+                                                .gap_2p5()
+                                                .min_w_0()
+                                                .child(menu_icon_slot(
+                                                    "icons/refresh-cw.svg",
+                                                    theme.soft,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(if update_has_badge {
+                                                            theme.info_ink
+                                                        } else {
+                                                            theme.ink
+                                                        })
+                                                        .child(update_menu_label),
+                                                ),
                                         )
                                         .child(
                                             div()
+                                                .flex_shrink_0()
                                                 .font_family(crate::theme::ui_mono_font_family())
                                                 .text_size(px(10.5))
                                                 .text_color(theme.muted)
@@ -4890,7 +5995,7 @@ impl Render for EignaBotsShell {
                                 .child(
                                     div()
                                         .id("user-menu-theme")
-                                        .px_3()
+                                        .px_2p5()
                                         .py_2()
                                         .rounded_lg()
                                         .cursor_pointer()
@@ -4906,13 +6011,22 @@ impl Render for EignaBotsShell {
                                         }))
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.ink)
-                                                .child(next_theme_label),
+                                                .flex()
+                                                .items_center()
+                                                .gap_2p5()
+                                                .min_w_0()
+                                                .child(menu_icon_slot(theme_icon_path, theme.soft))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.ink)
+                                                        .child(next_theme_label),
+                                                ),
                                         )
                                         .child(
                                             div()
+                                                .flex_shrink_0()
                                                 .text_size(px(11.0))
                                                 .text_color(theme.muted)
                                                 .child(self.state.theme_mode.label()),
@@ -4922,37 +6036,54 @@ impl Render for EignaBotsShell {
                                 .child(if is_signed_in {
                                     div()
                                         .id("user-menu-sign-out")
-                                        .px_3()
+                                        .px_2p5()
                                         .py_2()
                                         .rounded_lg()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme.danger_bg))
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.danger_ink)
+                                        .flex()
+                                        .items_center()
+                                        .gap_2p5()
                                         .on_click(cx.listener(|this, _ev, _window, cx| {
                                             this.state.user_menu_open = false;
                                             this.sign_out_eigna_account(cx);
                                         }))
-                                        .child("Sign out")
+                                        .child(menu_icon_slot(
+                                            "icons/log-out.svg",
+                                            theme.danger_ink,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.danger_ink)
+                                                .child("Sign out"),
+                                        )
                                         .into_any_element()
                                 } else {
                                     div()
                                         .id("user-menu-sign-in")
-                                        .px_3()
+                                        .px_2p5()
                                         .py_2()
                                         .rounded_lg()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme.sunk))
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.ink)
+                                        .flex()
+                                        .items_center()
+                                        .gap_2p5()
                                         .on_click(cx.listener(|this, _ev, _window, cx| {
                                             this.state.user_menu_open = false;
                                             this.state.route = Route::Onboarding;
                                             cx.notify();
                                         }))
-                                        .child("Sign in")
+                                        .child(menu_icon_slot("icons/log-in.svg", theme.soft))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ink)
+                                                .child("Sign in"),
+                                        )
                                         .into_any_element()
                                 }),
                         ),
@@ -5218,6 +6349,861 @@ impl Render for EignaBotsShell {
                                                     cx.notify();
                                                 }))
                                                 .child("Close"),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+            // Floating `+` popover below top-left header (New Bot / New Group)
+            .when(self.state.sidebar_create_menu_open, |el| {
+                #[cfg(target_os = "macos")]
+                let menu_top = px(68.0);
+                #[cfg(not(target_os = "macos"))]
+                let menu_top = px(46.0);
+
+                el.child(
+                    div()
+                        .id("sidebar-create-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.state.sidebar_create_menu_open = false;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id("sidebar-create-menu")
+                                .absolute()
+                                .top(menu_top)
+                                .left(px(96.0))
+                                .w(px(196.0))
+                                .p_1p5()
+                                .rounded(px(14.0))
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .on_click(|_ev, _window, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .id("sidebar-create-new-bot")
+                                        .w_full()
+                                        .px_2p5()
+                                        .py_2()
+                                        .rounded(px(9.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.surface_3))
+                                        .flex()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.state.sidebar_create_menu_open = false;
+                                            this.state.route = Route::Forge;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path("icons/bot.svg")
+                                                .size(px(15.0))
+                                                .text_color(theme.ink),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.ink)
+                                                        .child("New Bot"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.muted)
+                                                        .child("Create and pin a Bot"),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("sidebar-create-new-group")
+                                        .w_full()
+                                        .px_2p5()
+                                        .py_2()
+                                        .rounded(px(9.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.surface_3))
+                                        .flex()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .on_click(cx.listener(|this, _ev, window, cx| {
+                                            this.open_create_group_modal(None, window, cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path("icons/users.svg")
+                                                .size(px(15.0))
+                                                .text_color(theme.ink),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.ink)
+                                                        .child("New Group"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.muted)
+                                                        .child("Combine existing Bots"),
+                                                ),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+            // Create Bot Group modal (strictly selects from existing created Bots)
+            .when(self.state.create_group_modal_open, |el| {
+                let selected_ids = self.state.create_group_selected_bot_ids.clone();
+                let selected_count = selected_ids.len();
+                let group_error = self.state.create_group_error.clone();
+                let bot_choices: Vec<_> = self
+                    .state
+                    .coworkers
+                    .iter()
+                    .map(|cw| {
+                        let is_checked = selected_ids.iter().any(|id| id == &cw.id);
+                        let dna = derive_coworker_bot_dna(
+                            &self.state.company,
+                            &cw.id,
+                            cw.outfit_id.as_deref(),
+                        );
+                        let toggle_id = cw.id.clone();
+
+                        div()
+                            .id(SharedString::from(format!("group-member-pick-{}", cw.id)))
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(11.0))
+                            .cursor_pointer()
+                            .bg(if is_checked {
+                                theme.surface_3
+                            } else {
+                                theme.surface_1
+                            })
+                            .border_1()
+                            .border_color(if is_checked {
+                                theme.accent
+                            } else {
+                                theme.line
+                            })
+                            .hover(|s| s.border_color(theme.line_strong))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2p5()
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.state.toggle_create_group_member(&toggle_id);
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2p5()
+                                    .child(
+                                        div()
+                                            .size(px(28.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .overflow_hidden()
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .child(
+                                                img(dna.image())
+                                                    .size_full()
+                                                    .rounded_full()
+                                                    .object_fit(ObjectFit::Cover),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.ink)
+                                                    .child(cw.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.muted)
+                                                    .child(cw.role.clone()),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .size(px(18.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(5.0))
+                                    .bg(if is_checked {
+                                        theme.accent
+                                    } else {
+                                        theme.canvas
+                                    })
+                                    .border_1()
+                                    .border_color(if is_checked {
+                                        theme.accent
+                                    } else {
+                                        theme.line_strong
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(theme.accent_ink)
+                                    .child(if is_checked { "✓" } else { "" }),
+                            )
+                    })
+                    .collect();
+
+                el.child(
+                    div()
+                        .id("create-group-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x0b0c0e66))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.state.create_group_modal_open = false;
+                            this.state.create_group_error = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id("create-group-modal")
+                                .w(px(420.0))
+                                .max_w_full()
+                                .p_5()
+                                .rounded(px(18.0))
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .flex()
+                                .flex_col()
+                                .gap_3p5()
+                                .on_click(|_ev, _window, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    svg()
+                                                        .path("icons/users.svg")
+                                                        .size(px(16.0))
+                                                        .text_color(theme.ink),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(15.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.ink)
+                                                        .child("Create Bot Group"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("create-group-close-x")
+                                                .px_1p5()
+                                                .cursor_pointer()
+                                                .text_sm()
+                                                .text_color(theme.muted)
+                                                .hover(|s| s.text_color(theme.ink))
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.state.create_group_modal_open = false;
+                                                    this.state.create_group_error = None;
+                                                    cx.notify();
+                                                }))
+                                                .child("×"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.soft)
+                                                .child("Group name"),
+                                        )
+                                        .child(self.create_group_name_input.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.soft)
+                                                        .child("Select existing Bots (at least 2)"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.muted)
+                                                        .child(format!("{selected_count} selected")),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("create-group-bots-list")
+                                                .max_h(px(240.0))
+                                                .overflow_y_scroll()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1p5()
+                                                .children(bot_choices),
+                                        ),
+                                )
+                                .when_some(group_error, |card, err| {
+                                    card.child(
+                                        div()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded_lg()
+                                            .bg(theme.danger_bg)
+                                            .text_xs()
+                                            .text_color(theme.danger_ink)
+                                            .child(err),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .pt_1()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .id("create-group-cancel-btn")
+                                                .px_4()
+                                                .py_2()
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(theme.sunk)
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ink)
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.state.create_group_modal_open = false;
+                                                    this.state.create_group_error = None;
+                                                    cx.notify();
+                                                }))
+                                                .child("Cancel"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("create-group-submit-btn")
+                                                .px_4()
+                                                .py_2()
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(theme.accent)
+                                                .text_color(theme.accent_ink)
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.submit_create_group_modal(cx);
+                                                }))
+                                                .child("Create group"),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+            // Full-Screen Eigna Cloud Subscription Modal (Stripe checkout on app.eigna.ai)
+            .when(self.state.cloud_subscribe_modal_open, |el| {
+                let selected_plan = self.state.selected_cloud_plan;
+                let is_pro = selected_plan != CloudPlanTier::TeamPower;
+                let is_team = selected_plan == CloudPlanTier::TeamPower;
+                let subscribe_status = self.state.cloud_subscribe_status.clone();
+                let refreshing_plan = self.state.refreshing_cloud_plan;
+
+                let plan_card = |id: &'static str,
+                                 tier: CloudPlanTier,
+                                 selected: bool,
+                                 title: &'static str,
+                                 badge: Option<&'static str>,
+                                 price: &'static str,
+                                 cadence: &'static str,
+                                 features: &'static [&'static str],
+                                 cx: &mut Context<EignaBotsShell>| {
+                    div()
+                        .id(id)
+                        .flex_1()
+                        .min_w(px(260.0))
+                        .p_5()
+                        .rounded(px(16.0))
+                        .cursor_pointer()
+                        .bg(if selected {
+                            theme.surface_2
+                        } else {
+                            theme.surface_1
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            theme.accent
+                        } else {
+                            theme.line
+                        })
+                        .hover(|s| {
+                            if selected {
+                                s
+                            } else {
+                                s.border_color(theme.line_strong)
+                            }
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap_3p5()
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.state.select_cloud_plan(tier);
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(15.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink)
+                                                .child(title),
+                                        )
+                                        .when_some(badge, |row, pill| {
+                                            row.child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(theme.info_bg)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.info_ink)
+                                                    .child(pill),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .size(px(18.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(if selected {
+                                            theme.accent
+                                        } else {
+                                            theme.canvas
+                                        })
+                                        .border_1()
+                                        .border_color(if selected {
+                                            theme.accent
+                                        } else {
+                                            theme.line_strong
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme.accent_ink)
+                                        .child(if selected { "✓" } else { "" }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(24.0))
+                                        .line_height(px(28.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(theme.ink)
+                                        .child(price),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted)
+                                        .child(cadence),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(theme.hairline_subtle)
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .children(features.iter().map(|feat| {
+                                    div()
+                                        .flex()
+                                        .items_start()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .mt(px(1.0))
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ok_ink)
+                                                .child("✓"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_xs()
+                                                .line_height(px(17.0))
+                                                .text_color(theme.soft)
+                                                .child(*feat),
+                                        )
+                                })),
+                        )
+                };
+
+                let pro_card = plan_card(
+                    "cloud-plan-pro",
+                    CloudPlanTier::ProCloud,
+                    is_pro,
+                    "Pro Cloud",
+                    Some("Recommended"),
+                    "$29",
+                    "/ month",
+                    &[
+                        "1 isolated microVM per Bot",
+                        "Always-on routines",
+                        "Zero-knowledge encrypted disk",
+                        "Auto-pause + hard $0 spend cutoff",
+                    ],
+                    cx,
+                );
+                let team_card = plan_card(
+                    "cloud-plan-team",
+                    CloudPlanTier::TeamPower,
+                    is_team,
+                    "Team",
+                    None,
+                    "$79",
+                    "/ seat / month",
+                    &[
+                        "Everything in Pro Cloud",
+                        "Shared org Bots",
+                        "Team permissions",
+                        "Audit log",
+                    ],
+                    cx,
+                );
+
+                el.child(
+                    div()
+                        .id("cloud-subscribe-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .p_6()
+                        .bg(rgba(0x0b0c0e88))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.state.close_cloud_subscribe_modal();
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id("cloud-subscribe-modal")
+                                .w_full()
+                                .max_w(px(680.0))
+                                .p_6()
+                                .rounded(px(20.0))
+                                .bg(theme.raised)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .flex()
+                                .flex_col()
+                                .gap_5()
+                                .on_click(|_ev, _window, cx| {
+                                    cx.stop_propagation();
+                                })
+                                // Modal header: Eigna mark + title + subtitle + close button
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_start()
+                                        .justify_between()
+                                        .gap_4()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_start()
+                                                .gap_3()
+                                                .child(render_harness_logo_tile(
+                                                    EngineKind::Eigna,
+                                                    &theme,
+                                                    theme.mode,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(18.0))
+                                                                .line_height(px(23.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(theme.ink)
+                                                                .child("Upgrade to Eigna Cloud"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .line_height(px(18.0))
+                                                                .text_color(theme.soft)
+                                                                .child("Run isolated Firecracker microVMs for always-on Bots while your computer sleeps. Checkout is handled securely by Stripe on app.eigna.ai."),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("cloud-subscribe-close-x")
+                                                .size(px(28.0))
+                                                .flex_shrink_0()
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme.surface_2))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_sm()
+                                                .text_color(theme.muted)
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.state.close_cloud_subscribe_modal();
+                                                    cx.notify();
+                                                }))
+                                                .child("×"),
+                                        ),
+                                )
+                                // Two selectable plan cards side by side
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_3p5()
+                                        .child(pro_card)
+                                        .child(team_card),
+                                )
+                                // Checkout/sync status banner inside modal
+                                .when_some(subscribe_status, |card, status_msg| {
+                                    card.child(
+                                        div()
+                                            .px_3p5()
+                                            .py_2p5()
+                                            .rounded_lg()
+                                            .bg(theme.info_bg)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .text_xs()
+                                            .line_height(px(17.0))
+                                            .text_color(theme.info_ink)
+                                            .child(status_msg),
+                                    )
+                                })
+                                // Bottom action bar
+                                .child(
+                                    div()
+                                        .pt_1()
+                                        .border_t_1()
+                                        .border_color(theme.hairline_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .flex_wrap()
+                                        .gap_2p5()
+                                        .child(
+                                            div()
+                                                .id("cloud-subscribe-continue-free")
+                                                .px_3p5()
+                                                .py_2()
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(theme.sunk)
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .hover(|s| s.border_color(theme.line_strong))
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ink)
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.state.close_cloud_subscribe_modal();
+                                                    cx.notify();
+                                                }))
+                                                .child("Continue free (Local Bots)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .id("cloud-subscribe-refresh-plan")
+                                                        .px_3p5()
+                                                        .py_2()
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .bg(theme.surface_2)
+                                                        .border_1()
+                                                        .border_color(theme.line)
+                                                        .hover(|s| s.border_color(theme.line_strong))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.ink)
+                                                        .on_click(cx.listener(
+                                                            |this, _ev, _window, cx| {
+                                                                this.trigger_refresh_cloud_plan(cx);
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/refresh-cw.svg")
+                                                                .size(px(12.5))
+                                                                .flex_shrink_0()
+                                                                .text_color(theme.soft),
+                                                        )
+                                                        .child(if refreshing_plan {
+                                                            "Refreshing…"
+                                                        } else {
+                                                            "Refresh plan"
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("cloud-subscribe-checkout-btn")
+                                                        .px_4()
+                                                        .py_2()
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .bg(theme.accent)
+                                                        .text_color(theme.accent_ink)
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .on_click(cx.listener(
+                                                            |this, _ev, _window, cx| {
+                                                                let url = cloud_subscribe_url(
+                                                                    this.state.selected_cloud_plan,
+                                                                );
+                                                                match open_target(&url) {
+                                                                    Ok(()) => {
+                                                                        this.state
+                                                                            .cloud_subscribe_status =
+                                                                            Some(
+                                                                                "Finish checkout in your browser, then click Refresh plan."
+                                                                                    .into(),
+                                                                            );
+                                                                        this.state.status_banner =
+                                                                            Some(
+                                                                                "Opened Eigna Cloud checkout on app.eigna.ai."
+                                                                                    .into(),
+                                                                            );
+                                                                    }
+                                                                    Err(err) => {
+                                                                        this.state
+                                                                            .cloud_subscribe_status =
+                                                                            Some(err);
+                                                                    }
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child("Subscribe with Stripe on app.eigna.ai")
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/arrow-right.svg")
+                                                                .size(px(13.0))
+                                                                .flex_shrink_0()
+                                                                .text_color(theme.accent_ink),
+                                                        ),
+                                                ),
                                         ),
                                 ),
                         ),

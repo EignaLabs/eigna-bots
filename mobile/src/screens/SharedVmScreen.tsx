@@ -12,6 +12,7 @@ interface SharedVmScreenProps {
   onSleep: () => void;
   onRunCheck: () => void;
   onReset: () => void;
+  onOpenCloudSubscribe?: () => void;
 }
 
 /**
@@ -24,6 +25,7 @@ export const SharedVmScreen: React.FC<SharedVmScreenProps> = ({
   onSleep,
   onRunCheck,
   onReset,
+  onOpenCloudSubscribe,
 }) => {
   const { theme } = useTheme();
   const vm = state.sharedVm;
@@ -72,6 +74,41 @@ export const SharedVmScreen: React.FC<SharedVmScreenProps> = ({
           </View>
         </View>
       </View>
+
+      {/* Eigna Cloud Isolated VM upgrade card for Free Local workspaces */}
+      {state.cloudQuota.plan === "free_local" && onOpenCloudSubscribe ? (
+        <View
+          style={[
+            styles.card,
+            { backgroundColor: theme.surface2, borderColor: theme.line },
+          ]}
+        >
+          <View style={styles.cloudUpgradeRow}>
+            <View style={styles.cloudUpgradeCopy}>
+              <Text style={[styles.cloudUpgradeTitle, { color: theme.ink }]}>
+                Eigna Cloud · Isolated VM
+              </Text>
+              <Text style={[styles.detailText, { color: theme.soft }]}>
+                Run isolated Firecracker microVMs for always-on Bots while your
+                computer sleeps. Local Bots stay free.
+              </Text>
+            </View>
+            <Pressable
+              onPress={onOpenCloudSubscribe}
+              style={[
+                styles.actionBtn,
+                { backgroundColor: theme.accent, borderColor: theme.accent },
+              ]}
+            >
+              <Text
+                style={[styles.actionBtnText, { color: theme.accentInk }]}
+              >
+                Subscribe
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
 
       {/* Primary Shared VM lifecycle card */}
       <View
@@ -468,5 +505,21 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.regular,
     fontSize: 12.5,
     flex: 1,
+  },
+  cloudUpgradeRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 10,
+  },
+  cloudUpgradeCopy: {
+    flex: 1,
+    minWidth: 200,
+    gap: 3,
+  },
+  cloudUpgradeTitle: {
+    fontFamily: FONTS.semibold,
+    fontSize: 13.5,
   },
 });

@@ -1,11 +1,14 @@
 use crate::api::{
-    resolve_eigna_gateway_url, ApprovalItem, ChatMessage, CoWorker, ComputerState,
-    ConversationSummary, EignaAccount, EignaBotsClient, HealthStatus, ModelItem, PluginItem,
-    DEFAULT_EIGNA_MODEL_ID,
+    resolve_eigna_gateway_url, ApprovalItem, BotGroup, BotHandoffEvent, ChatMessage, CoWorker,
+    ComputerState, ConversationSummary, EignaAccount, EignaBotsClient, HandoffKind, HandoffStatus,
+    HealthStatus, ModelItem, PluginItem, DEFAULT_EIGNA_MODEL_ID,
 };
 use crate::bot_spawner::{
-    build_queued_specialist_model_item, BotModality, BotSpawnProposal, SpawnDecision,
-    SpawnProposalStatus, SpecialistModelCreationRequest, TRAINING_METHOD_OWN_WEIGHTS,
+    build_bot_to_bot_handoffs, build_queued_specialist_model_item, classify_bot_request,
+    parse_create_group_directives, parse_spawn_bot_directives, resolve_existing_bot,
+    verify_orchestrator_caller, BotActionRefusal, BotModality, BotSpawnProposal,
+    CreateGroupDirective, SpawnBotDirective, SpawnDecision, SpawnProposalStatus,
+    SpecialistModelCreationRequest, TRAINING_METHOD_OWN_WEIGHTS,
 };
 use crate::cross_harness_learning::{
     default_learning_queue_path, load_observations_jsonl, set_observation_feedback,
@@ -16,7 +19,12 @@ use crate::devices::{
     WorkspaceDevice,
 };
 use crate::engines::{
-    AgentEngineBinding, AuthMode, DetectedLocalEngine, EngineAccount, EngineKind, ReasoningEffort,
+    capabilities_for_model, clamp_effort_for, clamp_speed_tier_for, deduplicate_antigravity_models,
+    effort_position_in_stops, is_image_attachment, is_video_attachment,
+    normalize_antigravity_base_model, parse_eigna_model_capabilities,
+    split_antigravity_model_effort_suffix, supported_efforts_for, AgentEngineBinding,
+    AttachmentRoute, AuthMode, DetectedLocalEngine, EngineAccount, EngineKind, MediaGenMode,
+    ModelCapabilities, ReasoningEffort, SpeedTier, VideoAspectPreset,
 };
 use crate::imports::{ImportResult, ImportStatus, LocalSessionSummary, LocalSessionsResponse};
 use crate::mcp_client::DEFAULT_MARKETS_MCP_URL;
@@ -27,7 +35,7 @@ use crate::routines::{RoutineReading, RoutineSummary};
 use crate::storage::{
     default_config_dir, load_state_from_dir, save_state_to_dir, AutoLearningItem, PersistedAppState,
 };
-use crate::theme::ThemeMode;
+use crate::theme::{ThemeMode, UiFontFamily};
 use crate::turns::{server_carries_turn, ChannelWork, KeptFirstMessageStore};
 use crate::updater::UpdateState;
 use crate::vm_runtime::{SharedVmConfig, SharedVmStatus};
@@ -40,6 +48,17 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub const EIGNA_ACCOUNT_ENGINE_ID: &str = "eng-eigna-account";
+pub const EIGNA_CLOUD_BILLING_URL: &str = "https://app.eigna.ai/billing/cloud";
+
+/// Builds the Stripe checkout URL on `app.eigna.ai` for the selected Eigna Cloud plan.
+pub fn cloud_subscribe_url(plan: CloudPlanTier) -> String {
+    let plan_slug = match plan {
+        CloudPlanTier::FreeLocal | CloudPlanTier::ProCloud => "pro_cloud",
+        CloudPlanTier::TeamPower => "team",
+        CloudPlanTier::EnterpriseSwiss => "enterprise",
+    };
+    format!("{EIGNA_CLOUD_BILLING_URL}?plan={plan_slug}&source=eigna-bots")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EignaSignInState {
@@ -98,6 +117,42 @@ impl SettingsTab {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BotPanelTab {
+    #[default]
+    Screen,
+    Terminal,
+    Files,
+    Conversations,
+}
+
+impl BotPanelTab {
+    pub const ALL: [BotPanelTab; 4] = [
+        Self::Screen,
+        Self::Terminal,
+        Self::Files,
+        Self::Conversations,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Screen => "Screen",
+            Self::Terminal => "Terminal",
+            Self::Files => "Files",
+            Self::Conversations => "Chats",
+        }
+    }
+
+    pub fn icon_path(self) -> &'static str {
+        match self {
+            Self::Screen => "icons/monitor.svg",
+            Self::Terminal => "icons/terminal.svg",
+            Self::Files => "icons/folder.svg",
+            Self::Conversations => "icons/message-square.svg",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     Home,
@@ -116,7 +171,7 @@ pub enum Route {
 }
 
 impl Route {
-    pub const NAV: [Route; 3] = [Route::CoWorkers, Route::Routines, Route::Models];
+    pub const NAV: [Route; 2] = [Route::Routines, Route::Models];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -201,12 +256,23 @@ pub fn initials_for_name(name: &str) -> String {
     format!("{first}{second}").trim().to_uppercase()
 }
 
+/// Metadata for the file currently staged in the Chat/Home composer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachedFileMeta {
+    pub path: Option<String>,
+    pub route: AttachmentRoute,
+    pub reference_image_b64: Option<String>,
+    pub is_image: bool,
+    pub is_video: bool,
+}
+
 pub struct AppState {
     pub user_name: String,
     pub company: String,
     pub eigna_api_base: String,
     pub route: Route,
     pub theme_mode: ThemeMode,
+    pub ui_font: UiFontFamily,
     pub client: EignaBotsClient,
     pub health: HealthStatus,
     pub coworkers: Vec<CoWorker>,
@@ -216,6 +282,14 @@ pub struct AppState {
     pub messages_by_conversation: HashMap<String, Vec<ChatMessage>>,
     pub composer_draft: String,
     pub attached_file: Option<(String, String)>, // (filename, content snippet)
+    pub attached_file_meta: Option<AttachedFileMeta>,
+    pub composer_notice: Option<String>,
+    pub media_gen_mode: MediaGenMode,
+    pub video_aspect_preset: VideoAspectPreset,
+    pub video_duration_secs: u32,
+    pub live_duplex_active: bool,
+    pub voice_dictation_active: bool,
+    pub media_gen_progress: Option<String>,
     pub sidebar_search_query: String,
     pub approvals: Vec<ApprovalItem>,
     pub plugins: Vec<PluginItem>,
@@ -262,7 +336,7 @@ pub struct AppState {
     pub eigna_sign_in_state: EignaSignInState,
     pub onboarding_completed: bool,
     pub settings_tab: SettingsTab,
-    // v0.4.0 HQ whitelist gate, model warming fallback, org switcher, and reusable Shared VM
+    // v0.4.0 workspace approval gate, model warming fallback, org switcher, and reusable Shared VM
     pub hq_entitlement_verified: bool,
     pub warming_model_id: Option<String>,
     pub company_switcher_open: bool,
@@ -282,6 +356,10 @@ pub struct AppState {
     // Isolated cloud microVM subscription quota & non-blocking upgrade prompt
     pub cloud_quota: CloudQuotaSnapshot,
     pub cloud_upgrade_notice: Option<String>,
+    pub cloud_subscribe_modal_open: bool,
+    pub selected_cloud_plan: CloudPlanTier,
+    pub cloud_subscribe_status: Option<String>,
+    pub refreshing_cloud_plan: bool,
     // OpenBot provider connection & auto model discovery transient UI state
     pub connecting_provider: bool,
     pub syncing_engine_id: Option<String>,
@@ -303,10 +381,24 @@ pub struct AppState {
     pub syncing_devices: bool,
     pub last_device_sync_detail: Option<String>,
     pub forge_host_device_id: Option<String>,
+    // Transient UI animation state for the Model Picker's Reasoning Effort Bar (never persisted)
+    pub effort_anim_from: Option<f32>,
+    pub effort_anim_seq: u64,
+    // First-class Bot Groups (composed strictly of existing created Bots)
+    pub groups: Vec<BotGroup>,
+    pub active_group_id: Option<String>,
+    // Transient 3-column right-side Computer / Devices / Conversations panel & sidebar create UI
+    pub right_panel_open: bool,
+    pub right_panel_tab: BotPanelTab,
+    pub right_panel_takeover: bool,
+    pub sidebar_create_menu_open: bool,
+    pub create_group_modal_open: bool,
+    pub create_group_selected_bot_ids: Vec<String>,
+    pub create_group_error: Option<String>,
 }
 
 impl AppState {
-    /// Returns true ONLY when the user holds a verified HQ-approved Eigna account
+    /// Returns true ONLY when the user holds a verified workspace-approved Eigna account
     /// (live 200 handoff exchange or cryptographically verified `eigna-protocol` offline receipt).
     pub fn is_hq_approved(&self) -> bool {
         self.hq_entitlement_verified && self.eigna_account.as_ref().is_some_and(|acc| acc.approved)
@@ -341,6 +433,7 @@ impl AppState {
             has_unread: false,
             engine_account_id: None,
             model_override: None,
+            group_id: None,
         };
         let mut messages_by_conversation = HashMap::new();
         messages_by_conversation.insert(initial_conv.id.clone(), Vec::new());
@@ -351,6 +444,7 @@ impl AppState {
             eigna_api_base: resolve_eigna_gateway_url(None),
             route: Route::Home,
             theme_mode: ThemeMode::Light,
+            ui_font: UiFontFamily::default(),
             client,
             health,
             coworkers,
@@ -360,6 +454,14 @@ impl AppState {
             messages_by_conversation,
             composer_draft: String::new(),
             attached_file: None,
+            attached_file_meta: None,
+            composer_notice: None,
+            media_gen_mode: MediaGenMode::Video,
+            video_aspect_preset: VideoAspectPreset::Portrait9x16,
+            video_duration_secs: 3,
+            live_duplex_active: false,
+            voice_dictation_active: false,
+            media_gen_progress: None,
             sidebar_search_query: String::new(),
             approvals: Vec::new(),
             plugins: Vec::new(),
@@ -368,7 +470,7 @@ impl AppState {
             helpful_message_ids: HashSet::new(),
             computer: ComputerState {
                 status: "awake".into(),
-                active_coworker: "General Assistant".into(),
+                active_coworker: "Eigna".into(),
                 uptime_label: "Local Mac runtime".into(),
                 recent_events: vec!["Desktop app ready".into()],
             },
@@ -423,6 +525,10 @@ impl AppState {
             revealing_pq_secret: false,
             cloud_quota: CloudQuotaSnapshot::default(),
             cloud_upgrade_notice: None,
+            cloud_subscribe_modal_open: false,
+            selected_cloud_plan: CloudPlanTier::ProCloud,
+            cloud_subscribe_status: None,
+            refreshing_cloud_plan: false,
             connecting_provider: false,
             syncing_engine_id: None,
             update_state: UpdateState::Idle,
@@ -431,7 +537,7 @@ impl AppState {
             spawn_proposals: Vec::new(),
             forge_specialist_request: None,
             forge_recommendation_override: 0,
-            learn_from_external_harnesses: true,
+            learn_from_external_harnesses: false,
             learning_observations: Vec::new(),
             syncing_learning_bucket: false,
             current_device,
@@ -439,6 +545,17 @@ impl AppState {
             syncing_devices: false,
             last_device_sync_detail: None,
             forge_host_device_id: None,
+            effort_anim_from: None,
+            effort_anim_seq: 0,
+            groups: Vec::new(),
+            active_group_id: None,
+            right_panel_open: true,
+            right_panel_tab: BotPanelTab::Screen,
+            right_panel_takeover: false,
+            sidebar_create_menu_open: false,
+            create_group_modal_open: false,
+            create_group_selected_bot_ids: Vec::new(),
+            create_group_error: None,
         }
     }
 
@@ -456,6 +573,7 @@ impl AppState {
         if next {
             self.company_switcher_open = false;
             self.engine_picker_open = false;
+            self.effort_anim_from = None;
         }
     }
 
@@ -465,13 +583,64 @@ impl AppState {
             || self.company_switcher_open
             || self.user_menu_open
             || self.update_modal_open
+            || self.sidebar_create_menu_open
+            || self.create_group_modal_open
+            || self.cloud_subscribe_modal_open
             || self.inspected_coworker_id.is_some();
         self.engine_picker_open = false;
+        self.effort_anim_from = None;
         self.company_switcher_open = false;
         self.user_menu_open = false;
         self.update_modal_open = false;
+        self.sidebar_create_menu_open = false;
+        self.create_group_modal_open = false;
+        self.create_group_error = None;
+        self.cloud_subscribe_modal_open = false;
+        self.cloud_subscribe_status = None;
         self.inspected_coworker_id = None;
         any_open
+    }
+
+    /// Opens the full-screen Eigna Cloud subscription modal, closing any underlying popovers.
+    pub fn open_cloud_subscribe_modal(&mut self) {
+        self.close_all_popovers();
+        if !matches!(
+            self.selected_cloud_plan,
+            CloudPlanTier::ProCloud | CloudPlanTier::TeamPower
+        ) {
+            self.selected_cloud_plan = CloudPlanTier::ProCloud;
+        }
+        self.cloud_subscribe_status = None;
+        self.cloud_subscribe_modal_open = true;
+    }
+
+    /// Closes the full-screen Eigna Cloud subscription modal and clears transient status text.
+    pub fn close_cloud_subscribe_modal(&mut self) {
+        self.cloud_subscribe_modal_open = false;
+        self.cloud_subscribe_status = None;
+    }
+
+    /// Selects a paid Eigna Cloud subscription tier inside the modal (`ProCloud` or `TeamPower`).
+    pub fn select_cloud_plan(&mut self, plan: CloudPlanTier) {
+        self.selected_cloud_plan = match plan {
+            CloudPlanTier::TeamPower => CloudPlanTier::TeamPower,
+            _ => CloudPlanTier::ProCloud,
+        };
+    }
+
+    /// Applies a refreshed cloud plan tier from Eigna session sync, preserving VM counts.
+    pub fn apply_synced_cloud_plan(&mut self, plan: CloudPlanTier) -> bool {
+        if self.cloud_quota.plan != plan {
+            self.cloud_quota = CloudQuotaSnapshot::for_plan(plan);
+        }
+        self.sync_cloud_quota_counts();
+        if plan.allows_cloud() {
+            self.cloud_upgrade_notice = None;
+            self.close_cloud_subscribe_modal();
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns the live action label for the Updates row inside the sidebar user dropdown.
@@ -532,14 +701,7 @@ impl AppState {
             self.eigna_api_base = saved.eigna_api_base;
         }
         self.theme_mode = saved.theme_mode;
-        if !saved.coworkers.is_empty() {
-            self.coworkers = saved.coworkers;
-            // Seamlessly add Markets Specialist when upgrading from v0.2.0 state.json.
-            if !self.coworkers.iter().any(|c| c.id == "cw-markets") {
-                self.coworkers.push(markets_specialist_coworker());
-            }
-            refresh_legacy_builtin_coworker_copy(&mut self.coworkers);
-        }
+        self.ui_font = saved.ui_font;
         if !saved.conversations.is_empty() {
             self.conversations = saved.conversations;
         }
@@ -549,8 +711,66 @@ impl AppState {
                 .entry(conv.id.clone())
                 .or_default();
         }
+        let mut pruned_legacy_ids = HashSet::new();
+        if !saved.coworkers.is_empty() {
+            self.coworkers = saved.coworkers;
+            pruned_legacy_ids = prune_untouched_legacy_starter_bots(
+                &mut self.coworkers,
+                &self.conversations,
+                &self.messages_by_conversation,
+            );
+            if !pruned_legacy_ids.is_empty() {
+                self.conversations.retain(|conv| {
+                    !pruned_legacy_ids.contains(&conv.coworker_id)
+                        || conversation_has_user_messages(&conv.id, &self.messages_by_conversation)
+                });
+                let kept_conv_ids: HashSet<String> =
+                    self.conversations.iter().map(|c| c.id.clone()).collect();
+                self.messages_by_conversation
+                    .retain(|cid, _| kept_conv_ids.contains(cid));
+                if self.conversations.is_empty() {
+                    let initial_conv = ConversationSummary {
+                        id: "conv-1".into(),
+                        title: "New conversation".into(),
+                        coworker_id: self
+                            .coworkers
+                            .first()
+                            .map(|c| c.id.clone())
+                            .unwrap_or_else(|| "cw-general".into()),
+                        preview: "Ready when you are.".into(),
+                        updated_at: "Now".into(),
+                        has_unread: false,
+                        engine_account_id: None,
+                        model_override: None,
+                        group_id: None,
+                    };
+                    self.messages_by_conversation
+                        .insert(initial_conv.id.clone(), Vec::new());
+                    self.conversations.push(initial_conv);
+                }
+            }
+            if self.coworkers.is_empty() {
+                self.coworkers = default_coworkers();
+            }
+            refresh_legacy_builtin_coworker_copy(&mut self.coworkers);
+            // Legacy migration: ensure `cw-general` is marked orchestrator when loading pre-v0.5.1 state.
+            if !self.coworkers.iter().any(|c| c.is_orchestrator) {
+                for cw in &mut self.coworkers {
+                    cw.is_orchestrator = cw.id == "cw-general";
+                }
+            }
+        }
         self.engine_accounts = saved.engine_accounts;
         for acc in &mut self.engine_accounts {
+            if acc.kind == EngineKind::Antigravity {
+                if !acc.discovered_models.is_empty() {
+                    acc.discovered_models = deduplicate_antigravity_models(&acc.discovered_models);
+                }
+                if let Some(mid) = acc.model_id.as_deref() {
+                    let base = normalize_antigravity_base_model(mid);
+                    acc.model_id = if base.is_empty() { None } else { Some(base) };
+                }
+            }
             if acc.kind.is_local_cli() && acc.discovered_models.is_empty() {
                 acc.discovered_models = acc.kind.fallback_discovered_models();
                 if acc
@@ -565,6 +785,10 @@ impl AppState {
             }
         }
         self.coworker_engine_bindings = saved.coworker_engine_bindings;
+        if !pruned_legacy_ids.is_empty() {
+            self.coworker_engine_bindings
+                .retain(|b| !pruned_legacy_ids.contains(&b.agent_id));
+        }
         self.routines = saved.routines;
         self.approvals = saved.approvals;
         self.plugins = saved.plugins;
@@ -609,21 +833,81 @@ impl AppState {
                 m
             }
         });
+        let agy_account_ids: HashSet<String> = self
+            .engine_accounts
+            .iter()
+            .filter(|a| a.kind == EngineKind::Antigravity)
+            .map(|a| a.id.clone())
+            .collect();
         for binding in &mut self.coworker_engine_bindings {
             if binding.model_override.as_deref() == Some("eigna-default") {
                 binding.model_override = Some(DEFAULT_EIGNA_MODEL_ID.to_string());
+            }
+            if binding
+                .engine_account_id
+                .as_deref()
+                .is_some_and(|id| agy_account_ids.contains(id))
+            {
+                if let Some(mid) = binding.model_override.clone() {
+                    let (base, suffix_effort) = split_antigravity_model_effort_suffix(&mid);
+                    if let Some(eff) = suffix_effort {
+                        if binding.reasoning_effort == ReasoningEffort::default() {
+                            binding.reasoning_effort = eff;
+                        }
+                    }
+                    binding.model_override = if base.is_empty() {
+                        None
+                    } else {
+                        Some(base.to_string())
+                    };
+                }
+            }
+            if binding.reasoning_effort == ReasoningEffort::None {
+                binding.reasoning_effort = ReasoningEffort::Low;
             }
         }
         for conv in &mut self.conversations {
             if conv.model_override.as_deref() == Some("eigna-default") {
                 conv.model_override = Some(DEFAULT_EIGNA_MODEL_ID.to_string());
             }
+            if conv
+                .engine_account_id
+                .as_deref()
+                .is_some_and(|id| agy_account_ids.contains(id))
+            {
+                if let Some(mid) = conv.model_override.clone() {
+                    let base = normalize_antigravity_base_model(&mid);
+                    conv.model_override = if base.is_empty() { None } else { Some(base) };
+                }
+            }
         }
-        // Keep per-Bot persisted model_id, harness_id, and reasoning_effort synchronized
-        // with coworker_engine_bindings (backward-compatible with pre-v0.4.1 state.json).
+        // Keep per-Bot persisted model_id, harness_id, reasoning_effort, and speed_tier
+        // synchronized with coworker_engine_bindings (backward-compatible with pre-v0.4.1 state.json).
         for cw in &mut self.coworkers {
             if cw.model_id.as_deref() == Some("eigna-default") {
                 cw.model_id = Some(DEFAULT_EIGNA_MODEL_ID.to_string());
+            }
+            if cw
+                .harness_id
+                .as_deref()
+                .is_some_and(|id| agy_account_ids.contains(id))
+            {
+                if let Some(mid) = cw.model_id.clone() {
+                    let (base, suffix_effort) = split_antigravity_model_effort_suffix(&mid);
+                    if let Some(eff) = suffix_effort {
+                        if cw.reasoning_effort == ReasoningEffort::default() {
+                            cw.reasoning_effort = eff;
+                        }
+                    }
+                    cw.model_id = if base.is_empty() {
+                        None
+                    } else {
+                        Some(base.to_string())
+                    };
+                }
+            }
+            if cw.reasoning_effort == ReasoningEffort::None {
+                cw.reasoning_effort = ReasoningEffort::Low;
             }
             if let Some(binding) = self
                 .coworker_engine_bindings
@@ -647,21 +931,33 @@ impl AppState {
                 } else {
                     cw.reasoning_effort = binding.reasoning_effort;
                 }
+                if cw.speed_tier != SpeedTier::default()
+                    && binding.speed_tier == SpeedTier::default()
+                {
+                    binding.speed_tier = cw.speed_tier;
+                } else {
+                    cw.speed_tier = binding.speed_tier;
+                }
             } else if cw.model_id.is_some()
                 || cw.harness_id.is_some()
                 || cw.reasoning_effort != ReasoningEffort::default()
+                || cw.speed_tier != SpeedTier::default()
             {
                 self.coworker_engine_bindings.push(AgentEngineBinding {
                     agent_id: cw.id.clone(),
                     engine_account_id: cw.harness_id.clone(),
                     model_override: cw.model_id.clone(),
                     reasoning_effort: cw.reasoning_effort,
+                    speed_tier: cw.speed_tier,
                     updated_at: None,
                 });
             }
         }
         self.show_plugins_notice = saved.show_plugins_notice;
-        self.eigna_only_mode = saved.eigna_only_mode;
+        // Always keep `eigna_only_mode` disabled on load so a previously toggled persisted flag
+        // never silently blocks external harnesses (Claude Code / Codex / Antigravity).
+        let _ = saved.eigna_only_mode;
+        self.eigna_only_mode = false;
         self.auto_router_enabled = saved.auto_router_enabled;
         self.learn_from_external_harnesses = saved.learn_from_external_harnesses;
         if !saved.markets_mcp_url.trim().is_empty() {
@@ -685,6 +981,10 @@ impl AppState {
                 .collect();
             self.workspace_devices = merge_workspace_devices(&self.current_device, offline_cached);
         }
+        self.groups = saved.groups;
+        self.active_group_id = saved
+            .active_group_id
+            .filter(|gid| self.groups.iter().any(|g| g.id == *gid));
         if let Some(cw) = self.coworker_by_id(&self.selected_coworker_id) {
             self.computer.active_coworker = cw.name.clone();
         }
@@ -716,6 +1016,7 @@ impl AppState {
             user_name: self.user_name.clone(),
             company: self.company.clone(),
             theme_mode: self.theme_mode,
+            ui_font: self.ui_font,
             eigna_api_base: self.eigna_api_base.clone(),
             coworkers: self.coworkers.clone(),
             conversations: self.conversations.clone(),
@@ -746,6 +1047,8 @@ impl AppState {
                 .filter(|d| !d.is_current_device && d.device_id != self.current_device.device_id)
                 .cloned()
                 .collect(),
+            groups: self.groups.clone(),
+            active_group_id: self.active_group_id.clone(),
         }
     }
 
@@ -800,11 +1103,13 @@ impl AppState {
             has_unread: false,
             engine_account_id: None,
             model_override: None,
+            group_id: None,
         };
         self.conversations.insert(0, summary);
         self.messages_by_conversation.insert(id.clone(), Vec::new());
         self.selected_conversation_id = id.clone();
         self.selected_coworker_id = coworker_id.to_string();
+        self.active_group_id = None;
         if let Some(cw) = self.coworker_by_id(coworker_id) {
             self.computer.active_coworker = cw.name.clone();
         }
@@ -958,6 +1263,13 @@ impl AppState {
                 deduped.push(clean.to_string());
             }
         }
+        if acc.kind == EngineKind::Antigravity {
+            deduped = deduplicate_antigravity_models(&deduped);
+            if let Some(mid) = acc.model_id.as_deref() {
+                let base = normalize_antigravity_base_model(mid);
+                acc.model_id = if base.is_empty() { None } else { Some(base) };
+            }
+        }
         if !deduped.is_empty() {
             let current_present = acc
                 .model_id
@@ -999,6 +1311,7 @@ impl AppState {
             cw.harness_id = binding.engine_account_id.clone();
             cw.model_id = binding.model_override.clone();
             cw.reasoning_effort = binding.reasoning_effort;
+            cw.speed_tier = binding.speed_tier;
         }
         if let Some(existing) = self
             .coworker_engine_bindings
@@ -1050,18 +1363,71 @@ impl AppState {
     }
 
     /// Updates ONLY `conv_id`'s engine & model override without mutating the Bot's shared default
-    /// binding or any sibling conversations.
+    /// binding or any sibling conversations, automatically normalizing legacy Antigravity model
+    /// suffixes and clamping effort + speed tier to the new harness & model's supported scales.
     pub fn set_conversation_engine(
         &mut self,
         conv_id: &str,
         engine_account_id: Option<String>,
         model_override: Option<String>,
     ) -> bool {
-        let Some(conv) = self.conversations.iter_mut().find(|c| c.id == conv_id) else {
+        let Some(cw_id) = self
+            .conversations
+            .iter()
+            .find(|c| c.id == conv_id)
+            .map(|c| c.coworker_id.clone())
+        else {
             return false;
         };
-        conv.engine_account_id = engine_account_id;
-        conv.model_override = model_override;
+        let target_kind = engine_account_id
+            .as_deref()
+            .and_then(|id| self.engine_accounts.iter().find(|a| a.id == id))
+            .map(|a| a.kind)
+            .unwrap_or(EngineKind::Eigna);
+        let (normalized_override, legacy_suffix_effort) = if target_kind == EngineKind::Antigravity
+        {
+            match model_override {
+                Some(raw) => {
+                    let (base, eff) = split_antigravity_model_effort_suffix(&raw);
+                    let clean = if base.is_empty() {
+                        None
+                    } else {
+                        Some(base.to_string())
+                    };
+                    (clean, eff)
+                }
+                None => (None, None),
+            }
+        } else {
+            (model_override, None)
+        };
+        if let Some(conv) = self.conversations.iter_mut().find(|c| c.id == conv_id) {
+            conv.engine_account_id = engine_account_id;
+            conv.model_override = normalized_override;
+        }
+
+        let resolved_model = self.resolved_model_id_for_conversation(conv_id);
+        let current_effort = self.raw_coworker_reasoning_effort(&cw_id);
+        let desired_effort = legacy_suffix_effort.unwrap_or(current_effort);
+        let clamped_effort = clamp_effort_for(desired_effort, target_kind, &resolved_model);
+        let current_speed = self.raw_coworker_speed_tier(&cw_id);
+        let clamped_speed = clamp_speed_tier_for(current_speed, target_kind, &resolved_model);
+        if clamped_effort != current_effort || clamped_speed != current_speed {
+            let existing = self.engine_binding_for(&cw_id).cloned();
+            let binding = AgentEngineBinding {
+                agent_id: cw_id.clone(),
+                engine_account_id: existing.as_ref().and_then(|b| b.engine_account_id.clone()),
+                model_override: existing.as_ref().and_then(|b| b.model_override.clone()),
+                reasoning_effort: clamped_effort,
+                speed_tier: clamped_speed,
+                updated_at: Some("Just now".into()),
+            };
+            self.upsert_coworker_engine_binding(binding);
+        }
+        if conv_id == self.selected_conversation_id {
+            let caps = self.active_capabilities_for_conversation(conv_id);
+            self.sync_composer_for_capabilities(&caps);
+        }
         true
     }
 
@@ -1083,6 +1449,187 @@ impl AppState {
             return acc.kind;
         }
         EngineKind::Eigna
+    }
+
+    /// Resolves [`ModelCapabilities`] for an Eigna model ID using synced `/v1/models` metadata first.
+    pub fn capabilities_for_eigna_id(&self, model_id: &str) -> ModelCapabilities {
+        let clean = model_id.trim();
+        if let Some(model) = self.models.iter().find(|m| m.id == clean) {
+            return model.effective_capabilities();
+        }
+        parse_eigna_model_capabilities(clean, None, None)
+    }
+
+    /// Resolves dynamic [`ModelCapabilities`] for the active model/harness bound to `conv_id`.
+    pub fn active_capabilities_for_conversation(&self, conv_id: &str) -> ModelCapabilities {
+        let kind = self.resolved_engine_kind_for_conversation(conv_id);
+        let model_id = self.resolved_model_id_for_conversation(conv_id);
+        if kind == EngineKind::Eigna {
+            self.capabilities_for_eigna_id(&model_id)
+        } else {
+            capabilities_for_model(kind, &model_id)
+        }
+    }
+
+    /// Resolves dynamic [`ModelCapabilities`] for the active model/harness bound to Bot `cw_id`.
+    pub fn active_capabilities_for_coworker(&self, cw_id: &str) -> ModelCapabilities {
+        let kind = self.resolved_engine_kind_for(cw_id);
+        let model_id = if kind == EngineKind::Eigna {
+            self.coworker_selected_model_id(cw_id)
+                .map(str::to_string)
+                .or_else(|| self.selected_model_id.clone())
+                .or_else(|| self.models.first().map(|m| m.id.clone()))
+                .unwrap_or_else(|| DEFAULT_EIGNA_MODEL_ID.to_string())
+        } else {
+            self.coworker_selected_model_id(cw_id)
+                .filter(|m| !m.starts_with("eigna-"))
+                .map(str::to_string)
+                .or_else(|| {
+                    self.resolved_engine_account_for(cw_id)
+                        .and_then(|a| a.model_id.clone())
+                })
+                .unwrap_or_else(|| kind.default_model().to_string())
+        };
+        if kind == EngineKind::Eigna {
+            self.capabilities_for_eigna_id(&model_id)
+        } else {
+            capabilities_for_model(kind, &model_id)
+        }
+    }
+
+    /// Resolves dynamic [`ModelCapabilities`] for whichever composer (Home or Chat) is active.
+    pub fn active_composer_capabilities(&self) -> ModelCapabilities {
+        if self.route == Route::Home {
+            self.active_capabilities_for_coworker(&self.selected_coworker_id)
+        } else {
+            self.active_capabilities_for_conversation(&self.selected_conversation_id)
+        }
+    }
+
+    /// Computes the active media generation mode for `caps` (defaulting to `Video` when `video_gen`).
+    pub fn effective_media_mode(&self, caps: &ModelCapabilities) -> Option<MediaGenMode> {
+        if caps.video_gen && caps.image_gen {
+            Some(self.media_gen_mode)
+        } else if caps.video_gen {
+            Some(MediaGenMode::Video)
+        } else if caps.image_gen {
+            Some(MediaGenMode::Image)
+        } else {
+            None
+        }
+    }
+
+    /// Computes the dynamic Chat composer placeholder matching the active model's media mode.
+    pub fn composer_placeholder_for_conversation(&self, conv_id: &str) -> String {
+        let caps = self.active_capabilities_for_conversation(conv_id);
+        match self.effective_media_mode(&caps) {
+            Some(MediaGenMode::Video) => "Describe the video you want to generate...".into(),
+            Some(MediaGenMode::Image) => "Describe the image you want to generate...".into(),
+            None => {
+                if let Some(group_name) = self
+                    .active_group_id
+                    .as_deref()
+                    .and_then(|gid| self.group_by_id(gid))
+                    .map(|g| g.name.clone())
+                {
+                    format!("Message {group_name} (use @Bot to direct)...")
+                } else {
+                    let cw_name = self
+                        .coworker_by_id(&self.selected_coworker_id)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "Bot".into());
+                    format!("Message {cw_name}...")
+                }
+            }
+        }
+    }
+
+    /// Computes the dynamic Home composer placeholder matching the active model's media mode.
+    pub fn composer_placeholder_for_home(&self) -> String {
+        let caps = self.active_capabilities_for_coworker(&self.selected_coworker_id);
+        match self.effective_media_mode(&caps) {
+            Some(MediaGenMode::Video) => "Describe the video you want to generate...".into(),
+            Some(MediaGenMode::Image) => "Describe the image you want to generate...".into(),
+            None => "Message...".into(),
+        }
+    }
+
+    /// Clears the staged attachment and its capability/reference metadata.
+    pub fn clear_attachment(&mut self) {
+        self.attached_file = None;
+        self.attached_file_meta = None;
+    }
+
+    /// Validates an attachment against `caps` before staging it into the composer draft.
+    pub fn stage_attachment_with_capabilities(
+        &mut self,
+        name: String,
+        snippet: String,
+        path: Option<String>,
+        reference_image_b64: Option<String>,
+        caps: &ModelCapabilities,
+    ) -> Result<AttachmentRoute, String> {
+        match caps.validate_attachment(&name) {
+            Ok(route) => {
+                let is_img = is_image_attachment(&name);
+                let is_vid = is_video_attachment(&name);
+                self.attached_file = Some((name, snippet));
+                self.attached_file_meta = Some(AttachedFileMeta {
+                    path,
+                    route,
+                    reference_image_b64: if is_img { reference_image_b64 } else { None },
+                    is_image: is_img,
+                    is_video: is_vid,
+                });
+                self.composer_notice = None;
+                Ok(route)
+            }
+            Err(err) => {
+                self.composer_notice = Some(err.clone());
+                self.status_banner = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Synchronizes media mode, live duplex toggle, and staged attachment whenever the active model changes.
+    pub fn sync_composer_for_capabilities(&mut self, caps: &ModelCapabilities) {
+        if !caps.audio_duplex_live {
+            self.live_duplex_active = false;
+        }
+        if caps.video_gen {
+            self.media_gen_mode = MediaGenMode::Video;
+        } else if caps.image_gen {
+            self.media_gen_mode = MediaGenMode::Image;
+        }
+        if let Some((fname, _)) = self.attached_file.clone() {
+            match caps.validate_attachment(&fname) {
+                Ok(route) => {
+                    if let Some(meta) = self.attached_file_meta.as_mut() {
+                        meta.route = route;
+                    }
+                }
+                Err(reason) => {
+                    self.clear_attachment();
+                    self.composer_notice = Some(reason);
+                }
+            }
+        }
+    }
+
+    /// Toggles real-time full-duplex audio strictly when `caps.audio_duplex_live == true`.
+    pub fn toggle_live_duplex(&mut self, caps: &ModelCapabilities) -> Result<bool, String> {
+        if let Err(err) = caps.validate_live_duplex() {
+            self.live_duplex_active = false;
+            self.composer_notice = Some(err.clone());
+            return Err(err);
+        }
+        self.live_duplex_active = !self.live_duplex_active;
+        if self.live_duplex_active {
+            self.voice_dictation_active = false;
+        }
+        self.composer_notice = None;
+        Ok(self.live_duplex_active)
     }
 
     /// Returns true when `conv_id` (or its Bot default) has an explicit engine or model pin.
@@ -1111,7 +1658,11 @@ impl AppState {
         {
             if acc.id != EIGNA_ACCOUNT_ENGINE_ID && acc.kind != EngineKind::Eigna {
                 if let Some(mid) = clean_model.filter(|m| !m.starts_with("eigna-")) {
-                    return mid.to_string();
+                    return if acc.kind == EngineKind::Antigravity {
+                        normalize_antigravity_base_model(mid)
+                    } else {
+                        mid.to_string()
+                    };
                 }
                 if let Some(default_mid) = acc
                     .model_id
@@ -1119,7 +1670,11 @@ impl AppState {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    return default_mid.to_string();
+                    return if acc.kind == EngineKind::Antigravity {
+                        normalize_antigravity_base_model(default_mid)
+                    } else {
+                        default_mid.to_string()
+                    };
                 }
                 return acc.label.clone();
             }
@@ -1321,26 +1876,249 @@ impl AppState {
         account
     }
 
-    /// Returns the persisted reasoning effort for `agent_id` (defaults to `Medium`).
-    pub fn coworker_reasoning_effort(&self, agent_id: &str) -> ReasoningEffort {
-        self.engine_binding_for(agent_id)
+    /// Resolves the active model ID for a Bot (used for effort/speed capability lookup).
+    pub fn resolved_model_id_for_coworker(&self, agent_id: &str) -> String {
+        if let Some(acc) = self.resolved_engine_account_for(agent_id) {
+            if acc.id != EIGNA_ACCOUNT_ENGINE_ID && acc.kind != EngineKind::Eigna {
+                let raw = self
+                    .coworker_selected_model_id(agent_id)
+                    .filter(|m| !m.starts_with("eigna-"))
+                    .or_else(|| {
+                        acc.model_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(str::to_string)
+                    .or_else(|| acc.available_models().into_iter().next())
+                    .unwrap_or_else(|| acc.kind.default_model().to_string());
+                return if acc.kind == EngineKind::Antigravity {
+                    normalize_antigravity_base_model(&raw)
+                } else {
+                    raw
+                };
+            }
+        }
+        self.coworker_selected_model_id(agent_id)
+            .map(str::to_string)
+            .or_else(|| self.selected_model_id.clone())
+            .unwrap_or_else(|| DEFAULT_EIGNA_MODEL_ID.to_string())
+    }
+
+    /// Resolves the active model ID for `conv_id` using per-conversation overrides first.
+    pub fn resolved_model_id_for_conversation(&self, conv_id: &str) -> String {
+        let (bound_acc_id, bound_model) = self.effective_binding_for_conversation(conv_id);
+        let clean_model = bound_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(acc) = bound_acc_id
+            .as_deref()
+            .and_then(|id| self.engine_accounts.iter().find(|a| a.id == id))
+        {
+            if acc.id != EIGNA_ACCOUNT_ENGINE_ID && acc.kind != EngineKind::Eigna {
+                let raw = clean_model
+                    .filter(|m| !m.starts_with("eigna-"))
+                    .or_else(|| {
+                        acc.model_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(str::to_string)
+                    .or_else(|| acc.available_models().into_iter().next())
+                    .unwrap_or_else(|| acc.kind.default_model().to_string());
+                return if acc.kind == EngineKind::Antigravity {
+                    normalize_antigravity_base_model(&raw)
+                } else {
+                    raw
+                };
+            }
+        }
+        clean_model
+            .map(str::to_string)
+            .or_else(|| self.selected_model_id.clone())
+            .unwrap_or_else(|| DEFAULT_EIGNA_MODEL_ID.to_string())
+    }
+
+    fn raw_coworker_reasoning_effort(&self, agent_id: &str) -> ReasoningEffort {
+        let raw = self
+            .engine_binding_for(agent_id)
             .map(|b| b.reasoning_effort)
             .or_else(|| self.coworker_by_id(agent_id).map(|c| c.reasoning_effort))
+            .unwrap_or_default();
+        if raw == ReasoningEffort::None {
+            ReasoningEffort::Low
+        } else {
+            raw
+        }
+    }
+
+    fn raw_coworker_speed_tier(&self, agent_id: &str) -> SpeedTier {
+        self.engine_binding_for(agent_id)
+            .map(|b| b.speed_tier)
+            .or_else(|| self.coworker_by_id(agent_id).map(|c| c.speed_tier))
             .unwrap_or_default()
     }
 
-    /// Updates ONLY `agent_id`'s reasoning effort without altering its model or other Bots.
+    /// Returns the persisted reasoning effort for `agent_id`, clamped to its active harness/model
+    /// scale (never returning legacy `"Off"`).
+    pub fn coworker_reasoning_effort(&self, agent_id: &str) -> ReasoningEffort {
+        let raw = self.raw_coworker_reasoning_effort(agent_id);
+        let kind = self.resolved_engine_kind_for(agent_id);
+        let model_id = self.resolved_model_id_for_coworker(agent_id);
+        clamp_effort_for(raw, kind, &model_id)
+    }
+
+    /// Returns the effective reasoning effort for `conv_id`, clamped to `conv_id`'s active
+    /// harness & model scale.
+    pub fn coworker_reasoning_effort_for_conversation(&self, conv_id: &str) -> ReasoningEffort {
+        let agent_id = self
+            .conversation_by_id(conv_id)
+            .map(|c| c.coworker_id.as_str())
+            .unwrap_or(&self.selected_coworker_id);
+        let raw = self.raw_coworker_reasoning_effort(agent_id);
+        let kind = self.resolved_engine_kind_for_conversation(conv_id);
+        let model_id = self.resolved_model_id_for_conversation(conv_id);
+        clamp_effort_for(raw, kind, &model_id)
+    }
+
+    /// Returns the persisted speed tier for `agent_id`, clamped to its active harness/model.
+    pub fn coworker_speed_tier(&self, agent_id: &str) -> SpeedTier {
+        let raw = self.raw_coworker_speed_tier(agent_id);
+        let kind = self.resolved_engine_kind_for(agent_id);
+        let model_id = self.resolved_model_id_for_coworker(agent_id);
+        clamp_speed_tier_for(raw, kind, &model_id)
+    }
+
+    /// Returns the effective speed tier for `conv_id`, clamped to `conv_id`'s active harness/model.
+    pub fn coworker_speed_tier_for_conversation(&self, conv_id: &str) -> SpeedTier {
+        let agent_id = self
+            .conversation_by_id(conv_id)
+            .map(|c| c.coworker_id.as_str())
+            .unwrap_or(&self.selected_coworker_id);
+        let raw = self.raw_coworker_speed_tier(agent_id);
+        let kind = self.resolved_engine_kind_for_conversation(conv_id);
+        let model_id = self.resolved_model_id_for_conversation(conv_id);
+        clamp_speed_tier_for(raw, kind, &model_id)
+    }
+
+    /// Updates ONLY `agent_id`'s reasoning effort without altering its model or other Bots,
+    /// clamping to the Bot's active harness/model scale and recording the animated origin stop.
     pub fn set_coworker_reasoning_effort(
         &mut self,
         agent_id: &str,
         effort: ReasoningEffort,
     ) -> AgentEngineBinding {
+        let kind = self.resolved_engine_kind_for(agent_id);
+        let model_id = self.resolved_model_id_for_coworker(agent_id);
+        let stops = supported_efforts_for(kind, &model_id);
+        let previous = self.coworker_reasoning_effort(agent_id);
+        let clamped = clamp_effort_for(effort, kind, &model_id);
+        if previous != clamped {
+            self.effort_anim_from = Some(effort_position_in_stops(previous, &stops));
+            self.effort_anim_seq = self.effort_anim_seq.wrapping_add(1);
+        }
         let existing = self.engine_binding_for(agent_id).cloned();
         let binding = AgentEngineBinding {
             agent_id: agent_id.to_string(),
             engine_account_id: existing.as_ref().and_then(|b| b.engine_account_id.clone()),
             model_override: existing.as_ref().and_then(|b| b.model_override.clone()),
-            reasoning_effort: effort,
+            reasoning_effort: clamped,
+            speed_tier: existing
+                .as_ref()
+                .map(|b| b.speed_tier)
+                .unwrap_or_else(|| self.raw_coworker_speed_tier(agent_id)),
+            updated_at: Some("Just now".into()),
+        };
+        self.upsert_coworker_engine_binding(binding.clone());
+        binding
+    }
+
+    /// Updates reasoning effort for the active conversation's Bot, clamping against `conv_id`'s
+    /// active harness & model so per-conversation harness overrides retain their full effort scale.
+    pub fn set_conversation_reasoning_effort(
+        &mut self,
+        conv_id: &str,
+        effort: ReasoningEffort,
+    ) -> AgentEngineBinding {
+        let agent_id = self
+            .conversation_by_id(conv_id)
+            .map(|c| c.coworker_id.clone())
+            .unwrap_or_else(|| self.selected_coworker_id.clone());
+        let kind = self.resolved_engine_kind_for_conversation(conv_id);
+        let model_id = self.resolved_model_id_for_conversation(conv_id);
+        let stops = supported_efforts_for(kind, &model_id);
+        let previous = self.coworker_reasoning_effort_for_conversation(conv_id);
+        let clamped = clamp_effort_for(effort, kind, &model_id);
+        if previous != clamped {
+            self.effort_anim_from = Some(effort_position_in_stops(previous, &stops));
+            self.effort_anim_seq = self.effort_anim_seq.wrapping_add(1);
+        }
+        let existing = self.engine_binding_for(&agent_id).cloned();
+        let binding = AgentEngineBinding {
+            agent_id: agent_id.clone(),
+            engine_account_id: existing.as_ref().and_then(|b| b.engine_account_id.clone()),
+            model_override: existing.as_ref().and_then(|b| b.model_override.clone()),
+            reasoning_effort: clamped,
+            speed_tier: existing
+                .as_ref()
+                .map(|b| b.speed_tier)
+                .unwrap_or_else(|| self.raw_coworker_speed_tier(&agent_id)),
+            updated_at: Some("Just now".into()),
+        };
+        self.upsert_coworker_engine_binding(binding.clone());
+        binding
+    }
+
+    /// Updates `agent_id`'s inference speed tier, clamped to its active harness/model capabilities.
+    pub fn set_coworker_speed_tier(
+        &mut self,
+        agent_id: &str,
+        tier: SpeedTier,
+    ) -> AgentEngineBinding {
+        let kind = self.resolved_engine_kind_for(agent_id);
+        let model_id = self.resolved_model_id_for_coworker(agent_id);
+        let clamped = clamp_speed_tier_for(tier, kind, &model_id);
+        let existing = self.engine_binding_for(agent_id).cloned();
+        let binding = AgentEngineBinding {
+            agent_id: agent_id.to_string(),
+            engine_account_id: existing.as_ref().and_then(|b| b.engine_account_id.clone()),
+            model_override: existing.as_ref().and_then(|b| b.model_override.clone()),
+            reasoning_effort: existing
+                .as_ref()
+                .map(|b| b.reasoning_effort)
+                .unwrap_or_else(|| self.raw_coworker_reasoning_effort(agent_id)),
+            speed_tier: clamped,
+            updated_at: Some("Just now".into()),
+        };
+        self.upsert_coworker_engine_binding(binding.clone());
+        binding
+    }
+
+    /// Updates speed tier for `conv_id`'s Bot, clamping against `conv_id`'s active harness & model.
+    pub fn set_conversation_speed_tier(
+        &mut self,
+        conv_id: &str,
+        tier: SpeedTier,
+    ) -> AgentEngineBinding {
+        let agent_id = self
+            .conversation_by_id(conv_id)
+            .map(|c| c.coworker_id.clone())
+            .unwrap_or_else(|| self.selected_coworker_id.clone());
+        let kind = self.resolved_engine_kind_for_conversation(conv_id);
+        let model_id = self.resolved_model_id_for_conversation(conv_id);
+        let clamped = clamp_speed_tier_for(tier, kind, &model_id);
+        let existing = self.engine_binding_for(&agent_id).cloned();
+        let binding = AgentEngineBinding {
+            agent_id: agent_id.clone(),
+            engine_account_id: existing.as_ref().and_then(|b| b.engine_account_id.clone()),
+            model_override: existing.as_ref().and_then(|b| b.model_override.clone()),
+            reasoning_effort: existing
+                .as_ref()
+                .map(|b| b.reasoning_effort)
+                .unwrap_or_else(|| self.raw_coworker_reasoning_effort(&agent_id)),
+            speed_tier: clamped,
             updated_at: Some("Just now".into()),
         };
         self.upsert_coworker_engine_binding(binding.clone());
@@ -1375,7 +2153,11 @@ impl AppState {
                     .coworker_selected_model_id(agent_id)
                     .filter(|m| !m.starts_with("eigna-"))
                 {
-                    return mid.to_string();
+                    return if acc.kind == EngineKind::Antigravity {
+                        normalize_antigravity_base_model(mid)
+                    } else {
+                        mid.to_string()
+                    };
                 }
                 if let Some(default_mid) = acc
                     .model_id
@@ -1383,7 +2165,11 @@ impl AppState {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    return default_mid.to_string();
+                    return if acc.kind == EngineKind::Antigravity {
+                        normalize_antigravity_base_model(default_mid)
+                    } else {
+                        default_mid.to_string()
+                    };
                 }
                 return acc.label.clone();
             }
@@ -1426,22 +2212,68 @@ impl AppState {
     }
 
     /// Assigns (or clears back to Eigna default) the engine account bound to a Bot,
-    /// preserving that Bot's configured `reasoning_effort`.
+    /// normalizing legacy Antigravity suffixes and clamping `reasoning_effort` + `speed_tier`
+    /// cleanly to the newly active harness & model's supported scales.
     pub fn set_coworker_engine(
         &mut self,
         agent_id: &str,
         engine_account_id: Option<String>,
         model_override: Option<String>,
     ) -> AgentEngineBinding {
-        let reasoning_effort = self.coworker_reasoning_effort(agent_id);
+        let target_kind = engine_account_id
+            .as_deref()
+            .and_then(|id| self.engine_accounts.iter().find(|a| a.id == id))
+            .map(|a| a.kind)
+            .unwrap_or(EngineKind::Eigna);
+        let (normalized_override, legacy_suffix_effort) = if target_kind == EngineKind::Antigravity
+        {
+            match model_override {
+                Some(raw) => {
+                    let (base, eff) = split_antigravity_model_effort_suffix(&raw);
+                    let clean = if base.is_empty() {
+                        None
+                    } else {
+                        Some(base.to_string())
+                    };
+                    (clean, eff)
+                }
+                None => (None, None),
+            }
+        } else {
+            (model_override, None)
+        };
+
+        let resolved_model = normalized_override
+            .clone()
+            .or_else(|| {
+                engine_account_id
+                    .as_deref()
+                    .and_then(|id| self.engine_accounts.iter().find(|a| a.id == id))
+                    .and_then(|a| a.model_id.clone())
+            })
+            .unwrap_or_else(|| target_kind.default_model().to_string());
+
+        let desired_effort =
+            legacy_suffix_effort.unwrap_or_else(|| self.raw_coworker_reasoning_effort(agent_id));
+        let reasoning_effort = clamp_effort_for(desired_effort, target_kind, &resolved_model);
+        let speed_tier = clamp_speed_tier_for(
+            self.raw_coworker_speed_tier(agent_id),
+            target_kind,
+            &resolved_model,
+        );
         let binding = AgentEngineBinding {
             agent_id: agent_id.to_string(),
             engine_account_id,
-            model_override,
+            model_override: normalized_override,
             reasoning_effort,
+            speed_tier,
             updated_at: Some("Just now".into()),
         };
         self.upsert_coworker_engine_binding(binding.clone());
+        if agent_id == self.selected_coworker_id {
+            let caps = self.active_capabilities_for_coworker(agent_id);
+            self.sync_composer_for_capabilities(&caps);
+        }
         binding
     }
 
@@ -1582,7 +2414,7 @@ impl AppState {
         self.plugin_directory.append_page(page);
     }
 
-    /// Applies a completed HQ-approved Eigna browser sign-in handoff: stores user/org metadata,
+    /// Applies a completed workspace-approved Eigna browser sign-in handoff: stores user/org metadata,
     /// populates synced Eigna models, and connects the `Eigna` engine account automatically.
     pub fn apply_eigna_sign_in(&mut self, account: EignaAccount, models: Vec<ModelItem>) {
         self.user_name = account.display_name();
@@ -1922,26 +2754,726 @@ impl AppState {
         false
     }
 
-    /// Creates a real Bot from a Bot-Spawns-Bot proposal, either reusing an existing own-weight
-    /// model immediately ($0 extra training) or creating the Bot + queueing a new own-weight
-    /// specialist model creation request.
-    pub fn create_bot_from_spawn_proposal(
-        &mut self,
-        proposal_id: &str,
-    ) -> Option<(CoWorker, Option<SpecialistModelCreationRequest>)> {
-        let idx = self
-            .spawn_proposals
-            .iter()
-            .position(|p| p.id == proposal_id)?;
-        let proposal = self.spawn_proposals[idx].clone();
-        let decision = proposal.effective_decision().clone();
+    /// Returns true if `bot_id` is designated as the workspace Orchestrator Bot.
+    pub fn is_orchestrator_bot(&self, bot_id: &str) -> bool {
+        self.coworker_by_id(bot_id)
+            .is_some_and(|cw| cw.is_orchestrator)
+    }
 
+    /// Returns the workspace Orchestrator Bot (defaults to `cw-general`).
+    pub fn orchestrator_bot(&self) -> Option<&CoWorker> {
+        self.coworkers.iter().find(|cw| cw.is_orchestrator)
+    }
+
+    /// Toggles sidebar pinning for `bot_id`, returning the new pin state.
+    pub fn toggle_bot_pin(&mut self, bot_id: &str) -> Option<bool> {
+        let cw = self.coworkers.iter_mut().find(|c| c.id == bot_id)?;
+        cw.pinned = !cw.pinned;
+        Some(cw.pinned)
+    }
+
+    /// Lists pinned Bots in stable order for sidebar rendering.
+    pub fn pinned_coworkers(&self) -> Vec<&CoWorker> {
+        self.coworkers.iter().filter(|cw| cw.pinned).collect()
+    }
+
+    /// Lists pinned Bot Groups in stable order for sidebar rendering.
+    pub fn pinned_groups(&self) -> Vec<&BotGroup> {
+        self.groups.iter().filter(|g| g.pinned).collect()
+    }
+
+    pub fn group_by_id(&self, group_id: &str) -> Option<&BotGroup> {
+        self.groups.iter().find(|g| g.id == group_id)
+    }
+
+    pub fn set_right_panel_tab(&mut self, tab: BotPanelTab) {
+        self.right_panel_tab = tab;
+        self.right_panel_open = true;
+    }
+
+    pub fn toggle_right_panel(&mut self) -> bool {
+        self.right_panel_open = !self.right_panel_open;
+        self.right_panel_open
+    }
+
+    pub fn open_right_panel(&mut self, tab: BotPanelTab) {
+        self.right_panel_open = true;
+        self.right_panel_tab = tab;
+    }
+
+    pub fn open_create_group_modal(&mut self, preselect_bot_id: Option<&str>) {
+        self.sidebar_create_menu_open = false;
+        self.user_menu_open = false;
+        self.company_switcher_open = false;
+        self.create_group_error = None;
+        self.create_group_selected_bot_ids.clear();
+        if let Some(bot_id) = preselect_bot_id {
+            if self.coworkers.iter().any(|c| c.id == bot_id) {
+                self.create_group_selected_bot_ids.push(bot_id.to_string());
+            }
+        }
+        self.create_group_modal_open = true;
+    }
+
+    pub fn toggle_create_group_member(&mut self, bot_id: &str) {
+        if !self.coworkers.iter().any(|c| c.id == bot_id) {
+            return;
+        }
+        if let Some(pos) = self
+            .create_group_selected_bot_ids
+            .iter()
+            .position(|id| id == bot_id)
+        {
+            self.create_group_selected_bot_ids.remove(pos);
+        } else {
+            self.create_group_selected_bot_ids.push(bot_id.to_string());
+        }
+        self.create_group_error = None;
+    }
+
+    /// Returns all non-group conversations belonging strictly to `bot_id`.
+    pub fn conversations_for_bot(&self, bot_id: &str) -> Vec<&ConversationSummary> {
+        self.conversations
+            .iter()
+            .filter(|c| c.coworker_id == bot_id && c.group_id.is_none())
+            .collect()
+    }
+
+    /// Returns all conversations belonging strictly to `group_id`.
+    pub fn conversations_for_group(&self, group_id: &str) -> Vec<&ConversationSummary> {
+        self.conversations
+            .iter()
+            .filter(|c| c.group_id.as_deref() == Some(group_id))
+            .collect()
+    }
+
+    /// Opens `bot_id`'s current active non-group conversation in Chat (reusing an existing
+    /// conversation for that Bot rather than creating duplicate empty threads).
+    pub fn open_bot_workspace(&mut self, bot_id: &str) -> String {
+        let target_id = if self
+            .conversation_by_id(&self.selected_conversation_id)
+            .is_some_and(|c| c.coworker_id == bot_id && c.group_id.is_none())
+        {
+            self.selected_conversation_id.clone()
+        } else if let Some(existing) = self
+            .conversations
+            .iter()
+            .find(|c| c.coworker_id == bot_id && c.group_id.is_none())
+        {
+            existing.id.clone()
+        } else {
+            return self.create_conversation(bot_id, None);
+        };
+
+        self.active_group_id = None;
+        self.selected_coworker_id = bot_id.to_string();
+        self.selected_conversation_id = target_id.clone();
+        self.route = Route::Chat;
+        self.clear_conversation_unread(&target_id);
+        if let Some(cw) = self.coworker_by_id(bot_id) {
+            self.computer.active_coworker = cw.name.clone();
+        }
+        target_id
+    }
+
+    /// Creates a fresh conversation belonging strictly to `group_id` and opens it in Chat.
+    pub fn create_group_conversation(&mut self, group_id: &str) -> Option<String> {
+        let idx = self.groups.iter().position(|g| g.id == group_id)?;
+        let default_bot_id = self.groups[idx]
+            .member_bot_ids
+            .iter()
+            .find(|id| self.is_orchestrator_bot(id))
+            .or_else(|| self.groups[idx].member_bot_ids.first())
+            .cloned()
+            .unwrap_or_else(|| self.selected_coworker_id.clone());
+        let group_name = self.groups[idx].name.clone();
+        let member_count = self.groups[idx].member_bot_ids.len();
+        let new_id = self.next_conversation_id();
+        self.conversations.insert(
+            0,
+            ConversationSummary {
+                id: new_id.clone(),
+                title: format!("{group_name} · Thread"),
+                coworker_id: default_bot_id.clone(),
+                preview: format!("Group chat with {member_count} Bots."),
+                updated_at: "Now".into(),
+                has_unread: false,
+                engine_account_id: None,
+                model_override: None,
+                group_id: Some(group_id.to_string()),
+            },
+        );
+        self.messages_by_conversation
+            .insert(new_id.clone(), Vec::new());
+        self.groups[idx].active_conversation_id = Some(new_id.clone());
+        self.active_group_id = Some(group_id.to_string());
+        self.selected_conversation_id = new_id.clone();
+        self.selected_coworker_id = default_bot_id;
+        self.route = Route::Chat;
+        Some(new_id)
+    }
+
+    /// Resolves which member Bot inside `group_id` should answer `message_text`:
+    /// 1. Explicit `@BotName` or `@bot_id` mention matching a member of `group_id` (longest match wins).
+    /// 2. Orchestrator Bot if present among `group_id`'s members.
+    /// 3. First member Bot in `group_id`.
+    pub fn resolve_group_turn_target(&self, group_id: &str, message_text: &str) -> Option<String> {
+        let group = self.group_by_id(group_id)?;
+        let members: Vec<&CoWorker> = group
+            .member_bot_ids
+            .iter()
+            .filter_map(|id| self.coworker_by_id(id))
+            .collect();
+        if members.is_empty() {
+            return None;
+        }
+
+        let lower = message_text.to_ascii_lowercase();
+        let mut best_match: Option<(usize, &str)> = None;
+        for (byte_idx, ch) in lower.char_indices() {
+            if ch != '@' {
+                continue;
+            }
+            let after_at = &lower[byte_idx + 1..];
+            for member in &members {
+                let full_name = member.name.to_ascii_lowercase();
+                let bot_id = member.id.to_ascii_lowercase();
+                let first_word = full_name.split_whitespace().next().unwrap_or("");
+                let candidates = [full_name.as_str(), bot_id.as_str(), first_word];
+                for cand in candidates {
+                    if cand.is_empty() || !after_at.starts_with(cand) {
+                        continue;
+                    }
+                    let tail_ok = after_at[cand.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|next| !next.is_alphanumeric() && next != '_' && next != '-');
+                    if tail_ok && best_match.is_none_or(|(best_len, _)| cand.len() > best_len) {
+                        best_match = Some((cand.len(), member.id.as_str()));
+                    }
+                }
+            }
+        }
+        if let Some((_, target_id)) = best_match {
+            return Some(target_id.to_string());
+        }
+
+        if let Some(orch) = members.iter().find(|m| m.is_orchestrator) {
+            return Some(orch.id.clone());
+        }
+        Some(members[0].id.clone())
+    }
+
+    fn next_conversation_id(&self) -> String {
+        let mut num = self.conversations.len() + 1;
+        let mut id = format!("conv-{num}");
+        while self.conversations.iter().any(|c| c.id == id) {
+            num += 1;
+            id = format!("conv-{num}");
+        }
+        id
+    }
+
+    fn next_spawned_bot_id(&self) -> String {
         let mut num = self.coworkers.len() + 1;
         let mut new_id = format!("cw-spawned-{num}");
         while self.coworkers.iter().any(|c| c.id == new_id) {
             num += 1;
             new_id = format!("cw-spawned-{num}");
         }
+        new_id
+    }
+
+    /// Attaches a `BotHandoffEvent` to the most recent message in `conv_id`, or creates a compact
+    /// assistant handoff message if the conversation has no messages yet.
+    pub fn attach_handoff_to_conversation(&mut self, conv_id: &str, event: BotHandoffEvent) {
+        let entries = self
+            .messages_by_conversation
+            .entry(conv_id.to_string())
+            .or_default();
+        if let Some(last) = entries.last_mut() {
+            if !last.handoffs.iter().any(|h| h.id == event.id) {
+                last.handoffs.push(event);
+            }
+            return;
+        }
+        let summary = event.summary.clone();
+        let from_name = event.from_bot_name.clone();
+        entries.push(ChatMessage {
+            id: format!("m-handoff-{}", entries.len() + 1),
+            role: "assistant".into(),
+            content: summary,
+            timestamp: "Just now".into(),
+            engine_label: Some(from_name),
+            routing_receipt: None,
+            reasoning_content: None,
+            handoffs: vec![event.clone()],
+            sender_bot_id: Some(event.from_bot_id),
+            generated_media: None,
+        });
+    }
+
+    /// Records a structured `PolicyRefused` handoff event onto `conversation_id` and updates
+    /// `status_banner` without mutating Bots or Groups.
+    pub fn record_policy_refusal_handoff(
+        &mut self,
+        caller_bot_id: &str,
+        conversation_id: &str,
+        target_name: &str,
+        refusal: &BotActionRefusal,
+    ) -> BotHandoffEvent {
+        let caller_name = self
+            .coworker_by_id(caller_bot_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| caller_bot_id.to_string());
+        let event_num = self.messages_for(conversation_id).len() + 1;
+        let event = BotHandoffEvent {
+            id: format!("handoff-refuse-{conversation_id}-{event_num}"),
+            from_bot_id: caller_bot_id.to_string(),
+            from_bot_name: caller_name,
+            to_bot_id: None,
+            to_name: target_name.to_string(),
+            kind: HandoffKind::PolicyRefused,
+            status: HandoffStatus::Refused,
+            summary: refusal.to_string(),
+            target_conversation_id: None,
+            target_group_id: None,
+        };
+        self.attach_handoff_to_conversation(conversation_id, event.clone());
+        self.status_banner = Some(refusal.to_string());
+        event
+    }
+
+    /// Strict orchestrator-only Bot creation from a structured `[SPAWN_BOT: ...]` directive.
+    ///
+    /// - Refuses with `Err(BotActionRefusal::OrchestratorOnly)` and emits a `PolicyRefused`
+    ///   handoff whenever `caller_bot_id` is NOT an orchestrator Bot.
+    /// - When `caller.is_orchestrator == true`, creates the new Bot (`is_orchestrator: false`,
+    ///   `pinned: true`), prepares its initial conversation, and emits a `BotSpawned` handoff
+    ///   event on `conversation_id`.
+    pub fn spawn_bot_from_directive(
+        &mut self,
+        caller_bot_id: &str,
+        conversation_id: &str,
+        directive: SpawnBotDirective,
+    ) -> Result<(CoWorker, ConversationSummary, BotHandoffEvent), BotActionRefusal> {
+        let caller = match verify_orchestrator_caller(&self.coworkers, caller_bot_id) {
+            Ok(c) => c.clone(),
+            Err(refusal) => {
+                let target = if directive.name.trim().is_empty() {
+                    "New Bot"
+                } else {
+                    directive.name.trim()
+                };
+                self.record_policy_refusal_handoff(
+                    caller_bot_id,
+                    conversation_id,
+                    target,
+                    &refusal,
+                );
+                return Err(refusal);
+            }
+        };
+
+        let profile = classify_bot_request(
+            if directive.instructions.trim().is_empty() {
+                &directive.name
+            } else {
+                &directive.instructions
+            },
+            (!directive.role.trim().is_empty()).then_some(directive.role.trim()),
+        );
+        let clean_name = if directive.name.trim().is_empty() {
+            profile.proposed_name
+        } else {
+            directive.name.trim().to_string()
+        };
+        let clean_role = if directive.role.trim().is_empty() {
+            profile.proposed_role
+        } else {
+            directive.role.trim().to_string()
+        };
+        let clean_instructions = if directive.instructions.trim().is_empty() {
+            profile.proposed_instructions
+        } else {
+            directive.instructions.trim().to_string()
+        };
+        let outfit_id = directive
+            .outfit_id
+            .map(|o| o.trim().to_string())
+            .filter(|o| !o.is_empty())
+            .unwrap_or(profile.outfit_id);
+
+        let new_id = self.next_spawned_bot_id();
+        let coworker = CoWorker {
+            id: new_id.clone(),
+            name: clean_name.clone(),
+            role: clean_role.clone(),
+            status: "idle".into(),
+            responsibilities: vec![clean_instructions.clone()],
+            ownerless: false,
+            outfit_id: Some(outfit_id),
+            system_prompt: Some(clean_instructions),
+            model_id: None,
+            harness_id: None,
+            reasoning_effort: ReasoningEffort::default(),
+            speed_tier: SpeedTier::default(),
+            runtime_mode: SandboxRuntimeMode::LocalFree,
+            cloud_vm_state: CloudVmPowerState::LocalOnly,
+            host_device_id: Some(self.current_device.device_id.clone()),
+            is_orchestrator: false,
+            pinned: true,
+        };
+        self.coworkers.push(coworker.clone());
+        self.refresh_local_device_hosted_bots();
+
+        let new_conv_id = self.next_conversation_id();
+        let new_conv = ConversationSummary {
+            id: new_conv_id.clone(),
+            title: clean_name.clone(),
+            coworker_id: new_id.clone(),
+            preview: "Ready when you are.".into(),
+            updated_at: "Now".into(),
+            has_unread: false,
+            engine_account_id: None,
+            model_override: None,
+            group_id: None,
+        };
+        self.conversations.insert(0, new_conv.clone());
+        self.messages_by_conversation
+            .insert(new_conv_id.clone(), Vec::new());
+
+        let handoff = BotHandoffEvent {
+            id: format!("handoff-spawn-{new_id}"),
+            from_bot_id: caller.id,
+            from_bot_name: caller.name,
+            to_bot_id: Some(new_id),
+            to_name: clean_name.clone(),
+            kind: HandoffKind::BotSpawned,
+            status: HandoffStatus::Completed,
+            summary: format!("Spawned {clean_name} ({clean_role})."),
+            target_conversation_id: Some(new_conv_id),
+            target_group_id: None,
+        };
+        self.attach_handoff_to_conversation(conversation_id, handoff.clone());
+        self.status_banner = Some(format!("Spawned {clean_name}."));
+        Ok((coworker, new_conv, handoff))
+    }
+
+    /// Creates a first-class Bot Group composed strictly of existing created Bots.
+    /// Rejects empty names, nonexistent Bot IDs, or fewer than 2 unique existing Bots.
+    pub fn create_bot_group(
+        &mut self,
+        name: String,
+        member_bot_ids: Vec<String>,
+    ) -> Result<BotGroup, String> {
+        let clean_name = name.trim().to_string();
+        if clean_name.is_empty() {
+            return Err("Group name cannot be empty.".into());
+        }
+
+        let mut unique_ids = Vec::new();
+        for raw_id in member_bot_ids {
+            let clean_id = raw_id.trim();
+            if clean_id.is_empty() {
+                continue;
+            }
+            if !self.coworkers.iter().any(|cw| cw.id == clean_id) {
+                return Err(format!(
+                    "Unknown Bot '{clean_id}'. Groups can only include existing created Bots."
+                ));
+            }
+            if !unique_ids.iter().any(|existing| existing == clean_id) {
+                unique_ids.push(clean_id.to_string());
+            }
+        }
+        if unique_ids.len() < 2 {
+            return Err("A Bot Group requires at least 2 existing created Bots.".into());
+        }
+
+        let mut num = self.groups.len() + 1;
+        let mut group_id = format!("grp-{num}");
+        while self.groups.iter().any(|g| g.id == group_id) {
+            num += 1;
+            group_id = format!("grp-{num}");
+        }
+
+        let conv_id = self.next_conversation_id();
+        let group_conv = ConversationSummary {
+            id: conv_id.clone(),
+            title: clean_name.clone(),
+            coworker_id: unique_ids[0].clone(),
+            preview: format!("Group chat with {} Bots.", unique_ids.len()),
+            updated_at: "Now".into(),
+            has_unread: false,
+            engine_account_id: None,
+            model_override: None,
+            group_id: Some(group_id.clone()),
+        };
+        self.conversations.insert(0, group_conv);
+        self.messages_by_conversation
+            .insert(conv_id.clone(), Vec::new());
+
+        let group = BotGroup {
+            id: group_id,
+            name: clean_name.clone(),
+            member_bot_ids: unique_ids,
+            pinned: true,
+            created_at: "Just now".into(),
+            active_conversation_id: Some(conv_id),
+        };
+        self.groups.push(group.clone());
+        self.status_banner = Some(format!("Created group {clean_name}."));
+        Ok(group)
+    }
+
+    pub fn toggle_group_pin(&mut self, group_id: &str) -> Option<bool> {
+        let group = self.groups.iter_mut().find(|g| g.id == group_id)?;
+        group.pinned = !group.pinned;
+        Some(group.pinned)
+    }
+
+    pub fn delete_bot_group(&mut self, group_id: &str) -> bool {
+        let before = self.groups.len();
+        self.groups.retain(|g| g.id != group_id);
+        if self.active_group_id.as_deref() == Some(group_id) {
+            self.active_group_id = None;
+        }
+        self.groups.len() < before
+    }
+
+    /// Opens `group_id` in Chat, selecting or creating its active group conversation.
+    pub fn open_bot_group(&mut self, group_id: &str) -> Option<String> {
+        let idx = self.groups.iter().position(|g| g.id == group_id)?;
+        let first_member = self.groups[idx]
+            .member_bot_ids
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.selected_coworker_id.clone());
+        let conv_id = match self.groups[idx].active_conversation_id.clone() {
+            Some(existing) if self.conversations.iter().any(|c| c.id == existing) => existing,
+            _ => {
+                let new_id = self.next_conversation_id();
+                let group_name = self.groups[idx].name.clone();
+                let count = self.groups[idx].member_bot_ids.len();
+                self.conversations.insert(
+                    0,
+                    ConversationSummary {
+                        id: new_id.clone(),
+                        title: group_name,
+                        coworker_id: first_member.clone(),
+                        preview: format!("Group chat with {count} Bots."),
+                        updated_at: "Now".into(),
+                        has_unread: false,
+                        engine_account_id: None,
+                        model_override: None,
+                        group_id: Some(group_id.to_string()),
+                    },
+                );
+                self.messages_by_conversation
+                    .insert(new_id.clone(), Vec::new());
+                self.groups[idx].active_conversation_id = Some(new_id.clone());
+                new_id
+            }
+        };
+        self.active_group_id = Some(group_id.to_string());
+        self.selected_conversation_id = conv_id.clone();
+        self.selected_coworker_id = first_member;
+        self.route = Route::Chat;
+        self.clear_conversation_unread(&conv_id);
+        Some(conv_id)
+    }
+
+    /// Autonomous group creation allowed for ANY Bot (orchestrator OR specialist).
+    /// Resolves member names/IDs case-insensitively against existing created Bots and emits
+    /// a `GroupCreated` handoff event (or `PolicyRefused` if fewer than 2 valid Bots match).
+    pub fn create_group_from_directive(
+        &mut self,
+        caller_bot_id: &str,
+        conversation_id: &str,
+        directive: CreateGroupDirective,
+    ) -> Result<(BotGroup, BotHandoffEvent), BotActionRefusal> {
+        let caller = self.coworker_by_id(caller_bot_id).cloned().ok_or_else(|| {
+            BotActionRefusal::UnknownCaller {
+                caller_bot_id: caller_bot_id.to_string(),
+            }
+        })?;
+
+        let mut resolved_ids = Vec::new();
+        let mut resolved_names = Vec::new();
+        for member_query in &directive.members {
+            let Some(bot) = resolve_existing_bot(&self.coworkers, member_query) else {
+                let refusal = BotActionRefusal::InvalidGroupRequest {
+                    reason: format!(
+                        "Cannot create group '{}': Bot '{}' does not exist. Groups can only include existing created Bots.",
+                        directive.name, member_query
+                    ),
+                };
+                self.record_policy_refusal_handoff(
+                    caller_bot_id,
+                    conversation_id,
+                    &directive.name,
+                    &refusal,
+                );
+                return Err(refusal);
+            };
+            if !resolved_ids.iter().any(|id| id == &bot.id) {
+                resolved_ids.push(bot.id.clone());
+                resolved_names.push(bot.name.clone());
+            }
+        }
+
+        if resolved_ids.len() < 2 {
+            let refusal = BotActionRefusal::InvalidGroupRequest {
+                reason: format!(
+                    "Cannot create group '{}': need at least 2 distinct existing created Bots.",
+                    directive.name
+                ),
+            };
+            self.record_policy_refusal_handoff(
+                caller_bot_id,
+                conversation_id,
+                &directive.name,
+                &refusal,
+            );
+            return Err(refusal);
+        }
+
+        let group = self
+            .create_bot_group(directive.name.clone(), resolved_ids)
+            .map_err(|reason| {
+                let refusal = BotActionRefusal::InvalidGroupRequest { reason };
+                self.record_policy_refusal_handoff(
+                    caller_bot_id,
+                    conversation_id,
+                    &directive.name,
+                    &refusal,
+                );
+                refusal
+            })?;
+
+        let handoff = BotHandoffEvent {
+            id: format!("handoff-group-{}", group.id),
+            from_bot_id: caller.id,
+            from_bot_name: caller.name,
+            to_bot_id: None,
+            to_name: group.name.clone(),
+            kind: HandoffKind::GroupCreated,
+            status: HandoffStatus::Completed,
+            summary: format!(
+                "Created group {} ({}).",
+                group.name,
+                resolved_names.join(", ")
+            ),
+            target_conversation_id: group.active_conversation_id.clone(),
+            target_group_id: Some(group.id.clone()),
+        };
+        self.attach_handoff_to_conversation(conversation_id, handoff.clone());
+        Ok((group, handoff))
+    }
+
+    /// Processes `[SPAWN_BOT: ...]`, `[CREATE_GROUP: ...]`, `[ASK_BOT: ...]`, and `@BotName`
+    /// directives emitted in a Bot response, enforcing orchestrator-only spawning while allowing
+    /// any Bot to create Groups or delegate to existing Bots.
+    pub fn process_bot_response_directives(
+        &mut self,
+        caller_bot_id: &str,
+        conversation_id: &str,
+        response_text: &str,
+    ) -> Vec<BotHandoffEvent> {
+        let mut events = Vec::new();
+
+        for spawn_dir in parse_spawn_bot_directives(response_text) {
+            match self.spawn_bot_from_directive(caller_bot_id, conversation_id, spawn_dir) {
+                Ok((_, _, handoff)) => events.push(handoff),
+                Err(_) => {
+                    if let Some(last) = self
+                        .messages_for(conversation_id)
+                        .last()
+                        .and_then(|m| m.handoffs.last())
+                        .cloned()
+                    {
+                        events.push(last);
+                    }
+                }
+            }
+        }
+
+        for group_dir in parse_create_group_directives(response_text) {
+            match self.create_group_from_directive(caller_bot_id, conversation_id, group_dir) {
+                Ok((_, handoff)) => events.push(handoff),
+                Err(_) => {
+                    if let Some(last) = self
+                        .messages_for(conversation_id)
+                        .last()
+                        .and_then(|m| m.handoffs.last())
+                        .cloned()
+                    {
+                        events.push(last);
+                    }
+                }
+            }
+        }
+
+        if let Some(caller) = self.coworker_by_id(caller_bot_id).cloned() {
+            let id_prefix = format!(
+                "handoff-{}-{}",
+                conversation_id,
+                self.messages_for(conversation_id).len() + 1
+            );
+            let mut b2b =
+                build_bot_to_bot_handoffs(&caller, &self.coworkers, response_text, &id_prefix);
+            for ev in &mut b2b {
+                if let Some(ref target_id) = ev.to_bot_id {
+                    ev.target_conversation_id = self
+                        .conversations
+                        .iter()
+                        .find(|c| c.coworker_id == *target_id && c.group_id.is_none())
+                        .map(|c| c.id.clone());
+                }
+            }
+            events.extend(b2b);
+        }
+
+        events
+    }
+
+    /// Strict orchestrator-only Bot creation from a Bot-Spawns-Bot proposal card.
+    pub fn create_bot_from_spawn_proposal_for_caller(
+        &mut self,
+        caller_bot_id: &str,
+        proposal_id: &str,
+    ) -> Result<
+        (
+            CoWorker,
+            Option<SpecialistModelCreationRequest>,
+            BotHandoffEvent,
+        ),
+        BotActionRefusal,
+    > {
+        let idx = self
+            .spawn_proposals
+            .iter()
+            .position(|p| p.id == proposal_id)
+            .ok_or_else(|| BotActionRefusal::InvalidGroupRequest {
+                reason: format!("Spawn proposal '{proposal_id}' not found."),
+            })?;
+        let proposal = self.spawn_proposals[idx].clone();
+        let caller = match verify_orchestrator_caller(&self.coworkers, caller_bot_id) {
+            Ok(c) => c.clone(),
+            Err(refusal) => {
+                self.record_policy_refusal_handoff(
+                    caller_bot_id,
+                    &proposal.conversation_id,
+                    &proposal.proposed_name,
+                    &refusal,
+                );
+                return Err(refusal);
+            }
+        };
+
+        let decision = proposal.effective_decision().clone();
+        let new_id = self.next_spawned_bot_id();
 
         let eigna_acc_id = self
             .engine_accounts
@@ -2060,20 +3592,74 @@ impl AppState {
             model_id: bound_model_id.clone(),
             harness_id: bound_acc_id.clone(),
             reasoning_effort: ReasoningEffort::default(),
+            speed_tier: SpeedTier::default(),
             runtime_mode: SandboxRuntimeMode::LocalFree,
             cloud_vm_state: CloudVmPowerState::LocalOnly,
             host_device_id: Some(self.current_device.device_id.clone()),
+            is_orchestrator: false,
+            pinned: true,
         };
         self.coworkers.push(coworker.clone());
         self.refresh_local_device_hosted_bots();
         self.set_coworker_engine(&new_id, bound_acc_id, bound_model_id);
+
+        let new_conv_id = self.next_conversation_id();
+        self.conversations.insert(
+            0,
+            ConversationSummary {
+                id: new_conv_id.clone(),
+                title: coworker.name.clone(),
+                coworker_id: new_id.clone(),
+                preview: "Ready when you are.".into(),
+                updated_at: "Now".into(),
+                has_unread: false,
+                engine_account_id: None,
+                model_override: None,
+                group_id: None,
+            },
+        );
+        self.messages_by_conversation
+            .insert(new_conv_id.clone(), Vec::new());
+
+        let handoff = BotHandoffEvent {
+            id: format!("handoff-spawn-{new_id}"),
+            from_bot_id: caller.id,
+            from_bot_name: caller.name,
+            to_bot_id: Some(new_id),
+            to_name: coworker.name.clone(),
+            kind: HandoffKind::BotSpawned,
+            status: HandoffStatus::Completed,
+            summary: note.clone(),
+            target_conversation_id: Some(new_conv_id),
+            target_group_id: None,
+        };
+        self.attach_handoff_to_conversation(&proposal.conversation_id, handoff.clone());
 
         if let Some(p) = self.spawn_proposals.get_mut(idx) {
             p.status = SpawnProposalStatus::Created;
             p.creation_note = Some(note.clone());
         }
         self.status_banner = Some(note);
-        Some((coworker, specialist_req))
+        Ok((coworker, specialist_req, handoff))
+    }
+
+    /// Creates a real Bot from a Bot-Spawns-Bot proposal, enforcing orchestrator-only governance
+    /// against the proposal's caller Bot (or the proposal conversation's Bot).
+    pub fn create_bot_from_spawn_proposal(
+        &mut self,
+        proposal_id: &str,
+    ) -> Option<(CoWorker, Option<SpecialistModelCreationRequest>)> {
+        let proposal = self.spawn_proposals.iter().find(|p| p.id == proposal_id)?;
+        let caller_bot_id = if !proposal.caller_bot_id.trim().is_empty() {
+            proposal.caller_bot_id.clone()
+        } else {
+            self.conversation_by_id(&proposal.conversation_id)
+                .map(|c| c.coworker_id.clone())
+                .unwrap_or_else(|| self.selected_coworker_id.clone())
+        };
+        self.create_bot_from_spawn_proposal_for_caller(&caller_bot_id, proposal_id)
+            .ok()
+            .map(|(cw, req, _)| (cw, req))
     }
 
     pub fn observation_for_message(
@@ -2242,118 +3828,141 @@ impl AppState {
     }
 }
 
+const LEGACY_STARTER_BOT_IDS: &[&str] = &["cw-markets", "cw-coding", "cw-research"];
+
+fn conversation_has_user_messages(
+    conv_id: &str,
+    messages_by_conversation: &HashMap<String, Vec<ChatMessage>>,
+) -> bool {
+    messages_by_conversation.get(conv_id).is_some_and(|msgs| {
+        msgs.iter()
+            .any(|m| m.role == "user" && !m.content.trim().is_empty())
+    })
+}
+
+fn bot_has_user_messages(
+    bot_id: &str,
+    conversations: &[ConversationSummary],
+    messages_by_conversation: &HashMap<String, Vec<ChatMessage>>,
+) -> bool {
+    conversations.iter().any(|conv| {
+        conv.coworker_id == bot_id
+            && conversation_has_user_messages(&conv.id, messages_by_conversation)
+    })
+}
+
+fn prune_untouched_legacy_starter_bots(
+    coworkers: &mut Vec<CoWorker>,
+    conversations: &[ConversationSummary],
+    messages_by_conversation: &HashMap<String, Vec<ChatMessage>>,
+) -> HashSet<String> {
+    let mut pruned = HashSet::new();
+    coworkers.retain(|cw| {
+        let is_legacy_starter = LEGACY_STARTER_BOT_IDS.contains(&cw.id.as_str());
+        if is_legacy_starter
+            && !bot_has_user_messages(&cw.id, conversations, messages_by_conversation)
+        {
+            pruned.insert(cw.id.clone());
+            false
+        } else {
+            true
+        }
+    });
+    pruned
+}
+
 fn refresh_legacy_builtin_coworker_copy(coworkers: &mut [CoWorker]) {
     let defaults = default_coworkers();
     for cw in coworkers {
-        let Some(fresh) = defaults.iter().find(|d| d.id == cw.id) else {
+        if let Some(fresh) = defaults.iter().find(|d| d.id == cw.id) {
+            if cw.id == "cw-general" && cw.name.eq_ignore_ascii_case("General Assistant") {
+                cw.name = fresh.name.clone();
+                if cw.role.eq_ignore_ascii_case("Everyday work") || cw.role.trim().is_empty() {
+                    cw.role = fresh.role.clone();
+                }
+                if cw.system_prompt.as_deref().is_some_and(|p| {
+                    p.starts_with("You are General Assistant")
+                        || p.to_ascii_lowercase().contains(concat!("co", "worker"))
+                }) {
+                    cw.system_prompt = fresh.system_prompt.clone();
+                }
+            } else if cw.id == "cw-general" && cw.role.eq_ignore_ascii_case("Everyday work") {
+                cw.role = fresh.role.clone();
+            }
+            if cw
+                .system_prompt
+                .as_deref()
+                .is_some_and(|p| p.to_ascii_lowercase().contains(concat!("co", "worker")))
+            {
+                cw.system_prompt = fresh.system_prompt.clone();
+            }
+            let is_legacy_summary = cw.responsibilities.first().is_some_and(|s| {
+                matches!(
+                    s.as_str(),
+                    "Helps with writing, synthesis, planning, and everyday decisions."
+                        | "Writing, planning, and daily tasks."
+                )
+            });
+            if is_legacy_summary {
+                cw.responsibilities = fresh.responsibilities.clone();
+            }
             continue;
-        };
-        if cw.id == "cw-coding" && cw.name.eq_ignore_ascii_case(concat!("Coding Co", "Worker")) {
-            cw.name = fresh.name.clone();
         }
-        if cw
-            .system_prompt
-            .as_deref()
-            .is_some_and(|p| p.to_ascii_lowercase().contains(concat!("co", "worker")))
-        {
-            cw.system_prompt = fresh.system_prompt.clone();
-        }
-        let is_legacy_summary = cw.responsibilities.first().is_some_and(|s| {
-            matches!(
-                s.as_str(),
-                "Helps with writing, synthesis, planning, and everyday decisions."
-                    | "Reviews code, debugs issues, and writes clean, well-tested patches."
-                    | "Breaks down complex questions, compares options, and highlights trade-offs."
-                    | "Compares options and summarizes sources."
-                    | "Calibrated quantile forecasts, volatility regimes, paper simulations, and human-gated trade proposals via local MCP."
-                    | "Forecasts, risk checks, and trade drafts."
-            )
-        });
-        if is_legacy_summary {
-            cw.responsibilities = fresh.responsibilities.clone();
-        }
-    }
-}
 
-pub fn markets_specialist_coworker() -> CoWorker {
-    CoWorker {
-        id: "cw-markets".into(),
-        name: "Markets Specialist".into(),
-        role: "Markets & risk".into(),
-        status: "idle".into(),
-        responsibilities: vec!["Forecasts, risk, and trade drafts.".into()],
-        ownerless: false,
-        outfit_id: Some("b03".into()),
-        system_prompt: Some(
-            "You are Markets Specialist. Report forecasts, volatility, and risk bounds clearly, and pause any trade proposal for inline approval in the chat.".into(),
-        ),
-        model_id: None,
-        harness_id: None,
-        reasoning_effort: ReasoningEffort::default(),
-        runtime_mode: SandboxRuntimeMode::LocalFree,
-        cloud_vm_state: CloudVmPowerState::LocalOnly,
-        host_device_id: None,
+        // Migrate preserved legacy starter Bots (kept because they have real user messages).
+        if cw.id == "cw-coding" {
+            if cw.name.eq_ignore_ascii_case(concat!("Coding Co", "Worker")) {
+                cw.name = "Coding Bot".into();
+            }
+            if cw
+                .system_prompt
+                .as_deref()
+                .is_some_and(|p| p.to_ascii_lowercase().contains(concat!("co", "worker")))
+            {
+                cw.system_prompt = Some(
+                    "You are Coding Bot, a senior software engineer. Keep answers direct, accurate, and actionable.".into(),
+                );
+            }
+            if cw.responsibilities.first().is_some_and(|s| {
+                s == "Reviews code, debugs issues, and writes clean, well-tested patches."
+            }) {
+                cw.responsibilities = vec!["Writes, reviews, and fixes code.".into()];
+            }
+        } else if cw.id == "cw-research"
+            && cw
+                .system_prompt
+                .as_deref()
+                .is_some_and(|p| p.to_ascii_lowercase().contains(concat!("co", "worker")))
+        {
+            cw.system_prompt = Some(
+                "You are Research Scout, a clear analyst who structures findings and notes uncertainty.".into(),
+            );
+        }
     }
 }
 
 fn default_coworkers() -> Vec<CoWorker> {
-    vec![
-        CoWorker {
-            id: "cw-general".into(),
-            name: "General Assistant".into(),
-            role: "Everyday work".into(),
-            status: "idle".into(),
-            responsibilities: vec!["Writing, planning, and daily tasks.".into()],
-            ownerless: false,
-            outfit_id: Some("b01".into()),
-            system_prompt: Some(
-                "You are General Assistant, a clear, concise, practical Bot.".into(),
-            ),
-            model_id: None,
-            harness_id: None,
-            reasoning_effort: ReasoningEffort::default(),
-            runtime_mode: SandboxRuntimeMode::LocalFree,
-            cloud_vm_state: CloudVmPowerState::LocalOnly,
-            host_device_id: None,
-        },
-        CoWorker {
-            id: "cw-coding".into(),
-            name: "Coding Bot".into(),
-            role: "Engineering".into(),
-            status: "idle".into(),
-            responsibilities: vec!["Writes, reviews, and fixes code.".into()],
-            ownerless: false,
-            outfit_id: Some("b02".into()),
-            system_prompt: Some(
-                "You are Coding Bot, a senior software engineer. Keep answers direct, accurate, and actionable.".into(),
-            ),
-            model_id: None,
-            harness_id: None,
-            reasoning_effort: ReasoningEffort::default(),
-            runtime_mode: SandboxRuntimeMode::LocalFree,
-            cloud_vm_state: CloudVmPowerState::LocalOnly,
-            host_device_id: None,
-        },
-        CoWorker {
-            id: "cw-research".into(),
-            name: "Research Scout".into(),
-            role: "Research".into(),
-            status: "idle".into(),
-            responsibilities: vec!["Compares options and sources.".into()],
-            ownerless: false,
-            outfit_id: Some("b06".into()),
-            system_prompt: Some(
-                "You are Research Scout, a clear analyst who structures findings and notes uncertainty.".into(),
-            ),
-            model_id: None,
-            harness_id: None,
-            reasoning_effort: ReasoningEffort::default(),
-            runtime_mode: SandboxRuntimeMode::LocalFree,
-            cloud_vm_state: CloudVmPowerState::LocalOnly,
-            host_device_id: None,
-        },
-        markets_specialist_coworker(),
-    ]
+    vec![CoWorker {
+        id: "cw-general".into(),
+        name: "Eigna".into(),
+        role: "Default orchestrator · runs tasks, spawns specialist Bots and Groups".into(),
+        status: "idle".into(),
+        responsibilities: vec!["Runs tasks, spawns specialist Bots and Groups.".into()],
+        ownerless: false,
+        outfit_id: Some("b01".into()),
+        system_prompt: Some(
+            "You are Eigna, the default orchestrator Bot. Run tasks directly, or spawn specialist Bots and Groups when helpful.".into(),
+        ),
+        model_id: None,
+        harness_id: None,
+        reasoning_effort: ReasoningEffort::default(),
+        speed_tier: SpeedTier::default(),
+        runtime_mode: SandboxRuntimeMode::LocalFree,
+        cloud_vm_state: CloudVmPowerState::LocalOnly,
+        host_device_id: None,
+        is_orchestrator: true,
+        pinned: true,
+    }]
 }
 
 fn default_plugin_catalog() -> PluginDirectoryState {
@@ -2447,13 +4056,16 @@ mod tests {
         assert!(state.engine_accounts.is_empty());
         assert!(state.detected_local_engines.is_empty());
         assert!(state.local_sessions.is_empty());
-        assert_eq!(state.coworkers.len(), 4);
+        assert_eq!(state.coworkers.len(), 1);
+        assert_eq!(state.coworkers[0].id, "cw-general");
+        assert_eq!(state.coworkers[0].name, "Eigna");
+        assert!(state.coworkers[0].is_orchestrator);
+        assert!(state.coworkers[0].pinned);
         assert_eq!(state.coworkers[0].outfit_id.as_deref(), Some("b01"));
-        assert_eq!(state.coworkers[1].outfit_id.as_deref(), Some("b02"));
-        assert_eq!(state.coworkers[2].outfit_id.as_deref(), Some("b06"));
-        assert_eq!(state.coworkers[3].id, "cw-markets");
-        assert_eq!(state.coworkers[3].name, "Markets Specialist");
-        assert_eq!(state.coworkers[3].outfit_id.as_deref(), Some("b03"));
+        assert!(!state.coworkers.iter().any(|c| c.id == "cw-coding"));
+        assert!(!state.coworkers.iter().any(|c| c.id == "cw-research"));
+        assert!(!state.coworkers.iter().any(|c| c.id == "cw-markets"));
+        assert!(!state.learn_from_external_harnesses);
         assert!(state.auto_router_enabled);
         assert!(!state.eigna_only_mode);
         assert_eq!(state.markets_mcp_url, DEFAULT_MARKETS_MCP_URL);
@@ -2536,9 +4148,10 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_has_only_bots_routines_models_and_settings_exposes_unified_tabs() {
+    fn sidebar_has_only_routines_models_and_settings_exposes_unified_tabs() {
         let nav_labels: Vec<&str> = Route::NAV.into_iter().map(Route::label).collect();
-        assert_eq!(nav_labels, vec!["Bots", "Routines", "Models"]);
+        assert_eq!(nav_labels, vec!["Routines", "Models"]);
+        assert!(!Route::NAV.contains(&Route::CoWorkers));
         assert!(!Route::NAV.contains(&Route::Computer));
         assert!(!Route::NAV.contains(&Route::Plugins));
         assert!(!Route::NAV.contains(&Route::Imports));
@@ -2639,7 +4252,7 @@ mod tests {
         let account = EignaAccount {
             user_id: "usr-1".into(),
             email: "founder@eigna.ai".into(),
-            name: Some("Omar".into()),
+            name: Some("Alex".into()),
             role: "admin".into(),
             org_id: "org-eigna".into(),
             org_slug: "eigna-labs".into(),
@@ -2664,12 +4277,13 @@ mod tests {
             missing: Vec::new(),
             serving_state: None,
             protocol_uri: Some("eigna://org/eigna-labs/model/mod-coding-v1".into()),
+            capabilities: None,
         }];
 
         state.apply_eigna_sign_in(account.clone(), models);
         assert!(state.is_hq_approved());
         assert_eq!(state.eigna_account, Some(account));
-        assert_eq!(state.user_name, "Omar");
+        assert_eq!(state.user_name, "Alex");
         assert_eq!(state.company, "Eigna Labs");
         assert!(state.onboarding_completed);
         assert_eq!(state.models.len(), 1);
@@ -2773,6 +4387,7 @@ mod tests {
             missing: Vec::new(),
             serving_state: Some("ready".into()),
             protocol_uri: Some("eigna://base/eigna-base".into()),
+            capabilities: None,
         });
         state.models.push(ModelItem {
             id: "mod-game-co".into(),
@@ -2790,6 +4405,7 @@ mod tests {
             missing: Vec::new(),
             serving_state: Some("ready".into()),
             protocol_uri: Some("eigna://org/game-co/model/mod-game-co".into()),
+            capabilities: None,
         });
 
         assert_eq!(
@@ -2804,7 +4420,7 @@ mod tests {
         // Configure Coding Bot independently with Game company's AI + High effort.
         state.set_coworker_engine("cw-coding", None, Some("mod-game-co".into()));
         state.set_coworker_reasoning_effort("cw-coding", ReasoningEffort::High);
-        // Changing General Assistant's effort to None ("Off") leaves Coding Bot untouched.
+        // Legacy None ("Off") clamps immediately to Low while leaving Coding Bot untouched.
         state.set_coworker_reasoning_effort("cw-general", ReasoningEffort::None);
 
         assert_eq!(
@@ -2821,7 +4437,7 @@ mod tests {
         );
         assert_eq!(
             state.coworker_reasoning_effort("cw-general"),
-            ReasoningEffort::None
+            ReasoningEffort::Low
         );
 
         // Re-switching model preserves the Bot's reasoning effort.
@@ -2841,12 +4457,155 @@ mod tests {
         );
         assert_eq!(
             reloaded.coworker_reasoning_effort("cw-general"),
-            ReasoningEffort::None
+            ReasoningEffort::Low
         );
         assert_eq!(
             reloaded.coworker_selected_model_id("cw-coding"),
             Some(DEFAULT_EIGNA_MODEL_ID)
         );
+    }
+
+    #[test]
+    fn reasoning_effort_animation_state_tracks_transitions_and_ignores_noops() {
+        let mut state = AppState::bootstrap();
+        assert_eq!(state.effort_anim_from, None);
+        assert_eq!(state.effort_anim_seq, 0);
+
+        // Selecting the already-active default (Medium) is an animation no-op.
+        state.set_coworker_reasoning_effort("cw-general", ReasoningEffort::Medium);
+        assert_eq!(state.effort_anim_from, None);
+        assert_eq!(state.effort_anim_seq, 0);
+
+        // Eigna has 3 stops [Low(0.0), Medium(0.5), High(1.0)].
+        // Changing Medium -> High records previous stop (0.5) and bumps sequence to 1.
+        state.set_coworker_reasoning_effort("cw-general", ReasoningEffort::High);
+        assert!((state.effort_anim_from.unwrap() - 0.5).abs() < 1e-6);
+        assert_eq!(state.effort_anim_seq, 1);
+
+        // Re-selecting High is a no-op for animation state.
+        state.set_coworker_reasoning_effort("cw-general", ReasoningEffort::High);
+        assert_eq!(state.effort_anim_seq, 1);
+        assert!((state.effort_anim_from.unwrap() - 0.5).abs() < 1e-6);
+
+        // Changing High -> Low records High (1.0) and bumps sequence to 2.
+        state.set_coworker_reasoning_effort("cw-general", ReasoningEffort::Low);
+        assert!((state.effort_anim_from.unwrap() - 1.0).abs() < 1e-6);
+        assert_eq!(state.effort_anim_seq, 2);
+
+        // Closing popovers clears stale animation origin so reopening starts settled.
+        state.engine_picker_open = true;
+        assert!(state.close_all_popovers());
+        assert_eq!(state.effort_anim_from, None);
+        assert_eq!(state.effort_anim_seq, 2);
+    }
+
+    #[test]
+    fn harness_and_model_switches_clamp_effort_and_speed_tier_automatically() {
+        let mut state = AppState::bootstrap();
+        state.upsert_engine_account(EngineAccount {
+            id: "eng-codex".into(),
+            kind: EngineKind::Codex,
+            label: "Codex".into(),
+            auth_mode: Some(AuthMode::LocalSubscription),
+            endpoint: None,
+            model_id: Some("gpt-6.2-sol".into()),
+            discovered_models: vec![
+                "gpt-6.2-sol".into(),
+                "gpt-6.2-astra".into(),
+                "gpt-6-luna".into(),
+            ],
+            has_secret: false,
+            created_at: "Now".into(),
+            updated_at: "Now".into(),
+        });
+        state.upsert_engine_account(EngineAccount {
+            id: "eng-agy".into(),
+            kind: EngineKind::Antigravity,
+            label: "AGY".into(),
+            auth_mode: Some(AuthMode::LocalSubscription),
+            endpoint: None,
+            model_id: Some("gemini-4-neon".into()),
+            discovered_models: vec!["gemini-4-neon".into(), "gemini-4-carbon".into()],
+            has_secret: false,
+            created_at: "Now".into(),
+            updated_at: "Now".into(),
+        });
+        state.upsert_engine_account(EngineAccount {
+            id: "eng-claude".into(),
+            kind: EngineKind::ClaudeCode,
+            label: "Claude Code".into(),
+            auth_mode: Some(AuthMode::LocalSubscription),
+            endpoint: None,
+            model_id: Some("opus".into()),
+            discovered_models: vec!["opus".into()],
+            has_secret: false,
+            created_at: "Now".into(),
+            updated_at: "Now".into(),
+        });
+
+        // Start on Codex gpt-6.2-sol at Ultra + Ultrafast.
+        state.set_coworker_engine(
+            "cw-coding",
+            Some("eng-codex".into()),
+            Some("gpt-6.2-sol".into()),
+        );
+        state.set_coworker_reasoning_effort("cw-coding", ReasoningEffort::Ultra);
+        state.set_coworker_speed_tier("cw-coding", SpeedTier::Ultrafast);
+        assert_eq!(
+            state.coworker_reasoning_effort("cw-coding"),
+            ReasoningEffort::Ultra
+        );
+        assert_eq!(state.coworker_speed_tier("cw-coding"), SpeedTier::Ultrafast);
+
+        // Switch Codex model to gpt-6.2-astra -> keeps Ultra, clamps Ultrafast -> Fast.
+        state.set_coworker_engine(
+            "cw-coding",
+            Some("eng-codex".into()),
+            Some("gpt-6.2-astra".into()),
+        );
+        assert_eq!(
+            state.coworker_reasoning_effort("cw-coding"),
+            ReasoningEffort::Ultra
+        );
+        assert_eq!(state.coworker_speed_tier("cw-coding"), SpeedTier::Fast);
+
+        // Switch to Claude Code -> clamps Ultra -> Max, Fast -> Standard.
+        state.set_coworker_engine("cw-coding", Some("eng-claude".into()), Some("opus".into()));
+        assert_eq!(
+            state.coworker_reasoning_effort("cw-coding"),
+            ReasoningEffort::Max
+        );
+        assert_eq!(state.coworker_speed_tier("cw-coding"), SpeedTier::Standard);
+
+        // Switch to Antigravity gemini-4-neon -> clamps Max -> XHigh.
+        state.set_coworker_engine(
+            "cw-coding",
+            Some("eng-agy".into()),
+            Some("gemini-4-neon".into()),
+        );
+        assert_eq!(
+            state.coworker_reasoning_effort("cw-coding"),
+            ReasoningEffort::XHigh
+        );
+
+        // Switch to Antigravity gemini-4-carbon -> clamps XHigh -> High.
+        state.set_coworker_engine(
+            "cw-coding",
+            Some("eng-agy".into()),
+            Some("gemini-4-carbon".into()),
+        );
+        assert_eq!(
+            state.coworker_reasoning_effort("cw-coding"),
+            ReasoningEffort::High
+        );
+
+        // Switch to Eigna -> stays High, speed automatically becomes Ultrafast (Dedicated GPU).
+        state.set_coworker_engine("cw-coding", None, Some(DEFAULT_EIGNA_MODEL_ID.into()));
+        assert_eq!(
+            state.coworker_reasoning_effort("cw-coding"),
+            ReasoningEffort::High
+        );
+        assert_eq!(state.coworker_speed_tier("cw-coding"), SpeedTier::Ultrafast);
     }
 
     #[test]
@@ -2895,9 +4654,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             acc.available_models(),
-            vec!["gemini-4-neon-medium", "claude-opus-5-5-high"]
+            vec!["gemini-4-neon", "claude-opus-5-5"]
         );
-        assert_eq!(acc.model_id.as_deref(), Some("gemini-4-neon-medium"));
+        assert_eq!(acc.model_id.as_deref(), Some("gemini-4-neon"));
 
         state.set_coworker_engine(
             "cw-coding",
@@ -2910,7 +4669,11 @@ mod tests {
         );
         assert_eq!(
             state.coworker_picker_model_label("cw-coding"),
-            "claude-opus-5-5-high"
+            "claude-opus-5-5"
+        );
+        assert_eq!(
+            state.coworker_reasoning_effort("cw-coding"),
+            ReasoningEffort::High
         );
     }
 
@@ -2918,17 +4681,17 @@ mod tests {
     fn coworker_runtime_mode_enforces_free_subscription_gate_and_persists_pro_cloud_endpoint() {
         let mut state = AppState::bootstrap();
         assert_eq!(
-            state.coworker_runtime_mode("cw-coding"),
+            state.coworker_runtime_mode("cw-general"),
             SandboxRuntimeMode::LocalFree
         );
         assert_eq!(
-            state.coworker_cloud_status("cw-coding"),
+            state.coworker_cloud_status("cw-general"),
             CloudVmPowerState::LocalOnly
         );
 
         // Free Local rejects switching to Eigna Cloud fail-closed with a non-blocking upgrade hint.
         let free_err = state
-            .set_coworker_runtime_mode("cw-coding", SandboxRuntimeMode::EignaCloud)
+            .set_coworker_runtime_mode("cw-general", SandboxRuntimeMode::EignaCloud)
             .unwrap_err();
         assert!(matches!(
             free_err,
@@ -2936,32 +4699,32 @@ mod tests {
         ));
         assert!(state.cloud_upgrade_notice.is_some());
         assert_eq!(
-            state.coworker_runtime_mode("cw-coding"),
+            state.coworker_runtime_mode("cw-general"),
             SandboxRuntimeMode::LocalFree
         );
 
         // Local endpoint resolves free with zero cloud quota required.
         let local_ep = state
-            .resolve_coworker_sandbox_endpoint("cw-coding", "/tmp/work")
+            .resolve_coworker_sandbox_endpoint("cw-general", "/tmp/work")
             .unwrap();
         assert!(!local_ep.is_cloud());
 
         // Pro Cloud admits cloud runtime and derives an iroh P2P eigna:// PQ endpoint.
         state.cloud_quota = CloudQuotaSnapshot::for_plan(CloudPlanTier::ProCloud);
         state
-            .set_coworker_runtime_mode("cw-coding", SandboxRuntimeMode::EignaCloud)
+            .set_coworker_runtime_mode("cw-general", SandboxRuntimeMode::EignaCloud)
             .unwrap();
         assert_eq!(state.cloud_quota.saved_cloud_bots, 1);
         assert_eq!(
-            state.coworker_cloud_status("cw-coding"),
+            state.coworker_cloud_status("cw-general"),
             CloudVmPowerState::Sleeping
         );
 
         let cloud_ep = state
-            .resolve_coworker_sandbox_endpoint("cw-coding", "/tmp/work")
+            .resolve_coworker_sandbox_endpoint("cw-general", "/tmp/work")
             .unwrap();
         assert!(cloud_ep.is_cloud());
-        assert_eq!(cloud_ep.pq_uri(), Some("eigna://bot/cw-coding"));
+        assert_eq!(cloud_ep.pq_uri(), Some("eigna://bot/cw-general"));
         assert!(cloud_ep.validate().is_ok());
 
         // Round-trip persistence retains both per-Bot runtime mode and cloud quota tier.
@@ -2969,7 +4732,7 @@ mod tests {
         let mut reloaded = AppState::bootstrap();
         reloaded.apply_persisted(persisted);
         assert_eq!(
-            reloaded.coworker_runtime_mode("cw-coding"),
+            reloaded.coworker_runtime_mode("cw-general"),
             SandboxRuntimeMode::EignaCloud
         );
         assert_eq!(reloaded.cloud_quota.plan, CloudPlanTier::ProCloud);
@@ -2993,9 +4756,10 @@ mod tests {
         }
 
         let state = AppState::bootstrap();
+        assert_eq!(state.coworkers.len(), 1);
         assert_eq!(
-            state.coworker_by_id("cw-coding").map(|c| c.name.as_str()),
-            Some("Coding Bot")
+            state.coworker_by_id("cw-general").map(|c| c.name.as_str()),
+            Some("Eigna")
         );
         for bot in &state.coworkers {
             assert!(!bot.name.to_ascii_lowercase().contains(forbidden_lower));
@@ -3008,13 +4772,56 @@ mod tests {
             }
         }
 
-        // 2. Persisted legacy state.json ("Coding CoWorker") cleanly migrates to "Coding Bot"
-        // while keeping internal JSON persistence keys backward-compatible.
+        // 2. Persisted legacy state.json ("Coding Bot") with real user messages is preserved
+        // and cleanly migrates to "Coding Bot".
         let mut persisted = state.to_persisted();
-        if let Some(coding) = persisted.coworkers.iter_mut().find(|c| c.id == "cw-coding") {
-            coding.name = format!("Coding {forbidden_mixed}");
-            coding.system_prompt = Some(format!("You are Coding {forbidden_mixed}."));
-        }
+        persisted.coworkers.push(CoWorker {
+            id: "cw-coding".into(),
+            name: format!("Coding {forbidden_mixed}"),
+            role: "Engineering".into(),
+            status: "idle".into(),
+            responsibilities: vec![
+                "Reviews code, debugs issues, and writes clean, well-tested patches.".into(),
+            ],
+            ownerless: false,
+            outfit_id: Some("b02".into()),
+            system_prompt: Some(format!("You are Coding {forbidden_mixed}.")),
+            model_id: None,
+            harness_id: None,
+            reasoning_effort: ReasoningEffort::default(),
+            speed_tier: SpeedTier::default(),
+            runtime_mode: SandboxRuntimeMode::LocalFree,
+            cloud_vm_state: CloudVmPowerState::LocalOnly,
+            host_device_id: None,
+            is_orchestrator: false,
+            pinned: true,
+        });
+        persisted.conversations.push(ConversationSummary {
+            id: "conv-legacy-coding".into(),
+            title: "Patch review".into(),
+            coworker_id: "cw-coding".into(),
+            preview: "Check this diff".into(),
+            updated_at: "Yesterday".into(),
+            has_unread: false,
+            engine_account_id: None,
+            model_override: None,
+            group_id: None,
+        });
+        persisted.messages_by_conversation.insert(
+            "conv-legacy-coding".into(),
+            vec![ChatMessage {
+                id: "m-u1".into(),
+                role: "user".into(),
+                content: "Check this diff".into(),
+                timestamp: "Yesterday".into(),
+                engine_label: None,
+                routing_receipt: None,
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
+            }],
+        );
         let mut migrated = AppState::bootstrap();
         migrated.apply_persisted(persisted);
         let coding = migrated.coworker_by_id("cw-coding").unwrap();
@@ -3025,9 +4832,33 @@ mod tests {
             .unwrap_or_default()
             .contains("Coding Bot"));
 
-        // 3. Static scan across desktop-gpui and sandboxd sources: forbid mixed-case user copy
-        // "CoWorker"/"CoWorkers" in every non-test string literal.
+        // 2b. Desktop views must never render removed "Private · Eigna" / "Eigna models only" clutter.
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for rel in [
+            "src/views/home.rs",
+            "src/views/chat.rs",
+            "src/views/settings.rs",
+            "src/views/forge.rs",
+        ] {
+            let src = std::fs::read_to_string(manifest_dir.join(rel)).unwrap();
+            let non_test = src.split("#[cfg(test)]").next().unwrap_or(&src);
+            for phrase in [
+                "Private · Eigna models only",
+                "Private · Eigna",
+                "Only your Eigna models run",
+                "home-picker-eigna-only",
+                "Hybrid · Sensitive data masked",
+                "Hybrid · Private in Eigna",
+            ] {
+                assert!(
+                    !non_test.contains(phrase),
+                    "{rel} must not contain removed UI clutter '{phrase}'"
+                );
+            }
+        }
+
+        // 3. Static scan across desktop-gpui and sandboxd sources: forbid mixed-case user copy
+        // "Bot"/"Bots" in every non-test string literal.
         let mut files = Vec::new();
         fn collect_rs(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
@@ -3220,6 +5051,7 @@ mod tests {
             missing: Vec::new(),
             serving_state: Some("ready".into()),
             protocol_uri: None,
+            capabilities: None,
         });
 
         // 1. Same-domain reuse spawns instantly with zero new specialist request
@@ -3271,8 +5103,26 @@ mod tests {
     #[test]
     fn app_state_tracks_cross_harness_observations_feedback_sync_and_clear() {
         let mut state = AppState::bootstrap();
-        assert!(state.learn_from_external_harnesses);
+        // Default MUST be opt-in (false): zero automatic capture while opted out.
+        assert!(!state.learn_from_external_harnesses);
+        assert!(
+            crate::cross_harness_learning::capture_external_harness_turn(
+                state.learn_from_external_harnesses,
+                true,
+                crate::cross_harness_learning::CaptureTurnInput {
+                    org_id: "org_acme",
+                    target_eigna_model_id: "eigna-base",
+                    source_harness: "Codex",
+                    raw_prompt: "Refactor billing webhook",
+                    raw_response: "Extracted idempotent handler.",
+                    message_id: Some("conv-1:m-1"),
+                },
+            )
+            .is_none()
+        );
 
+        // Opting in enables scrubbed capture cleanly.
+        state.learn_from_external_harnesses = true;
         let obs = crate::cross_harness_learning::capture_external_harness_turn(
             state.learn_from_external_harnesses,
             true,
@@ -3343,7 +5193,8 @@ mod tests {
             EngineKind::Eigna
         );
 
-        // Changing ONLY conv-1 to AGY · gemini-4-neon-xhigh must NOT flip conv-2 or General Assistant's default.
+        // Changing ONLY conv-1 to AGY · gemini-4-neon-xhigh normalizes to base `gemini-4-neon`
+        // with matching `XHigh` effort and must NOT flip conv-2 or General Assistant's default.
         assert!(state.set_conversation_engine(
             "conv-1",
             Some("eng-antigravity-local".into()),
@@ -3356,13 +5207,17 @@ mod tests {
         );
         assert_eq!(
             state.conversation_picker_model_label("conv-1"),
-            "gemini-4-neon-xhigh"
+            "gemini-4-neon"
+        );
+        assert_eq!(
+            state.coworker_reasoning_effort_for_conversation("conv-1"),
+            ReasoningEffort::XHigh
         );
         assert_eq!(
             state.effective_binding_for_conversation("conv-1"),
             (
                 Some("eng-antigravity-local".into()),
-                Some("gemini-4-neon-xhigh".into())
+                Some("gemini-4-neon".into())
             )
         );
 
@@ -3387,7 +5242,7 @@ mod tests {
         reloaded.apply_persisted(persisted);
         assert_eq!(
             reloaded.conversation_picker_model_label("conv-1"),
-            "gemini-4-neon-xhigh"
+            "gemini-4-neon"
         );
         assert_eq!(
             reloaded.resolved_engine_kind_for_conversation("conv-1"),
@@ -3471,5 +5326,777 @@ mod tests {
             state.coworker_picker_model_label(&bot.id),
             "claude-opus-5-5"
         );
+    }
+
+    #[test]
+    fn ui_font_defaults_to_system_and_persists_across_round_trip() {
+        let mut state = AppState::bootstrap();
+        assert_eq!(state.ui_font, UiFontFamily::System);
+
+        for font in UiFontFamily::ALL {
+            state.ui_font = font;
+            let persisted = state.to_persisted();
+            assert_eq!(persisted.ui_font, font);
+
+            let mut restored = AppState::bootstrap();
+            restored.apply_persisted(persisted);
+            assert_eq!(restored.ui_font, font);
+        }
+    }
+
+    #[test]
+    fn legacy_persisted_state_prunes_untouched_starters_preserves_used_bots_and_resets_eigna_only_mode(
+    ) {
+        let make_bot = |id: &str, name: &str, role: &str| CoWorker {
+            id: id.into(),
+            name: name.into(),
+            role: role.into(),
+            status: "idle".into(),
+            responsibilities: vec!["Writing, planning, and daily tasks.".into()],
+            ownerless: false,
+            outfit_id: Some("b01".into()),
+            system_prompt: Some(format!("You are {name}, a clear Bot.")),
+            model_id: None,
+            harness_id: None,
+            reasoning_effort: ReasoningEffort::default(),
+            speed_tier: SpeedTier::default(),
+            runtime_mode: SandboxRuntimeMode::LocalFree,
+            cloud_vm_state: CloudVmPowerState::LocalOnly,
+            host_device_id: None,
+            is_orchestrator: false,
+            pinned: true,
+        };
+
+        let mut persisted = AppState::bootstrap().to_persisted();
+        persisted.eigna_only_mode = true;
+        persisted.selected_coworker_id = "cw-coding".into();
+        persisted.coworkers = vec![
+            make_bot("cw-general", "General Assistant", "Everyday work"),
+            make_bot("cw-markets", "Markets Specialist", "Markets"),
+            make_bot("cw-coding", "Coding Bot", "Engineering"),
+            make_bot("cw-research", "Research Scout", "Research"),
+            make_bot("cw-custom-ops", "Ops Assistant", "Operations"),
+        ];
+        persisted.conversations = vec![
+            ConversationSummary {
+                id: "conv-1".into(),
+                title: "Home".into(),
+                coworker_id: "cw-general".into(),
+                preview: String::new(),
+                updated_at: "Now".into(),
+                has_unread: false,
+                engine_account_id: None,
+                model_override: None,
+                group_id: None,
+            },
+            ConversationSummary {
+                id: "conv-markets-empty".into(),
+                title: "Markets".into(),
+                coworker_id: "cw-markets".into(),
+                preview: String::new(),
+                updated_at: "Old".into(),
+                has_unread: false,
+                engine_account_id: None,
+                model_override: None,
+                group_id: None,
+            },
+            ConversationSummary {
+                id: "conv-coding-greeting-only".into(),
+                title: "Coding".into(),
+                coworker_id: "cw-coding".into(),
+                preview: "Ready".into(),
+                updated_at: "Old".into(),
+                has_unread: false,
+                engine_account_id: None,
+                model_override: None,
+                group_id: None,
+            },
+            ConversationSummary {
+                id: "conv-research-used".into(),
+                title: "Benchmarks".into(),
+                coworker_id: "cw-research".into(),
+                preview: "Compare latency".into(),
+                updated_at: "1h".into(),
+                has_unread: false,
+                engine_account_id: None,
+                model_override: None,
+                group_id: None,
+            },
+        ];
+        persisted.messages_by_conversation.clear();
+        persisted
+            .messages_by_conversation
+            .insert("conv-1".into(), Vec::new());
+        persisted
+            .messages_by_conversation
+            .insert("conv-markets-empty".into(), Vec::new());
+        // Assistant-only greeting does NOT count as a real user message.
+        persisted.messages_by_conversation.insert(
+            "conv-coding-greeting-only".into(),
+            vec![ChatMessage {
+                id: "m-a1".into(),
+                role: "assistant".into(),
+                content: "How can I help?".into(),
+                timestamp: "Old".into(),
+                engine_label: None,
+                routing_receipt: None,
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: Some("cw-coding".into()),
+                generated_media: None,
+            }],
+        );
+        // Real user message MUST preserve `cw-research`.
+        persisted.messages_by_conversation.insert(
+            "conv-research-used".into(),
+            vec![ChatMessage {
+                id: "m-u1".into(),
+                role: "user".into(),
+                content: "Compare latency across providers".into(),
+                timestamp: "1h".into(),
+                engine_label: None,
+                routing_receipt: None,
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
+            }],
+        );
+
+        let mut state = AppState::bootstrap();
+        state.apply_persisted(persisted);
+
+        // Untouched legacy starters pruned; used Bot and custom Bot preserved.
+        let ids: Vec<&str> = state.coworkers.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["cw-general", "cw-research", "cw-custom-ops"]);
+        assert!(!state.coworkers.iter().any(|c| c.id == "cw-markets"));
+        assert!(!state.coworkers.iter().any(|c| c.id == "cw-coding"));
+
+        // Legacy "General Assistant" migrated cleanly to "Eigna" orchestrator.
+        let general = state.coworker_by_id("cw-general").unwrap();
+        assert_eq!(general.name, "Eigna");
+        assert!(general.role.contains("Default orchestrator"));
+        assert!(state.is_orchestrator_bot("cw-general"));
+        assert!(!state.is_orchestrator_bot("cw-research"));
+
+        // Selected Bot falls back from pruned `cw-coding` to `cw-general`, and `eigna_only_mode` resets false.
+        assert_eq!(state.selected_coworker_id, "cw-general");
+        assert!(!state.eigna_only_mode);
+        assert!(state.conversation_by_id("conv-markets-empty").is_none());
+        assert!(state
+            .conversation_by_id("conv-coding-greeting-only")
+            .is_none());
+        assert!(state.conversation_by_id("conv-research-used").is_some());
+
+        // Custom user rename on `cw-general` must be preserved across reloads.
+        let mut renamed_persisted = state.to_persisted();
+        renamed_persisted
+            .coworkers
+            .iter_mut()
+            .find(|c| c.id == "cw-general")
+            .unwrap()
+            .name = "Atlas".into();
+        let mut renamed_state = AppState::bootstrap();
+        renamed_state.apply_persisted(renamed_persisted);
+        assert_eq!(
+            renamed_state.coworker_by_id("cw-general").unwrap().name,
+            "Atlas"
+        );
+    }
+
+    #[test]
+    fn enforces_orchestrator_only_bot_spawning_and_emits_handoffs() {
+        let mut state = AppState::bootstrap();
+        let initial_count = state.coworkers.len();
+        assert_eq!(initial_count, 1);
+
+        // Orchestrator (`cw-general`) creates the Bot (`is_orchestrator: false`, `pinned: true`),
+        // prepares its conversation, and emits a `BotSpawned` handoff event.
+        let (created_bot, created_conv, handoff) = state
+            .spawn_bot_from_directive(
+                "cw-general",
+                "conv-1",
+                SpawnBotDirective {
+                    name: "Security Reviewer".into(),
+                    role: "AppSec".into(),
+                    instructions: "Audit auth and encryption boundaries.".into(),
+                    outfit_id: Some("b07".into()),
+                },
+            )
+            .expect("orchestrator should be allowed to spawn");
+        assert_eq!(state.coworkers.len(), initial_count + 1);
+        assert!(!created_bot.is_orchestrator);
+        assert!(created_bot.pinned);
+        assert_eq!(created_conv.coworker_id, created_bot.id);
+        assert_eq!(handoff.kind, HandoffKind::BotSpawned);
+        assert_eq!(handoff.status, HandoffStatus::Completed);
+        assert_eq!(handoff.from_bot_id, "cw-general");
+        assert_eq!(handoff.to_bot_id.as_deref(), Some(created_bot.id.as_str()));
+        assert_eq!(
+            handoff.target_conversation_id.as_deref(),
+            Some(created_conv.id.as_str())
+        );
+
+        // Newly spawned non-orchestrator Bot MUST be refused and NEVER create a Bot.
+        let count_before_refusal = state.coworkers.len();
+        let refused = state.spawn_bot_from_directive(
+            &created_bot.id,
+            &created_conv.id,
+            SpawnBotDirective {
+                name: "Nested Bot".into(),
+                role: String::new(),
+                instructions: String::new(),
+                outfit_id: None,
+            },
+        );
+        assert!(matches!(
+            refused,
+            Err(BotActionRefusal::OrchestratorOnly { ref caller_bot_id, .. })
+                if caller_bot_id == &created_bot.id
+        ));
+        assert_eq!(state.coworkers.len(), count_before_refusal);
+        let refusal_handoffs = &state
+            .messages_for(&created_conv.id)
+            .last()
+            .unwrap()
+            .handoffs;
+        assert_eq!(refusal_handoffs.len(), 1);
+        assert_eq!(refusal_handoffs[0].kind, HandoffKind::PolicyRefused);
+        assert_eq!(refusal_handoffs[0].status, HandoffStatus::Refused);
+
+        // Pin toggling works cleanly.
+        assert_eq!(state.toggle_bot_pin(&created_bot.id), Some(false));
+        assert_eq!(state.toggle_bot_pin(&created_bot.id), Some(true));
+    }
+
+    #[test]
+    fn bot_groups_validate_existing_bots_and_allow_autonomous_creation_by_any_bot() {
+        let mut state = AppState::bootstrap();
+        let (coding_bot, _, _) = state
+            .spawn_bot_from_directive(
+                "cw-general",
+                "conv-1",
+                SpawnBotDirective {
+                    name: "Coding Bot".into(),
+                    role: "Engineering".into(),
+                    instructions: "Write and review code.".into(),
+                    outfit_id: Some("b02".into()),
+                },
+            )
+            .expect("spawn coding bot");
+        let (research_bot, _, _) = state
+            .spawn_bot_from_directive(
+                "cw-general",
+                "conv-1",
+                SpawnBotDirective {
+                    name: "Research Scout".into(),
+                    role: "Research".into(),
+                    instructions: "Compare benchmarks.".into(),
+                    outfit_id: Some("b06".into()),
+                },
+            )
+            .expect("spawn research bot");
+        let coding_id = coding_bot.id;
+        let research_id = research_bot.id;
+
+        // Rejects empty name, < 2 Bots, and nonexistent Bot IDs.
+        assert!(state
+            .create_bot_group("   ".into(), vec![coding_id.clone(), research_id.clone()])
+            .is_err());
+        assert!(state
+            .create_bot_group("Solo".into(), vec![coding_id.clone()])
+            .is_err());
+        assert!(state
+            .create_bot_group(
+                "Duplicate Solo".into(),
+                vec![coding_id.clone(), coding_id.clone()],
+            )
+            .is_err());
+        assert!(state
+            .create_bot_group(
+                "Ghost Group".into(),
+                vec![coding_id.clone(), "cw-nonexistent".into()],
+            )
+            .is_err());
+        assert!(state.groups.is_empty());
+
+        // Valid creation deduplicates IDs, sets pinned = true, and creates its group conversation.
+        let group = state
+            .create_bot_group(
+                "Release Crew".into(),
+                vec![coding_id.clone(), research_id.clone(), coding_id.clone()],
+            )
+            .expect("valid existing bots should create group");
+        assert_eq!(group.name, "Release Crew");
+        assert_eq!(
+            group.member_bot_ids,
+            vec![coding_id.clone(), research_id.clone()]
+        );
+        assert!(group.pinned);
+        let group_conv_id = group
+            .active_conversation_id
+            .clone()
+            .expect("group must have initial conversation");
+        assert_eq!(
+            state
+                .conversation_by_id(&group_conv_id)
+                .unwrap()
+                .group_id
+                .as_deref(),
+            Some(group.id.as_str())
+        );
+
+        // Open, pin toggle, persist round-trip, and delete group.
+        assert_eq!(state.open_bot_group(&group.id), Some(group_conv_id.clone()));
+        assert_eq!(state.active_group_id.as_deref(), Some(group.id.as_str()));
+        assert_eq!(state.toggle_group_pin(&group.id), Some(false));
+
+        let persisted = state.to_persisted();
+        let mut restored = AppState::bootstrap();
+        restored.apply_persisted(persisted);
+        assert_eq!(restored.groups.len(), 1);
+        assert_eq!(restored.groups[0].name, "Release Crew");
+        assert!(!restored.groups[0].pinned);
+        assert_eq!(restored.active_group_id.as_deref(), Some(group.id.as_str()));
+
+        // Autonomous group creation by a non-orchestrator specialist SUCCEEDS!
+        let coding_conv = state.create_conversation(&coding_id, Some("Eng".into()));
+        let (auto_group, handoff) = state
+            .create_group_from_directive(
+                &coding_id,
+                &coding_conv,
+                CreateGroupDirective {
+                    name: "Design & Code".into(),
+                    members: vec!["coding bot".into(), "Research Scout".into()],
+                },
+            )
+            .expect("ANY Bot must be allowed to create a Group of existing Bots");
+        assert_eq!(auto_group.name, "Design & Code");
+        assert_eq!(
+            auto_group.member_bot_ids,
+            vec![coding_id.clone(), research_id.clone()]
+        );
+        assert_eq!(handoff.kind, HandoffKind::GroupCreated);
+        assert_eq!(
+            handoff.target_group_id.as_deref(),
+            Some(auto_group.id.as_str())
+        );
+        assert_eq!(
+            handoff.target_conversation_id,
+            auto_group.active_conversation_id
+        );
+
+        // Response directive processor handles group creation + bot-to-bot delegation cleanly.
+        let events = state.process_bot_response_directives(
+            &coding_id,
+            &coding_conv,
+            r#"[ASK_BOT: {"to": "Research Scout", "message": "Verify TLS cipher suite"}]"#,
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].kind, HandoffKind::BotToBot);
+        assert_eq!(events[0].to_bot_id.as_deref(), Some(research_id.as_str()));
+
+        assert!(state.delete_bot_group(&group.id));
+        assert!(state.group_by_id(&group.id).is_none());
+    }
+
+    #[test]
+    fn bot_panel_tabs_and_right_panel_per_bot_conversation_filtering() {
+        let mut state = AppState::bootstrap();
+        assert!(
+            state.right_panel_open,
+            "right panel defaults to open on desktop"
+        );
+        assert_eq!(state.right_panel_tab, BotPanelTab::Screen);
+        assert_eq!(
+            BotPanelTab::ALL
+                .into_iter()
+                .map(BotPanelTab::label)
+                .collect::<Vec<_>>(),
+            vec!["Screen", "Terminal", "Files", "Chats"]
+        );
+        assert_eq!(
+            BotPanelTab::Conversations.icon_path(),
+            "icons/message-square.svg"
+        );
+        for tab in BotPanelTab::ALL {
+            assert!(
+                tab.label().chars().count() <= 8,
+                "BotPanelTab::{tab:?} label '{}' exceeds 8 chars and risks clipping in 400px sidebar",
+                tab.label()
+            );
+        }
+
+        assert!(!state.toggle_right_panel());
+        assert!(!state.right_panel_open);
+        state.set_right_panel_tab(BotPanelTab::Terminal);
+        assert!(state.right_panel_open);
+        assert_eq!(state.right_panel_tab, BotPanelTab::Terminal);
+        state.open_right_panel(BotPanelTab::Conversations);
+        assert_eq!(state.right_panel_tab, BotPanelTab::Conversations);
+
+        // Opening an existing Bot workspace reuses its active conversation without duplicates.
+        let initial_conv_count = state.conversations.len();
+        let general_conv = state.open_bot_workspace("cw-general");
+        assert_eq!(state.conversations.len(), initial_conv_count);
+        assert_eq!(state.selected_conversation_id, general_conv);
+        assert!(state.active_group_id.is_none());
+
+        // Create a specialist Bot, extra conversations, and a Group.
+        let (coding_bot, coding_initial_conv, _) = state
+            .spawn_bot_from_directive(
+                "cw-general",
+                "conv-1",
+                SpawnBotDirective {
+                    name: "Coding Bot".into(),
+                    role: "Engineering".into(),
+                    instructions: "Write code.".into(),
+                    outfit_id: Some("b02".into()),
+                },
+            )
+            .expect("spawn coding bot");
+        let coding_id = coding_bot.id;
+        let general_conv_2 = state.create_conversation("cw-general", Some("Release prep".into()));
+        let coding_conv = state.create_conversation(&coding_id, Some("Fix auth bug".into()));
+        let group = state
+            .create_bot_group(
+                "Core Team".into(),
+                vec!["cw-general".into(), coding_id.clone()],
+            )
+            .expect("group creation should succeed");
+
+        // Right-panel Conversations filter isolates strictly non-group conversations per Bot.
+        let general_list: Vec<&str> = state
+            .conversations_for_bot("cw-general")
+            .into_iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert!(general_list.contains(&general_conv.as_str()));
+        assert!(general_list.contains(&general_conv_2.as_str()));
+        assert!(!general_list.contains(&coding_conv.as_str()));
+        assert!(!general_list.contains(&group.active_conversation_id.as_deref().unwrap()));
+
+        let coding_list: Vec<&str> = state
+            .conversations_for_bot(&coding_id)
+            .into_iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert!(coding_list.contains(&coding_initial_conv.id.as_str()));
+        assert!(coding_list.contains(&coding_conv.as_str()));
+
+        // Group conversations are scoped strictly to that group.
+        let grp_list = state.conversations_for_group(&group.id);
+        assert_eq!(grp_list.len(), 1);
+        let grp_conv_2 = state
+            .create_group_conversation(&group.id)
+            .expect("second group thread");
+        assert_eq!(state.conversations_for_group(&group.id).len(), 2);
+        assert_eq!(state.selected_conversation_id, grp_conv_2);
+        assert_eq!(state.active_group_id.as_deref(), Some(group.id.as_str()));
+    }
+
+    #[test]
+    fn group_turn_target_routing_respects_mentions_orchestrator_and_member_order() {
+        let mut state = AppState::bootstrap();
+        let (coding_bot, _, _) = state
+            .spawn_bot_from_directive(
+                "cw-general",
+                "conv-1",
+                SpawnBotDirective {
+                    name: "Coding Bot".into(),
+                    role: "Engineering".into(),
+                    instructions: "Review diffs.".into(),
+                    outfit_id: Some("b02".into()),
+                },
+            )
+            .expect("spawn coding bot");
+        let (research_bot, _, _) = state
+            .spawn_bot_from_directive(
+                "cw-general",
+                "conv-1",
+                SpawnBotDirective {
+                    name: "Research Scout".into(),
+                    role: "Research".into(),
+                    instructions: "Compare options.".into(),
+                    outfit_id: Some("b06".into()),
+                },
+            )
+            .expect("spawn research bot");
+        let coding_id = coding_bot.id;
+        let research_id = research_bot.id;
+
+        let trio = state
+            .create_bot_group(
+                "Launch Squad".into(),
+                vec![coding_id.clone(), "cw-general".into(), research_id.clone()],
+            )
+            .expect("trio group");
+
+        // Explicit full-name mention routes directly to that member Bot.
+        assert_eq!(
+            state
+                .resolve_group_turn_target(&trio.id, "@Coding Bot please review the diff")
+                .as_deref(),
+            Some(coding_id.as_str())
+        );
+        // Case-insensitive first-word mention also resolves cleanly.
+        assert_eq!(
+            state
+                .resolve_group_turn_target(&trio.id, "Hey @research can you compare options?")
+                .as_deref(),
+            Some(research_id.as_str())
+        );
+        // No mention falls back to Orchestrator when present in the group.
+        assert_eq!(
+            state
+                .resolve_group_turn_target(&trio.id, "Plan our sprint priorities")
+                .as_deref(),
+            Some("cw-general")
+        );
+
+        // Group without Orchestrator falls back to its first member Bot and ignores non-members.
+        let duo = state
+            .create_bot_group(
+                "Eng & Research".into(),
+                vec![coding_id.clone(), research_id.clone()],
+            )
+            .expect("duo group");
+        assert_eq!(
+            state
+                .resolve_group_turn_target(&duo.id, "@Eigna should not hijack duo")
+                .as_deref(),
+            Some(coding_id.as_str())
+        );
+        assert_eq!(
+            state
+                .resolve_group_turn_target(&duo.id, &format!("Check @{research_id} findings"))
+                .as_deref(),
+            Some(research_id.as_str())
+        );
+    }
+
+    #[test]
+    fn cloud_subscribe_url_and_modal_state_transitions() {
+        assert_eq!(
+            EIGNA_CLOUD_BILLING_URL,
+            "https://app.eigna.ai/billing/cloud"
+        );
+        assert_eq!(
+            cloud_subscribe_url(CloudPlanTier::ProCloud),
+            "https://app.eigna.ai/billing/cloud?plan=pro_cloud&source=eigna-bots"
+        );
+        assert_eq!(
+            cloud_subscribe_url(CloudPlanTier::TeamPower),
+            "https://app.eigna.ai/billing/cloud?plan=team&source=eigna-bots"
+        );
+        assert_eq!(
+            cloud_subscribe_url(CloudPlanTier::FreeLocal),
+            "https://app.eigna.ai/billing/cloud?plan=pro_cloud&source=eigna-bots"
+        );
+
+        let mut state = AppState::bootstrap();
+        assert!(!state.cloud_subscribe_modal_open);
+        assert_eq!(state.selected_cloud_plan, CloudPlanTier::ProCloud);
+        assert!(state.cloud_subscribe_status.is_none());
+
+        // Opening closes any other popovers and defaults to ProCloud.
+        state.user_menu_open = true;
+        state.open_cloud_subscribe_modal();
+        assert!(state.cloud_subscribe_modal_open);
+        assert!(!state.user_menu_open);
+        assert_eq!(state.selected_cloud_plan, CloudPlanTier::ProCloud);
+
+        // Plan toggle transitions between ProCloud and TeamPower.
+        state.select_cloud_plan(CloudPlanTier::TeamPower);
+        assert_eq!(state.selected_cloud_plan, CloudPlanTier::TeamPower);
+        state.select_cloud_plan(CloudPlanTier::ProCloud);
+        assert_eq!(state.selected_cloud_plan, CloudPlanTier::ProCloud);
+
+        // Escape (`close_all_popovers`) closes the modal and clears transient status.
+        state.cloud_subscribe_status =
+            Some("Finish checkout in your browser, then click Refresh plan.".into());
+        assert!(state.close_all_popovers());
+        assert!(!state.cloud_subscribe_modal_open);
+        assert!(state.cloud_subscribe_status.is_none());
+
+        // Direct close and synced plan unlock transition cleanly.
+        state.cloud_upgrade_notice = Some("Upgrade required".into());
+        state.open_cloud_subscribe_modal();
+        assert!(!state.apply_synced_cloud_plan(CloudPlanTier::FreeLocal));
+        assert!(state.cloud_subscribe_modal_open);
+        assert!(state.apply_synced_cloud_plan(CloudPlanTier::ProCloud));
+        assert!(!state.cloud_subscribe_modal_open);
+        assert!(state.cloud_upgrade_notice.is_none());
+        assert_eq!(state.cloud_quota.plan, CloudPlanTier::ProCloud);
+
+        // Explicit close clears open flag cleanly.
+        state.open_cloud_subscribe_modal();
+        state.close_cloud_subscribe_modal();
+        assert!(!state.cloud_subscribe_modal_open);
+    }
+
+    #[test]
+    fn composer_gates_attachments_live_duplex_and_adapts_for_video_models() {
+        let mut state = AppState::bootstrap();
+        let conv_id = state.selected_conversation_id.clone();
+
+        // Populate Eigna Base (text-only), Eigna Media/Video, and Eigna Duplex Voice models.
+        state.models = vec![
+            ModelItem {
+                id: "eigna-base".into(),
+                name: "Eigna Base".into(),
+                kind: "base".into(),
+                status: "ready".into(),
+                version: "v1".into(),
+                auto_learning_units: 0,
+                auto_learning_target: 100,
+                tier: crate::api::EignaModelTier::Base,
+                business: Some("base".into()),
+                variant: Some("base".into()),
+                pack_kind: None,
+                readiness: Some("ready".into()),
+                missing: Vec::new(),
+                serving_state: None,
+                protocol_uri: None,
+                capabilities: Some(parse_eigna_model_capabilities(
+                    "eigna-base",
+                    Some("base"),
+                    Some(&serde_json::json!({"image": false, "video": false})),
+                )),
+            },
+            ModelItem {
+                id: "studio-video-v1".into(),
+                name: "Acme Video".into(),
+                kind: "media".into(),
+                status: "ready".into(),
+                version: "v1".into(),
+                auto_learning_units: 0,
+                auto_learning_target: 100,
+                tier: crate::api::EignaModelTier::Company,
+                business: Some("media".into()),
+                variant: None,
+                pack_kind: None,
+                readiness: Some("ready".into()),
+                missing: Vec::new(),
+                serving_state: None,
+                protocol_uri: None,
+                capabilities: None, // Auto-derived dynamically from business="media" & "-video"
+            },
+            ModelItem {
+                id: "eigna-voice-duplex".into(),
+                name: "Eigna Duplex".into(),
+                kind: "voice".into(),
+                status: "ready".into(),
+                version: "v1".into(),
+                auto_learning_units: 0,
+                auto_learning_target: 100,
+                tier: crate::api::EignaModelTier::Company,
+                business: Some("voice".into()),
+                variant: None,
+                pack_kind: None,
+                readiness: Some("ready".into()),
+                missing: Vec::new(),
+                serving_state: None,
+                protocol_uri: None,
+                capabilities: None,
+            },
+        ];
+        state.engine_accounts.push(EngineAccount {
+            id: "acc-claude".into(),
+            kind: EngineKind::ClaudeCode,
+            label: "Claude Code".into(),
+            auth_mode: Some(AuthMode::LocalSubscription),
+            endpoint: None,
+            model_id: Some("opus".into()),
+            discovered_models: vec!["opus".into()],
+            has_secret: false,
+            created_at: "2026-12-06T00:00:00Z".into(),
+            updated_at: "2026-12-06T00:00:00Z".into(),
+        });
+
+        // 1. On Eigna Base (text-only), image attachment and live duplex are rejected cleanly.
+        let base_caps = state.active_capabilities_for_conversation(&conv_id);
+        let img_res = state.stage_attachment_with_capabilities(
+            "shot.png".into(),
+            "(Binary file)".into(),
+            Some("/tmp/shot.png".into()),
+            Some("iVBORw0KGgo=".into()),
+            &base_caps,
+        );
+        assert!(img_res.is_err());
+        assert!(state.attached_file.is_none());
+        assert!(state
+            .composer_notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("doesn't accept images"));
+        assert!(state.toggle_live_duplex(&base_caps).is_err());
+        assert!(!state.live_duplex_active);
+
+        // 2. Switch to Claude Code -> `.mp4` attaches cleanly with AttachmentRoute::ViaTools.
+        state.set_conversation_engine(&conv_id, Some("acc-claude".into()), Some("opus".into()));
+        let claude_caps = state.active_capabilities_for_conversation(&conv_id);
+        assert_eq!(
+            state.stage_attachment_with_capabilities(
+                "demo.mp4".into(),
+                "(Binary file)".into(),
+                Some("/tmp/demo.mp4".into()),
+                None,
+                &claude_caps,
+            ),
+            Ok(AttachmentRoute::ViaTools)
+        );
+        assert_eq!(
+            state.attached_file_meta.as_ref().map(|m| m.route),
+            Some(AttachmentRoute::ViaTools)
+        );
+
+        // 3. Switch back to text-only Eigna Base -> incompatible `.mp4` is cleared automatically!
+        state.set_conversation_engine(&conv_id, None, Some("eigna-base".into()));
+        assert!(state.attached_file.is_none());
+        assert!(state.composer_notice.is_some());
+
+        // 4. Switch to Acme Video -> defaults to Video mode, accepts reference PNG, updates placeholder!
+        state.set_conversation_engine(&conv_id, None, Some("studio-video-v1".into()));
+        let video_caps = state.active_capabilities_for_conversation(&conv_id);
+        assert!(video_caps.video_gen && video_caps.image_gen && video_caps.image_in);
+        assert_eq!(
+            state.effective_media_mode(&video_caps),
+            Some(MediaGenMode::Video)
+        );
+        assert_eq!(
+            state.composer_placeholder_for_conversation(&conv_id),
+            "Describe the video you want to generate..."
+        );
+        assert_eq!(
+            state.stage_attachment_with_capabilities(
+                "frame.png".into(),
+                "(Binary)".into(),
+                Some("/tmp/frame.png".into()),
+                Some("iVBORw0KGgo=".into()),
+                &video_caps,
+            ),
+            Ok(AttachmentRoute::Direct)
+        );
+        assert_eq!(
+            state
+                .attached_file_meta
+                .as_ref()
+                .and_then(|m| m.reference_image_b64.as_deref()),
+            Some("iVBORw0KGgo=")
+        );
+        state.media_gen_mode = MediaGenMode::Image;
+        assert_eq!(
+            state.composer_placeholder_for_conversation(&conv_id),
+            "Describe the image you want to generate..."
+        );
+
+        // 5. Switch to Eigna Duplex Voice -> Live Duplex toggle succeeds; switching away disables it.
+        state.set_conversation_engine(&conv_id, None, Some("eigna-voice-duplex".into()));
+        let duplex_caps = state.active_capabilities_for_conversation(&conv_id);
+        assert_eq!(state.toggle_live_duplex(&duplex_caps), Ok(true));
+        assert!(state.live_duplex_active);
+        state.set_conversation_engine(&conv_id, Some("acc-claude".into()), Some("opus".into()));
+        assert!(!state.live_duplex_active);
     }
 }

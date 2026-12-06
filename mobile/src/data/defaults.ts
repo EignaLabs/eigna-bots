@@ -5,51 +5,18 @@ import type { ApprovalItem, ChatMessage, ConversationSummary, CoWorker, HarnessI
 export const DEFAULT_COWORKERS: readonly CoWorker[] = [
   {
     id: "cw-general",
-    name: "General Assistant",
-    role: "Everyday work",
-    summary: "Writing, planning, and daily tasks.",
+    name: "Eigna",
+    role: "Default orchestrator · runs tasks, spawns specialist Bots and Groups",
+    summary: "Runs tasks, spawns specialist Bots and Groups.",
     outfitId: "b01" as AvatarId,
-    systemPrompt: "You are General Assistant, a clear, concise, practical Bot.",
+    systemPrompt:
+      "You are Eigna, the default orchestrator Bot. Run tasks directly, or spawn specialist Bots and Groups when helpful.",
     modelChoice: { kind: "eigna", modelId: "eigna-base" },
     reasoningEffort: "medium",
     runtimeMode: "local_free",
     cloudVmState: "local_only",
-  },
-  {
-    id: "cw-coding",
-    name: "Coding Bot",
-    role: "Engineering",
-    summary: "Writes, reviews, and fixes code.",
-    outfitId: "b02" as AvatarId,
-    systemPrompt: "You are Coding Bot, a senior engineer. Keep answers direct and actionable.",
-    modelChoice: { kind: "eigna", modelId: "eigna-base" },
-    reasoningEffort: "medium",
-    runtimeMode: "local_free",
-    cloudVmState: "local_only",
-  },
-  {
-    id: "cw-research",
-    name: "Research Scout",
-    role: "Research",
-    summary: "Compares options and sources.",
-    outfitId: "b06" as AvatarId,
-    systemPrompt: "You are Research Scout, a clear analyst who structures findings and notes uncertainty.",
-    modelChoice: { kind: "eigna", modelId: "eigna-base" },
-    reasoningEffort: "medium",
-    runtimeMode: "local_free",
-    cloudVmState: "local_only",
-  },
-  {
-    id: "cw-markets",
-    name: "Markets Specialist",
-    role: "Markets & risk",
-    summary: "Forecasts, risk, and trade drafts.",
-    outfitId: "b03" as AvatarId,
-    systemPrompt: "You are Markets Specialist. Report forecasts and risk clearly, and pause trade proposals for inline approval.",
-    modelChoice: { kind: "markets_mcp" },
-    reasoningEffort: "medium",
-    runtimeMode: "local_free",
-    cloudVmState: "local_only",
+    isOrchestrator: true,
+    pinned: true,
   },
 ];
 
@@ -291,7 +258,7 @@ export function buildVisualQaFixture(): VisualQaFixture {
     {
       id: "conv-markets",
       title: "BTC volatility risk check",
-      coworkerId: "cw-markets",
+      coworkerId: "cw-general",
       preview: "Pause before submitting draft order",
       updatedAt: "Now",
       hasUnread: false,
@@ -299,7 +266,7 @@ export function buildVisualQaFixture(): VisualQaFixture {
     {
       id: "conv-coding",
       title: "Fix mobile auth handoff",
-      coworkerId: "cw-coding",
+      coworkerId: "cw-general",
       preview: "PKCE exchange tests are green.",
       updatedAt: "2m",
       hasUnread: true,
@@ -357,7 +324,7 @@ export function buildVisualQaFixture(): VisualQaFixture {
   const approvals: ApprovalItem[] = [
     {
       id: "apr-1",
-      coworkerId: "cw-markets",
+      coworkerId: "cw-general",
       conversationId: "conv-markets",
       title: "Submit BTC hedge draft",
       detail: "Size: $2,500 · Max slippage 0.15% · Paper venue first",
@@ -379,7 +346,7 @@ export function buildVisualQaFixture(): VisualQaFixture {
     uptime: "Up 42m",
     detail: "Warm Linux container active across all Bots with isolated workspace folders.",
     events: [
-      "Coding Bot mounted /workspace/cw-coding",
+      "Eigna mounted /workspace/cw-general",
       "Shared VM woken via eigna://vm/shared",
     ],
   };

@@ -16,13 +16,16 @@ import { avatarMetaFor } from "../data/avatars";
 import {
   AppState,
   botDevicePlacement,
+  BotHandoffEvent,
   compactReceiptLabel,
   CoWorkerModelChoice,
+  effectiveBindingForConversation,
   effectiveModelLabelForConversation,
   observationForMessage,
   pendingApprovalsForConversation,
   pendingSpawnProposalsForConversation,
 } from "../lib/appState";
+import { resolveActiveModelId, resolveEffortEngineKind } from "../lib/effortBar";
 import { deviceTransportShortLabel } from "../lib/devices";
 import {
   effectiveSpawnDecision,
@@ -31,7 +34,13 @@ import {
 import {
   DEFAULT_EIGNA_MODEL_ID,
   ReasoningEffort,
+  SpeedTier,
 } from "../lib/gatewayApi";
+import {
+  capabilitiesForModel,
+  MediaGenMode,
+  VideoDurationSeconds,
+} from "../modelCapabilities";
 import { FONTS, RADII } from "../theme/tokens";
 import { useTheme } from "../theme/ThemeContext";
 
@@ -45,6 +54,7 @@ interface ChatScreenProps {
   onToggleHelpful: (messageId: string) => void;
   onSelectModelChoice: (conversationId: string, choice: CoWorkerModelChoice) => void;
   onSelectReasoningEffort: (coworkerId: string, effort: ReasoningEffort) => void;
+  onSelectSpeedTier?: (coworkerId: string, tier: SpeedTier) => void;
   onOpenHarnesses: () => void;
   onOpenDevices?: () => void;
   onSwitchToBaseModel: () => void;
@@ -57,6 +67,8 @@ interface ChatScreenProps {
     accepted: boolean,
     skipped: boolean
   ) => void;
+  onOpenHandoffTarget?: (event: BotHandoffEvent) => void;
+  onOpenCreateGroup?: (preselectBotId?: string) => void;
 }
 
 export const ChatScreen: React.FC<ChatScreenProps> = ({
@@ -69,6 +81,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   onToggleHelpful,
   onSelectModelChoice,
   onSelectReasoningEffort,
+  onSelectSpeedTier,
   onOpenHarnesses,
   onOpenDevices,
   onSwitchToBaseModel,
@@ -77,9 +90,16 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   onSwitchProposalChoice,
   onDismissProposal,
   onSetLearningFeedback,
+  onOpenHandoffTarget,
+  onOpenCreateGroup,
 }) => {
   const { theme } = useTheme();
   const [draft, setDraft] = useState("");
+  const [mediaMode, setMediaMode] = useState<MediaGenMode>("video");
+  const [videoSize, setVideoSize] = useState("480x832");
+  const [videoSeconds, setVideoSeconds] = useState<VideoDurationSeconds>(3);
+  const [liveDuplexActive, setLiveDuplexActive] = useState(false);
+  const [voiceDictationActive, setVoiceDictationActive] = useState(false);
   const [expandedThinking, setExpandedThinking] = useState<
     Record<string, boolean>
   >({});
@@ -94,10 +114,20 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const activeConv =
     state.conversations.find((c) => c.id === state.selectedConversationId) ??
     state.conversations[0];
+  const activeGroupId = state.activeGroupId ?? activeConv?.groupId ?? null;
+  const activeGroup = activeGroupId
+    ? state.groups.find((g) => g.id === activeGroupId) ?? null
+    : null;
+  const activeGroupMembers = activeGroup
+    ? activeGroup.memberBotIds
+        .map((id) => state.coworkers.find((c) => c.id === id))
+        .filter((c): c is NonNullable<typeof c> => Boolean(c))
+    : [];
   const activeCw =
     state.coworkers.find(
       (c) => c.id === (activeConv?.coworkerId ?? state.selectedCoworkerId)
     ) ?? state.coworkers[0];
+  const isOrchestrator = Boolean(activeCw.isOrchestrator);
 
   const messages = activeConv
     ? state.messagesByConversation[activeConv.id] ?? []
@@ -112,6 +142,18 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const meta = avatarMetaFor(activeCw.outfitId);
   const activeConvId = activeConv?.id ?? state.selectedConversationId;
   const modelLabel = effectiveModelLabelForConversation(state, activeConvId);
+  const activeChoice = effectiveBindingForConversation(state, activeConvId).choice;
+  const activeEngineKind = resolveEffortEngineKind(activeChoice, state.harnesses);
+  const activeModelId = resolveActiveModelId(activeChoice, state.harnesses);
+  const matchedEignaModel =
+    activeEngineKind === "eigna"
+      ? state.models.find((m) => m.id === activeModelId)
+      : undefined;
+  const activeCapabilities =
+    matchedEignaModel?.capabilities ??
+    capabilitiesForModel(activeEngineKind, activeModelId, {
+      eignaBusiness: matchedEignaModel?.business ?? matchedEignaModel?.kind ?? null,
+    });
   const activePlacement = botDevicePlacement(state, activeCw.id);
   const activeDeviceLabel =
     activePlacement.isCloudVm || activePlacement.isCurrentDevice
@@ -125,6 +167,140 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     onSendMessage(clean);
   };
 
+  const renderHandoffs = (handoffs?: BotHandoffEvent[]) => {
+    if (!handoffs || handoffs.length === 0) return null;
+    return (
+      <View style={styles.handoffList}>
+        {handoffs.map((ev) => {
+          const fromBot = state.coworkers.find((c) => c.id === ev.fromBotId);
+          const toBot = ev.toBotId
+            ? state.coworkers.find((c) => c.id === ev.toBotId)
+            : undefined;
+          const isRefused = ev.kind === "policyRefused" || ev.status === "refused";
+          const isGroup = ev.kind === "groupCreated";
+          const statusLabel =
+            ev.status === "running"
+              ? "Running"
+              : isRefused
+                ? "Blocked"
+                : ev.kind === "botSpawned" || ev.kind === "groupCreated"
+                  ? "Created"
+                  : "Replied";
+          const statusBg =
+            ev.status === "running"
+              ? theme.infoBg
+              : isRefused
+                ? theme.dangerBg
+                : theme.okBg;
+          const statusInk =
+            ev.status === "running"
+              ? theme.infoInk
+              : isRefused
+                ? theme.dangerInk
+                : theme.okInk;
+          const arrowColor = isRefused
+            ? theme.dangerInk
+            : isGroup
+              ? theme.okInk
+              : theme.infoInk;
+          const canOpen = Boolean(
+            onOpenHandoffTarget &&
+              (ev.targetGroupId || ev.targetConversationId || ev.toBotId)
+          );
+
+          return (
+            <View
+              key={ev.id}
+              style={[
+                styles.handoffCard,
+                {
+                  backgroundColor: isRefused ? theme.dangerBg : theme.surface2,
+                  borderColor: isRefused ? theme.dangerInk : theme.line,
+                },
+              ]}
+            >
+              <View style={styles.handoffTopRow}>
+                <View style={styles.handoffFlow}>
+                  <View
+                    style={[
+                      styles.handoffNode,
+                      { backgroundColor: theme.canvas, borderColor: theme.line },
+                    ]}
+                  >
+                    <Avatar outfitId={fromBot?.outfitId ?? "b01"} size={18} />
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.handoffNodeText, { color: theme.ink }]}
+                    >
+                      {ev.fromBotName}
+                    </Text>
+                  </View>
+
+                  <View style={styles.handoffArrowWrap}>
+                    <View
+                      style={[styles.handoffArrowLine, { backgroundColor: arrowColor }]}
+                    />
+                    <Text style={[styles.handoffArrowHead, { color: arrowColor }]}>
+                      ▶
+                    </Text>
+                  </View>
+
+                  <View
+                    style={[
+                      styles.handoffNode,
+                      { backgroundColor: theme.canvas, borderColor: theme.line },
+                    ]}
+                  >
+                    {toBot ? <Avatar outfitId={toBot.outfitId} size={18} /> : null}
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.handoffNodeText, { color: theme.ink }]}
+                    >
+                      {ev.toName}
+                    </Text>
+                  </View>
+                </View>
+
+                <View
+                  style={[styles.handoffStatusPill, { backgroundColor: statusBg }]}
+                >
+                  <Text style={[styles.handoffStatusText, { color: statusInk }]}>
+                    {statusLabel}
+                  </Text>
+                </View>
+              </View>
+
+              <View style={styles.handoffFooterRow}>
+                <Text
+                  style={[
+                    styles.handoffSummary,
+                    { color: isRefused ? theme.dangerInk : theme.soft },
+                  ]}
+                >
+                  {ev.summary}
+                </Text>
+                {canOpen ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => onOpenHandoffTarget?.(ev)}
+                    style={[
+                      styles.handoffOpenBtn,
+                      { backgroundColor: theme.canvas, borderColor: theme.lineStrong },
+                    ]}
+                  >
+                    <Text style={[styles.handoffOpenText, { color: theme.ink }]}>
+                      Open →
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            </View>
+          );
+        })}
+      </View>
+    );
+  };
+
   return (
     <KeyboardAvoidingView
       style={[styles.screen, { backgroundColor: theme.canvas }]}
@@ -136,95 +312,143 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
-        {/* Minimal Bot intro */}
-        <View style={styles.introRow}>
-          <Avatar
-            outfitId={activeCw.outfitId}
-            size={54}
-            ringColor={meta.accentHex}
-          />
-          <View style={styles.introText}>
-            <View style={styles.introNameRow}>
-              <Text style={[styles.introName, { color: theme.ink }]}>
-                {activeCw.name}
-              </Text>
-              <Pressable
-                onPress={onOpenDevices}
-                style={[
-                  styles.routingPill,
-                  {
-                    backgroundColor: theme.sunk,
-                    borderColor: theme.line,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 5,
-                  },
-                ]}
-              >
-                <View
-                  style={{
-                    width: 6,
-                    height: 6,
-                    borderRadius: 999,
-                    backgroundColor: activePlacement.online
-                      ? theme.okInk
-                      : theme.muted,
-                  }}
-                />
-                <Text style={[styles.routingPillText, { color: theme.soft }]}>
-                  {activeDeviceLabel}
+        {/* Minimal Bot or Group intro */}
+        {activeGroup ? (
+          <View style={styles.introRow}>
+            <View style={styles.groupAvatarStack}>
+              {activeGroupMembers.slice(0, 3).map((member) => (
+                <Avatar key={member.id} outfitId={member.outfitId} size={36} />
+              ))}
+            </View>
+            <View style={styles.introText}>
+              <View style={styles.introNameRow}>
+                <Text style={[styles.introName, { color: theme.ink }]}>
+                  {activeGroup.name}
                 </Text>
-              </Pressable>
-              <View
-                style={[
-                  styles.routingPill,
-                  {
-                    backgroundColor: state.eignaOnlyMode
-                      ? theme.okBg
-                      : theme.sunk,
-                    borderColor: state.eignaOnlyMode ? theme.okInk : theme.line,
-                  },
-                ]}
-              >
-                <Text
+                <View
                   style={[
-                    styles.routingPillText,
-                    { color: state.eignaOnlyMode ? theme.okInk : theme.soft },
+                    styles.routingPill,
+                    { backgroundColor: theme.sunk, borderColor: theme.line },
                   ]}
                 >
-                  {state.eignaOnlyMode
-                    ? "Private · Eigna"
-                    : "Hybrid · Private in Eigna"}
-                </Text>
+                  <Text style={[styles.routingPillText, { color: theme.soft }]}>
+                    {activeGroup.memberBotIds.length} bots
+                  </Text>
+                </View>
+              </View>
+              <View style={styles.groupMentionRow}>
+                {activeGroupMembers.map((member) => (
+                  <Pressable
+                    key={member.id}
+                    accessibilityRole="button"
+                    onPress={() => {
+                      const tag = `@${member.name} `;
+                      setDraft((prev) =>
+                        prev.includes(tag.trim()) ? prev : `${tag}${prev}`
+                      );
+                    }}
+                    style={[
+                      styles.routingPill,
+                      { backgroundColor: theme.surface2, borderColor: theme.line },
+                    ]}
+                  >
+                    <Text style={[styles.routingPillText, { color: theme.soft }]}>
+                      @{member.name}
+                    </Text>
+                  </Pressable>
+                ))}
               </View>
             </View>
-            <Text style={[styles.introSummary, { color: theme.soft }]}>
-              {activeCw.summary}
-            </Text>
           </View>
-        </View>
+        ) : (
+          <View style={styles.introRow}>
+            <Avatar
+              outfitId={activeCw.outfitId}
+              size={54}
+              ringColor={meta.accentHex}
+            />
+            <View style={styles.introText}>
+              <View style={styles.introNameRow}>
+                <Text style={[styles.introName, { color: theme.ink }]}>
+                  {activeCw.name}
+                </Text>
+                {isOrchestrator ? (
+                  <View
+                    style={[
+                      styles.routingPill,
+                      { backgroundColor: theme.infoBg, borderColor: theme.infoBg },
+                    ]}
+                  >
+                    <Text style={[styles.routingPillText, { color: theme.infoInk }]}>
+                      Orchestrator
+                    </Text>
+                  </View>
+                ) : null}
+                <Pressable
+                  onPress={onOpenDevices}
+                  style={[
+                    styles.routingPill,
+                    {
+                      backgroundColor: theme.sunk,
+                      borderColor: theme.line,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                    },
+                  ]}
+                >
+                  <View
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: 999,
+                      backgroundColor: activePlacement.online
+                        ? theme.okInk
+                        : theme.muted,
+                    }}
+                  />
+                  <Text style={[styles.routingPillText, { color: theme.soft }]}>
+                    {activeDeviceLabel}
+                  </Text>
+                </Pressable>
+              </View>
+              <Text style={[styles.introSummary, { color: theme.soft }]}>
+                {activeCw.summary}
+              </Text>
+            </View>
+          </View>
+        )}
 
         {/* Messages */}
         <View style={styles.messagesWrap}>
           {messages.map((msg) => {
             if (msg.role === "user") {
               return (
-                <View key={msg.id} style={styles.userRow}>
-                  <View
-                    style={[
-                      styles.userBubble,
-                      { backgroundColor: theme.sunk },
-                    ]}
-                  >
-                    <Text style={[styles.messageText, { color: theme.ink }]}>
-                      {msg.content}
-                    </Text>
+                <View key={msg.id} style={styles.userBlock}>
+                  <View style={styles.userRow}>
+                    <View
+                      style={[
+                        styles.userBubble,
+                        { backgroundColor: theme.sunk },
+                      ]}
+                    >
+                      <Text style={[styles.messageText, { color: theme.ink }]}>
+                        {msg.content}
+                      </Text>
+                    </View>
                   </View>
+                  {renderHandoffs(msg.handoffs)}
                 </View>
               );
             }
 
             const isHelpful = state.helpfulMessageIds.includes(msg.id);
+            const senderBot =
+              activeGroup || msg.senderBotId
+                ? state.coworkers.find(
+                    (c) => c.id === (msg.senderBotId ?? activeCw.id)
+                  )
+                : undefined;
             const receipt = msg.routingReceipt
               ? compactReceiptLabel(msg.routingReceipt)
               : (msg.engineLabel ?? null);
@@ -248,6 +472,14 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             return (
               <View key={msg.id} style={styles.assistantBlock}>
                 <View style={styles.metaRow}>
+                  {senderBot ? (
+                    <View style={styles.senderBotChip}>
+                      <Avatar outfitId={senderBot.outfitId} size={18} />
+                      <Text style={[styles.senderBotName, { color: theme.ink }]}>
+                        {senderBot.name}
+                      </Text>
+                    </View>
+                  ) : null}
                   {receipt ? (
                     <View
                       style={[
@@ -330,6 +562,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                     ) : null}
                   </View>
                 ) : null}
+
+                {renderHandoffs(msg.handoffs)}
 
                 <Text style={[styles.assistantText, { color: theme.ink }]}>
                   {msg.content}
@@ -656,34 +890,70 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         ) : null}
 
         <View style={styles.composerUtilityRow}>
-          <Pressable
-            accessibilityRole="button"
-            onPress={() => {
-              const clean = draft.trim();
-              if (!clean) {
-                setDraft("Create a ");
-                return;
-              }
-              setDraft("");
-              onTriggerSpawnFromText(clean);
-            }}
-            style={[
-              styles.spawnActionChip,
-              { backgroundColor: theme.surface2, borderColor: theme.line },
-            ]}
-          >
-            <Text style={[styles.spawnActionText, { color: theme.soft }]}>
-              Spawn Bot
-            </Text>
-          </Pressable>
+          {isOrchestrator && !activeGroup ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                const clean = draft.trim();
+                if (!clean) {
+                  setDraft("Create a ");
+                  return;
+                }
+                setDraft("");
+                onTriggerSpawnFromText(clean);
+              }}
+              style={[
+                styles.spawnActionChip,
+                { backgroundColor: theme.surface2, borderColor: theme.line },
+              ]}
+            >
+              <Text style={[styles.spawnActionText, { color: theme.soft }]}>
+                Spawn Bot
+              </Text>
+            </Pressable>
+          ) : onOpenCreateGroup ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => onOpenCreateGroup(activeCw.id)}
+              style={[
+                styles.spawnActionChip,
+                { backgroundColor: theme.surface2, borderColor: theme.line },
+              ]}
+            >
+              <Text style={[styles.spawnActionText, { color: theme.soft }]}>
+                New Group
+              </Text>
+            </Pressable>
+          ) : null}
         </View>
 
         <Composer
           value={draft}
           onChangeText={setDraft}
           onSubmit={handleSend}
-          placeholder={`Message ${activeCw.name}...`}
+          placeholder={
+            activeGroup
+              ? `Message ${activeGroup.name} (use @Bot)...`
+              : `Message ${activeCw.name}...`
+          }
           disabled={state.thinking}
+          capabilities={activeCapabilities}
+          mediaMode={mediaMode}
+          onChangeMediaMode={setMediaMode}
+          videoSize={videoSize}
+          onChangeVideoSize={setVideoSize}
+          videoSeconds={videoSeconds}
+          onChangeVideoSeconds={setVideoSeconds}
+          liveDuplexActive={activeCapabilities.audioDuplexLive && liveDuplexActive}
+          onToggleLiveDuplex={() => {
+            setLiveDuplexActive((prev) => !prev);
+            setVoiceDictationActive(false);
+          }}
+          voiceDictationActive={voiceDictationActive}
+          onToggleDictation={() => {
+            setVoiceDictationActive((prev) => !prev);
+            setLiveDuplexActive(false);
+          }}
         />
       </View>
 
@@ -696,6 +966,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         onSelectChoice={(choice) => onSelectModelChoice(activeConvId, choice)}
         onSelectReasoningEffort={(effort) =>
           onSelectReasoningEffort(activeCw.id, effort)
+        }
+        onSelectSpeedTier={
+          onSelectSpeedTier
+            ? (tier) => onSelectSpeedTier(activeCw.id, tier)
+            : undefined
         }
         onOpenHarnesses={onOpenHarnesses}
       />
@@ -1023,5 +1298,110 @@ const styles = StyleSheet.create({
   spawnActionText: {
     fontFamily: FONTS.medium,
     fontSize: 12,
+  },
+  groupAvatarStack: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
+  groupMentionRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 6,
+    marginTop: 4,
+  },
+  userBlock: {
+    gap: 8,
+  },
+  senderBotChip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingRight: 4,
+  },
+  senderBotName: {
+    fontFamily: FONTS.semibold,
+    fontSize: 12,
+  },
+  handoffList: {
+    gap: 8,
+  },
+  handoffCard: {
+    borderRadius: RADII.md,
+    borderWidth: 1,
+    padding: 10,
+    gap: 8,
+  },
+  handoffTopRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  handoffFlow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+    flex: 1,
+  },
+  handoffNode: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+    borderWidth: 1,
+    maxWidth: 150,
+  },
+  handoffNodeText: {
+    fontFamily: FONTS.medium,
+    fontSize: 11.5,
+  },
+  handoffArrowWrap: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+  },
+  handoffArrowLine: {
+    width: 18,
+    height: 2,
+    borderRadius: 999,
+  },
+  handoffArrowHead: {
+    fontSize: 10,
+  },
+  handoffStatusPill: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  handoffStatusText: {
+    fontFamily: FONTS.semibold,
+    fontSize: 10.5,
+  },
+  handoffFooterRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+  },
+  handoffSummary: {
+    fontFamily: FONTS.regular,
+    fontSize: 12,
+    lineHeight: 17,
+    flex: 1,
+  },
+  handoffOpenBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  handoffOpenText: {
+    fontFamily: FONTS.medium,
+    fontSize: 11.5,
   },
 });

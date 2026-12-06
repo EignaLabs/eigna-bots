@@ -1,7 +1,7 @@
 //! Multi-Device Presence ("Devices") and Peer-to-Peer Device Mesh over `eigna://` PQ.
 //!
 //! Every local Bot is anchored to the exact computer/device running it (for example
-//! `Omars MacBook Pro`, `Mac Studio`, `DGX Spark`, or `Cloud VM` for isolated cloud microVMs).
+//! `Alexs MacBook Pro`, `Mac Studio`, `DGX Spark`, or `Cloud VM` for isolated cloud microVMs).
 //!
 //! Zero-config 5-tier transport stack (every peer frame sealed in `eigna://` PQ encryption):
 //! 1. `Local` (`0 ms`, same machine)
@@ -178,7 +178,7 @@ pub struct WorkspaceDevice {
 }
 
 impl WorkspaceDevice {
-    /// Clean human display name for UI labels (for example `Omars MacBook Air`).
+    /// Clean human display name for UI labels (for example `Alexs MacBook Air`).
     pub fn effective_name(&self) -> String {
         let trimmed = self.display_name.trim();
         if !trimmed.is_empty() {
@@ -267,7 +267,7 @@ pub struct BotDevicePlacement {
 /// Formats an OS hostname into a crisp human-readable label.
 ///
 /// Examples:
-/// - `Omars-MacBook-Air.local` -> `Omars MacBook Air`
+/// - `Alexs-MacBook-Air.local` -> `Alexs MacBook Air`
 /// - `Mac-Studio.local` -> `Mac Studio`
 /// - `dgx-spark.ts.net` -> `dgx spark`
 pub fn normalize_device_hostname(raw: &str) -> String {
@@ -308,7 +308,7 @@ pub fn is_tailscale_cgnat_ipv4(ip: Ipv4Addr) -> bool {
 }
 
 /// Returns true when `ip` is a standard RFC 1918 private LAN address
-/// (`10.0.0.0/8`, `172.16.0.0/12`, or `192.168.0.0/16`).
+/// (`10.0.0.0/8`, `172.16.0.0/12`, or Class C private LAN).
 pub fn is_private_lan_ipv4(ip: Ipv4Addr) -> bool {
     let [a, b, _, _] = ip.octets();
     a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
@@ -350,7 +350,7 @@ pub fn same_lan_subnet(local_lan_ip: &str, target_lan_ip: &str) -> bool {
 }
 
 /// Pure interface-IP parser extracting the first Tailscale CGNAT IP (`100.64.0.0/10`) and
-/// private LAN IP (`10/8`, `172.16/12`, `192.168/16`) from OS network tool output
+/// private LAN IP (`10/8`, `172.16/12`, or Class C private LAN) from OS network tool output
 /// (macOS/BSD `ifconfig`, Linux `ip -o -4 addr show`, Windows `ipconfig`, or raw IP lines).
 pub fn parse_interface_ips(raw_output: &str) -> DetectedNetworkIps {
     let mut detected = DetectedNetworkIps::default();
@@ -1508,15 +1508,15 @@ mod tests {
 lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
 	inet 127.0.0.1 netmask 0xff000000
 en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
-	inet 192.168.1.185 netmask 0xffffff00 broadcast 192.168.1.255
+	inet 10.0.1.185 netmask 0xffffff00 broadcast 10.0.1.255
 utun9: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
-	inet 100.121.90.31 --> 100.121.90.31 netmask 0xffffffff
+	inet 100.64.0.42 --> 100.64.0.42 netmask 0xffffffff
 "#;
 
     const RECORDED_LINUX_IP_ADDR: &str = r#"
 1: lo    inet 127.0.0.1/8 scope host lo
 2: eth0    inet 10.24.8.14/24 brd 10.24.8.255 scope global eth0
-5: tailscale0    inet 100.125.204.119/32 scope global tailscale0
+5: tailscale0    inet 100.64.0.84/32 scope global tailscale0
 "#;
 
     const RECORDED_WINDOWS_IPCONFIG: &str = r#"
@@ -1572,22 +1572,25 @@ Unknown adapter Tailscale:
             model_id: None,
             harness_id: None,
             reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: crate::engines::SpeedTier::Standard,
             runtime_mode,
             cloud_vm_state,
             host_device_id: host_device_id.map(str::to_string),
+            is_orchestrator: false,
+            pinned: true,
         }
     }
 
     #[test]
     fn normalizes_device_hostnames_cleanly() {
         assert_eq!(
-            normalize_device_hostname("Omars-MacBook-Air.local"),
-            "Omars MacBook Air"
+            normalize_device_hostname("Alexs-MacBook-Air.local"),
+            "Alexs MacBook Air"
         );
         assert_eq!(normalize_device_hostname("Mac-Studio.local"), "Mac Studio");
         assert_eq!(
-            normalize_device_hostname("Omars-MacBook-Pro.local"),
-            "Omars MacBook Pro"
+            normalize_device_hostname("Alexs-MacBook-Pro.local"),
+            "Alexs MacBook Pro"
         );
         assert_eq!(normalize_device_hostname("dgx_spark.ts.net"), "dgx spark");
         assert_eq!(normalize_device_hostname("workstation.lan"), "workstation");
@@ -1613,11 +1616,11 @@ Unknown adapter Tailscale:
         assert!(!is_private_lan_ipv4(Ipv4Addr::new(169, 254, 1, 1)));
 
         let mac = parse_interface_ips(RECORDED_MACOS_IFCONFIG);
-        assert_eq!(mac.tailscale_ip.as_deref(), Some("100.121.90.31"));
-        assert_eq!(mac.lan_ip.as_deref(), Some("192.168.1.185"));
+        assert_eq!(mac.tailscale_ip.as_deref(), Some("100.64.0.42"));
+        assert_eq!(mac.lan_ip.as_deref(), Some("10.0.1.185"));
 
         let linux = parse_interface_ips(RECORDED_LINUX_IP_ADDR);
-        assert_eq!(linux.tailscale_ip.as_deref(), Some("100.125.204.119"));
+        assert_eq!(linux.tailscale_ip.as_deref(), Some("100.64.0.84"));
         assert_eq!(linux.lan_ip.as_deref(), Some("10.24.8.14"));
 
         let win = parse_interface_ips(RECORDED_WINDOWS_IPCONFIG);
@@ -1633,9 +1636,9 @@ Unknown adapter Tailscale:
 
         let local = sample_device(
             "dev-air",
-            "Omars-MacBook-Air.local",
-            Some("100.121.90.31"),
-            Some("192.168.1.185"),
+            "Alexs-MacBook-Air.local",
+            Some("100.64.0.42"),
+            Some("10.0.1.185"),
             &local_iroh,
             true,
             true,
@@ -1652,8 +1655,8 @@ Unknown adapter Tailscale:
         let ts_peer = sample_device(
             "dev-studio",
             "Mac-Studio.local",
-            Some("100.125.204.119"),
-            Some("192.168.1.20"),
+            Some("100.64.0.84"),
+            Some("10.0.1.20"),
             &peer_iroh,
             true,
             false,
@@ -1672,7 +1675,7 @@ Unknown adapter Tailscale:
             "dev-studio",
             "Mac-Studio.local",
             None,
-            Some("192.168.1.44"),
+            Some("10.0.1.44"),
             &peer_iroh,
             true,
             false,
@@ -1721,11 +1724,11 @@ Unknown adapter Tailscale:
         let _ = fs::remove_dir_all(&dir);
 
         let first =
-            load_or_create_device_identity_in(&dir, "Omars-MacBook-Air.local", "pqfp_abc123")
+            load_or_create_device_identity_in(&dir, "Alexs-MacBook-Air.local", "pqfp_abc123")
                 .unwrap();
         assert_eq!(first.schema, DEVICE_IDENTITY_SCHEMA_V1);
         assert!(first.device_id.starts_with("dev-"));
-        assert_eq!(first.display_name, "Omars MacBook Air");
+        assert_eq!(first.display_name, "Alexs MacBook Air");
         assert!(validate_iroh_node_id(&first.iroh_node_id).is_ok());
 
         #[cfg(unix)]
@@ -1741,7 +1744,7 @@ Unknown adapter Tailscale:
 
         // Reloading preserves exact device_id and deterministic iroh_node_id.
         let second =
-            load_or_create_device_identity_in(&dir, "Omars-MacBook-Air.local", "pqfp_abc123")
+            load_or_create_device_identity_in(&dir, "Alexs-MacBook-Air.local", "pqfp_abc123")
                 .unwrap();
         assert_eq!(second.device_id, first.device_id);
         assert_eq!(second.iroh_node_id, first.iroh_node_id);
@@ -1755,9 +1758,9 @@ Unknown adapter Tailscale:
         let studio_iroh = derive_device_iroh_node_id("dev-studio", "fp-studio");
         let local = sample_device(
             "dev-air",
-            "Omars-MacBook-Air.local",
-            Some("100.121.90.31"),
-            Some("192.168.1.185"),
+            "Alexs-MacBook-Air.local",
+            Some("100.64.0.42"),
+            Some("10.0.1.185"),
             &local_iroh,
             true,
             true,
@@ -1765,8 +1768,8 @@ Unknown adapter Tailscale:
         let studio = sample_device(
             "dev-studio",
             "Mac-Studio.local",
-            Some("100.125.204.119"),
-            Some("192.168.1.20"),
+            Some("100.64.0.84"),
+            Some("10.0.1.20"),
             &studio_iroh,
             true,
             false,
@@ -1781,7 +1784,7 @@ Unknown adapter Tailscale:
             None,
         );
         let local_place = resolve_bot_host_device(&local_bot, &local, &devices);
-        assert_eq!(local_place.label, "Omars MacBook Air");
+        assert_eq!(local_place.label, "Alexs MacBook Air");
         assert!(local_place.online);
         assert!(local_place.is_current_device);
         assert_eq!(local_place.transport, DeviceTransport::Local);
@@ -1844,9 +1847,9 @@ Unknown adapter Tailscale:
         let studio_iroh = derive_device_iroh_node_id("dev-studio", "fp-studio");
         let local = sample_device(
             "dev-air",
-            "Omars-MacBook-Air.local",
-            Some("100.121.90.31"),
-            Some("192.168.1.185"),
+            "Alexs-MacBook-Air.local",
+            Some("100.64.0.42"),
+            Some("10.0.1.185"),
             &local_iroh,
             true,
             true,
@@ -1867,8 +1870,8 @@ Unknown adapter Tailscale:
                     "arch": "aarch64",
                     "device_kind": "mac",
                     "iroh_node_id": studio_iroh,
-                    "tailscale_ip": "100.125.204.119",
-                    "lan_ip": "192.168.1.20",
+                    "tailscale_ip": "100.64.0.84",
+                    "lan_ip": "10.0.1.20",
                     "pq_pubkey_fingerprint": "fp-studio",
                     "hosted_bot_ids": ["cw-coding"],
                     "online": true,
@@ -1876,8 +1879,8 @@ Unknown adapter Tailscale:
                 },
                 {
                     "device_id": "dev-air",
-                    "hostname": "Omars-MacBook-Air.local",
-                    "display_name": "Omars MacBook Air",
+                    "hostname": "Alexs-MacBook-Air.local",
+                    "display_name": "Alexs MacBook Air",
                     "os": "macos",
                     "arch": "aarch64",
                     "device_kind": "mac",
@@ -1909,7 +1912,7 @@ Unknown adapter Tailscale:
         assert!(merged[0].is_current_device);
         assert_eq!(merged[1].device_id, "dev-studio");
         assert!(!merged[1].is_current_device);
-        assert_eq!(merged[1].tailscale_ip.as_deref(), Some("100.125.204.119"));
+        assert_eq!(merged[1].tailscale_ip.as_deref(), Some("100.64.0.84"));
 
         let reqs = mock.requests.borrow();
         assert_eq!(reqs.len(), 2);
@@ -1928,9 +1931,9 @@ Unknown adapter Tailscale:
 
         let local = sample_device(
             "dev-air",
-            "Omars-MacBook-Air.local",
-            Some("100.121.90.31"),
-            Some("192.168.1.185"),
+            "Alexs-MacBook-Air.local",
+            Some("100.64.0.42"),
+            Some("10.0.1.185"),
             &local_iroh,
             true,
             true,
@@ -1938,8 +1941,8 @@ Unknown adapter Tailscale:
         let studio = sample_device(
             "dev-studio",
             "Mac-Studio.local",
-            Some("100.125.204.119"),
-            Some("192.168.1.20"),
+            Some("100.64.0.84"),
+            Some("10.0.1.20"),
             &studio_iroh,
             true,
             false,
@@ -2016,8 +2019,8 @@ Unknown adapter Tailscale:
         // Confirm every single outbound HTTP body contained zero plaintext.
         let reqs = mock_fallback.requests.borrow();
         assert_eq!(reqs.len(), 4);
-        assert!(reqs[0].url.starts_with("http://100.125.204.119:47291/"));
-        assert!(reqs[1].url.starts_with("http://192.168.1.20:47291/"));
+        assert!(reqs[0].url.starts_with("http://100.64.0.84:47291/"));
+        assert!(reqs[1].url.starts_with("http://10.0.1.20:47291/"));
         assert!(reqs[2].url.contains("relay.eigna.ai/v1/iroh/peer/"));
         assert_eq!(
             reqs[3].url,
@@ -2098,8 +2101,8 @@ Unknown adapter Tailscale:
                 "device_id": "dev-mobile-1",
                 "org_id": "org-a",
                 "user_id": "usr-1",
-                "hostname": "Omars-iPhone.local",
-                "display_name": "Omars iPhone",
+                "hostname": "Alexs-iPhone.local",
+                "display_name": "Alexs iPhone",
                 "os": "ios-18",
                 "arch": "arm64",
                 "device_kind": "ios",

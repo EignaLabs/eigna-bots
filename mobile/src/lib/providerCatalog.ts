@@ -319,12 +319,12 @@ export const LOCAL_CLI_HARNESS_MODELS: Readonly<
   Record<LocalCliHarnessId, readonly string[]>
 > = {
   antigravity: [
-    "gemini-4-neon-medium",
-    "gemini-4-neon-high",
-    "gemini-4-carbon-medium",
-    "gemini-4-hydrogen-medium",
-    "claude-opus-5-5-high",
-    "claude-sonnet-5-5-medium",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "gemini-pro-orchestrator-neon",
+    "claude-opus-5-5",
+    "claude-sonnet-5-5",
   ],
   opencode: [
     "opencode/claude-opus-5",
@@ -361,14 +361,18 @@ function isValidCliModelToken(token: string): boolean {
   );
 }
 
+const AGY_EFFORT_SUFFIX_RE = /-(xhigh|ultra|medium|high|low|max)$/i;
+
 /**
- * Parses `agy models` stdout (`<id>\t<Display Name>`), skipping status lines.
+ * Parses `agy models` stdout (tab-separated or space-aligned, stripping spinner `\r` prefixes)
+ * and deduplicates suffixed effort variants into clean base model IDs.
  */
 export function parseAgyModelsOutput(raw: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
+  for (const line of raw.split(/\n/)) {
+    const afterCr = line.includes("\r") ? (line.split("\r").pop() ?? "") : line;
+    const trimmed = afterCr.trim();
     if (
       !trimmed ||
       trimmed.startsWith("Fetching") ||
@@ -377,14 +381,13 @@ export function parseAgyModelsOutput(raw: string): string[] {
     ) {
       continue;
     }
-    const id = trimmed.split("\t")[0]?.trim() ?? "";
-    if (
-      isValidCliModelToken(id) &&
-      (id.includes("-") || id.includes("/")) &&
-      !seen.has(id)
-    ) {
-      seen.add(id);
-      out.push(id);
+    const id = trimmed.split(/\s+/)[0]?.trim() ?? "";
+    if (isValidCliModelToken(id) && (id.includes("-") || id.includes("/"))) {
+      const base = id.replace(AGY_EFFORT_SUFFIX_RE, "");
+      if (base && !seen.has(base)) {
+        seen.add(base);
+        out.push(base);
+      }
     }
   }
   return out.slice(0, 80);

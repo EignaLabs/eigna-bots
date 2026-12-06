@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  ACCESS_DENIED_DEFAULT_BODY,
+  ACCESS_DENIED_TITLE,
   DEFAULT_EIGNA_GATEWAY_URL,
   DEFAULT_EIGNA_MODEL_ID,
   deleteVaultEncryptedRecord,
   EIGNA_ORIGIN_HEADER,
+  EIGNA_WAITLIST_URL,
   exchangeEignaHandoff,
   fetchEignaModels,
   fetchEignaSession,
@@ -23,6 +26,7 @@ import {
   putVaultEncryptedRecord,
   reasoningEffortLabel,
   registerVaultPublicKey,
+  sanitizeAccessDeniedCopy,
   sendEignaChatCompletion,
   startEignaHandoff,
   switchEignaOrg,
@@ -105,9 +109,16 @@ describe("Eigna Gateway API client (recorded mocks only)", () => {
     expect(refused).toEqual({
       kind: "refused",
       code: "company_not_approved",
-      message:
-        "Your account is not approved in HQ yet. Request access at app.eigna.ai.",
+      message: ACCESS_DENIED_DEFAULT_BODY,
     });
+    expect(ACCESS_DENIED_TITLE).toBe("Access Denied");
+    expect(EIGNA_WAITLIST_URL).toBe("https://eigna.ai/waitlist");
+    expect(sanitizeAccessDeniedCopy("Account pending HQ approval.")).toBe(
+      ACCESS_DENIED_DEFAULT_BODY
+    );
+    expect(sanitizeAccessDeniedCopy("Invite pending review.")).toBe(
+      "Invite pending review."
+    );
 
     const complete = await exchangeEignaHandoff(
       DEFAULT_EIGNA_GATEWAY_URL,

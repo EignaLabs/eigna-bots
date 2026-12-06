@@ -269,6 +269,60 @@ pub fn render_computer(
                                 ),
                         ),
                 )
+                .when(!state.cloud_quota.plan.allows_cloud(), |el| {
+                    el.child(
+                        div()
+                            .p_4()
+                            .rounded_xl()
+                            .bg(theme.surface_2)
+                            .border_1()
+                            .border_color(theme.line)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(220.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.ink)
+                                            .child("Eigna Cloud · Isolated VM"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .line_height(px(17.0))
+                                            .text_color(theme.soft)
+                                            .child("Run isolated Firecracker microVMs for always-on Bots while your computer sleeps. Local Bots stay free."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("shared-vm-cloud-subscribe")
+                                    .px_3p5()
+                                    .py(px(6.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.accent)
+                                    .text_color(theme.accent_ink)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.state.open_cloud_subscribe_modal();
+                                        cx.notify();
+                                    }))
+                                    .child("Subscribe"),
+                            ),
+                    )
+                })
                 // Primary Shared VM lifecycle card
                 .child(
                     div()

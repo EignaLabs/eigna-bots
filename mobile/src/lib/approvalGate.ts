@@ -132,7 +132,8 @@ export async function applyHandoffOutcomeToGate(
     return {
       state: "denied",
       code: "company_not_approved",
-      message: "Your account is not approved in HQ yet. Request access at app.eigna.ai.",
+      message:
+        "This account does not have access yet. Join the waitlist at eigna.ai/waitlist.",
     };
   }
 
@@ -186,7 +187,7 @@ export async function sealApprovedEntitlement(
 }
 
 /**
- * Restores a previously verified workspace admin approval entitlement from SecureStore so approved users
+ * Restores a previously verified workspace-approved entitlement from SecureStore so approved users
  * keep working seamlessly offline. Fails closed on missing, unapproved, or tampered data.
  */
 export async function restoreApprovedEntitlement(
@@ -249,7 +250,7 @@ export async function restoreApprovedEntitlement(
 }
 
 /**
- * Clears cached workspace admin approval entitlement and session credentials, immediately re-locking the app.
+ * Clears cached workspace admin entitlement and session credentials, immediately re-locking the app.
  */
 export async function clearApprovedEntitlement(store: KeyValueStore): Promise<void> {
   await store.deleteItem(KEY_ENTITLEMENT);

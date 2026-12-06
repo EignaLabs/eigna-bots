@@ -1,0 +1,2066 @@
+use crate::api::{BotGroup, CoWorker, GeneratedMediaKind, HandoffStatus};
+use crate::avatar::derive_coworker_bot_dna;
+use crate::engines::VideoAspectPreset;
+use crate::permissions::open_target;
+use crate::state::{AppState, BotPanelTab, SandboxRuntimeMode};
+use crate::storage::bot_workspace_dir;
+use crate::theme::{ui_mono_font_family, EignaBotsTheme};
+use crate::turns::{extract_sent_files, server_carries_turn};
+use crate::views::approvals::apply_approval_decision;
+use crate::views::chat;
+use crate::views::shell::EignaBotsShell;
+use crate::vm_runtime::{coworker_workspace_path, VmPowerState};
+use gpui::{
+    div, img, prelude::*, px, rgba, svg, AnyElement, Context, FontWeight, ObjectFit, Rgba,
+    SharedString,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivityStepState {
+    Running,
+    Waiting,
+    Recorded,
+    Blocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelActivityStep {
+    pub state: ActivityStepState,
+    pub title: String,
+    pub detail: String,
+    pub time: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelWorkspaceFile {
+    pub name: String,
+    pub note: String,
+    pub target: Option<String>,
+}
+
+/// Derives the real-time Activity timeline (`Planned -> Running -> Recorded`) for the active
+/// conversation from running turns, pending approvals, Bot/sub-agent handoffs, routing receipts,
+/// and computer lifecycle events.
+pub fn build_activity_timeline(state: &AppState, conv_id: &str) -> Vec<PanelActivityStep> {
+    let mut steps = Vec::new();
+    let is_carrying_turn = state.thinking || server_carries_turn(&state.carried_work);
+    if is_carrying_turn {
+        let label = state
+            .carried_work
+            .iter()
+            .find(|w| w.kind == "turn")
+            .and_then(|w| w.label.clone())
+            .unwrap_or_else(|| "Running active turn".into());
+        steps.push(PanelActivityStep {
+            state: ActivityStepState::Running,
+            title: label,
+            detail: "Running now".into(),
+            time: "now".into(),
+        });
+    }
+
+    for approval in state.pending_approvals_for_conversation(conv_id) {
+        steps.push(PanelActivityStep {
+            state: ActivityStepState::Waiting,
+            title: approval.title.clone(),
+            detail: "Waiting for your approval".into(),
+            time: "now".into(),
+        });
+    }
+
+    for msg in state.messages_for(conv_id).iter().rev() {
+        for handoff in msg.handoffs.iter().rev() {
+            let step_state = match handoff.status {
+                HandoffStatus::Running => ActivityStepState::Running,
+                HandoffStatus::Completed => ActivityStepState::Recorded,
+                HandoffStatus::Refused => ActivityStepState::Blocked,
+            };
+            let detail = match handoff.status {
+                HandoffStatus::Running => format!("Running · {}", handoff.summary),
+                HandoffStatus::Completed => format!("Recorded · {}", handoff.summary),
+                HandoffStatus::Refused => format!("Blocked · {}", handoff.summary),
+            };
+            steps.push(PanelActivityStep {
+                state: step_state,
+                title: format!("{} -> {}", handoff.from_bot_name, handoff.to_name),
+                detail,
+                time: msg.timestamp.clone(),
+            });
+        }
+        if msg.role == "assistant" {
+            if let Some(receipt) = msg.routing_receipt.as_deref() {
+                if let Some(compact) = chat::compact_receipt_label(receipt) {
+                    steps.push(PanelActivityStep {
+                        state: ActivityStepState::Recorded,
+                        title: compact,
+                        detail: "Recorded · Turn completed".into(),
+                        time: msg.timestamp.clone(),
+                    });
+                }
+            }
+        }
+        if steps.len() >= 8 {
+            break;
+        }
+    }
+
+    if steps.len() < 4 {
+        for ev in state.computer.recent_events.iter().take(4 - steps.len()) {
+            steps.push(PanelActivityStep {
+                state: ActivityStepState::Recorded,
+                title: ev.clone(),
+                detail: "Recorded · Computer".into(),
+                time: "session".into(),
+            });
+        }
+    }
+
+    steps.truncate(8);
+    steps
+}
+
+/// Extracts workspace/attached/generated files referenced in `conv_id` or saved in `workspace_dir`.
+pub fn extract_panel_files_with_workspace_dir(
+    state: &AppState,
+    conv_id: &str,
+    workspace_dir: Option<&std::path::Path>,
+) -> Vec<PanelWorkspaceFile> {
+    let mut files = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some((fname, snippet)) = &state.attached_file {
+        if seen.insert(fname.to_ascii_lowercase()) {
+            let target = state
+                .attached_file_meta
+                .as_ref()
+                .and_then(|m| m.path.clone());
+            files.push(PanelWorkspaceFile {
+                name: fname.clone(),
+                note: format!("Attached to draft · {} bytes", snippet.len()),
+                target,
+            });
+        }
+    }
+
+    for msg in state.messages_for(conv_id).iter().rev() {
+        if let Some(asset) = &msg.generated_media {
+            let fname = std::path::Path::new(&asset.path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&asset.path)
+                .to_string();
+            if seen.insert(fname.to_ascii_lowercase()) {
+                let note = match asset.kind {
+                    GeneratedMediaKind::Video => {
+                        let aspect = VideoAspectPreset::badge_for_size(&asset.size);
+                        match asset.seconds {
+                            Some(secs) => format!("Video · {aspect} · {secs}s · {}", msg.timestamp),
+                            None => format!("Video · {aspect} · {}", msg.timestamp),
+                        }
+                    }
+                    GeneratedMediaKind::Image => {
+                        format!("Image · {} · {}", asset.size, msg.timestamp)
+                    }
+                };
+                files.push(PanelWorkspaceFile {
+                    name: fname,
+                    note,
+                    target: Some(asset.path.clone()),
+                });
+            }
+        }
+        for sent in extract_sent_files(&msg.content) {
+            if seen.insert(sent.name.to_ascii_lowercase()) {
+                files.push(PanelWorkspaceFile {
+                    name: sent.name,
+                    note: format!("Shared in chat · {}", msg.timestamp),
+                    target: Some(sent.url),
+                });
+            }
+        }
+        for line in msg.content.lines() {
+            if let Some(start) = line.find("[Attached file:") {
+                let after = &line[start + "[Attached file:".len()..];
+                if let Some(end) = after.find(']') {
+                    let clean = after[..end].trim();
+                    if !clean.is_empty() && seen.insert(clean.to_ascii_lowercase()) {
+                        files.push(PanelWorkspaceFile {
+                            name: clean.to_string(),
+                            note: format!("Attached in thread · {}", msg.timestamp),
+                            target: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(dir) = workspace_dir {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let mut disk_files: Vec<(std::time::SystemTime, String, String, u64)> = Vec::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if fname.starts_with('.') {
+                    continue;
+                }
+                let meta = entry.metadata().ok();
+                let mtime = meta
+                    .as_ref()
+                    .and_then(|m| m.modified().ok())
+                    .unwrap_or(std::time::UNIX_EPOCH);
+                let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                disk_files.push((
+                    mtime,
+                    fname.to_string(),
+                    path.to_string_lossy().to_string(),
+                    len,
+                ));
+            }
+            disk_files.sort_by(|a, b| b.0.cmp(&a.0));
+            for (_, fname, full_path, len) in disk_files.into_iter().take(40) {
+                if seen.insert(fname.to_ascii_lowercase()) {
+                    let size_note = if len >= 1_048_576 {
+                        format!("{:.1} MB", len as f64 / 1_048_576.0)
+                    } else if len >= 1024 {
+                        format!("{} KB", len / 1024)
+                    } else {
+                        format!("{len} B")
+                    };
+                    files.push(PanelWorkspaceFile {
+                        name: fname,
+                        note: format!("Workspace file · {size_note}"),
+                        target: Some(full_path),
+                    });
+                }
+            }
+        }
+    }
+
+    files
+}
+
+/// Extracts workspace/attached files referenced in the active conversation or staged in the composer.
+pub fn extract_panel_files(state: &AppState, conv_id: &str) -> Vec<PanelWorkspaceFile> {
+    extract_panel_files_with_workspace_dir(state, conv_id, None)
+}
+
+/// Builds live monospace terminal lines from VM output, active turns, and conversation tool/handoff activity.
+pub fn build_terminal_lines(
+    state: &AppState,
+    cw_id: &str,
+    conv_id: &str,
+    host_label: &str,
+) -> Vec<(bool, String)> {
+    let ws = coworker_workspace_path(cw_id).unwrap_or_else(|_| format!("/workspace/{cw_id}"));
+    let mut lines: Vec<(bool, String)> = Vec::new();
+    lines.push((true, format!("{host_label}:{ws} $")));
+
+    if let Some(check_out) = state
+        .shared_vm_status
+        .last_check_output
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push((true, "$ uname -a && ls -la /workspace".into()));
+        for line in check_out.lines().take(12) {
+            lines.push((false, line.to_string()));
+        }
+    }
+
+    let messages = state.messages_for(conv_id);
+    for msg in messages.iter().rev().take(6).rev() {
+        for handoff in &msg.handoffs {
+            lines.push((
+                true,
+                format!(
+                    "[handoff] {} -> {} ({:?})",
+                    handoff.from_bot_name, handoff.to_name, handoff.status
+                ),
+            ));
+            lines.push((false, handoff.summary.clone()));
+        }
+        if msg.role == "assistant" {
+            // Pull compact fenced shell/code excerpts when present.
+            let mut in_fence = false;
+            let mut captured = 0usize;
+            for line in msg.content.lines() {
+                let t = line.trim();
+                if t.starts_with("```") {
+                    in_fence = !in_fence;
+                    continue;
+                }
+                if in_fence && !t.is_empty() && captured < 4 {
+                    lines.push((false, t.to_string()));
+                    captured += 1;
+                }
+            }
+        }
+    }
+
+    if state.thinking || server_carries_turn(&state.carried_work) {
+        lines.push((true, "# Bot is running the current task...".into()));
+    } else if lines.len() == 1 {
+        lines.push((
+            false,
+            "No commands executed in this session yet. Click Run VM check or ask the Bot to run a task."
+                .into(),
+        ));
+    }
+
+    lines
+}
+
+/// Renders the approved 3rd-column right sidebar (`aside.comp`, `400px`) inside every Bot or Group view.
+pub fn render_bot_right_panel(
+    shell: &EignaBotsShell,
+    theme: &EignaBotsTheme,
+    active_cw: Option<&CoWorker>,
+    active_group: Option<&BotGroup>,
+    conv_id: &str,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let state = &shell.state;
+    let (cw_id, cw_name, cw_outfit, runtime_mode) = match active_cw {
+        Some(cw) => (
+            cw.id.clone(),
+            cw.name.clone(),
+            cw.outfit_id.as_deref(),
+            cw.runtime_mode,
+        ),
+        None => (
+            "cw-general".to_string(),
+            "Eigna".to_string(),
+            Some("b01"),
+            SandboxRuntimeMode::LocalFree,
+        ),
+    };
+    let bot_dna = derive_coworker_bot_dna(&state.company, &cw_id, cw_outfit);
+    let placement = state.bot_device_placement(&cw_id);
+    let is_carrying_turn = state.thinking || server_carries_turn(&state.carried_work);
+    let vm_running = state.shared_vm_status.power_state == VmPowerState::Running;
+    let vm_busy = state.shared_vm_busy;
+    let is_local = runtime_mode == SandboxRuntimeMode::LocalFree;
+    let is_cloud = runtime_mode == SandboxRuntimeMode::EignaCloud;
+
+    let (status_label, status_bg, status_ink, show_live_dot) = if is_carrying_turn {
+        ("Running", theme.ok_bg, theme.ok_ink, true)
+    } else if vm_busy {
+        ("Waking", theme.info_bg, theme.info_ink, true)
+    } else if vm_running || placement.online {
+        ("Ready", theme.ok_bg, theme.ok_ink, false)
+    } else {
+        ("Asleep", theme.sunk, theme.muted, false)
+    };
+
+    let header_title = if active_group.is_some() {
+        "Group & Devices"
+    } else {
+        "Devices"
+    };
+
+    // Top Strip: Group Members (in Group chat) OR Bot's Device/Cloud VM placement selector
+    let top_strip: AnyElement = if let Some(group) = active_group {
+        let member_rows: Vec<_> = group
+            .member_bot_ids
+            .iter()
+            .filter_map(|id| state.coworker_by_id(id))
+            .map(|member| {
+                let dna = derive_coworker_bot_dna(
+                    &state.company,
+                    &member.id,
+                    member.outfit_id.as_deref(),
+                );
+                let mem_place = state.bot_device_placement(&member.id);
+                let member_id_open = member.id.clone();
+                let member_mention = format!("@{} ", member.name);
+                div()
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(10.0))
+                    .bg(theme.canvas)
+                    .border_1()
+                    .border_color(theme.hairline_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "panel-group-member-open-{}",
+                                member.id
+                            )))
+                            .flex_1()
+                            .min_w_0()
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.open_bot_workspace(&member_id_open, cx);
+                            }))
+                            .child(
+                                div()
+                                    .size(px(24.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .child(
+                                        img(dna.image())
+                                            .size_full()
+                                            .rounded_full()
+                                            .object_fit(ObjectFit::Cover),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.ink)
+                                            .child(member.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.muted)
+                                            .child(mem_place.label),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "panel-group-member-mention-{}",
+                                member.id
+                            )))
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(theme.surface_2)
+                            .border_1()
+                            .border_color(theme.line)
+                            .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.soft)
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                this.insert_group_mention(&member_mention, window, cx);
+                            }))
+                            .child("@Ask"),
+                    )
+            })
+            .collect();
+
+        div()
+            .p_3()
+            .rounded(px(14.0))
+            .bg(theme.surface_2)
+            .border_1()
+            .border_color(theme.line)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.ink)
+                            .child(format!("{} · Members", group.name)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.muted)
+                            .child(format!("{} bots", member_rows.len())),
+                    ),
+            )
+            .child(div().flex().flex_col().gap_1p5().children(member_rows))
+            .into_any_element()
+    } else {
+        let cw_id_local = cw_id.clone();
+        let cw_id_cloud = cw_id.clone();
+        let device_chips: Vec<_> = state
+            .workspace_devices
+            .iter()
+            .map(|dev| {
+                let dev_id = dev.device_id.clone();
+                let dev_name = dev.effective_name();
+                let dev_online = dev.online || dev.is_current_device;
+                let selected_dev =
+                    is_local && placement.device_id.as_deref() == Some(dev_id.as_str());
+                let target_bot = cw_id.clone();
+                let target_dev = dev_id.clone();
+
+                div()
+                    .id(SharedString::from(format!("bot-panel-dev-{dev_id}")))
+                    .px_2p5()
+                    .py(px(3.5))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(if selected_dev {
+                        theme.accent
+                    } else {
+                        theme.canvas
+                    })
+                    .border_1()
+                    .border_color(if selected_dev {
+                        theme.accent
+                    } else {
+                        theme.line
+                    })
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if selected_dev {
+                        theme.accent_ink
+                    } else {
+                        theme.ink
+                    })
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.assign_coworker_host_device(&target_bot, Some(target_dev.clone()), cx);
+                    }))
+                    .child(div().size(px(5.5)).rounded_full().bg(if selected_dev {
+                        theme.accent_ink
+                    } else if dev_online {
+                        theme.ok_ink
+                    } else {
+                        theme.muted
+                    }))
+                    .child(dev_name)
+            })
+            .collect();
+
+        let host_desc = if is_cloud {
+            "Isolated microVM in Eigna Cloud. Keeps running when this computer sleeps.".to_string()
+        } else {
+            format!("Runs on {}, in its own workspace.", placement.label)
+        };
+        let upgrade_note = state.cloud_upgrade_notice.clone();
+
+        div()
+            .p_3()
+            .rounded(px(14.0))
+            .bg(theme.surface_2)
+            .border_1()
+            .border_color(theme.line)
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.ink)
+                                    .child("Devices"),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.soft)
+                                    .child(div().size(px(6.0)).rounded_full().bg(
+                                        if placement.online {
+                                            theme.ok_ink
+                                        } else {
+                                            theme.muted
+                                        },
+                                    ))
+                                    .child(placement.label.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .line_height(px(15.0))
+                            .text_color(theme.muted)
+                            .child(host_desc),
+                    ),
+            )
+            // Segmented switch: This computer · Free vs Eigna Cloud · Isolated VM
+            .child(
+                div()
+                    .w_full()
+                    .p(px(2.5))
+                    .rounded(px(10.0))
+                    .bg(theme.surface_3)
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .id("bot-panel-where-local")
+                            .flex_1()
+                            .py(px(5.0))
+                            .px_2()
+                            .rounded(px(8.0))
+                            .cursor_pointer()
+                            .bg(if is_local {
+                                theme.canvas
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .border_1()
+                            .border_color(if is_local {
+                                theme.line
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .font_weight(if is_local {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if is_local { theme.ink } else { theme.soft })
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.set_coworker_runtime_mode(
+                                    &cw_id_local,
+                                    SandboxRuntimeMode::LocalFree,
+                                    cx,
+                                );
+                            }))
+                            .child("This computer · Free"),
+                    )
+                    .child(
+                        div()
+                            .id("bot-panel-where-cloud")
+                            .flex_1()
+                            .py(px(5.0))
+                            .px_2()
+                            .rounded(px(8.0))
+                            .cursor_pointer()
+                            .bg(if is_cloud {
+                                theme.canvas
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .border_1()
+                            .border_color(if is_cloud {
+                                theme.line
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .font_weight(if is_cloud {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if is_cloud { theme.ink } else { theme.soft })
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.set_coworker_runtime_mode(
+                                    &cw_id_cloud,
+                                    SandboxRuntimeMode::EignaCloud,
+                                    cx,
+                                );
+                            }))
+                            .child("Eigna Cloud · Isolated VM"),
+                    ),
+            )
+            // Devices selector chips
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .children(device_chips),
+            )
+            .when_some(upgrade_note, |el, note| {
+                el.child(
+                    div()
+                        .px_2p5()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(theme.warn_bg)
+                        .border_1()
+                        .border_color(theme.warn_ink)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.0))
+                                .line_height(px(15.0))
+                                .text_color(theme.warn_ink)
+                                .child(note),
+                        )
+                        .child(
+                            div()
+                                .id("bot-panel-cloud-subscribe")
+                                .flex_shrink_0()
+                                .px_2p5()
+                                .py(px(4.5))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.accent)
+                                .text_color(theme.accent_ink)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .whitespace_nowrap()
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.state.open_cloud_subscribe_modal();
+                                    cx.notify();
+                                }))
+                                .child("Subscribe"),
+                        ),
+                )
+            })
+            .into_any_element()
+    };
+
+    // 4 Segmented Tabs: Screen | Terminal | Files | Chats
+    let tab_bar = div()
+        .w_full()
+        .p(px(3.0))
+        .rounded(px(11.0))
+        .bg(theme.surface_2)
+        .border_1()
+        .border_color(theme.hairline_subtle)
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .children(BotPanelTab::ALL.into_iter().map(|tab| {
+            let active = state.right_panel_tab == tab;
+            div()
+                .id(SharedString::from(format!(
+                    "bot-panel-tab-{}",
+                    tab.label().to_ascii_lowercase()
+                )))
+                .flex_1()
+                .py(px(5.5))
+                .px_2()
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .bg(if active {
+                    theme.canvas
+                } else {
+                    rgba(0x00000000)
+                })
+                .border_1()
+                .border_color(if active { theme.line } else { rgba(0x00000000) })
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_1p5()
+                .whitespace_nowrap()
+                .text_size(px(11.0))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active { theme.ink } else { theme.soft })
+                .hover(|s| if active { s } else { s.text_color(theme.ink) })
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.state.set_right_panel_tab(tab);
+                    cx.notify();
+                }))
+                .child(
+                    svg()
+                        .path(tab.icon_path())
+                        .size(px(12.5))
+                        .flex_shrink_0()
+                        .text_color(if active { theme.ink } else { theme.muted }),
+                )
+                .child(div().whitespace_nowrap().child(tab.label()))
+        }));
+
+    // Active tab body
+    let tab_body: AnyElement = match state.right_panel_tab {
+        BotPanelTab::Screen => {
+            let ws_path =
+                coworker_workspace_path(&cw_id).unwrap_or_else(|_| format!("/workspace/{cw_id}"));
+            let latest_handoff = state
+                .messages_for(conv_id)
+                .iter()
+                .rev()
+                .flat_map(|m| m.handoffs.iter().rev())
+                .next()
+                .cloned();
+            let latest_reply_snippet = state
+                .messages_for(conv_id)
+                .iter()
+                .rev()
+                .find(|m| m.role == "assistant")
+                .map(|m| {
+                    m.content
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(180)
+                        .collect::<String>()
+                });
+            let vm_out_snippet = state
+                .shared_vm_status
+                .last_check_output
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.lines().take(5).collect::<Vec<_>>().join("\n"));
+
+            let has_live_surface = is_carrying_turn
+                || vm_running
+                || latest_handoff.is_some()
+                || vm_out_snippet.is_some();
+            let takeover = state.right_panel_takeover;
+            let addr_text = if is_carrying_turn {
+                format!("{} · running", placement.label)
+            } else if vm_running {
+                format!("{} · {ws_path}", placement.label)
+            } else {
+                format!("{} · standby", placement.label)
+            };
+
+            let viewport: AnyElement = if has_live_surface {
+                let active_headline = if is_carrying_turn {
+                    format!("{cw_name} is executing the current turn")
+                } else if let Some(ref h) = latest_handoff {
+                    format!("{} -> {}", h.from_bot_name, h.to_name)
+                } else if vm_running {
+                    format!("VM active on {}", placement.label)
+                } else {
+                    format!("Recent activity on {}", placement.label)
+                };
+                let active_detail = if is_carrying_turn {
+                    state
+                        .carried_work
+                        .iter()
+                        .find(|w| w.kind == "turn")
+                        .and_then(|w| w.label.clone())
+                        .unwrap_or_else(|| "Running tools and reasoning...".into())
+                } else if let Some(ref h) = latest_handoff {
+                    h.summary.clone()
+                } else if let Some(ref out) = vm_out_snippet {
+                    out.clone()
+                } else if let Some(ref snip) = latest_reply_snippet {
+                    snip.clone()
+                } else {
+                    format!("Isolated workspace ready at {ws_path}")
+                };
+
+                div()
+                    .w_full()
+                    .min_h(px(176.0))
+                    .p_3p5()
+                    .bg(theme.surface_1)
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().size(px(8.0)).rounded_full().bg(
+                                        if is_carrying_turn || vm_running {
+                                            theme.ok_ink
+                                        } else {
+                                            theme.info_ink
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.ink)
+                                            .child(active_headline),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(if takeover {
+                                        theme.info_bg
+                                    } else {
+                                        theme.surface_2
+                                    })
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if takeover {
+                                        theme.info_ink
+                                    } else {
+                                        theme.muted
+                                    })
+                                    .child(if takeover {
+                                        "Manual control"
+                                    } else if is_carrying_turn {
+                                        "Live"
+                                    } else {
+                                        "Synced"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .p_2p5()
+                            .rounded(px(10.0))
+                            .bg(theme.canvas)
+                            .border_1()
+                            .border_color(theme.hairline_subtle)
+                            .font_family(ui_mono_font_family())
+                            .text_size(px(11.0))
+                            .line_height(px(16.0))
+                            .text_color(theme.soft)
+                            .child(active_detail),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_family(ui_mono_font_family())
+                                    .text_size(px(10.5))
+                                    .text_color(theme.muted)
+                                    .child(ws_path.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("bot-panel-screen-check-btn")
+                                    .px_2p5()
+                                    .py(px(2.5))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.surface_2)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .hover(|s| {
+                                        s.bg(theme.surface_3).border_color(theme.line_strong)
+                                    })
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.ink)
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.trigger_shared_vm_check(cx);
+                                    }))
+                                    .child("Test VM"),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .min_h(px(184.0))
+                    .p_5()
+                    .bg(theme.surface_1)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .size(px(56.0))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(theme.line)
+                            .child(
+                                img(bot_dna.image())
+                                    .size_full()
+                                    .rounded_full()
+                                    .object_fit(ObjectFit::Cover),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.ink)
+                            .text_center()
+                            .child(format!("Ready on {}", placement.label)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(px(17.0))
+                            .text_color(theme.muted)
+                            .text_center()
+                            .child(format!(
+                                "When a task needs a browser, terminal or files, {cw_name} works here and you can watch every step."
+                            )),
+                    )
+                    .child(
+                        div()
+                            .pt_1()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("bot-panel-idle-wake-btn")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.accent)
+                                    .text_color(theme.accent_ink)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.trigger_wake_shared_vm(cx);
+                                    }))
+                                    .child("Wake now"),
+                            )
+                            .child(
+                                div()
+                                    .id("bot-panel-idle-test-btn")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.surface_2)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .hover(|s| {
+                                        s.bg(theme.surface_3).border_color(theme.line_strong)
+                                    })
+                                    .text_color(theme.ink)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.trigger_shared_vm_check(cx);
+                                    }))
+                                    .child("Test VM"),
+                            ),
+                    )
+                    .into_any_element()
+            };
+
+            let control_strip = div()
+                .w_full()
+                .px_3()
+                .py_2()
+                .bg(theme.surface_2)
+                .border_t_1()
+                .border_color(theme.hairline_subtle)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(theme.soft)
+                        .child(if !has_live_surface {
+                            format!("Standing by on {}.", placement.label)
+                        } else if takeover {
+                            "You have control.".to_string()
+                        } else {
+                            format!("{cw_name} has control.")
+                        }),
+                )
+                .child(if has_live_surface {
+                    div()
+                        .id("bot-panel-takeover-btn")
+                        .flex_shrink_0()
+                        .px_2p5()
+                        .py(px(3.5))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(if takeover { theme.accent } else { theme.canvas })
+                        .border_1()
+                        .border_color(if takeover {
+                            theme.accent
+                        } else {
+                            theme.line_strong
+                        })
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if takeover {
+                            theme.accent_ink
+                        } else {
+                            theme.ink
+                        })
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.state.right_panel_takeover = !this.state.right_panel_takeover;
+                            this.state.status_banner = Some(if this.state.right_panel_takeover {
+                                "You have control of the computer panel.".into()
+                            } else {
+                                "Returned control to the Bot.".into()
+                            });
+                            cx.notify();
+                        }))
+                        .child(if takeover { "Give back" } else { "Take over" })
+                        .into_any_element()
+                } else {
+                    div()
+                        .id("bot-panel-ctl-wake-btn")
+                        .flex_shrink_0()
+                        .px_2p5()
+                        .py(px(3.5))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(theme.canvas)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.ink)
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.trigger_wake_shared_vm(cx);
+                        }))
+                        .child("Wake now")
+                        .into_any_element()
+                });
+
+            let pending_approvals = state.pending_approvals_for_conversation(conv_id);
+            let approval_cards: Vec<_> = pending_approvals
+                .into_iter()
+                .map(|item| {
+                    let approve_id = item.id.clone();
+                    let deny_id = item.id.clone();
+                    div()
+                        .p_3()
+                        .rounded(px(12.0))
+                        .bg(theme.warn_bg)
+                        .border_1()
+                        .border_color(theme.warn_ink)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink)
+                                        .child(item.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(theme.canvas)
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.warn_ink)
+                                        .child("Approval"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .line_height(px(16.0))
+                                .text_color(theme.soft)
+                                .child(item.detail.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "panel-approve-{}",
+                                            item.id
+                                        )))
+                                        .px_3()
+                                        .py(px(4.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.accent)
+                                        .text_color(theme.accent_ink)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            apply_approval_decision(
+                                                &mut this.state,
+                                                &approve_id,
+                                                true,
+                                            );
+                                            this.persist_state();
+                                            cx.notify();
+                                        }))
+                                        .child("Allow once"),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("panel-deny-{}", item.id)))
+                                        .px_3()
+                                        .py(px(4.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.canvas)
+                                        .border_1()
+                                        .border_color(theme.line_strong)
+                                        .text_color(theme.ink)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            apply_approval_decision(
+                                                &mut this.state,
+                                                &deny_id,
+                                                false,
+                                            );
+                                            this.persist_state();
+                                            cx.notify();
+                                        }))
+                                        .child("Deny"),
+                                ),
+                        )
+                })
+                .collect();
+
+            let activity_steps = build_activity_timeline(state, conv_id);
+            let activity_rows: Vec<_> = activity_steps
+                .into_iter()
+                .map(|step| {
+                    let dot_color: Rgba = match step.state {
+                        ActivityStepState::Running => theme.info_ink,
+                        ActivityStepState::Waiting => theme.warn_ink,
+                        ActivityStepState::Recorded => theme.ok_ink,
+                        ActivityStepState::Blocked => theme.danger_ink,
+                    };
+                    div()
+                        .w_full()
+                        .py_1p5()
+                        .flex()
+                        .items_start()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_start()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .mt(px(5.0))
+                                        .size(px(6.5))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(dot_color),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ink)
+                                                .child(step.title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.muted)
+                                                .child(step.detail),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(ui_mono_font_family())
+                                .text_size(px(10.5))
+                                .text_color(theme.ink_faint)
+                                .child(step.time),
+                        )
+                })
+                .collect();
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_3p5()
+                // Live screen frame
+                .child(
+                    div()
+                        .w_full()
+                        .rounded(px(14.0))
+                        .overflow_hidden()
+                        .bg(theme.canvas)
+                        .border_1()
+                        .border_color(if takeover { theme.accent } else { theme.line })
+                        .flex()
+                        .flex_col()
+                        // Window chrome bar
+                        .child(
+                            div()
+                                .w_full()
+                                .px_3()
+                                .py_2()
+                                .bg(theme.surface_2)
+                                .border_b_1()
+                                .border_color(theme.hairline_subtle)
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .size(px(20.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .child(
+                                            img(bot_dna.image())
+                                                .size_full()
+                                                .rounded_full()
+                                                .object_fit(ObjectFit::Cover),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink)
+                                        .child(cw_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_md()
+                                        .bg(theme.canvas)
+                                        .border_1()
+                                        .border_color(theme.hairline_subtle)
+                                        .truncate()
+                                        .font_family(ui_mono_font_family())
+                                        .text_size(px(10.5))
+                                        .text_color(theme.muted)
+                                        .child(addr_text),
+                                ),
+                        )
+                        .child(viewport)
+                        .child(control_strip),
+                )
+                .children(approval_cards)
+                // Activity timeline (Planned -> Running -> Recorded)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink)
+                                        .child("Activity"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.muted)
+                                        .child("Planned, then recorded"),
+                                ),
+                        )
+                        .child(if activity_rows.is_empty() {
+                            div()
+                                .py_2()
+                                .text_xs()
+                                .text_color(theme.muted)
+                                .child("No recorded steps in this session yet.")
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .children(activity_rows)
+                                .into_any_element()
+                        }),
+                )
+                .into_any_element()
+        }
+        BotPanelTab::Terminal => {
+            let term_lines = build_terminal_lines(state, &cw_id, conv_id, &placement.label);
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child("Live terminal"),
+                        )
+                        .child(
+                            div()
+                                .id("bot-panel-term-run-check")
+                                .px_2p5()
+                                .py(px(3.5))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.line)
+                                .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.trigger_shared_vm_check(cx);
+                                }))
+                                .child("Run VM check"),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_h(px(220.0))
+                        .p_3()
+                        .rounded(px(12.0))
+                        .bg(theme.sunk)
+                        .border_1()
+                        .border_color(theme.line)
+                        .font_family(ui_mono_font_family())
+                        .text_size(px(11.0))
+                        .line_height(px(17.0))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(term_lines.into_iter().map(|(is_cmd, text)| {
+                            div()
+                                .text_color(if is_cmd { theme.ink } else { theme.soft })
+                                .font_weight(if is_cmd {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .child(text)
+                        })),
+                )
+                .into_any_element()
+        }
+        BotPanelTab::Files => {
+            let local_ws_dir = bot_workspace_dir(&cw_id).ok();
+            let files =
+                extract_panel_files_with_workspace_dir(state, conv_id, local_ws_dir.as_deref());
+            let ws_path =
+                coworker_workspace_path(&cw_id).unwrap_or_else(|_| format!("/workspace/{cw_id}"));
+            let file_rows: Vec<_> = files
+                .into_iter()
+                .enumerate()
+                .map(|(idx, f)| {
+                    let open_url = f.target.clone();
+                    let fname_status = f.name.clone();
+                    div()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(10.0))
+                        .bg(theme.surface_2)
+                        .border_1()
+                        .border_color(theme.hairline_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    svg()
+                                        .path("icons/folder.svg")
+                                        .size(px(14.0))
+                                        .text_color(theme.muted),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ink)
+                                                .child(f.name),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(10.5))
+                                                .text_color(theme.muted)
+                                                .child(f.note),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("bot-panel-file-open-{idx}")))
+                                .flex_shrink_0()
+                                .px_2()
+                                .py(px(2.5))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.canvas)
+                                .border_1()
+                                .border_color(theme.line)
+                                .hover(|s| s.border_color(theme.line_strong))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    if let Some(ref target) = open_url {
+                                        if let Err(err) = open_target(target) {
+                                            this.state.status_banner = Some(err);
+                                        }
+                                    } else {
+                                        this.state.status_banner =
+                                            Some(format!("File in session: {fname_status}"));
+                                    }
+                                    cx.notify();
+                                }))
+                                .child("Open"),
+                        )
+                })
+                .collect();
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child("Workspace files"),
+                        )
+                        .child(
+                            div()
+                                .font_family(ui_mono_font_family())
+                                .text_size(px(10.5))
+                                .text_color(theme.muted)
+                                .child(ws_path),
+                        ),
+                )
+                .child(if file_rows.is_empty() {
+                    div()
+                        .p_4()
+                        .rounded(px(12.0))
+                        .bg(theme.surface_2)
+                        .border_1()
+                        .border_color(theme.hairline_subtle)
+                        .text_xs()
+                        .line_height(px(18.0))
+                        .text_color(theme.muted)
+                        .child(format!(
+                            "Files created, modified, or attached in {cw_name}'s session appear here."
+                        ))
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .children(file_rows)
+                        .into_any_element()
+                })
+                .into_any_element()
+        }
+        BotPanelTab::Conversations => {
+            let scoped_convs = if let Some(group) = active_group {
+                state.conversations_for_group(&group.id)
+            } else {
+                state.conversations_for_bot(&cw_id)
+            };
+            let new_group_id = active_group.map(|g| g.id.clone());
+            let new_bot_id = cw_id.clone();
+
+            let conv_rows: Vec<_> = scoped_convs
+                .iter()
+                .map(|c| {
+                    let is_active_conv = c.id == conv_id;
+                    let target_conv_id = c.id.clone();
+                    let msg_count = state.messages_for(&c.id).len();
+                    let count_label = if msg_count == 1 {
+                        "1 msg".to_string()
+                    } else {
+                        format!("{msg_count} msgs")
+                    };
+
+                    div()
+                        .id(SharedString::from(format!("bot-panel-conv-{}", c.id)))
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(10.0))
+                        .cursor_pointer()
+                        .bg(if is_active_conv {
+                            theme.surface_3
+                        } else {
+                            theme.surface_2
+                        })
+                        .border_1()
+                        .border_color(if is_active_conv {
+                            theme.line_strong
+                        } else {
+                            theme.hairline_subtle
+                        })
+                        .hover(|s| {
+                            if is_active_conv {
+                                s
+                            } else {
+                                s.bg(theme.surface_3)
+                            }
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            chat::select_conversation(&mut this.state, &target_conv_id);
+                            this.state.route = crate::state::Route::Chat;
+                            this.update_composer_placeholder(cx);
+                            this.persist_state();
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .child(c.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(ui_mono_font_family())
+                                        .text_size(px(10.5))
+                                        .text_color(theme.muted)
+                                        .child(c.updated_at.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.muted)
+                                        .child(c.preview.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_1p5()
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(theme.canvas)
+                                        .text_size(px(10.0))
+                                        .text_color(theme.soft)
+                                        .child(count_label),
+                                ),
+                        )
+                })
+                .collect();
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child(format!("Conversations ({})", conv_rows.len())),
+                        )
+                        .child(
+                            div()
+                                .id("bot-panel-new-conv")
+                                .px_2p5()
+                                .py(px(4.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.accent)
+                                .text_color(theme.accent_ink)
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    if let Some(ref gid) = new_group_id {
+                                        this.start_new_group_conversation(gid, window, cx);
+                                    } else {
+                                        this.start_new_conversation(
+                                            Some(new_bot_id.clone()),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                }))
+                                .child(
+                                    svg()
+                                        .path("icons/plus.svg")
+                                        .size(px(11.5))
+                                        .text_color(theme.accent_ink),
+                                )
+                                .child("New conversation"),
+                        ),
+                )
+                .child(if conv_rows.is_empty() {
+                    div()
+                        .p_3()
+                        .rounded(px(10.0))
+                        .bg(theme.surface_2)
+                        .text_xs()
+                        .text_color(theme.muted)
+                        .child("No conversations yet.")
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .children(conv_rows)
+                        .into_any_element()
+                })
+                .into_any_element()
+        }
+    };
+
+    // Root right panel container (`aside.comp`, ~400px)
+    div()
+        .id("bot-right-panel")
+        .w(px(400.0))
+        .h_full()
+        .flex_shrink_0()
+        .bg(theme.surface_1)
+        .border_l_1()
+        .border_color(theme.hairline_subtle)
+        .flex()
+        .flex_col()
+        // Header row (`Computer & Devices` + live status chip + close)
+        .child(
+            div()
+                .h(px(52.0))
+                .px_4()
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(theme.hairline_subtle)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child(header_title),
+                        )
+                        .child(
+                            div()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(status_bg)
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(status_ink)
+                                .when(show_live_dot, |el| {
+                                    el.child(div().size(px(5.5)).rounded_full().bg(status_ink))
+                                })
+                                .child(status_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("bot-panel-close")
+                        .size(px(26.0))
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.surface_2))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(theme.muted)
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.state.right_panel_open = false;
+                            cx.notify();
+                        }))
+                        .child("×"),
+                ),
+        )
+        // Scrollable panel body
+        .child(
+            div()
+                .id("bot-right-panel-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_4()
+                .flex()
+                .flex_col()
+                .gap_3p5()
+                .child(top_strip)
+                .child(tab_bar)
+                .child(tab_body),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{BotHandoffEvent, ChatMessage, HandoffKind};
+
+    #[test]
+    fn activity_timeline_and_files_derive_from_real_conversation_state() {
+        let mut state = AppState::bootstrap();
+        let conv_id = state.selected_conversation_id.clone();
+
+        state.push_message(
+            &conv_id,
+            ChatMessage {
+                id: "m-1".into(),
+                role: "user".into(),
+                content: "Check [Attached file: notes.md]\nSummary".into(),
+                timestamp: "10:01".into(),
+                engine_label: None,
+                routing_receipt: None,
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
+            },
+        );
+        state.push_message(
+            &conv_id,
+            ChatMessage {
+                id: "m-2".into(),
+                role: "assistant".into(),
+                content: "Done! Saved [report.pdf](https://eigna.ai/files/report.pdf).".into(),
+                timestamp: "10:02".into(),
+                engine_label: Some("Eigna Base".into()),
+                routing_receipt: Some("Eigna Base · Private".into()),
+                reasoning_content: None,
+                handoffs: vec![BotHandoffEvent {
+                    id: "h-1".into(),
+                    from_bot_id: "cw-general".into(),
+                    from_bot_name: "General Assistant".into(),
+                    to_bot_id: Some("cw-coding".into()),
+                    to_name: "Coding Bot".into(),
+                    kind: HandoffKind::BotToBot,
+                    status: HandoffStatus::Completed,
+                    summary: "Reviewed diff cleanly.".into(),
+                    target_conversation_id: None,
+                    target_group_id: None,
+                }],
+                sender_bot_id: Some("cw-general".into()),
+                generated_media: None,
+            },
+        );
+
+        let steps = build_activity_timeline(&state, &conv_id);
+        assert!(steps
+            .iter()
+            .any(|s| s.title == "General Assistant -> Coding Bot"
+                && s.state == ActivityStepState::Recorded));
+
+        let files = extract_panel_files(&state, &conv_id);
+        let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"notes.md"));
+        assert!(names.contains(&"report.pdf"));
+
+        let term = build_terminal_lines(&state, "cw-general", &conv_id, "MacBook Pro");
+        assert!(term
+            .iter()
+            .any(|(_, l)| l.contains("[handoff] General Assistant -> Coding Bot")));
+    }
+
+    #[test]
+    fn panel_files_surface_generated_media_assets_and_bot_workspace_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "eigna-panel-files-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let disk_png = tmp.join("image-123.png");
+        std::fs::write(&disk_png, b"\x89PNG\r\n\x1a\n").unwrap();
+
+        let mut state = AppState::bootstrap();
+        let conv_id = state.selected_conversation_id.clone();
+        let video_path = tmp.join("video-vid_7.mp4").to_string_lossy().to_string();
+        state.push_message(
+            &conv_id,
+            ChatMessage {
+                id: "m-vid".into(),
+                role: "assistant".into(),
+                content: "Generated 9:16 · 3s video.".into(),
+                timestamp: "Just now".into(),
+                engine_label: Some("Acme Video".into()),
+                routing_receipt: Some("Acme Video · Video".into()),
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: Some("cw-general".into()),
+                generated_media: Some(crate::api::GeneratedMediaAsset {
+                    kind: GeneratedMediaKind::Video,
+                    path: video_path.clone(),
+                    size: "480x832".into(),
+                    seconds: Some(3),
+                    prompt: "Sunset reel".into(),
+                    model_id: "studio-video-v1".into(),
+                }),
+            },
+        );
+
+        let files = extract_panel_files_with_workspace_dir(&state, &conv_id, Some(&tmp));
+        assert!(files.iter().any(|f| {
+            f.name == "video-vid_7.mp4"
+                && f.target.as_deref() == Some(video_path.as_str())
+                && f.note.contains("9:16")
+                && f.note.contains("3s")
+        }));
+        assert!(files.iter().any(|f| f.name == "image-123.png"));
+
+        // Verify platform reveal command specs.
+        assert_eq!(
+            crate::permissions::reveal_path_command_spec("/tmp/video.mp4", "macos"),
+            ("open", vec!["-R".into(), "/tmp/video.mp4".into()])
+        );
+        assert_eq!(
+            crate::permissions::reveal_path_command_spec("/tmp/video.mp4", "linux"),
+            ("xdg-open", vec!["/tmp".into()])
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

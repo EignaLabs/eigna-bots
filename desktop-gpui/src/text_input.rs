@@ -334,8 +334,10 @@ impl TextInputState {
             return 0;
         }
         trimmed
-            .rfind(|c: char| c.is_whitespace())
-            .map(|i| i + 1)
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0)
     }
 }
@@ -680,5 +682,11 @@ mod tests {
             secret.handle_key_input("c", Some("c"), true, false, false, false),
             TextKeyOutcome::Ignored
         );
+
+        // Option+Backspace over multi-byte Unicode whitespace (NBSP) must stay on a char boundary.
+        let mut nbsp = TextInputState::new("Prompt");
+        nbsp.insert_str("hola\u{00A0}diseño");
+        assert!(nbsp.backspace(true, false));
+        assert_eq!(nbsp.text, "hola\u{00A0}");
     }
 }

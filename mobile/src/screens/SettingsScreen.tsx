@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import {
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -40,7 +41,15 @@ import {
   getProviderSpec,
   ProviderId,
 } from "../lib/providerCatalog";
-import { FONTS, RADII, ThemeMode } from "../theme/tokens";
+import {
+  FONTS,
+  fontSetForFamily,
+  RADII,
+  ThemeMode,
+  UI_FONT_OPTIONS,
+  UiFontFamily,
+  uiFontOptionFor,
+} from "../theme/tokens";
 import { useTheme } from "../theme/ThemeContext";
 import { PluginsScreen } from "./PluginsScreen";
 import { SharedVmScreen } from "./SharedVmScreen";
@@ -49,7 +58,7 @@ interface SettingsScreenProps {
   state: AppState;
   onSelectTab: (tab: SettingsTab) => void;
   onSetTheme: (mode: ThemeMode) => void;
-  onToggleEignaOnly: () => void;
+  onSetUiFont: (font: UiFontFamily) => void;
   onToggleAutoRouter: () => void;
   onToggleLearnExternal: () => void;
   onSyncLearningBucket: () => void;
@@ -78,6 +87,7 @@ interface SettingsScreenProps {
   onSyncDevices: () => void;
   onAssignBotDevice: (coworkerId: string, deviceId: string | null) => void;
   onSetBotRuntimeMode: (coworkerId: string, mode: SandboxRuntimeMode) => void;
+  onOpenCloudSubscribe: () => void;
 }
 
 /**
@@ -88,7 +98,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   state,
   onSelectTab,
   onSetTheme,
-  onToggleEignaOnly,
+  onSetUiFont,
   onToggleAutoRouter,
   onToggleLearnExternal,
   onSyncLearningBucket,
@@ -113,6 +123,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onSyncDevices,
   onAssignBotDevice,
   onSetBotRuntimeMode,
+  onOpenCloudSubscribe,
 }) => {
   const { theme } = useTheme();
   const [gatewayInput, setGatewayInput] = useState(state.gatewayUrl);
@@ -373,7 +384,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
             </View>
           </View>
 
-          {/* Privacy card (clear Private mode + Auto routing copy) */}
+          {/* Privacy card (Auto routing + cross-harness learning) */}
           <View
             style={[
               styles.card,
@@ -384,84 +395,12 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               <Text style={[styles.cardTitle, { color: theme.ink }]}>
                 Privacy
               </Text>
-              <View
-                style={[
-                  styles.pillBadge,
-                  {
-                    backgroundColor: state.eignaOnlyMode
-                      ? theme.okBg
-                      : theme.sunk,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.pillBadgeText,
-                    { color: state.eignaOnlyMode ? theme.okInk : theme.soft },
-                  ]}
-                >
-                  {state.eignaOnlyMode ? "Private" : "Hybrid"}
-                </Text>
-              </View>
             </View>
 
             <Text style={[styles.toggleSub, { color: theme.soft }]}>
               Private work stays on Eigna. Public tasks can use external
               harnesses in one unified interface behind the Privacy Firewall.
             </Text>
-
-            <View
-              style={[
-                styles.toggleCard,
-                {
-                  backgroundColor: state.eignaOnlyMode
-                    ? theme.okBg
-                    : theme.sunk,
-                  borderColor: state.eignaOnlyMode ? theme.okInk : theme.line,
-                },
-              ]}
-            >
-              <View style={styles.toggleCopy}>
-                <Text style={[styles.toggleTitle, { color: theme.ink }]}>
-                  Private mode
-                </Text>
-                <Text
-                  style={[
-                    styles.toggleSub,
-                    { color: state.eignaOnlyMode ? theme.okInk : theme.soft },
-                  ]}
-                >
-                  {state.eignaOnlyMode
-                    ? "Only your Eigna models run. External harnesses are blocked."
-                    : "External harnesses allowed. Sensitive data is masked automatically."}
-                </Text>
-              </View>
-              <Pressable
-                onPress={onToggleEignaOnly}
-                style={[
-                  styles.smallPill,
-                  {
-                    backgroundColor: state.eignaOnlyMode
-                      ? theme.okInk
-                      : theme.surface,
-                    borderColor: state.eignaOnlyMode
-                      ? theme.okInk
-                      : theme.lineStrong,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    styles.smallPillText,
-                    {
-                      color: state.eignaOnlyMode ? theme.accentInk : theme.ink,
-                    },
-                  ]}
-                >
-                  {state.eignaOnlyMode ? "ON" : "OFF"}
-                </Text>
-              </Pressable>
-            </View>
 
             <View
               style={[
@@ -641,6 +580,95 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   );
                 })}
               </View>
+            </View>
+
+            <View
+              style={[
+                styles.fontSectionDivider,
+                { backgroundColor: theme.hairlineSubtle },
+              ]}
+            />
+
+            <View style={styles.fontHeaderRow}>
+              <Text style={[styles.fontSectionLabel, { color: theme.ink }]}>
+                Font
+              </Text>
+              <Text style={[styles.fontActiveLabel, { color: theme.muted }]}>
+                {uiFontOptionFor(state.uiFont).label}
+              </Text>
+            </View>
+
+            <View style={styles.fontGrid}>
+              {UI_FONT_OPTIONS.map((opt) => {
+                const active = state.uiFont === opt.id;
+                const previewFonts = fontSetForFamily(opt.id, Platform.OS);
+                return (
+                  <Pressable
+                    key={opt.id}
+                    onPress={() => onSetUiFont(opt.id)}
+                    style={[
+                      styles.fontCard,
+                      {
+                        backgroundColor: active ? theme.raised : theme.sunk,
+                        borderColor: active ? theme.accent : theme.line,
+                      },
+                    ]}
+                  >
+                    <View style={styles.fontCardHeader}>
+                      <Text
+                        style={[
+                          styles.fontCardTitle,
+                          {
+                            color: theme.ink,
+                            fontFamily: previewFonts.semibold,
+                          },
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                      {active ? (
+                        <View
+                          style={[
+                            styles.fontActiveBadge,
+                            { backgroundColor: theme.accent },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.fontActiveBadgeText,
+                              { color: theme.accentInk },
+                            ]}
+                          >
+                            Active
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+                    <Text
+                      style={[
+                        styles.fontCardSample,
+                        {
+                          color: theme.soft,
+                          fontFamily: previewFonts.regular,
+                        },
+                      ]}
+                    >
+                      {opt.sample}
+                    </Text>
+                    <Text
+                      style={[
+                        styles.fontCardSubtitle,
+                        {
+                          color: theme.muted,
+                          fontFamily: previewFonts.regular,
+                        },
+                      ]}
+                    >
+                      {opt.subtitle}
+                    </Text>
+                  </Pressable>
+                );
+              })}
             </View>
           </View>
 
@@ -1031,6 +1059,22 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                         auto-pause.
                       </Text>
                     </View>
+                    <Pressable
+                      onPress={onOpenCloudSubscribe}
+                      style={[
+                        styles.primaryPill,
+                        { backgroundColor: theme.accent },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.primaryPillText,
+                          { color: theme.accentInk },
+                        ]}
+                      >
+                        Subscribe
+                      </Text>
+                    </Pressable>
                   </View>
                 ) : null}
               </View>
@@ -1065,7 +1109,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 value={`${EIGNA_PROTOCOL_HEADER}: ${EIGNA_PROTOCOL_VERSION}`}
               />
               <SpecRow label="Vault URI" value={buildLocalVaultUri()} />
-              <SpecRow label="Auth" value="PKCE S256 · HQ Whitelist" />
+              <SpecRow label="Auth" value="PKCE S256 · Workspace Approval" />
               <SpecRow
                 label="Offline receipt"
                 value={
@@ -1502,6 +1546,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           onSleep={onSleepVm}
           onRunCheck={onRunVmCheck}
           onReset={onResetVm}
+          onOpenCloudSubscribe={onOpenCloudSubscribe}
         />
       ) : null}
 
@@ -1695,6 +1740,63 @@ const styles = StyleSheet.create({
   appearancePills: {
     flexDirection: "row",
     gap: 7,
+  },
+  fontSectionDivider: {
+    height: 1,
+    width: "100%",
+  },
+  fontHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+  },
+  fontSectionLabel: {
+    fontFamily: FONTS.medium,
+    fontSize: 13,
+  },
+  fontActiveLabel: {
+    fontFamily: FONTS.regular,
+    fontSize: 12,
+  },
+  fontGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  fontCard: {
+    flexGrow: 1,
+    flexBasis: "47%",
+    minWidth: 140,
+    borderWidth: 1,
+    borderRadius: RADII.md,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 3,
+  },
+  fontCardHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 6,
+  },
+  fontCardTitle: {
+    fontSize: 13.5,
+    fontWeight: "600",
+  },
+  fontActiveBadge: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: RADII.pill,
+  },
+  fontActiveBadgeText: {
+    fontSize: 10,
+    fontWeight: "600",
+  },
+  fontCardSample: {
+    fontSize: 12.5,
+  },
+  fontCardSubtitle: {
+    fontSize: 11,
   },
   subHeaderRow: {
     flexDirection: "row",

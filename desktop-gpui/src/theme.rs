@@ -1,11 +1,174 @@
-use gpui::{rgb, rgba, App, Global, Rgba};
+use crate::engines::EngineKind;
+use gpui::{rgb, rgba, App, AssetSource, Global, Rgba, SharedString};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+
+const INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+const INTER_MEDIUM_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
+const INTER_SEMIBOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
+const INTER_BOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Bold.ttf");
+
+const GEIST_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Geist-Regular.ttf");
+const GEIST_MEDIUM_TTF: &[u8] = include_bytes!("../assets/fonts/Geist-Medium.ttf");
+const GEIST_SEMIBOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Geist-SemiBold.ttf");
+const GEIST_BOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Geist-Bold.ttf");
+
+const IBM_PLEX_SANS_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf");
+const IBM_PLEX_SANS_MEDIUM_TTF: &[u8] = include_bytes!("../assets/fonts/IBMPlexSans-Medium.ttf");
+const IBM_PLEX_SANS_SEMIBOLD_TTF: &[u8] =
+    include_bytes!("../assets/fonts/IBMPlexSans-SemiBold.ttf");
+const IBM_PLEX_SANS_BOLD_TTF: &[u8] = include_bytes!("../assets/fonts/IBMPlexSans-Bold.ttf");
 
 const ONEST_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Onest-Regular.ttf");
 const ONEST_MEDIUM_TTF: &[u8] = include_bytes!("../assets/fonts/Onest-Medium.ttf");
 const ONEST_SEMIBOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Onest-SemiBold.ttf");
 const ONEST_BOLD_TTF: &[u8] = include_bytes!("../assets/fonts/Onest-Bold.ttf");
+
+const ICON_SETTINGS_SVG: &[u8] = include_bytes!("../assets/icons/settings.svg");
+const ICON_LAPTOP_SVG: &[u8] = include_bytes!("../assets/icons/laptop.svg");
+const ICON_REFRESH_CW_SVG: &[u8] = include_bytes!("../assets/icons/refresh-cw.svg");
+const ICON_SUN_SVG: &[u8] = include_bytes!("../assets/icons/sun.svg");
+const ICON_MOON_SVG: &[u8] = include_bytes!("../assets/icons/moon.svg");
+const ICON_LOG_OUT_SVG: &[u8] = include_bytes!("../assets/icons/log-out.svg");
+const ICON_LOG_IN_SVG: &[u8] = include_bytes!("../assets/icons/log-in.svg");
+const ICON_PLUS_SVG: &[u8] = include_bytes!("../assets/icons/plus.svg");
+const ICON_USERS_SVG: &[u8] = include_bytes!("../assets/icons/users.svg");
+const ICON_BOT_SVG: &[u8] = include_bytes!("../assets/icons/bot.svg");
+const ICON_PIN_SVG: &[u8] = include_bytes!("../assets/icons/pin.svg");
+const ICON_PANEL_RIGHT_SVG: &[u8] = include_bytes!("../assets/icons/panel-right.svg");
+const ICON_MONITOR_SVG: &[u8] = include_bytes!("../assets/icons/monitor.svg");
+const ICON_TERMINAL_SVG: &[u8] = include_bytes!("../assets/icons/terminal.svg");
+const ICON_FOLDER_SVG: &[u8] = include_bytes!("../assets/icons/folder.svg");
+const ICON_MESSAGE_SQUARE_SVG: &[u8] = include_bytes!("../assets/icons/message-square.svg");
+const ICON_ARROW_RIGHT_SVG: &[u8] = include_bytes!("../assets/icons/arrow-right.svg");
+const ICON_ZAP_SVG: &[u8] = include_bytes!("../assets/icons/zap.svg");
+
+/// Embedded vector SVG icons served to GPUI `svg().path(...)` without filesystem dependencies.
+pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 18] = [
+    ("icons/settings.svg", ICON_SETTINGS_SVG),
+    ("icons/laptop.svg", ICON_LAPTOP_SVG),
+    ("icons/refresh-cw.svg", ICON_REFRESH_CW_SVG),
+    ("icons/sun.svg", ICON_SUN_SVG),
+    ("icons/moon.svg", ICON_MOON_SVG),
+    ("icons/log-out.svg", ICON_LOG_OUT_SVG),
+    ("icons/log-in.svg", ICON_LOG_IN_SVG),
+    ("icons/plus.svg", ICON_PLUS_SVG),
+    ("icons/users.svg", ICON_USERS_SVG),
+    ("icons/bot.svg", ICON_BOT_SVG),
+    ("icons/pin.svg", ICON_PIN_SVG),
+    ("icons/panel-right.svg", ICON_PANEL_RIGHT_SVG),
+    ("icons/monitor.svg", ICON_MONITOR_SVG),
+    ("icons/terminal.svg", ICON_TERMINAL_SVG),
+    ("icons/folder.svg", ICON_FOLDER_SVG),
+    ("icons/message-square.svg", ICON_MESSAGE_SQUARE_SVG),
+    ("icons/arrow-right.svg", ICON_ARROW_RIGHT_SVG),
+    ("icons/zap.svg", ICON_ZAP_SVG),
+];
+
+/// Zero-dependency GPUI `AssetSource` serving embedded vector SVG icons for `svg().path(...)`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EmbeddedAssets;
+
+impl AssetSource for EmbeddedAssets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        Ok(EMBEDDED_SVG_ICONS
+            .iter()
+            .find(|(asset_path, _)| *asset_path == path)
+            .map(|(_, bytes)| Cow::Borrowed(*bytes)))
+    }
+
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        let prefix = path.trim_end_matches('/');
+        Ok(EMBEDDED_SVG_ICONS
+            .iter()
+            .filter_map(|(asset_path, _)| {
+                if prefix.is_empty()
+                    || asset_path.starts_with(&format!("{prefix}/"))
+                    || *asset_path == prefix
+                {
+                    Some(SharedString::from(*asset_path))
+                } else {
+                    None
+                }
+            })
+            .collect())
+    }
+}
+
+/// User-selectable UI typography preference persisted in `state.json`.
+///
+/// Every bundled typeface ships as four static TrueType weights (400, 500, 600, 700)
+/// so CoreText, DirectWrite, and cosmic-text never collapse variable-font weights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UiFontFamily {
+    #[default]
+    System,
+    Inter,
+    Geist,
+    IbmPlexSans,
+    Onest,
+    Mono,
+}
+
+impl UiFontFamily {
+    pub const ALL: [UiFontFamily; 6] = [
+        Self::System,
+        Self::Inter,
+        Self::Geist,
+        Self::IbmPlexSans,
+        Self::Onest,
+        Self::Mono,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Inter => "inter",
+            Self::Geist => "geist",
+            Self::IbmPlexSans => "ibm-plex-sans",
+            Self::Onest => "onest",
+            Self::Mono => "mono",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Inter => "Inter",
+            Self::Geist => "Geist",
+            Self::IbmPlexSans => "IBM Plex Sans",
+            Self::Onest => "Onest",
+            Self::Mono => "Mono",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Self::System => "Native OS UI",
+            Self::Inter => "Crisp modern sans",
+            Self::Geist => "Sharp neo-grotesque",
+            Self::IbmPlexSans => "Swiss technical",
+            Self::Onest => "Geometric humanist",
+            Self::Mono => "Tabular monospace",
+        }
+    }
+
+    /// Resolves the exact GPUI `font_family(...)` string:
+    /// - `".SystemUIFont"` maps natively inside GPUI to `.AppleSystemUIFont` (SF Pro) on macOS,
+    ///   the platform UI font (Segoe UI) on Windows, and `IBM Plex Sans` on Linux.
+    /// - Bundled families match their OpenType typographic family name (ID 16 / ID 1) verbatim.
+    pub fn gpui_family(self) -> &'static str {
+        match self {
+            Self::System => ".SystemUIFont",
+            Self::Inter => "Inter",
+            Self::Geist => "Geist",
+            Self::IbmPlexSans => "IBM Plex Sans",
+            Self::Onest => "Onest",
+            Self::Mono => ui_mono_font_family(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -74,11 +237,9 @@ pub struct EignaBotsTheme {
     pub danger_ink: Rgba,
 }
 
-/// Bundled Eigna brand font family (Onest, OFL 1.1) registered into GPUI across macOS,
-/// Windows, and Linux as four static weights (400, 500, 600, 700) so CoreText, DirectWrite,
-/// and cosmic-text never collapse variable-font weights into a single face.
+/// Default UI font family for fresh workspaces (`UiFontFamily::System`).
 pub fn ui_font_family() -> &'static str {
-    "Onest"
+    UiFontFamily::default().gpui_family()
 }
 
 /// Tabular monospace font family for timers, transcript timestamps, SHA-256 fingerprints,
@@ -94,9 +255,22 @@ pub fn ui_mono_font_family() -> &'static str {
     }
 }
 
-/// Static Onest font slices embedded in the binary for zero-filesystem-dependency loading.
+/// Static OFL 1.1 font slices (Inter, Geist, IBM Plex Sans, Onest — 4 weights each)
+/// embedded in the binary for zero-filesystem-dependency loading.
 pub fn embedded_brand_fonts() -> Vec<Cow<'static, [u8]>> {
     vec![
+        Cow::Borrowed(INTER_REGULAR_TTF),
+        Cow::Borrowed(INTER_MEDIUM_TTF),
+        Cow::Borrowed(INTER_SEMIBOLD_TTF),
+        Cow::Borrowed(INTER_BOLD_TTF),
+        Cow::Borrowed(GEIST_REGULAR_TTF),
+        Cow::Borrowed(GEIST_MEDIUM_TTF),
+        Cow::Borrowed(GEIST_SEMIBOLD_TTF),
+        Cow::Borrowed(GEIST_BOLD_TTF),
+        Cow::Borrowed(IBM_PLEX_SANS_REGULAR_TTF),
+        Cow::Borrowed(IBM_PLEX_SANS_MEDIUM_TTF),
+        Cow::Borrowed(IBM_PLEX_SANS_SEMIBOLD_TTF),
+        Cow::Borrowed(IBM_PLEX_SANS_BOLD_TTF),
         Cow::Borrowed(ONEST_REGULAR_TTF),
         Cow::Borrowed(ONEST_MEDIUM_TTF),
         Cow::Borrowed(ONEST_SEMIBOLD_TTF),
@@ -104,7 +278,7 @@ pub fn embedded_brand_fonts() -> Vec<Cow<'static, [u8]>> {
     ]
 }
 
-/// Registers the bundled Onest font family with GPUI's platform text system before opening windows.
+/// Registers all bundled static UI font families with GPUI's platform text system before opening windows.
 pub fn load_brand_fonts(cx: &App) {
     let _ = cx.text_system().add_fonts(embedded_brand_fonts());
 }
@@ -190,6 +364,151 @@ impl EignaBotsTheme {
     }
 }
 
+/// Active harness brand palette driving the Reasoning Effort Bar fill, shimmer sheen,
+/// ambient glow halo, and header pill styling across Light and Dark modes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HarnessEffortPalette {
+    pub primary: Rgba,
+    pub highlight: Rgba,
+    pub glow: Rgba,
+    pub badge_bg: Rgba,
+    pub badge_ink: Rgba,
+}
+
+fn blend_theme_rgba(from: Rgba, to: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    Rgba {
+        r: from.r + (to.r - from.r) * t,
+        g: from.g + (to.g - from.g) * t,
+        b: from.b + (to.b - from.b) * t,
+        a: from.a + (to.a - from.a) * t,
+    }
+}
+
+/// Resolves the canonical brand color palette for every `EngineKind` in Light or Dark mode.
+pub fn harness_effort_palette(kind: EngineKind, mode: ThemeMode) -> HarnessEffortPalette {
+    let is_dark = mode == ThemeMode::Dark;
+
+    // Eigna: Pure Black & White (crisp white in Dark mode, pure ink black in Light mode).
+    if kind == EngineKind::Eigna {
+        return if is_dark {
+            HarnessEffortPalette {
+                primary: rgb(0xF4F5F7),
+                highlight: rgb(0xFFFFFF),
+                glow: Rgba {
+                    a: 0.36,
+                    ..rgb(0xFFFFFF)
+                },
+                badge_bg: Rgba {
+                    a: 0.14,
+                    ..rgb(0xF4F5F7)
+                },
+                badge_ink: rgb(0xFFFFFF),
+            }
+        } else {
+            HarnessEffortPalette {
+                primary: rgb(0x0D0E10),
+                highlight: rgb(0x6B7280),
+                glow: Rgba {
+                    a: 0.28,
+                    ..rgb(0x0D0E10)
+                },
+                badge_bg: Rgba {
+                    a: 0.10,
+                    ..rgb(0x0D0E10)
+                },
+                badge_ink: rgb(0x0D0E10),
+            }
+        };
+    }
+
+    // Cursor / Grok: Pure Black in Light mode, sleek Obsidian Graphite + crisp silver-white
+    // highlight shimmer in Dark mode so it stays unmistakably black yet legible on `#17191C`.
+    if kind == EngineKind::Cursor {
+        return if is_dark {
+            HarnessEffortPalette {
+                primary: rgb(0x1E2026),
+                highlight: rgb(0xD4D7DD),
+                glow: Rgba {
+                    a: 0.30,
+                    ..rgb(0xD4D7DD)
+                },
+                badge_bg: Rgba {
+                    a: 0.12,
+                    ..rgb(0xD4D7DD)
+                },
+                badge_ink: rgb(0xE5E7EB),
+            }
+        } else {
+            HarnessEffortPalette {
+                primary: rgb(0x0D0E10),
+                highlight: rgb(0xD4D7DD),
+                glow: Rgba {
+                    a: 0.28,
+                    ..rgb(0x0D0E10)
+                },
+                badge_bg: Rgba {
+                    a: 0.10,
+                    ..rgb(0x0D0E10)
+                },
+                badge_ink: rgb(0x0D0E10),
+            }
+        };
+    }
+
+    let (dark_hex, light_hex, highlight_hex): (u32, u32, u32) = match kind {
+        EngineKind::ClaudeCode | EngineKind::Anthropic => (0xD97757, 0xC96442, 0xF5B097),
+        EngineKind::Codex | EngineKind::OpenAi => (0x10A37F, 0x0E8F6F, 0x6EE7C8),
+        EngineKind::GoogleGemini | EngineKind::GeminiCli => (0x4E8CFF, 0x2563EB, 0x9CC0FF),
+        EngineKind::Antigravity => (0x3B82F6, 0x2563EB, 0x93C5FD),
+        EngineKind::OpenRouter => (0x7C5CFC, 0x6441F5, 0xB4A2FF),
+        EngineKind::OpenCode => (0xF59E0B, 0xD97706, 0xFCD34D),
+        EngineKind::Ollama
+        | EngineKind::LmStudio
+        | EngineKind::Privatemode
+        | EngineKind::OpenAiCompatible
+        | EngineKind::Custom => (0x38BDF8, 0x0284C7, 0x93DEFD),
+        EngineKind::Eigna | EngineKind::Cursor => unreachable!(),
+    };
+
+    let primary = rgb(if is_dark { dark_hex } else { light_hex });
+    let highlight = rgb(highlight_hex);
+    let glow = Rgba {
+        a: if is_dark { 0.45 } else { 0.30 },
+        ..primary
+    };
+    let badge_bg = Rgba {
+        a: if is_dark { 0.16 } else { 0.12 },
+        ..primary
+    };
+    let badge_ink = if is_dark {
+        blend_theme_rgba(primary, highlight, 0.28)
+    } else {
+        blend_theme_rgba(primary, rgb(0x0d0e10), 0.14)
+    };
+
+    HarnessEffortPalette {
+        primary,
+        highlight,
+        glow,
+        badge_bg,
+        badge_ink,
+    }
+}
+
+/// Resolves the active effort palette taking model-specific brand overrides into account
+/// (for example `grok` / `grok-build` models use the Black / Graphite palette).
+pub fn harness_effort_palette_for_model(
+    kind: EngineKind,
+    model_id: &str,
+    mode: ThemeMode,
+) -> HarnessEffortPalette {
+    if model_id.to_ascii_lowercase().contains("grok") {
+        return harness_effort_palette(EngineKind::Cursor, mode);
+    }
+    harness_effort_palette(kind, mode)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,19 +546,367 @@ mod tests {
         assert_eq!(dark.danger_ink, rgb(0xc08e85));
     }
 
+    fn parse_sfnt_metadata(data: &[u8]) -> (bool, u16, String) {
+        assert!(data.len() > 10_000, "embedded font looks truncated");
+        assert_eq!(
+            &data[..4],
+            &[0x00, 0x01, 0x00, 0x00],
+            "expected valid TrueType sfnt header"
+        );
+        let num_tables = u16::from_be_bytes([data[4], data[5]]) as usize;
+        let mut has_fvar = false;
+        let mut os2_off = None;
+        let mut name_off = None;
+
+        for i in 0..num_tables {
+            let rec = 12 + i * 16;
+            let tag = &data[rec..rec + 4];
+            let offset =
+                u32::from_be_bytes([data[rec + 8], data[rec + 9], data[rec + 10], data[rec + 11]])
+                    as usize;
+            match tag {
+                b"fvar" => has_fvar = true,
+                b"OS/2" => os2_off = Some(offset),
+                b"name" => name_off = Some(offset),
+                _ => {}
+            }
+        }
+
+        let os2 = os2_off.expect("font missing OS/2 table");
+        let weight = u16::from_be_bytes([data[os2 + 4], data[os2 + 5]]);
+
+        let name = name_off.expect("font missing name table");
+        let count = u16::from_be_bytes([data[name + 2], data[name + 3]]) as usize;
+        let storage_off = u16::from_be_bytes([data[name + 4], data[name + 5]]) as usize;
+
+        let mut family_id1: Option<String> = None;
+        let mut family_id16: Option<String> = None;
+
+        for i in 0..count {
+            let rec = name + 6 + i * 12;
+            let pid = u16::from_be_bytes([data[rec], data[rec + 1]]);
+            let nid = u16::from_be_bytes([data[rec + 6], data[rec + 7]]);
+            if nid != 1 && nid != 16 {
+                continue;
+            }
+            let len = u16::from_be_bytes([data[rec + 8], data[rec + 9]]) as usize;
+            let off = u16::from_be_bytes([data[rec + 10], data[rec + 11]]) as usize;
+            let slice = &data[name + storage_off + off..name + storage_off + off + len];
+            let decoded = if pid == 0 || pid == 3 {
+                let units: Vec<u16> = slice
+                    .chunks_exact(2)
+                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .collect();
+                String::from_utf16(&units).ok()
+            } else if pid == 1 {
+                Some(String::from_utf8_lossy(slice).into_owned())
+            } else {
+                None
+            };
+            if let Some(val) = decoded {
+                if nid == 16 && (family_id16.is_none() || pid == 3) {
+                    family_id16 = Some(val);
+                } else if nid == 1 && (family_id1.is_none() || pid == 3) {
+                    family_id1 = Some(val);
+                }
+            }
+        }
+
+        let family = family_id16
+            .or(family_id1)
+            .expect("font missing name ID 1 / ID 16 family string");
+        (has_fvar, weight, family)
+    }
+
     #[test]
-    fn brand_font_is_onest_with_four_valid_truetype_weights() {
-        assert_eq!(ui_font_family(), "Onest");
+    fn embedded_font_pack_has_sixteen_valid_static_truetype_weights_matching_family_names() {
+        assert_eq!(ui_font_family(), ".SystemUIFont");
         assert!(!ui_mono_font_family().is_empty());
+
         let fonts = embedded_brand_fonts();
-        assert_eq!(fonts.len(), 4);
-        for font in fonts {
-            assert!(font.len() > 10_000, "embedded Onest font looks truncated");
+        assert_eq!(fonts.len(), 16);
+
+        let expected: [(&str, u16); 16] = [
+            ("Inter", 400),
+            ("Inter", 500),
+            ("Inter", 600),
+            ("Inter", 700),
+            ("Geist", 400),
+            ("Geist", 500),
+            ("Geist", 600),
+            ("Geist", 700),
+            ("IBM Plex Sans", 400),
+            ("IBM Plex Sans", 500),
+            ("IBM Plex Sans", 600),
+            ("IBM Plex Sans", 700),
+            ("Onest", 400),
+            ("Onest", 500),
+            ("Onest", 600),
+            ("Onest", 700),
+        ];
+
+        for (font_bytes, (expected_family, expected_weight)) in fonts.iter().zip(expected.iter()) {
+            let (has_fvar, weight, family) = parse_sfnt_metadata(font_bytes);
+            assert!(
+                !has_fvar,
+                "embedded font {expected_family} {expected_weight} must be static (no fvar table)"
+            );
             assert_eq!(
-                &font[..4],
-                &[0x00, 0x01, 0x00, 0x00],
-                "expected valid TrueType sfnt header"
+                weight, *expected_weight,
+                "unexpected OS/2 weight for {expected_family}"
+            );
+            assert_eq!(
+                family, *expected_family,
+                "embedded TTF internal family must match GPUI family string verbatim"
             );
         }
+    }
+
+    #[test]
+    fn ui_font_family_metadata_and_serde_round_trip() {
+        assert_eq!(UiFontFamily::default(), UiFontFamily::System);
+        assert_eq!(
+            UiFontFamily::ALL,
+            [
+                UiFontFamily::System,
+                UiFontFamily::Inter,
+                UiFontFamily::Geist,
+                UiFontFamily::IbmPlexSans,
+                UiFontFamily::Onest,
+                UiFontFamily::Mono,
+            ]
+        );
+
+        let expected_wire = [
+            (UiFontFamily::System, "system", "System", ".SystemUIFont"),
+            (UiFontFamily::Inter, "inter", "Inter", "Inter"),
+            (UiFontFamily::Geist, "geist", "Geist", "Geist"),
+            (
+                UiFontFamily::IbmPlexSans,
+                "ibm-plex-sans",
+                "IBM Plex Sans",
+                "IBM Plex Sans",
+            ),
+            (UiFontFamily::Onest, "onest", "Onest", "Onest"),
+            (UiFontFamily::Mono, "mono", "Mono", ui_mono_font_family()),
+        ];
+
+        for (variant, id, label, family) in expected_wire {
+            assert_eq!(variant.id(), id);
+            assert_eq!(variant.label(), label);
+            assert!(!variant.subtitle().is_empty());
+            assert_eq!(variant.gpui_family(), family);
+            let encoded = serde_json::to_string(&variant).unwrap();
+            assert_eq!(encoded, format!("\"{id}\""));
+            let decoded: UiFontFamily = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, variant);
+        }
+
+        #[derive(Deserialize)]
+        struct LegacyPayload {
+            #[serde(default)]
+            ui_font: UiFontFamily,
+        }
+        let legacy: LegacyPayload = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.ui_font, UiFontFamily::System);
+    }
+
+    #[test]
+    fn harness_effort_palette_covers_every_engine_kind_in_light_and_dark_modes() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for kind in EngineKind::ALL {
+                let p = harness_effort_palette(kind, mode);
+                assert!(p.primary.a > 0.99, "{kind:?} primary must be opaque");
+                assert!(p.highlight.a > 0.99, "{kind:?} highlight must be opaque");
+                assert!(
+                    p.glow.a > 0.0 && p.glow.a < 1.0,
+                    "{kind:?} glow alpha must be translucent"
+                );
+                assert!(
+                    p.badge_bg.a > 0.0 && p.badge_bg.a < 0.5,
+                    "{kind:?} badge_bg must be a subtle tint"
+                );
+                assert!(p.badge_ink.a > 0.99, "{kind:?} badge_ink must be opaque");
+                assert!(
+                    p.primary.r + p.primary.g + p.primary.b > 0.0,
+                    "{kind:?} primary must be non-zero color"
+                );
+                assert_ne!(
+                    p.primary, p.highlight,
+                    "{kind:?} highlight shimmer must contrast with primary fill"
+                );
+            }
+        }
+
+        // Exact brand hex verification across all brand families.
+        let expected: [(EngineKind, u32, u32, u32, u32); 16] = [
+            (
+                EngineKind::ClaudeCode,
+                0xD97757,
+                0xC96442,
+                0xF5B097,
+                0xF5B097,
+            ),
+            (
+                EngineKind::Anthropic,
+                0xD97757,
+                0xC96442,
+                0xF5B097,
+                0xF5B097,
+            ),
+            (EngineKind::Codex, 0x10A37F, 0x0E8F6F, 0x6EE7C8, 0x6EE7C8),
+            (EngineKind::OpenAi, 0x10A37F, 0x0E8F6F, 0x6EE7C8, 0x6EE7C8),
+            (
+                EngineKind::GoogleGemini,
+                0x4E8CFF,
+                0x2563EB,
+                0x9CC0FF,
+                0x9CC0FF,
+            ),
+            (
+                EngineKind::GeminiCli,
+                0x4E8CFF,
+                0x2563EB,
+                0x9CC0FF,
+                0x9CC0FF,
+            ),
+            (
+                EngineKind::Antigravity,
+                0x3B82F6,
+                0x2563EB,
+                0x93C5FD,
+                0x93C5FD,
+            ),
+            (EngineKind::Eigna, 0xF4F5F7, 0x0D0E10, 0xFFFFFF, 0x6B7280),
+            (
+                EngineKind::OpenRouter,
+                0x7C5CFC,
+                0x6441F5,
+                0xB4A2FF,
+                0xB4A2FF,
+            ),
+            (EngineKind::Cursor, 0x1E2026, 0x0D0E10, 0xD4D7DD, 0xD4D7DD),
+            (EngineKind::OpenCode, 0xF59E0B, 0xD97706, 0xFCD34D, 0xFCD34D),
+            (EngineKind::Ollama, 0x38BDF8, 0x0284C7, 0x93DEFD, 0x93DEFD),
+            (EngineKind::LmStudio, 0x38BDF8, 0x0284C7, 0x93DEFD, 0x93DEFD),
+            (
+                EngineKind::Privatemode,
+                0x38BDF8,
+                0x0284C7,
+                0x93DEFD,
+                0x93DEFD,
+            ),
+            (
+                EngineKind::OpenAiCompatible,
+                0x38BDF8,
+                0x0284C7,
+                0x93DEFD,
+                0x93DEFD,
+            ),
+            (EngineKind::Custom, 0x38BDF8, 0x0284C7, 0x93DEFD, 0x93DEFD),
+        ];
+
+        for (kind, dark_hex, light_hex, dark_hi_hex, light_hi_hex) in expected {
+            let dark = harness_effort_palette(kind, ThemeMode::Dark);
+            let light = harness_effort_palette(kind, ThemeMode::Light);
+            assert_eq!(dark.primary, rgb(dark_hex), "dark primary for {kind:?}");
+            assert_eq!(light.primary, rgb(light_hex), "light primary for {kind:?}");
+            assert_eq!(
+                dark.highlight,
+                rgb(dark_hi_hex),
+                "dark highlight for {kind:?}"
+            );
+            assert_eq!(
+                light.highlight,
+                rgb(light_hi_hex),
+                "light highlight for {kind:?}"
+            );
+        }
+
+        // Grok models use the Cursor Black/Graphite palette regardless of host engine.
+        assert_eq!(
+            harness_effort_palette_for_model(
+                EngineKind::OpenRouter,
+                "x-ai/grok-build",
+                ThemeMode::Dark
+            ),
+            harness_effort_palette(EngineKind::Cursor, ThemeMode::Dark)
+        );
+        assert_eq!(
+            harness_effort_palette_for_model(
+                EngineKind::OpenAiCompatible,
+                "grok-3",
+                ThemeMode::Light
+            ),
+            harness_effort_palette(EngineKind::Cursor, ThemeMode::Light)
+        );
+
+        // Distinct major harnesses produce distinct primary hues.
+        let claude = harness_effort_palette(EngineKind::ClaudeCode, ThemeMode::Dark);
+        let codex = harness_effort_palette(EngineKind::Codex, ThemeMode::Dark);
+        let gemini = harness_effort_palette(EngineKind::GoogleGemini, ThemeMode::Dark);
+        let agy = harness_effort_palette(EngineKind::Antigravity, ThemeMode::Dark);
+        let eigna = harness_effort_palette(EngineKind::Eigna, ThemeMode::Dark);
+        let cursor = harness_effort_palette(EngineKind::Cursor, ThemeMode::Dark);
+        let opencode = harness_effort_palette(EngineKind::OpenCode, ThemeMode::Dark);
+        assert_ne!(claude.primary, codex.primary);
+        assert_ne!(codex.primary, gemini.primary);
+        assert_ne!(gemini.primary, agy.primary);
+        assert_ne!(agy.primary, eigna.primary);
+        assert_ne!(eigna.primary, cursor.primary);
+        assert_ne!(eigna.primary, opencode.primary);
+    }
+
+    #[test]
+    fn embedded_assets_serves_valid_svg_bytes_for_every_ui_icon() {
+        let assets = EmbeddedAssets;
+        let expected_paths = [
+            "icons/settings.svg",
+            "icons/laptop.svg",
+            "icons/refresh-cw.svg",
+            "icons/sun.svg",
+            "icons/moon.svg",
+            "icons/log-out.svg",
+            "icons/log-in.svg",
+            "icons/plus.svg",
+            "icons/users.svg",
+            "icons/bot.svg",
+            "icons/pin.svg",
+            "icons/panel-right.svg",
+            "icons/monitor.svg",
+            "icons/terminal.svg",
+            "icons/folder.svg",
+            "icons/message-square.svg",
+            "icons/arrow-right.svg",
+            "icons/zap.svg",
+        ];
+
+        for path in expected_paths {
+            let bytes = assets
+                .load(path)
+                .expect("asset load should not fail")
+                .unwrap_or_else(|| panic!("missing embedded svg asset: {path}"));
+            let text = std::str::from_utf8(&bytes).expect("svg must be valid utf-8");
+            assert!(
+                text.contains("<svg ") && text.contains("</svg>"),
+                "{path} must be a complete <svg> document"
+            );
+            assert!(
+                text.contains("viewBox=\"0 0 24 24\""),
+                "{path} must use 24x24 viewBox"
+            );
+            assert!(
+                text.contains("stroke=\"currentColor\""),
+                "{path} must inherit stroke currentColor"
+            );
+            assert!(
+                text.contains("stroke-width=\"1.75\""),
+                "{path} must use 1.75 stroke width"
+            );
+        }
+
+        assert!(assets.load("icons/does-not-exist.svg").unwrap().is_none());
+        let listed = assets.list("icons").unwrap();
+        assert_eq!(listed.len(), expected_paths.len());
     }
 }

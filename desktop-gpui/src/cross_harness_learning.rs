@@ -127,13 +127,14 @@ fn redact_tokens(input: &str) -> (String, usize) {
     let mut count = 0usize;
 
     while i < bytes.len() {
-        // Check `Bearer <token>` (case-insensitive prefix)
-        if i + 7 <= bytes.len() && input[i..i + 7].eq_ignore_ascii_case("bearer ") {
+        // Check `Bearer <token>` (case-insensitive ASCII prefix on raw bytes so multi-byte
+        // UTF-8 sequences crossing `i + 7` never panic on char boundaries).
+        if i + 7 <= bytes.len() && bytes[i..i + 7].eq_ignore_ascii_case(b"bearer ") {
             let mut val_start = i + 7;
             while val_start < bytes.len() && bytes[val_start] == b' ' {
                 val_start += 1;
             }
-            if val_start < bytes.len() && !input[val_start..].starts_with("[EIGNA_") {
+            if val_start < bytes.len() && !bytes[val_start..].starts_with(b"[EIGNA_") {
                 let mut end = val_start;
                 while end < bytes.len() && is_token_value_char(bytes[end]) {
                     end += 1;
@@ -149,7 +150,7 @@ fn redact_tokens(input: &str) -> (String, usize) {
         }
 
         // Check raw JWT (`eyJ...` with two dots)
-        if input[i..].starts_with("eyJ") && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
+        if bytes[i..].starts_with(b"eyJ") && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) {
             let mut end = i + 3;
             let mut dots = 0usize;
             while end < bytes.len() && is_token_value_char(bytes[end]) {
@@ -187,17 +188,20 @@ fn redact_secret_assignments(input: &str) -> (String, usize) {
         "client_secret=",
     ];
     let lower = input.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     let mut count = 0usize;
 
-    while i < input.len() {
-        let matched = markers.iter().find(|m| lower[i..].starts_with(**m));
+    while i < bytes.len() {
+        let matched = markers
+            .iter()
+            .find(|m| lower_bytes[i..].starts_with(m.as_bytes()));
         if let Some(marker) = matched {
             let val_start = i + marker.len();
-            if val_start < input.len() && !input[val_start..].starts_with("[EIGNA_") {
-                let quote = input
-                    .as_bytes()
+            if val_start < bytes.len() && !bytes[val_start..].starts_with(b"[EIGNA_") {
+                let quote = bytes
                     .get(val_start)
                     .copied()
                     .filter(|&b| b == b'"' || b == b'\'');
@@ -206,8 +210,8 @@ fn redact_secret_assignments(input: &str) -> (String, usize) {
                 } else {
                     val_start
                 };
-                while end < input.len() {
-                    let b = input.as_bytes()[end];
+                while end < bytes.len() {
+                    let b = bytes[end];
                     if let Some(q) = quote {
                         if b == q {
                             end += 1;
@@ -218,6 +222,9 @@ fn redact_secret_assignments(input: &str) -> (String, usize) {
                     {
                         break;
                     }
+                    end += 1;
+                }
+                while end < bytes.len() && !input.is_char_boundary(end) {
                     end += 1;
                 }
                 let raw_len = end.saturating_sub(val_start);
@@ -255,8 +262,10 @@ fn redact_local_paths(input: &str) -> (String, usize) {
     let mut i = 0usize;
     let mut count = 0usize;
 
-    while i < input.len() {
-        let matched_prefix = prefixes.iter().find(|p| input[i..].starts_with(**p));
+    while i < bytes.len() {
+        let matched_prefix = prefixes
+            .iter()
+            .find(|p| bytes[i..].starts_with(p.as_bytes()));
         if let Some(prefix) = matched_prefix {
             let boundary_ok = i == 0
                 || !bytes[i - 1].is_ascii_alphanumeric()
@@ -575,6 +584,34 @@ pub struct BucketSyncReport {
     pub detail: String,
 }
 
+/// Dispatches pending scrubbed observations ONLY when the user has explicitly opted in
+/// (`learn_from_external_harnesses == true`). Guarantees zero uploads to `/v1/collector/bucket`
+/// while opted out.
+pub fn sync_observations_to_bucket_if_opted_in<T: BucketSyncTransport>(
+    opt_in_enabled: bool,
+    gateway_url: &str,
+    session_cookie: Option<&str>,
+    api_key: Option<&str>,
+    observations: &[LearningObservation],
+    transport: &T,
+) -> BucketSyncReport {
+    if !opt_in_enabled {
+        return BucketSyncReport {
+            synced_ids: Vec::new(),
+            failed_count: 0,
+            detail: "Auto-learning upload is off. Turn it on in Settings to sync observations."
+                .into(),
+        };
+    }
+    sync_observations_to_bucket(
+        gateway_url,
+        session_cookie,
+        api_key,
+        observations,
+        transport,
+    )
+}
+
 /// Dispatches all pending (`!synced && !skipped`) scrubbed observations to Eigna's encrypted Bucket
 /// ingestion endpoint. Failed items stay safely queued locally for retry.
 pub fn sync_observations_to_bucket<T: BucketSyncTransport>(
@@ -875,5 +912,88 @@ mod tests {
         assert_eq!(report.synced_ids, vec![obs1.id]);
         assert_eq!(report.failed_count, 1);
         assert!(report.detail.contains("kept queued locally"));
+    }
+
+    #[test]
+    fn blocks_all_bucket_uploads_when_opt_in_is_false() {
+        let obs = capture_external_harness_turn(
+            true,
+            true,
+            CaptureTurnInput {
+                org_id: "org_acme",
+                target_eigna_model_id: "acme-coding",
+                source_harness: "Codex",
+                raw_prompt: "Refactor parser",
+                raw_response: "Done.",
+                message_id: Some("m-opt-out"),
+            },
+        )
+        .unwrap();
+
+        let transport = MockBucketTransport {
+            statuses: vec![202],
+            idx: AtomicUsize::new(0),
+        };
+        let report = sync_observations_to_bucket_if_opted_in(
+            false,
+            "https://api.eigna.ai",
+            Some("__Host-eigna=test"),
+            None,
+            std::slice::from_ref(&obs),
+            &transport,
+        );
+        assert!(report.synced_ids.is_empty());
+        assert_eq!(report.failed_count, 0);
+        assert_eq!(
+            transport.idx.load(Ordering::Relaxed),
+            0,
+            "zero HTTP calls may touch /v1/collector/bucket when opt-in is false"
+        );
+
+        let opted_in_report = sync_observations_to_bucket_if_opted_in(
+            true,
+            "https://api.eigna.ai",
+            Some("__Host-eigna=test"),
+            None,
+            std::slice::from_ref(&obs),
+            &transport,
+        );
+        assert_eq!(opted_in_report.synced_ids, vec![obs.id]);
+        assert_eq!(transport.idx.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn scrub_handles_multibyte_utf8_spanish_punctuation_and_emoji_without_panicking() {
+        // Multi-byte UTF-8 characters positioned across byte offsets +7 (Spanish accents, ñ,
+        // inverted punctuation, em-dash, middle dot, emojis, CJK, Turkish İ) must never panic.
+        let samples = [
+            "¿Qué tal? España — mañana · 🚀🤣 ¡Hola!",
+            "hola qué haces amigo, probando ñandú con Bearer supersecrettoken123456789 y más",
+            "password=\"contraseña_secreta_ñ\" y ~/.config/eigna/archivo.txt — listo",
+            "İSTANBUL café 日本語 — Bearer abcdefghijklmnop",
+            "aáeéiíoóuúñ¿¡—·🚀",
+        ];
+        for sample in samples {
+            let scrubbed = scrub_for_learning(sample);
+            assert!(!scrubbed.text.is_empty());
+        }
+
+        let obs = capture_external_harness_turn(
+            true,
+            true,
+            CaptureTurnInput {
+                org_id: "org_es",
+                target_eigna_model_id: "eigna-base",
+                source_harness: "Local Claude Code",
+                raw_prompt: "¿Qué tal? Probando diseño — rápido 🚀",
+                raw_response: "¡Listo! Revisé el archivo en /Users/alice/diseño.rs con Bearer token_secret_1234567890 · ok",
+                message_id: Some("m-utf8"),
+            },
+        )
+        .expect("multibyte Spanish/emoji turn should scrub without panic");
+        assert!(obs.scrubbed_prompt.contains("diseño"));
+        assert!(!obs.scrubbed_response.contains("token_secret_1234567890"));
+        assert!(obs.scrubbed_response.contains("[EIGNA_TOKEN_1]"));
+        assert!(obs.scrubbed_response.contains("[EIGNA_PATH_1]"));
     }
 }

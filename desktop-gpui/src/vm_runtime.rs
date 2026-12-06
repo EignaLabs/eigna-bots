@@ -387,14 +387,18 @@ fn run_vm_command(config: &SharedVmConfig, docker_args: &[String]) -> Result<Str
         let msg = if !stderr.is_empty() { stderr } else { stdout };
         return Err(msg.chars().take(600).collect());
     }
-    if stdout.len() > MAX_EXEC_OUTPUT_BYTES {
-        Ok(format!(
-            "{}\n... (truncated)",
-            &stdout[..MAX_EXEC_OUTPUT_BYTES]
-        ))
-    } else {
-        Ok(stdout)
+    Ok(truncate_utf8_output(stdout, MAX_EXEC_OUTPUT_BYTES))
+}
+
+fn truncate_utf8_output(stdout: String, max_bytes: usize) -> String {
+    if stdout.len() <= max_bytes {
+        return stdout;
     }
+    let mut cut = max_bytes;
+    while cut > 0 && !stdout.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}\n... (truncated)", &stdout[..cut])
 }
 
 fn active_backend_for(config: &SharedVmConfig) -> VmBackendKind {
@@ -676,21 +680,26 @@ mod tests {
         assert_eq!(argv, create_args);
 
         let remote_cfg = SharedVmConfig {
-            remote_ssh_host: Some("omardgx@100.125.204.119".into()),
+            remote_ssh_host: Some("dev@100.64.0.84".into()),
             ..SharedVmConfig::default()
         };
         let exec_args =
             build_coworker_exec_args("cw-coding", "uname -a && ls -la /workspace").unwrap();
         let (ssh_prog, ssh_argv) = build_vm_cli_invocation(&remote_cfg, None, &exec_args).unwrap();
         assert_eq!(ssh_prog, "ssh");
-        assert!(ssh_argv.contains(&"omardgx@100.125.204.119".to_string()));
+        assert!(ssh_argv.contains(&"dev@100.64.0.84".to_string()));
         let remote_cmd = ssh_argv.last().unwrap();
         assert!(remote_cmd.starts_with("docker exec -w /workspace/cw-coding eigna-bots-shared-vm"));
         assert!(remote_cmd.contains("'uname -a && ls -la /workspace'"));
 
-        assert!(validate_remote_ssh_host("omardgx@100.125.204.119").is_ok());
+        assert!(validate_remote_ssh_host("dev@100.64.0.84").is_ok());
         assert!(validate_remote_ssh_host("-oProxyCommand=evil").is_err());
         assert!(validate_remote_ssh_host("host; rm -rf /").is_err());
         assert!(validate_remote_ssh_host("a@b@c").is_err());
+
+        // Truncating across multi-byte UTF-8 boundaries must never panic.
+        let utf8_heavy = format!("{}🚀", "á".repeat(5));
+        let truncated = truncate_utf8_output(utf8_heavy, 7);
+        assert!(truncated.starts_with("ááá\n... (truncated)"));
     }
 }

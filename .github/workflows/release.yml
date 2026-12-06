@@ -508,9 +508,9 @@ jobs:
 
           published_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           release_notes = (
-              f"Eigna Bots v{version}: Apple Developer ID signed and notarized macOS release, "
-              "Multi-Device presence hub and post-quantum peer-to-peer device mesh, "
-              "per-conversation model isolation, and conversational Bot creation."
+              f"Eigna Bots v{version}: dynamic model capabilities and composer gating, "
+              "native video and image generation, encrypted local storage with OS keychain vault, "
+              "3-column Bots and Groups roster, and official Apple Developer ID signed and notarized macOS release."
           )
 
           platforms = {}
@@ -581,8 +581,9 @@ jobs:
           Native GPU-accelerated Eigna Bots v${VERSION} release.
 
           - Official Apple Developer ID signed, notarized, and stapled macOS Apple Silicon (.dmg)
-          - Multi-Device presence hub and post-quantum peer-to-peer device mesh
-          - Per-conversation model isolation and conversational Bot creation
+          - Dynamic model capabilities, composer gating, and native video and image generation
+          - Encrypted local state with OS keychain vault and 3-column Bots and Groups roster
+          - Animated per-harness effort bar, curated font pack, and UTF-8 crash protection
           - Verified SHA-256 checksums in \`SHA256SUMS.txt\` and auto-updater \`manifest.json\`
           EOF
 

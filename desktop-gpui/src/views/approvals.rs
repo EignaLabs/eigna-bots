@@ -388,7 +388,7 @@ mod tests {
         let mut state = AppState::bootstrap();
         state.approvals.push(ApprovalItem {
             id: "apr-1".into(),
-            coworker_id: "cw-coding".into(),
+            coworker_id: "cw-general".into(),
             conversation_id: None,
             title: "Publish release notes draft".into(),
             detail: "Post summary after review.".into(),
@@ -407,7 +407,7 @@ mod tests {
         assert_eq!(state.pending_approvals_count(), 0);
         assert!(receipt.contains("Approved"));
         assert!(receipt.contains("apr-1"));
-        assert!(receipt.contains("Coding Bot"));
+        assert!(receipt.contains("Eigna"));
         assert_eq!(state.status_banner.as_deref(), Some(receipt.as_str()));
     }
 

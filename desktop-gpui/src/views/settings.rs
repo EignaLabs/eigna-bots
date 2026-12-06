@@ -10,7 +10,7 @@ use crate::permissions::{
 use crate::state::{CloudPlanTier, EignaSignInState, Route, SettingsTab};
 #[cfg(not(target_os = "macos"))]
 use crate::storage::default_config_dir;
-use crate::theme::{EignaBotsTheme, ThemeMode};
+use crate::theme::{EignaBotsTheme, ThemeMode, UiFontFamily};
 use crate::updater::{UpdateState, CURRENT_APP_VERSION};
 use crate::views::{
     computer, devices, engines::render_harnesses_section, imports, plugins, shell::EignaBotsShell,
@@ -67,7 +67,6 @@ pub fn render_settings_with_tab(
     };
 
     let pq = &state.pq_vault_status;
-    let eigna_only = state.eigna_only_mode;
     let auto_router = state.auto_router_enabled;
     let learn_external = state.learn_from_external_harnesses;
     let queued_obs_count = queued_for_next_version_count(&state.learning_observations);
@@ -130,18 +129,38 @@ pub fn render_settings_with_tab(
                 )
                 .child(
                     div()
-                        .px_2p5()
-                        .py(px(2.0))
-                        .rounded_full()
-                        .bg(theme.ok_bg)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.ok_ink)
-                        .child(if pq.vault_encrypted {
-                            "Protected"
-                        } else {
-                            "Initializing"
-                        }),
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .when(pq.vault_key_in_keychain, |el| {
+                            el.child(
+                                div()
+                                    .px_2p5()
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(theme.info_bg)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.info_ink)
+                                    .child("OS Keychain vault key"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .px_2p5()
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(theme.ok_bg)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ok_ink)
+                                .child(if pq.vault_encrypted {
+                                    "Protected"
+                                } else {
+                                    "Initializing"
+                                }),
+                        ),
                 ),
         )
         .child(
@@ -149,6 +168,18 @@ pub fn render_settings_with_tab(
                 .flex()
                 .flex_wrap()
                 .gap_2()
+                .child(security_spec_row(
+                    "Local chats",
+                    "Encrypted local chats (state.pqc.json)".into(),
+                ))
+                .child(security_spec_row(
+                    "Vault key",
+                    if pq.vault_key_in_keychain {
+                        "OS Keychain vault key".into()
+                    } else {
+                        "Local 0600 key file".into()
+                    },
+                ))
                 .child(security_spec_row(
                     "Protocol",
                     pq.protocol_version.to_string(),
@@ -516,21 +547,6 @@ pub fn render_settings_with_tab(
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.ink)
                         .child("Privacy"),
-                )
-                .child(
-                    div()
-                        .px_2p5()
-                        .py(px(2.0))
-                        .rounded_full()
-                        .bg(if eigna_only { theme.ok_bg } else { theme.sunk })
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if eigna_only {
-                            theme.ok_ink
-                        } else {
-                            theme.soft
-                        })
-                        .child(if eigna_only { "Private" } else { "Hybrid" }),
                 ),
         )
         .child(
@@ -545,78 +561,6 @@ pub fn render_settings_with_tab(
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .px_3p5()
-                        .py_2p5()
-                        .rounded_lg()
-                        .bg(if eigna_only { theme.ok_bg } else { theme.sunk })
-                        .border_1()
-                        .border_color(if eigna_only { theme.ok_ink } else { theme.line })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(px(13.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.ink)
-                                        .child("Private mode"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .text_color(if eigna_only {
-                                            theme.ok_ink
-                                        } else {
-                                            theme.soft
-                                        })
-                                        .child(if eigna_only {
-                                            "Only your Eigna models run. External harnesses are blocked."
-                                        } else {
-                                            "External harnesses allowed. Sensitive data is masked automatically."
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("settings-eigna-only-toggle")
-                                .px_3p5()
-                                .py(px(6.0))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .bg(if eigna_only {
-                                    theme.ok_ink
-                                } else {
-                                    theme.surface
-                                })
-                                .border_1()
-                                .border_color(if eigna_only {
-                                    theme.ok_ink
-                                } else {
-                                    theme.line_strong
-                                })
-                                .text_color(if eigna_only {
-                                    theme.accent_ink
-                                } else {
-                                    theme.ink
-                                })
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.toggle_eigna_only_mode(cx);
-                                }))
-                                .child(if eigna_only { "ON" } else { "OFF" }),
-                        ),
-                )
                 .child(
                     div()
                         .flex()
@@ -1226,10 +1170,86 @@ pub fn render_settings_with_tab(
                 ),
         );
 
+    let active_font = state.ui_font;
+    let font_cards: Vec<_> = UiFontFamily::ALL
+        .into_iter()
+        .map(|font| {
+            let active = active_font == font;
+            let card_id = SharedString::from(format!("settings-font-{}", font.id()));
+            div()
+                .id(card_id)
+                .flex_1()
+                .min_w(px(200.0))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_3p5()
+                .py_3()
+                .rounded_lg()
+                .cursor_pointer()
+                .font_family(font.gpui_family())
+                .border_1()
+                .border_color(if active { theme.accent } else { theme.line })
+                .bg(if active {
+                    theme.raised
+                } else {
+                    theme.surface_2
+                })
+                .hover(|s| {
+                    if active {
+                        s
+                    } else {
+                        s.bg(theme.surface_3).border_color(theme.line_strong)
+                    }
+                })
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.set_ui_font(font, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child(font.label()),
+                        )
+                        .when(active, |el| {
+                            el.child(
+                                div()
+                                    .px_2()
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(theme.accent)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.accent_ink)
+                                    .child("Active"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(theme.soft)
+                        .child("Aa · Clean workspace"),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.muted)
+                        .child(font.subtitle()),
+                )
+        })
+        .collect();
+
     let appearance_card = div()
         .flex()
-        .items_center()
-        .justify_between()
+        .flex_col()
         .gap_4()
         .p_5()
         .rounded_xl()
@@ -1238,68 +1258,104 @@ pub fn render_settings_with_tab(
         .border_color(theme.line)
         .child(
             div()
-                .text_size(px(15.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.ink)
-                .child("Appearance"),
-        )
-        .child(
-            div()
                 .flex()
                 .items_center()
-                .gap_2()
+                .justify_between()
+                .flex_wrap()
+                .gap_3()
                 .child(
                     div()
-                        .id("settings-theme-light")
-                        .px_4()
-                        .py(px(6.0))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .border_1()
-                        .border_color(if is_light {
-                            theme.accent
-                        } else {
-                            theme.line_strong
-                        })
-                        .bg(if is_light { theme.accent } else { theme.sunk })
-                        .text_color(if is_light {
-                            theme.accent_ink
-                        } else {
-                            theme.soft
-                        })
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.set_theme_mode(ThemeMode::Light, cx);
-                        }))
-                        .child("Light"),
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.ink)
+                        .child("Appearance"),
                 )
                 .child(
                     div()
-                        .id("settings-theme-dark")
-                        .px_4()
-                        .py(px(6.0))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .border_1()
-                        .border_color(if is_dark {
-                            theme.accent
-                        } else {
-                            theme.line_strong
-                        })
-                        .bg(if is_dark { theme.accent } else { theme.sunk })
-                        .text_color(if is_dark {
-                            theme.accent_ink
-                        } else {
-                            theme.soft
-                        })
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.set_theme_mode(ThemeMode::Dark, cx);
-                        }))
-                        .child("Dark"),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("settings-theme-light")
+                                .px_4()
+                                .py(px(6.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .border_1()
+                                .border_color(if is_light {
+                                    theme.accent
+                                } else {
+                                    theme.line_strong
+                                })
+                                .bg(if is_light { theme.accent } else { theme.sunk })
+                                .text_color(if is_light {
+                                    theme.accent_ink
+                                } else {
+                                    theme.soft
+                                })
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.set_theme_mode(ThemeMode::Light, cx);
+                                }))
+                                .child("Light"),
+                        )
+                        .child(
+                            div()
+                                .id("settings-theme-dark")
+                                .px_4()
+                                .py(px(6.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .border_1()
+                                .border_color(if is_dark {
+                                    theme.accent
+                                } else {
+                                    theme.line_strong
+                                })
+                                .bg(if is_dark { theme.accent } else { theme.sunk })
+                                .text_color(if is_dark {
+                                    theme.accent_ink
+                                } else {
+                                    theme.soft
+                                })
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.set_theme_mode(ThemeMode::Dark, cx);
+                                }))
+                                .child("Dark"),
+                        ),
                 ),
+        )
+        .child(div().h(px(1.0)).w_full().bg(theme.hairline_subtle))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .child("Font"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted)
+                                .child(active_font.label()),
+                        ),
+                )
+                .child(div().flex().flex_wrap().gap_2().children(font_cards)),
         );
 
     #[cfg(target_os = "macos")]
@@ -1835,20 +1891,12 @@ pub fn render_settings_with_tab(
                                 .bg(theme.accent)
                                 .text_color(theme.accent_ink)
                                 .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    match open_target("https://app.eigna.ai/billing") {
-                                        Ok(()) => {
-                                            this.state.status_banner =
-                                                Some("Opened Eigna Cloud plans in your browser.".into());
-                                        }
-                                        Err(err) => {
-                                            this.state.status_banner = Some(err);
-                                        }
-                                    }
+                                    this.state.open_cloud_subscribe_modal();
                                     cx.notify();
                                 }))
-                                .child(if is_free { "Upgrade plan" } else { "Add credits" }),
+                                .child(if is_free { "Subscribe" } else { "Add credits" }),
                         ),
                 )
             })

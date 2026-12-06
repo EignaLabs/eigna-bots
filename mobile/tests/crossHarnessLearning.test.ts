@@ -93,6 +93,9 @@ describe("Cross-Harness Auto-Learning Capture (collector -> Bucket -> v(n+1))", 
 
   it("persists queue, tracks Useful/Skip feedback, clears queue, and retries failed Bucket uploads", async () => {
     const store = new MemoryStore();
+    // Opt-in default MUST be false on fresh install.
+    expect(await loadLearningToggle(store)).toBe(false);
+    await saveLearningToggle(store, true);
     expect(await loadLearningToggle(store)).toBe(true);
     await saveLearningToggle(store, false);
     expect(await loadLearningToggle(store)).toBe(false);

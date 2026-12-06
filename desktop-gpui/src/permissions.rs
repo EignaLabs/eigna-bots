@@ -226,6 +226,32 @@ pub fn open_target(target: &str) -> Result<(), String> {
         .map_err(|err| format!("Could not open {target} via {program}: {err}"))
 }
 
+/// Returns the platform-specific command to reveal `path` in Finder / Explorer / file manager.
+pub fn reveal_path_command_spec(path: &str, os: &str) -> (&'static str, Vec<String>) {
+    match os {
+        "macos" => ("open", vec!["-R".to_string(), path.to_string()]),
+        "windows" => ("explorer", vec![format!("/select,{path}")]),
+        _ => {
+            let parent = Path::new(path)
+                .parent()
+                .map(|p| p.to_string_lossy().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| path.to_string());
+            ("xdg-open", vec![parent])
+        }
+    }
+}
+
+/// Reveals a local file in Finder (macOS), Explorer (Windows), or default file manager (Linux).
+pub fn reveal_path_in_file_manager(path: &str) -> Result<(), String> {
+    let (program, args) = reveal_path_command_spec(path, std::env::consts::OS);
+    std::process::Command::new(program)
+        .args(&args)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("Could not reveal {path} via {program}: {err}"))
+}
+
 /// Ensures `dir` exists and opens it in the OS file manager. Not called during unit tests.
 pub fn open_config_directory(dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir)

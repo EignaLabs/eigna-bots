@@ -19,7 +19,7 @@ interface CoWorkersScreenProps {
   onOpenCoworker: (coworkerId: string) => void;
   onOpenForge: () => void;
   onSetRuntimeMode: (coworkerId: string, mode: SandboxRuntimeMode) => void;
-  onOpenCloudSettings: () => void;
+  onOpenCloudSubscribe: () => void;
   onOpenDevices: () => void;
   onDismissCloudNotice: () => void;
 }
@@ -29,7 +29,7 @@ export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
   onOpenCoworker,
   onOpenForge,
   onSetRuntimeMode,
-  onOpenCloudSettings,
+  onOpenCloudSubscribe,
   onOpenDevices,
   onDismissCloudNotice,
 }) => {
@@ -65,11 +65,11 @@ export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
           </Text>
           <View style={styles.noticeActions}>
             <Pressable
-              onPress={onOpenCloudSettings}
+              onPress={onOpenCloudSubscribe}
               style={[styles.smallBtn, { backgroundColor: theme.accent }]}
             >
               <Text style={[styles.smallBtnText, { color: theme.accentInk }]}>
-                Cloud & credits
+                Subscribe
               </Text>
             </Pressable>
             <Pressable

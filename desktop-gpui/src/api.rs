@@ -1,8 +1,8 @@
 use crate::engines::{
-    AgentEngineBinding, CreateEngineAccountPayload, CreateEngineAccountResponse,
-    DeleteEngineAccountResponse, DetectedLocalEngine, EngineAccount, EngineAccountsResponse,
-    LocalEnginesDetectResponse, ReasoningEffort, SetCoworkerEnginePayload,
-    SetCoworkerEngineResponse,
+    parse_eigna_model_capabilities, AgentEngineBinding, CreateEngineAccountPayload,
+    CreateEngineAccountResponse, DeleteEngineAccountResponse, DetectedLocalEngine, EngineAccount,
+    EngineAccountsResponse, LocalEnginesDetectResponse, ModelCapabilities, ReasoningEffort,
+    SetCoworkerEnginePayload, SetCoworkerEngineResponse, SpeedTier,
 };
 use crate::imports::{ImportLocalSessionPayload, ImportResult, LocalSessionsResponse};
 use crate::plugins::PagedPluginsResponse;
@@ -15,7 +15,7 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use eigna_protocol::EignaUri;
-use eigna_sandboxd::{CloudVmPowerState, SandboxRuntimeMode};
+use eigna_sandboxd::{CloudPlanTier, CloudVmPowerState, SandboxRuntimeMode};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -413,13 +413,14 @@ pub fn parse_handoff_exchange_response(
                     "That sign-in link was already used. Start a fresh sign-in.".into()
                 }
                 "company_not_approved" | "denied" => {
-                    "Your account is not approved in HQ yet. Request access at app.eigna.ai.".into()
+                    "This account does not have access yet. Join the waitlist at eigna.ai/waitlist."
+                        .into()
                 }
                 _ => parsed
                     .map(|e| e.error.message)
                     .filter(|m| !m.is_empty())
                     .unwrap_or_else(|| {
-                        "Your account is not approved in HQ yet. Request access at app.eigna.ai."
+                        "This account does not have access yet. Join the waitlist at eigna.ai/waitlist."
                             .into()
                     }),
             };
@@ -517,11 +518,33 @@ pub fn exchange_eigna_handoff(
     parse_handoff_exchange_response(status, &body, &cookie_refs)
 }
 
-/// Fetches the current session profile and `memberships` via `GET <gateway>/auth/session`.
-pub fn fetch_eigna_session(
+/// Extracts an optional Eigna Cloud subscription tier from a `GET /auth/session` JSON payload.
+pub fn parse_cloud_plan_from_session(raw: &str) -> Option<CloudPlanTier> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let plan_str = val
+        .get("cloud_plan")
+        .or_else(|| val.get("cloudPlan"))
+        .or_else(|| val.get("cloud_quota").and_then(|q| q.get("plan")))
+        .or_else(|| val.get("cloudQuota").and_then(|q| q.get("plan")))
+        .or_else(|| val.get("plan"))
+        .and_then(|v| v.as_str())?
+        .trim()
+        .to_ascii_lowercase();
+    match plan_str.as_str() {
+        "free" | "free_local" => Some(CloudPlanTier::FreeLocal),
+        "pro" | "pro_cloud" => Some(CloudPlanTier::ProCloud),
+        "team" | "team_power" => Some(CloudPlanTier::TeamPower),
+        "enterprise" | "enterprise_swiss" => Some(CloudPlanTier::EnterpriseSwiss),
+        _ => None,
+    }
+}
+
+/// Fetches the current session profile, `memberships`, and optional cloud plan tier
+/// via `GET <gateway>/auth/session`.
+pub fn fetch_eigna_session_with_plan(
     gateway_url: &str,
     session_cookie: &str,
-) -> Result<EignaAccount, String> {
+) -> Result<(EignaAccount, Option<CloudPlanTier>), String> {
     crate::pq_vault::install_pq_tls_provider();
     let base = gateway_url.trim_end_matches('/');
     let url = format!("{base}/auth/session");
@@ -544,7 +567,17 @@ pub fn fetch_eigna_session(
     if status != 200 {
         return Err(format!("Eigna session returned HTTP {status}."));
     }
-    parse_session_response(&body)
+    let account = parse_session_response(&body)?;
+    let plan = parse_cloud_plan_from_session(&body);
+    Ok((account, plan))
+}
+
+/// Fetches the current session profile and `memberships` via `GET <gateway>/auth/session`.
+pub fn fetch_eigna_session(
+    gateway_url: &str,
+    session_cookie: &str,
+) -> Result<EignaAccount, String> {
+    fetch_eigna_session_with_plan(gateway_url, session_cookie).map(|(account, _)| account)
 }
 
 /// Switches the active company workspace via `POST <gateway>/auth/switch-org`, returning
@@ -679,6 +712,58 @@ pub struct HealthStatus {
     pub detail: String,
 }
 
+fn default_true_pinned() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum HandoffKind {
+    BotToBot,
+    HarnessSubAgent,
+    BotSpawned,
+    GroupCreated,
+    PolicyRefused,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum HandoffStatus {
+    Running,
+    Completed,
+    Refused,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BotHandoffEvent {
+    pub id: String,
+    pub from_bot_id: String,
+    pub from_bot_name: String,
+    pub to_bot_id: Option<String>,
+    pub to_name: String,
+    pub kind: HandoffKind,
+    pub status: HandoffStatus,
+    pub summary: String,
+    #[serde(default)]
+    pub target_conversation_id: Option<String>,
+    #[serde(default)]
+    pub target_group_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BotGroup {
+    pub id: String,
+    pub name: String,
+    pub member_bot_ids: Vec<String>,
+    #[serde(default = "default_true_pinned")]
+    pub pinned: bool,
+    pub created_at: String,
+    #[serde(default)]
+    pub active_conversation_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CoWorker {
     pub id: String,
@@ -699,11 +784,17 @@ pub struct CoWorker {
     #[serde(default)]
     pub reasoning_effort: ReasoningEffort,
     #[serde(default)]
+    pub speed_tier: SpeedTier,
+    #[serde(default)]
     pub runtime_mode: SandboxRuntimeMode,
     #[serde(default)]
     pub cloud_vm_state: CloudVmPowerState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_device_id: Option<String>,
+    #[serde(default, alias = "isOrchestrator")]
+    pub is_orchestrator: bool,
+    #[serde(default = "default_true_pinned")]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -719,6 +810,27 @@ pub struct ConversationSummary {
     pub engine_account_id: Option<String>,
     #[serde(default)]
     pub model_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GeneratedMediaKind {
+    Video,
+    Image,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GeneratedMediaAsset {
+    pub kind: GeneratedMediaKind,
+    pub path: String,
+    pub size: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<u32>,
+    pub prompt: String,
+    pub model_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -733,6 +845,12 @@ pub struct ChatMessage {
     pub routing_receipt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoffs: Vec<BotHandoffEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_media: Option<GeneratedMediaAsset>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -780,6 +898,20 @@ pub struct ModelItem {
     pub serving_state: Option<String>,
     #[serde(default)]
     pub protocol_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ModelCapabilities>,
+}
+
+impl ModelItem {
+    pub fn effective_capabilities(&self) -> ModelCapabilities {
+        self.capabilities.clone().unwrap_or_else(|| {
+            parse_eigna_model_capabilities(
+                &self.id,
+                self.business.as_deref().or(Some(self.kind.as_str())),
+                None,
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1508,7 +1640,7 @@ mod tests {
                 "user": {
                     "id": "usr_owner_1",
                     "email": "founder@eigna.ai",
-                    "name": "Omar",
+                    "name": "Alex",
                     "role": "admin"
                 },
                 "memberships": [
@@ -1548,7 +1680,7 @@ mod tests {
             } => {
                 assert!(account.approved);
                 assert_eq!(account.email, "founder@eigna.ai");
-                assert_eq!(account.display_name(), "Omar");
+                assert_eq!(account.display_name(), "Alex");
                 assert_eq!(account.org_id, "org_eigna_labs");
                 assert_eq!(account.org_name, "Eigna Labs");
                 assert_eq!(account.memberships.len(), 2);
@@ -1577,7 +1709,9 @@ mod tests {
         assert!(matches!(
             unapproved,
             HandoffExchangeOutcome::Refused { code, message }
-                if code == "company_not_approved" && message.contains("not approved in HQ")
+                if code == "company_not_approved"
+                    && message.contains("eigna.ai/waitlist")
+                    && !message.contains("HQ")
         ));
 
         // Recorded shape for GET /auth/session and POST /auth/switch-org.
@@ -1660,7 +1794,7 @@ mod tests {
                 "user": {
                     "id": "usr_owner_1",
                     "email": "founder@eigna.ai",
-                    "name": "Omar",
+                    "name": "Alex",
                     "role": "admin"
                 },
                 "memberships": []
@@ -1693,5 +1827,22 @@ mod tests {
             }
             other => panic!("200 OK handoff must complete immediately, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_cloud_plan_from_session_reads_optional_tier_fields() {
+        assert_eq!(parse_cloud_plan_from_session(r#"{"org_id":"o1"}"#), None);
+        assert_eq!(
+            parse_cloud_plan_from_session(r#"{"cloud_plan":"pro_cloud"}"#),
+            Some(CloudPlanTier::ProCloud)
+        );
+        assert_eq!(
+            parse_cloud_plan_from_session(r#"{"cloudQuota":{"plan":"team"}}"#),
+            Some(CloudPlanTier::TeamPower)
+        );
+        assert_eq!(
+            parse_cloud_plan_from_session(r#"{"plan":"free_local"}"#),
+            Some(CloudPlanTier::FreeLocal)
+        );
     }
 }

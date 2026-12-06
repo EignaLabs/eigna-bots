@@ -895,6 +895,9 @@ mod tests {
             engine_label: Some("Eigna Base".into()),
             routing_receipt: None,
             reasoning_content: None,
+            handoffs: Vec::new(),
+            sender_bot_id: None,
+            generated_media: None,
         };
         let chat_sum = client
             .seal_and_put_chat_message(&owner, "org-eigna-1", "conv-42", &chat_msg)

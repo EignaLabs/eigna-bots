@@ -325,8 +325,7 @@ export async function saveLearningToggle(
 
 export async function loadLearningToggle(store: KeyValueStore): Promise<boolean> {
   const raw = await store.getItem(LEARNING_TOGGLE_STORAGE_KEY);
-  if (raw === "0") return false;
-  return true;
+  return raw === "1";
 }
 
 export interface BucketSyncReport {

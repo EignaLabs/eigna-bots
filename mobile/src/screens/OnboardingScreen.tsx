@@ -2,7 +2,11 @@ import React from "react";
 import { Linking, Pressable, StyleSheet, Text, View } from "react-native";
 import { Avatar } from "../components/Avatar";
 import { AppState } from "../lib/appState";
-import { EIGNA_APP_URL } from "../lib/gatewayApi";
+import {
+  ACCESS_DENIED_TITLE,
+  EIGNA_WAITLIST_URL,
+  sanitizeAccessDeniedCopy,
+} from "../lib/gatewayApi";
 import { FONTS, RADII } from "../theme/tokens";
 import { useTheme } from "../theme/ThemeContext";
 
@@ -15,7 +19,7 @@ interface OnboardingScreenProps {
 }
 
 /**
- * Minimal first screen (Login screen) with strict P0 HQ Whitelist Gate.
+ * Minimal first screen (Login screen) with strict Workspace Admin Approval Gate.
  * Zero unapproved offline bypass.
  */
 export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({
@@ -28,8 +32,8 @@ export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({
   const { theme } = useTheme();
   const signIn = state.signInState;
 
-  const openAppEigna = () => {
-    Linking.openURL(EIGNA_APP_URL).catch(() => {});
+  const openWaitlist = () => {
+    Linking.openURL(EIGNA_WAITLIST_URL).catch(() => {});
   };
 
   return (
@@ -112,21 +116,21 @@ export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({
               ]}
             >
               <Text style={[styles.statusTitle, { color: theme.warnInk }]}>
-                HQ approval required
+                {ACCESS_DENIED_TITLE}
               </Text>
               <Text style={[styles.statusDesc, { color: theme.warnInk }]}>
-                {signIn.message}
+                {sanitizeAccessDeniedCopy(signIn.message)}
               </Text>
               <View style={styles.actionRow}>
                 <Pressable
                   accessibilityRole="button"
-                  onPress={openAppEigna}
+                  onPress={openWaitlist}
                   style={[styles.smallPrimaryPill, { backgroundColor: theme.accent }]}
                 >
                   <Text
                     style={[styles.smallPrimaryText, { color: theme.accentInk }]}
                   >
-                    Request access
+                    Join waitlist
                   </Text>
                 </Pressable>
                 <Pressable
@@ -141,7 +145,7 @@ export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({
                   ]}
                 >
                   <Text style={[styles.smallSecondaryText, { color: theme.ink }]}>
-                    Switch account
+                    Sign in with another account
                   </Text>
                 </Pressable>
               </View>

@@ -8,39 +8,69 @@ import {
   CoWorkerModelChoice,
   effectiveModelLabelForCoworker,
 } from "../lib/appState";
-import type { ReasoningEffort } from "../lib/gatewayApi";
-import { FONTS, RADII } from "../theme/tokens";
+import { resolveActiveModelId, resolveEffortEngineKind } from "../lib/effortBar";
+import {
+  DEFAULT_EIGNA_MODEL_ID,
+  ReasoningEffort,
+  SpeedTier,
+} from "../lib/gatewayApi";
+import {
+  capabilitiesForModel,
+  MediaGenMode,
+  VideoDurationSeconds,
+} from "../modelCapabilities";
+import { FONTS } from "../theme/tokens";
 import { useTheme } from "../theme/ThemeContext";
 
 interface HomeScreenProps {
   state: AppState;
-  onOpenPrivacySettings: () => void;
   onSubmitPrompt: (text: string) => void;
   onOpenCoworker: (coworkerId: string) => void;
-  onOpenForge: () => void;
   onSelectModelChoice: (coworkerId: string, choice: CoWorkerModelChoice) => void;
   onSelectReasoningEffort: (coworkerId: string, effort: ReasoningEffort) => void;
+  onSelectSpeedTier?: (coworkerId: string, tier: SpeedTier) => void;
   onOpenHarnesses: () => void;
 }
 
 export const HomeScreen: React.FC<HomeScreenProps> = ({
   state,
-  onOpenPrivacySettings,
   onSubmitPrompt,
   onOpenCoworker,
-  onOpenForge,
   onSelectModelChoice,
   onSelectReasoningEffort,
+  onSelectSpeedTier,
   onOpenHarnesses,
 }) => {
   const { theme } = useTheme();
   const [draft, setDraft] = useState("");
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [mediaMode, setMediaMode] = useState<MediaGenMode>("video");
+  const [videoSize, setVideoSize] = useState("480x832");
+  const [videoSeconds, setVideoSeconds] = useState<VideoDurationSeconds>(3);
+  const [liveDuplexActive, setLiveDuplexActive] = useState(false);
+  const [voiceDictationActive, setVoiceDictationActive] = useState(false);
 
   const modelLabel = effectiveModelLabelForCoworker(
     state,
     state.selectedCoworkerId
   );
+  const activeCw = state.coworkers.find((c) => c.id === state.selectedCoworkerId);
+  const activeChoice: CoWorkerModelChoice = activeCw?.modelChoice ?? {
+    kind: "eigna",
+    modelId: state.selectedModelId || DEFAULT_EIGNA_MODEL_ID,
+  };
+  const activeEngineKind = resolveEffortEngineKind(activeChoice, state.harnesses);
+  const activeModelId = resolveActiveModelId(activeChoice, state.harnesses);
+  const matchedEignaModel =
+    activeEngineKind === "eigna"
+      ? state.models.find((m) => m.id === activeModelId)
+      : undefined;
+  const activeCapabilities =
+    matchedEignaModel?.capabilities ??
+    capabilitiesForModel(activeEngineKind, activeModelId, {
+      eignaBusiness: matchedEignaModel?.business ?? matchedEignaModel?.kind ?? null,
+    });
+  const customBots = state.coworkers.filter((cw) => !cw.isOrchestrator);
 
   const handleSubmit = () => {
     const clean = draft.trim();
@@ -56,31 +86,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       keyboardShouldPersistTaps="handled"
       showsVerticalScrollIndicator={false}
     >
-      {/* Clear Privacy / Hybrid status pill (opens Settings -> General) + Headline */}
+      {/* Crisp centered headline */}
       <View style={styles.hero}>
-        <Pressable
-          accessibilityRole="button"
-          onPress={onOpenPrivacySettings}
-          style={[
-            styles.modePill,
-            {
-              backgroundColor: state.eignaOnlyMode ? theme.okBg : theme.surface,
-              borderColor: state.eignaOnlyMode ? theme.okInk : theme.lineStrong,
-            },
-          ]}
-        >
-          <Text
-            style={[
-              styles.modePillText,
-              { color: state.eignaOnlyMode ? theme.okInk : theme.soft },
-            ]}
-          >
-            {state.eignaOnlyMode
-              ? "Private · Eigna models only"
-              : "Hybrid · Sensitive data masked"}
-          </Text>
-        </Pressable>
-
         <Text style={[styles.heading, { color: theme.ink }]}>
           What are we working on?
         </Text>
@@ -94,58 +101,51 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         placeholder="Message..."
         modelLabel={modelLabel}
         onOpenModelPicker={() => setPickerOpen(true)}
+        capabilities={activeCapabilities}
+        mediaMode={mediaMode}
+        onChangeMediaMode={setMediaMode}
+        videoSize={videoSize}
+        onChangeVideoSize={setVideoSize}
+        videoSeconds={videoSeconds}
+        onChangeVideoSeconds={setVideoSeconds}
+        liveDuplexActive={activeCapabilities.audioDuplexLive && liveDuplexActive}
+        onToggleLiveDuplex={() => {
+          setLiveDuplexActive((prev) => !prev);
+          setVoiceDictationActive(false);
+        }}
+        voiceDictationActive={voiceDictationActive}
+        onToggleDictation={() => {
+          setVoiceDictationActive((prev) => !prev);
+          setLiveDuplexActive(false);
+        }}
       />
 
-      {/* Bots section header */}
-      <View style={styles.sectionHeader}>
-        <Text style={[styles.sectionTitle, { color: theme.soft }]}>
-          Bots
-        </Text>
-        <Pressable
-          onPress={onOpenForge}
-          style={[
-            styles.newCwPill,
-            { backgroundColor: theme.surface, borderColor: theme.lineStrong },
-          ]}
-        >
-          <Text style={[styles.newCwPillText, { color: theme.ink }]}>
-            + New Bot
-          </Text>
-        </Pressable>
-      </View>
-
-      {/* Bot cards with Roman's 3D graphite avatars & <=6-word descriptions */}
-      <View style={styles.cardsGrid}>
-        {state.coworkers.slice(0, 4).map((cw) => (
-          <Pressable
-            key={cw.id}
-            onPress={() => onOpenCoworker(cw.id)}
-            style={[
-              styles.cwCard,
-              {
-                backgroundColor: theme.surface,
-                borderColor: theme.line,
-              },
-            ]}
-          >
-            <Avatar outfitId={cw.outfitId} size={46} />
-            <View style={styles.cwBody}>
+      {/* Quiet specialist Bot pills (hidden when only the default orchestrator exists) */}
+      {customBots.length > 0 ? (
+        <View style={styles.customBotsWrap}>
+          {customBots.slice(0, 6).map((cw) => (
+            <Pressable
+              key={cw.id}
+              onPress={() => onOpenCoworker(cw.id)}
+              style={[
+                styles.customBotPill,
+                {
+                  backgroundColor: theme.surface,
+                  borderColor: theme.line,
+                },
+              ]}
+            >
+              <Avatar outfitId={cw.outfitId} size={22} />
               <Text
                 numberOfLines={1}
-                style={[styles.cwName, { color: theme.ink }]}
+                style={[styles.customBotPillText, { color: theme.ink }]}
               >
                 {cw.name}
               </Text>
-              <Text
-                numberOfLines={2}
-                style={[styles.cwSummary, { color: theme.soft }]}
-              >
-                {cw.summary}
-              </Text>
-            </View>
-          </Pressable>
-        ))}
-      </View>
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
 
       <ModelPickerSheet
         visible={pickerOpen}
@@ -158,6 +158,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         onSelectReasoningEffort={(effort) =>
           onSelectReasoningEffort(state.selectedCoworkerId, effort)
         }
+        onSelectSpeedTier={
+          onSelectSpeedTier
+            ? (tier) => onSelectSpeedTier(state.selectedCoworkerId, tier)
+            : undefined
+        }
         onOpenHarnesses={onOpenHarnesses}
       />
     </ScrollView>
@@ -169,9 +174,11 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   content: {
+    flexGrow: 1,
+    justifyContent: "center",
     paddingHorizontal: 18,
     paddingTop: 26,
-    paddingBottom: 32,
+    paddingBottom: 40,
     gap: 18,
     maxWidth: 640,
     width: "100%",
@@ -179,18 +186,7 @@ const styles = StyleSheet.create({
   },
   hero: {
     alignItems: "center",
-    gap: 12,
     marginBottom: 2,
-  },
-  modePill: {
-    paddingHorizontal: 14,
-    paddingVertical: 6,
-    borderRadius: 999,
-    borderWidth: 1,
-  },
-  modePillText: {
-    fontFamily: FONTS.medium,
-    fontSize: 12.5,
   },
   heading: {
     fontFamily: FONTS.bold,
@@ -199,50 +195,24 @@ const styles = StyleSheet.create({
     textAlign: "center",
     letterSpacing: -0.3,
   },
-  sectionHeader: {
+  customBotsWrap: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    justifyContent: "center",
+    gap: 8,
+    marginTop: 4,
+  },
+  customBotPill: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "space-between",
-    marginTop: 8,
-  },
-  sectionTitle: {
-    fontFamily: FONTS.semibold,
-    fontSize: 13.5,
-  },
-  newCwPill: {
+    gap: 8,
     paddingHorizontal: 12,
-    paddingVertical: 6,
+    paddingVertical: 7,
     borderRadius: 999,
     borderWidth: 1,
   },
-  newCwPillText: {
+  customBotPillText: {
     fontFamily: FONTS.medium,
-    fontSize: 12.5,
-  },
-  cardsGrid: {
-    gap: 10,
-  },
-  cwCard: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 13,
-    paddingHorizontal: 14,
-    paddingVertical: 14,
-    borderRadius: RADII.lg,
-    borderWidth: 1,
-  },
-  cwBody: {
-    flex: 1,
-    minWidth: 0,
-    gap: 3,
-  },
-  cwName: {
-    fontFamily: FONTS.semibold,
-    fontSize: 14.5,
-  },
-  cwSummary: {
-    fontFamily: FONTS.regular,
     fontSize: 13,
-    lineHeight: 18,
   },
 });

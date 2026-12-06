@@ -141,38 +141,54 @@ describe("OpenBot 1-step provider catalog & auto model discovery (mocked HTTP on
     expect(state.userMenuOpen).toBe(false);
     const updated = {
       ...state,
-      coworkers: state.coworkers.map((c) =>
-        c.id === "cw-coding"
-          ? {
-              ...c,
-              modelChoice: {
-                kind: "harness" as const,
-                harnessId: "h-provider-openai",
-                label: "OpenAI",
-                modelId: "o4-mini",
-              },
-            }
-          : c
-      ),
+      coworkers: [
+        ...state.coworkers,
+        {
+          ...state.coworkers[0],
+          id: "cw-specialist",
+          name: "Specialist Bot",
+          isOrchestrator: false,
+          modelChoice: {
+            kind: "harness" as const,
+            harnessId: "h-provider-openai",
+            label: "OpenAI",
+            modelId: "o4-mini",
+          },
+        },
+      ],
     };
-    expect(effectiveModelLabelForCoworker(updated, "cw-coding")).toBe(
+    expect(effectiveModelLabelForCoworker(updated, "cw-specialist")).toBe(
       "o4-mini"
     );
     expect(resolvedHarnessKindForCoworker(updated, "cw-general")).toBe("eigna");
-    expect(resolvedHarnessKindForCoworker(updated, "cw-coding")).toBe("burst");
-    expect(resolvedHarnessKindForCoworker(updated, "cw-markets")).toBe("mcp");
+    expect(resolvedHarnessKindForCoworker(updated, "cw-specialist")).toBe("burst");
+    const withCustomMcp = {
+      ...updated,
+      coworkers: [
+        ...updated.coworkers,
+        {
+          ...updated.coworkers[0],
+          id: "cw-custom-mcp",
+          name: "Custom MCP Bot",
+          modelChoice: { kind: "markets_mcp" as const },
+        },
+      ],
+    };
+    expect(resolvedHarnessKindForCoworker(withCustomMcp, "cw-custom-mcp")).toBe("mcp");
   });
 
   it("parses recorded local CLI model outputs and exposes local CLI harness catalogs", () => {
     const agyRaw = [
-      "Fetching available models...",
+      "\r⠋ Fetching available models...\rgemini-4-neon-high             Gemini 4 Neon (High)",
       "gemini-4-neon-medium\tGemini 4 Neon (Medium)",
+      "gemini-pro-orchestrator-neon   Orchestrator (Neon)",
       "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
-      "gemini-4-neon-medium\tGemini 4 Neon (Medium)",
+      "claude-opus-5-5-low\tClaude Opus 5.5 (Low)",
     ].join("\n");
     expect(parseAgyModelsOutput(agyRaw)).toEqual([
-      "gemini-4-neon-medium",
-      "claude-opus-5-5-high",
+      "gemini-4-neon",
+      "gemini-pro-orchestrator-neon",
+      "claude-opus-5-5",
     ]);
 
     const opencodeRaw = [
@@ -189,7 +205,7 @@ describe("OpenBot 1-step provider catalog & auto model discovery (mocked HTTP on
       expect(models.length).toBeGreaterThan(0);
     }
     expect(fallbackModelsForLocalHarness("eng-antigravity-local", "AGY")).toContain(
-      "gemini-4-neon-medium"
+      "gemini-4-neon"
     );
     expect(fallbackModelsForLocalHarness("eng-opencode-local", "OpenCode")).toContain(
       "opencode/claude-opus-5"

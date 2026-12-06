@@ -4,10 +4,26 @@ import {
   EIGNA_PROTOCOL_VERSION,
   EIGNA_URI_HEADER,
 } from "./eignaProtocol";
+import {
+  ModelCapabilities,
+  parseEignaModelCapabilities,
+} from "../modelCapabilities";
 
 export const DEFAULT_EIGNA_GATEWAY_URL = "https://api.eigna.ai";
 export const DEFAULT_EIGNA_MODEL_ID = "eigna-base";
 export const EIGNA_APP_URL = "https://app.eigna.ai";
+export const EIGNA_WAITLIST_URL = "https://eigna.ai/waitlist";
+export const ACCESS_DENIED_TITLE = "Access Denied";
+export const ACCESS_DENIED_DEFAULT_BODY =
+  "This account does not have access yet. Join the waitlist at eigna.ai/waitlist.";
+
+export function sanitizeAccessDeniedCopy(raw?: string | null): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed || /\bhq\b/i.test(trimmed)) {
+    return ACCESS_DENIED_DEFAULT_BODY;
+  }
+  return trimmed;
+}
 export const EIGNA_ORIGIN_HEADER = "https://app.eigna.ai";
 export const EIGNA_HANDOFF_APP_ID = "corpo_web";
 export const EIGNA_HANDOFF_RETURN_ID = "main";
@@ -82,19 +98,47 @@ export type VaultRecordKind =
 
 export type EignaModelTier = "base" | "company" | "custom";
 export type ModelStatus = "ready" | "warming" | "learning" | "asleep";
-export type ReasoningEffort = "none" | "low" | "medium" | "high";
+export type ReasoningEffort =
+  | "none"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max"
+  | "ultra";
+
+export type SpeedTier = "standard" | "fast" | "ultrafast";
 
 export const DEFAULT_REASONING_EFFORT: ReasoningEffort = "medium";
+export const DEFAULT_SPEED_TIER: SpeedTier = "standard";
 
 export const REASONING_EFFORT_OPTIONS: ReadonlyArray<{
   value: ReasoningEffort;
   label: string;
 }> = [
-  { value: "none", label: "Off" },
   { value: "low", label: "Low" },
   { value: "medium", label: "Medium" },
   { value: "high", label: "High" },
+  { value: "xhigh", label: "XHigh" },
+  { value: "max", label: "Max" },
+  { value: "ultra", label: "Ultra" },
 ];
+
+export function isReasoningEffort(value: unknown): value is ReasoningEffort {
+  return (
+    value === "none" ||
+    value === "low" ||
+    value === "medium" ||
+    value === "high" ||
+    value === "xhigh" ||
+    value === "max" ||
+    value === "ultra"
+  );
+}
+
+export function isSpeedTier(value: unknown): value is SpeedTier {
+  return value === "standard" || value === "fast" || value === "ultrafast";
+}
 
 export function reasoningEffortLabel(effort?: ReasoningEffort | null): string {
   switch (effort) {
@@ -102,10 +146,50 @@ export function reasoningEffortLabel(effort?: ReasoningEffort | null): string {
       return "Off";
     case "low":
       return "Low";
+    case "medium":
+      return "Medium";
     case "high":
       return "High";
+    case "xhigh":
+      return "XHigh";
+    case "max":
+      return "Max";
+    case "ultra":
+      return "Ultra";
     default:
       return "Medium";
+  }
+}
+
+export function reasoningEffortShortLabel(
+  effort: ReasoningEffort,
+  stopCount: number
+): string {
+  if (effort === "medium" && stopCount >= 5) {
+    return "Med";
+  }
+  return reasoningEffortLabel(effort);
+}
+
+export function speedTierLabel(tier?: SpeedTier | null): string {
+  switch (tier) {
+    case "fast":
+      return "Fast";
+    case "ultrafast":
+      return "Ultrafast";
+    default:
+      return "Standard";
+  }
+}
+
+export function speedTierBoltCount(tier?: SpeedTier | null): number {
+  switch (tier) {
+    case "fast":
+      return 1;
+    case "ultrafast":
+      return 2;
+    default:
+      return 0;
   }
 }
 
@@ -146,6 +230,7 @@ export interface ModelItem {
   protocolUri: string | null;
   autoLearningUnits: number;
   autoLearningTarget: number;
+  capabilities?: ModelCapabilities;
 }
 
 export interface ChatTurnMessage {
@@ -459,11 +544,9 @@ export function parseHandoffExchangeResponse(
     } else if (code === "already_used") {
       message = "That sign-in link was already used. Start a fresh sign-in.";
     } else if (code === "company_not_approved" || code === "denied") {
-      message = "Your account is not approved in HQ yet. Request access at app.eigna.ai.";
+      message = ACCESS_DENIED_DEFAULT_BODY;
     } else {
-      message =
-        serverMessage ||
-        "Your account is not approved in HQ yet. Request access at app.eigna.ai.";
+      message = sanitizeAccessDeniedCopy(serverMessage);
     }
 
     return { kind: "refused", code, message };
@@ -597,6 +680,11 @@ export function parseEignaModelsResponse(rawText: string): ModelItem[] {
     const nameRaw = typeof item.name === "string" ? item.name.trim() : "";
     const name = nameRaw || (idLower === DEFAULT_EIGNA_MODEL_ID ? "Eigna Base" : id);
     const protocolUri = buildModelUri(ownedBy, id, tier);
+    const capabilities = parseEignaModelCapabilities(
+      id,
+      business ?? kindRaw,
+      item.capabilities
+    );
 
     out.push({
       id,
@@ -614,6 +702,7 @@ export function parseEignaModelsResponse(rawText: string): ModelItem[] {
       protocolUri,
       autoLearningUnits: 0,
       autoLearningTarget: 100,
+      capabilities,
     });
   }
 
@@ -696,11 +785,47 @@ export async function exchangeEignaHandoff(
   return parseHandoffExchangeResponse(resp.status, body, readSetCookieList(resp.headers));
 }
 
-export async function fetchEignaSession(
+export function parseCloudPlanFromSession(
+  rawText: string
+): "free_local" | "pro_cloud" | "team_power" | "enterprise_swiss" | null {
+  try {
+    const parsed = JSON.parse(rawText) as Record<string, unknown>;
+    const rawPlan =
+      parsed.cloud_plan ??
+      parsed.cloudPlan ??
+      (parsed.cloud_quota as Record<string, unknown> | undefined)?.plan ??
+      (parsed.cloudQuota as Record<string, unknown> | undefined)?.plan ??
+      parsed.plan;
+    if (typeof rawPlan !== "string") return null;
+    switch (rawPlan.trim().toLowerCase()) {
+      case "free":
+      case "free_local":
+        return "free_local";
+      case "pro":
+      case "pro_cloud":
+        return "pro_cloud";
+      case "team":
+      case "team_power":
+        return "team_power";
+      case "enterprise":
+      case "enterprise_swiss":
+        return "enterprise_swiss";
+      default:
+        return null;
+    }
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchEignaSessionWithPlan(
   gatewayUrl: string,
   sessionCookie: string,
   fetchImpl: FetchLike = fetch
-): Promise<EignaAccount> {
+): Promise<{
+  account: EignaAccount;
+  cloudPlan: "free_local" | "pro_cloud" | "team_power" | "enterprise_swiss" | null;
+}> {
   const base = normalizeGatewayUrl(gatewayUrl);
   const resp = await fetchImpl(`${base}/auth/session`, {
     method: "GET",
@@ -715,7 +840,23 @@ export async function fetchEignaSession(
   if (resp.status !== 200) {
     throw new Error(`Eigna session returned HTTP ${resp.status}.`);
   }
-  return parseSessionResponse(body);
+  return {
+    account: parseSessionResponse(body),
+    cloudPlan: parseCloudPlanFromSession(body),
+  };
+}
+
+export async function fetchEignaSession(
+  gatewayUrl: string,
+  sessionCookie: string,
+  fetchImpl: FetchLike = fetch
+): Promise<EignaAccount> {
+  const { account } = await fetchEignaSessionWithPlan(
+    gatewayUrl,
+    sessionCookie,
+    fetchImpl
+  );
+  return account;
 }
 
 export async function switchEignaOrg(
@@ -899,8 +1040,14 @@ export async function sendEignaChatCompletion(params: {
   const modelId = normalizeEignaModelId(params.modelId);
   const tier: EignaModelTier =
     params.tier ?? (modelId === DEFAULT_EIGNA_MODEL_ID ? "base" : "company");
-  const reasoningEffort: ReasoningEffort =
+  const rawEffort: ReasoningEffort =
     params.reasoningEffort ?? DEFAULT_REASONING_EFFORT;
+  const reasoningEffort: "low" | "medium" | "high" =
+    rawEffort === "none" || rawEffort === "low"
+      ? "low"
+      : rawEffort === "medium"
+        ? "medium"
+        : "high";
   const protocolUri = buildModelUri(params.orgSlug, modelId, tier);
 
   const headers: Record<string, string> = {

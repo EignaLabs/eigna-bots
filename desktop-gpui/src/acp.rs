@@ -2568,6 +2568,9 @@ mod tests {
             engine_label: None,
             routing_receipt: None,
             reasoning_content: None,
+            handoffs: Vec::new(),
+            sender_bot_id: None,
+            generated_media: None,
         }
     }
 

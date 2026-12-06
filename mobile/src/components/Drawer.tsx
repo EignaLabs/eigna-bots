@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import {
   Pressable,
   ScrollView,
@@ -13,6 +13,8 @@ import { HarnessAvatarBadge } from "./HarnessBrandIcon";
 import {
   AppRoute,
   AppState,
+  BotGroup,
+  CoWorker,
   DRAWER_NAV_ITEMS,
   effectiveModelLabelForConversation,
   onlineDeviceCount,
@@ -29,8 +31,11 @@ interface DrawerProps {
   onClose: () => void;
   onNavigate: (route: AppRoute) => void;
   onOpenDevices: () => void;
-  onSelectConversation: (conversationId: string) => void;
-  onNewConversation: () => void;
+  onSelectBot: (botId: string) => void;
+  onSelectGroup: (groupId: string) => void;
+  onToggleBotPin: (botId: string) => void;
+  onToggleGroupPin: (groupId: string) => void;
+  onOpenCreateGroup: () => void;
   onSearchChange: (q: string) => void;
   onToggleCompanySwitcher: () => void;
   onToggleUserMenu: () => void;
@@ -41,16 +46,18 @@ interface DrawerProps {
 
 /**
  * Slide-out mobile drawer matching the desktop GPUI left sidebar 1:1.
- * Unread replies show a blue dot; pending approvals show an amber dot + count.
- * Approvals live directly inside each conversation thread.
+ * Shows Bots & Groups ONLY (pinned first), with `+` menu for New Bot / New Group.
  */
 export const Drawer: React.FC<DrawerProps> = ({
   state,
   onClose,
   onNavigate,
   onOpenDevices,
-  onSelectConversation,
-  onNewConversation,
+  onSelectBot,
+  onSelectGroup,
+  onToggleBotPin,
+  onToggleGroupPin,
+  onOpenCreateGroup,
   onSearchChange,
   onToggleCompanySwitcher,
   onToggleUserMenu,
@@ -60,24 +67,274 @@ export const Drawer: React.FC<DrawerProps> = ({
 }) => {
   const { theme } = useTheme();
   const insets = useSafeAreaInsets();
+  const [createMenuOpen, setCreateMenuOpen] = useState(false);
 
   if (!state.drawerOpen) return null;
 
   const query = state.searchQuery.trim().toLowerCase();
-  const filteredConvs = state.conversations.filter((conv) => {
+
+  const matchesGroup = (g: BotGroup) => {
     if (!query) return true;
-    const cw = state.coworkers.find((c) => c.id === conv.coworkerId);
     return (
-      conv.title.toLowerCase().includes(query) ||
-      conv.preview.toLowerCase().includes(query) ||
-      (cw?.name.toLowerCase().includes(query) ?? false)
+      g.name.toLowerCase().includes(query) ||
+      g.memberBotIds.some((id) =>
+        (state.coworkers.find((c) => c.id === id)?.name.toLowerCase() ?? "").includes(query)
+      )
     );
-  });
+  };
+
+  const matchesBot = (cw: CoWorker) => {
+    if (!query) return true;
+    return (
+      cw.name.toLowerCase().includes(query) ||
+      cw.role.toLowerCase().includes(query) ||
+      cw.summary.toLowerCase().includes(query)
+    );
+  };
+
+  const pinnedGroups = state.groups.filter((g) => g.pinned && matchesGroup(g));
+  const unpinnedGroups = state.groups.filter((g) => !g.pinned && matchesGroup(g));
+  const pinnedBots = state.coworkers.filter(
+    (c) => (c.pinned ?? true) && matchesBot(c)
+  );
+  const unpinnedBots = state.coworkers.filter(
+    (c) => !(c.pinned ?? true) && matchesBot(c)
+  );
+  const hasPinned = pinnedGroups.length > 0 || pinnedBots.length > 0;
+  const hasUnpinned = unpinnedGroups.length > 0 || unpinnedBots.length > 0;
 
   const profile = profileLabelForState(state);
   const memberships = state.account?.memberships ?? [];
   const canSwitchOrg = memberships.length > 1;
   const activeOrgName = state.account?.orgName ?? "Workspace";
+
+  const renderGroupRow = (group: BotGroup) => {
+    const selected =
+      state.route === "chat" && state.activeGroupId === group.id;
+    const members = group.memberBotIds
+      .map((id) => state.coworkers.find((c) => c.id === id))
+      .filter((c): c is CoWorker => Boolean(c));
+    const latestConv =
+      state.conversations.find((c) => c.id === group.activeConversationId) ??
+      state.conversations.find((c) => c.groupId === group.id);
+    const preview =
+      latestConv?.preview ||
+      members.map((m) => m.name).join(" · ");
+
+    return (
+      <Pressable
+        key={group.id}
+        onPress={() => {
+          setCreateMenuOpen(false);
+          onSelectGroup(group.id);
+        }}
+        style={[
+          styles.convRow,
+          selected
+            ? { backgroundColor: theme.surface, borderColor: theme.line }
+            : { backgroundColor: "transparent", borderColor: "transparent" },
+        ]}
+      >
+        <View style={styles.dualAvatarWrap}>
+          {members[0] ? (
+            <View style={styles.dualAvatarTop}>
+              <Avatar outfitId={members[0].outfitId} size={22} />
+            </View>
+          ) : null}
+          {members[1] ? (
+            <View style={styles.dualAvatarBottom}>
+              <Avatar outfitId={members[1].outfitId} size={22} />
+            </View>
+          ) : null}
+        </View>
+        <View style={styles.convBody}>
+          <View style={styles.convMetaRow}>
+            <Text
+              numberOfLines={1}
+              style={[styles.convTitle, { color: theme.ink }]}
+            >
+              {group.name}
+            </Text>
+            <View
+              style={[
+                styles.countPill,
+                { backgroundColor: theme.sunk, borderColor: theme.line },
+              ]}
+            >
+              <Text style={[styles.countPillText, { color: theme.muted }]}>
+                {group.memberBotIds.length} bots
+              </Text>
+            </View>
+          </View>
+          <Text
+            numberOfLines={1}
+            style={[styles.convModel, { color: theme.muted }]}
+          >
+            {preview}
+          </Text>
+        </View>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={group.pinned ? "Unpin group" : "Pin group"}
+          onPress={(e) => {
+            e.stopPropagation?.();
+            onToggleGroupPin(group.id);
+          }}
+          style={styles.pinBtn}
+        >
+          <Text
+            style={[
+              styles.pinText,
+              { color: group.pinned ? theme.soft : theme.muted },
+            ]}
+          >
+            {group.pinned ? "★" : "☆"}
+          </Text>
+        </Pressable>
+      </Pressable>
+    );
+  };
+
+  const renderBotRow = (cw: CoWorker) => {
+    const selected =
+      state.route === "chat" &&
+      !state.activeGroupId &&
+      state.selectedCoworkerId === cw.id;
+    const botConvs = state.conversations.filter(
+      (c) => c.coworkerId === cw.id && !c.groupId
+    );
+    const latestConv =
+      botConvs.find((c) => c.id === state.selectedConversationId) ??
+      botConvs[0];
+    const pendingCount = botConvs.reduce(
+      (acc, c) => acc + pendingApprovalsForConversation(state, c.id).length,
+      0
+    );
+    const hasUnread = botConvs.some((c) => c.hasUnread);
+    const harnessKind = latestConv
+      ? resolvedHarnessKindForConversation(state, latestConv.id)
+      : "eigna";
+    const activeModel = latestConv
+      ? effectiveModelLabelForConversation(state, latestConv.id)
+      : "Eigna Base";
+    const preview =
+      latestConv &&
+      latestConv.preview &&
+      latestConv.preview !== "Ready when you are."
+        ? latestConv.preview
+        : cw.summary || cw.role;
+    const isPinned = cw.pinned ?? true;
+
+    return (
+      <Pressable
+        key={cw.id}
+        onPress={() => {
+          setCreateMenuOpen(false);
+          onSelectBot(cw.id);
+        }}
+        style={[
+          styles.convRow,
+          selected
+            ? { backgroundColor: theme.surface, borderColor: theme.line }
+            : { backgroundColor: "transparent", borderColor: "transparent" },
+        ]}
+      >
+        <View style={styles.avatarWrap}>
+          <Avatar outfitId={cw.outfitId} size={34} />
+          <HarnessAvatarBadge
+            kind={harnessKind}
+            ringColor={selected ? theme.surface : theme.rail}
+          />
+        </View>
+        <View style={styles.convBody}>
+          <View style={styles.convMetaRow}>
+            <View style={styles.nameBadgeWrap}>
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.convTitle,
+                  {
+                    color: theme.ink,
+                    fontFamily:
+                      hasUnread || pendingCount > 0
+                        ? FONTS.semibold
+                        : FONTS.medium,
+                  },
+                ]}
+              >
+                {cw.name}
+              </Text>
+              {cw.isOrchestrator ? (
+                <View
+                  style={[styles.orchPill, { backgroundColor: theme.infoBg }]}
+                >
+                  <Text style={[styles.orchPillText, { color: theme.infoInk }]}>
+                    Orchestrator
+                  </Text>
+                </View>
+              ) : null}
+            </View>
+            <View style={styles.convRightMeta}>
+              {pendingCount > 0 ? (
+                <View
+                  style={[styles.amberBadge, { backgroundColor: theme.warnBg }]}
+                >
+                  <View
+                    style={[
+                      styles.dotSmall,
+                      { backgroundColor: theme.amberDot },
+                    ]}
+                  />
+                  <Text
+                    style={[styles.amberBadgeText, { color: theme.warnInk }]}
+                  >
+                    {pendingCount}
+                  </Text>
+                </View>
+              ) : hasUnread ? (
+                <View
+                  style={[
+                    styles.unreadDot,
+                    { backgroundColor: theme.unreadDot },
+                  ]}
+                />
+              ) : null}
+            </View>
+          </View>
+          <Text
+            numberOfLines={1}
+            style={[styles.convCwName, { color: theme.soft }]}
+          >
+            {preview}
+          </Text>
+          <Text
+            numberOfLines={1}
+            style={[styles.convModel, { color: theme.muted }]}
+          >
+            {activeModel}
+          </Text>
+        </View>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={isPinned ? "Unpin bot" : "Pin bot"}
+          onPress={(e) => {
+            e.stopPropagation?.();
+            onToggleBotPin(cw.id);
+          }}
+          style={styles.pinBtn}
+        >
+          <Text
+            style={[
+              styles.pinText,
+              { color: isPinned ? theme.soft : theme.muted },
+            ]}
+          >
+            {isPinned ? "★" : "☆"}
+          </Text>
+        </Pressable>
+      </Pressable>
+    );
+  };
 
   return (
     <View style={styles.overlayRoot}>
@@ -85,7 +342,10 @@ export const Drawer: React.FC<DrawerProps> = ({
         accessibilityRole="button"
         accessibilityLabel="Close navigation drawer"
         style={[styles.backdrop, { backgroundColor: theme.backdrop }]}
-        onPress={onClose}
+        onPress={() => {
+          setCreateMenuOpen(false);
+          onClose();
+        }}
       />
       <View
         style={[
@@ -98,10 +358,13 @@ export const Drawer: React.FC<DrawerProps> = ({
           },
         ]}
       >
-        {/* Brand header + unmistakable New chat action */}
+        {/* Brand header + `+` create menu (New Bot / New Group) */}
         <View style={styles.headerRow}>
           <Pressable
-            onPress={() => onNavigate("home")}
+            onPress={() => {
+              setCreateMenuOpen(false);
+              onNavigate("home");
+            }}
             style={styles.brandBtn}
           >
             <Text style={[styles.brandTitle, { color: theme.ink }]}>
@@ -111,26 +374,78 @@ export const Drawer: React.FC<DrawerProps> = ({
           <View style={styles.headerActions}>
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel="New chat"
-              onPress={onNewConversation}
+              accessibilityLabel="Create Bot or Group"
+              onPress={() => setCreateMenuOpen((open) => !open)}
               style={[
-                styles.newChatPill,
-                { backgroundColor: theme.surface, borderColor: theme.line },
+                styles.iconBtn,
+                {
+                  backgroundColor: createMenuOpen
+                    ? theme.sunk
+                    : theme.surface,
+                  borderColor: createMenuOpen ? theme.lineStrong : theme.line,
+                },
               ]}
             >
-              <Text style={[styles.newChatText, { color: theme.ink }]}>
-                New chat
-              </Text>
+              <Text style={[styles.iconBtnText, { color: theme.ink }]}>+</Text>
             </Pressable>
             <Pressable
               accessibilityLabel="Close menu"
-              onPress={onClose}
-              style={[styles.iconBtn, { backgroundColor: theme.surface, borderColor: theme.line }]}
+              onPress={() => {
+                setCreateMenuOpen(false);
+                onClose();
+              }}
+              style={[
+                styles.iconBtn,
+                { backgroundColor: theme.surface, borderColor: theme.line },
+              ]}
             >
               <Text style={[styles.iconBtnText, { color: theme.soft }]}>×</Text>
             </Pressable>
           </View>
         </View>
+
+        {createMenuOpen ? (
+          <View
+            style={[
+              styles.createMenuCard,
+              { backgroundColor: theme.surface, borderColor: theme.lineStrong },
+            ]}
+          >
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                setCreateMenuOpen(false);
+                onNavigate("forge");
+              }}
+              style={styles.createMenuItem}
+            >
+              <Text style={[styles.createMenuTitle, { color: theme.ink }]}>
+                New Bot
+              </Text>
+              <Text style={[styles.createMenuSub, { color: theme.muted }]}>
+                Create and pin a Bot
+              </Text>
+            </Pressable>
+            <View
+              style={[styles.userMenuDivider, { backgroundColor: theme.line }]}
+            />
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                setCreateMenuOpen(false);
+                onOpenCreateGroup();
+              }}
+              style={styles.createMenuItem}
+            >
+              <Text style={[styles.createMenuTitle, { color: theme.ink }]}>
+                New Group
+              </Text>
+              <Text style={[styles.createMenuSub, { color: theme.muted }]}>
+                Combine existing Bots
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
 
         {/* Search input */}
         <View
@@ -153,129 +468,35 @@ export const Drawer: React.FC<DrawerProps> = ({
           ) : null}
         </View>
 
-        {/* Scrollable Conversations + Navigation */}
+        {/* Scrollable Bots & Groups Roster + Bottom Navigation */}
         <ScrollView
           style={styles.scrollArea}
           contentContainerStyle={styles.scrollContent}
           showsVerticalScrollIndicator={false}
         >
-          {/* Conversations with blue unread dot & amber approval count */}
           <View style={styles.convList}>
-            {filteredConvs.length === 0 ? (
+            {!hasPinned && !hasUnpinned ? (
               <Text style={[styles.emptyChats, { color: theme.muted }]}>
-                No chats
+                No matching Bots or Groups
               </Text>
             ) : (
-              filteredConvs.map((conv) => {
-                const cw = state.coworkers.find((c) => c.id === conv.coworkerId);
-                const selected =
-                  state.route === "chat" && state.selectedConversationId === conv.id;
-                const pendingCount = pendingApprovalsForConversation(
-                  state,
-                  conv.id
-                ).length;
-                const harnessKind = resolvedHarnessKindForConversation(
-                  state,
-                  conv.id
-                );
-                const activeModel = effectiveModelLabelForConversation(
-                  state,
-                  conv.id
-                );
-
-                return (
-                  <Pressable
-                    key={conv.id}
-                    onPress={() => onSelectConversation(conv.id)}
-                    style={[
-                      styles.convRow,
-                      selected
-                        ? { backgroundColor: theme.surface, borderColor: theme.line }
-                        : { backgroundColor: "transparent", borderColor: "transparent" },
-                    ]}
-                  >
-                    <View style={styles.avatarWrap}>
-                      <Avatar outfitId={cw?.outfitId ?? "b01"} size={34} />
-                      <HarnessAvatarBadge
-                        kind={harnessKind}
-                        ringColor={selected ? theme.surface : theme.rail}
-                      />
-                    </View>
-                    <View style={styles.convBody}>
-                      <View style={styles.convMetaRow}>
-                        <Text
-                          numberOfLines={1}
-                          style={[styles.convCwName, { color: theme.soft }]}
-                        >
-                          {cw?.name ?? "Bot"}
-                        </Text>
-                        <View style={styles.convRightMeta}>
-                          {pendingCount > 0 ? (
-                            <View
-                              style={[
-                                styles.amberBadge,
-                                { backgroundColor: theme.warnBg },
-                              ]}
-                            >
-                              <View
-                                style={[
-                                  styles.dotSmall,
-                                  { backgroundColor: theme.amberDot },
-                                ]}
-                              />
-                              <Text
-                                style={[
-                                  styles.amberBadgeText,
-                                  { color: theme.warnInk },
-                                ]}
-                              >
-                                {pendingCount}
-                              </Text>
-                            </View>
-                          ) : conv.hasUnread ? (
-                            <View
-                              style={[
-                                styles.unreadDot,
-                                { backgroundColor: theme.unreadDot },
-                              ]}
-                            />
-                          ) : null}
-                          <Text style={[styles.convTime, { color: theme.muted }]}>
-                            {conv.updatedAt}
-                          </Text>
-                        </View>
-                      </View>
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          styles.convTitle,
-                          {
-                            color: theme.ink,
-                            fontFamily:
-                              conv.hasUnread || pendingCount > 0
-                                ? FONTS.semibold
-                                : FONTS.medium,
-                          },
-                        ]}
-                      >
-                        {conv.title}
-                      </Text>
-                      <Text
-                        numberOfLines={1}
-                        style={[styles.convModel, { color: theme.muted }]}
-                      >
-                        {activeModel}
-                      </Text>
-                    </View>
-                  </Pressable>
-                );
-              })
+              <>
+                {pinnedGroups.map(renderGroupRow)}
+                {pinnedBots.map(renderBotRow)}
+                {hasPinned && hasUnpinned ? (
+                  <Text style={[styles.sectionHint, { color: theme.muted }]}>
+                    Other
+                  </Text>
+                ) : null}
+                {unpinnedGroups.map(renderGroupRow)}
+                {unpinnedBots.map(renderBotRow)}
+              </>
             )}
           </View>
 
           <View style={[styles.divider, { backgroundColor: theme.line }]} />
 
-          {/* Navigation links (Bots, Routines, Models) */}
+          {/* Navigation links (Routines, Models only) */}
           <View style={styles.navList}>
             {DRAWER_NAV_ITEMS.map((item) => {
               const active = state.route === item.route;
@@ -343,7 +564,7 @@ export const Drawer: React.FC<DrawerProps> = ({
                   {activeOrgName}
                 </Text>
                 <Text style={[styles.companyAction, { color: theme.muted }]}>
-                  {canSwitchOrg ? "Switch ▾" : "HQ"}
+                  {canSwitchOrg ? "Switch ▾" : "Org"}
                 </Text>
               </Pressable>
 
@@ -854,5 +1075,80 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.regular,
     fontSize: 13,
     paddingHorizontal: 2,
+  },
+  createMenuCard: {
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 6,
+    marginBottom: 8,
+  },
+  createMenuItem: {
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 8,
+    gap: 2,
+  },
+  createMenuTitle: {
+    fontFamily: FONTS.semibold,
+    fontSize: 12.5,
+  },
+  createMenuSub: {
+    fontFamily: FONTS.regular,
+    fontSize: 11,
+  },
+  dualAvatarWrap: {
+    width: 34,
+    height: 34,
+    position: "relative",
+  },
+  dualAvatarTop: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+  },
+  dualAvatarBottom: {
+    position: "absolute",
+    bottom: 0,
+    right: 0,
+  },
+  nameBadgeWrap: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+  },
+  orchPill: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 999,
+  },
+  orchPillText: {
+    fontFamily: FONTS.medium,
+    fontSize: 9.5,
+  },
+  countPill: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  countPillText: {
+    fontFamily: FONTS.medium,
+    fontSize: 9.5,
+  },
+  pinBtn: {
+    paddingHorizontal: 4,
+    paddingVertical: 4,
+  },
+  pinText: {
+    fontSize: 13,
+  },
+  sectionHint: {
+    fontFamily: FONTS.medium,
+    fontSize: 10.5,
+    paddingHorizontal: 8,
+    paddingTop: 8,
+    paddingBottom: 2,
   },
 });

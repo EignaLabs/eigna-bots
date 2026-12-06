@@ -28,15 +28,24 @@ import {
   DEFAULT_EIGNA_GATEWAY_URL,
   DEFAULT_EIGNA_MODEL_ID,
   DEFAULT_REASONING_EFFORT,
+  DEFAULT_SPEED_TIER,
   displayNameForAccount,
   EignaAccount,
+  isReasoningEffort,
+  isSpeedTier,
   ModelItem,
   ReasoningEffort,
+  SpeedTier,
 } from "./gatewayApi";
 import type { KeyValueStore } from "./storage";
 import type { ProviderIconVariant, ProviderId } from "./providerCatalog";
 import type { RoutineReading, RoutineSummary } from "./routines";
-import type { ThemeMode } from "../theme/tokens";
+import {
+  DEFAULT_UI_FONT,
+  isUiFontFamily,
+  type ThemeMode,
+  type UiFontFamily,
+} from "../theme/tokens";
 
 export type AppRoute =
   | "home"
@@ -65,12 +74,11 @@ export const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = 
 ];
 
 /**
- * Clean 3-item sidebar / drawer navigation matching desktop 1:1.
- * Plugins, Shared VM, and Imports live inside Settings;
- * creating a Bot lives on the Bots and Home screens.
+ * Clean 2-item bottom drawer navigation matching desktop 1:1.
+ * Bots & Groups live directly in the primary drawer roster above;
+ * Plugins, Shared VM, and Imports live inside Settings.
  */
 export const DRAWER_NAV_ITEMS: ReadonlyArray<{ route: AppRoute; label: string }> = [
-  { route: "coworkers", label: "Bots" },
   { route: "routines", label: "Routines" },
   { route: "models", label: "Models" },
 ];
@@ -159,6 +167,23 @@ export function cloudPlanMeta(plan: CloudPlanTier): CloudPlanMeta {
   }
 }
 
+export const EIGNA_CLOUD_BILLING_URL = "https://app.eigna.ai/billing/cloud";
+
+export type CloudSubscribePlan = "pro_cloud" | "team";
+
+export function cloudSubscribeUrl(
+  plan: CloudSubscribePlan | CloudPlanTier,
+  source: "eigna-bots" | "eigna-bots-mobile" = "eigna-bots-mobile"
+): string {
+  const slug =
+    plan === "team" || plan === "team_power"
+      ? "team"
+      : plan === "enterprise_swiss"
+        ? "enterprise"
+        : "pro_cloud";
+  return `${EIGNA_CLOUD_BILLING_URL}?plan=${slug}&source=${source}`;
+}
+
 export function createDefaultCloudQuota(
   plan: CloudPlanTier = "free_local"
 ): CloudQuotaSnapshot {
@@ -173,6 +198,66 @@ export function createDefaultCloudQuota(
   };
 }
 
+export function applySyncedCloudPlan(
+  state: AppState,
+  plan: CloudPlanTier
+): { nextState: AppState; unlocked: boolean } {
+  const savedCloudBots = state.coworkers.filter(
+    (c) => c.runtimeMode === "eigna_cloud"
+  ).length;
+  const activeCloudVms = state.coworkers.filter(
+    (c) => c.runtimeMode === "eigna_cloud" && c.cloudVmState === "awake"
+  ).length;
+  const nextQuota =
+    state.cloudQuota.plan === plan
+      ? { ...state.cloudQuota, savedCloudBots, activeCloudVms }
+      : {
+          ...createDefaultCloudQuota(plan),
+          savedCloudBots,
+          activeCloudVms,
+        };
+  const unlocked = plan !== "free_local";
+  return {
+    unlocked,
+    nextState: {
+      ...state,
+      cloudQuota: nextQuota,
+      cloudUpgradeNotice: unlocked ? null : state.cloudUpgradeNotice,
+    },
+  };
+}
+
+export type HandoffKind =
+  | "botToBot"
+  | "harnessSubAgent"
+  | "botSpawned"
+  | "groupCreated"
+  | "policyRefused";
+
+export type HandoffStatus = "running" | "completed" | "refused";
+
+export interface BotHandoffEvent {
+  id: string;
+  fromBotId: string;
+  fromBotName: string;
+  toBotId: string | null;
+  toName: string;
+  kind: HandoffKind;
+  status: HandoffStatus;
+  summary: string;
+  targetConversationId?: string | null;
+  targetGroupId?: string | null;
+}
+
+export interface BotGroup {
+  id: string;
+  name: string;
+  memberBotIds: string[];
+  pinned: boolean;
+  createdAt: string;
+  activeConversationId?: string | null;
+}
+
 export interface CoWorker {
   id: string;
   name: string;
@@ -182,9 +267,12 @@ export interface CoWorker {
   systemPrompt: string;
   modelChoice: CoWorkerModelChoice;
   reasoningEffort: ReasoningEffort;
+  speedTier?: SpeedTier;
   runtimeMode: SandboxRuntimeMode;
   cloudVmState: CloudVmPowerState;
   hostDeviceId?: string | null;
+  isOrchestrator?: boolean;
+  pinned?: boolean;
 }
 
 export interface ConversationSummary {
@@ -196,6 +284,7 @@ export interface ConversationSummary {
   hasUnread: boolean;
   engineAccountId?: string;
   modelOverride?: string;
+  groupId?: string | null;
 }
 
 export interface ChatMessage {
@@ -206,6 +295,8 @@ export interface ChatMessage {
   engineLabel?: string;
   routingReceipt?: string;
   reasoningContent?: string | null;
+  handoffs?: BotHandoffEvent[];
+  senderBotId?: string;
 }
 
 export interface ApprovalItem {
@@ -260,6 +351,7 @@ export interface AppState {
   route: AppRoute;
   settingsTab: SettingsTab;
   themeMode: ThemeMode;
+  uiFont: UiFontFamily;
   drawerOpen: boolean;
   companySwitcherOpen: boolean;
   userMenuOpen: boolean;
@@ -302,6 +394,8 @@ export interface AppState {
   workspaceDevices: WorkspaceDevice[];
   syncingDevices: boolean;
   lastDeviceSyncDetail: string | null;
+  groups: BotGroup[];
+  activeGroupId: string | null;
 }
 
 export function createInitialAppState(): AppState {
@@ -324,6 +418,7 @@ export function createInitialAppState(): AppState {
     route: "home",
     settingsTab: "general",
     themeMode: "light",
+    uiFont: DEFAULT_UI_FONT,
     drawerOpen: false,
     companySwitcherOpen: false,
     userMenuOpen: false,
@@ -359,13 +454,15 @@ export function createInitialAppState(): AppState {
     helpfulMessageIds: [],
     searchQuery: "",
     spawnProposals: [],
-    learnFromExternalHarnesses: true,
+    learnFromExternalHarnesses: false,
     learningObservations: [],
     syncingLearningBucket: false,
     currentDevice,
     workspaceDevices: [currentDevice],
     syncingDevices: false,
     lastDeviceSyncDetail: null,
+    groups: [],
+    activeGroupId: null,
   };
 }
 
@@ -419,6 +516,7 @@ export function selectConversation(state: AppState, conversationId: string): App
     ...state,
     route: "chat",
     drawerOpen: false,
+    activeGroupId: conv.groupId ?? null,
     selectedConversationId: conv.id,
     selectedCoworkerId: conv.coworkerId,
     conversations: state.conversations.map((c) =>
@@ -762,7 +860,8 @@ export function reasoningEffortForCoworker(
   coworkerId: string
 ): ReasoningEffort {
   const cw = state.coworkers.find((c) => c.id === coworkerId);
-  return cw?.reasoningEffort ?? DEFAULT_REASONING_EFFORT;
+  const raw = cw?.reasoningEffort ?? DEFAULT_REASONING_EFFORT;
+  return raw === "none" ? "low" : raw;
 }
 
 export function setCoworkerReasoningEffort(
@@ -770,10 +869,32 @@ export function setCoworkerReasoningEffort(
   coworkerId: string,
   effort: ReasoningEffort
 ): AppState {
+  const effective: ReasoningEffort = effort === "none" ? "low" : effort;
   return {
     ...state,
     coworkers: state.coworkers.map((c) =>
-      c.id === coworkerId ? { ...c, reasoningEffort: effort } : c
+      c.id === coworkerId ? { ...c, reasoningEffort: effective } : c
+    ),
+  };
+}
+
+export function speedTierForCoworker(
+  state: AppState,
+  coworkerId: string
+): SpeedTier {
+  const cw = state.coworkers.find((c) => c.id === coworkerId);
+  return cw?.speedTier ?? DEFAULT_SPEED_TIER;
+}
+
+export function setCoworkerSpeedTier(
+  state: AppState,
+  coworkerId: string,
+  speedTier: SpeedTier
+): AppState {
+  return {
+    ...state,
+    coworkers: state.coworkers.map((c) =>
+      c.id === coworkerId ? { ...c, speedTier } : c
     ),
   };
 }
@@ -781,10 +902,28 @@ export function setCoworkerReasoningEffort(
 export interface PersistedCoWorkerPref {
   modelChoice?: CoWorkerModelChoice;
   reasoningEffort?: ReasoningEffort;
+  speedTier?: SpeedTier;
   hostDeviceId?: string | null;
 }
 
 const COWORKER_PREFS_KEY = "coworker_llm_prefs_v1";
+const UI_FONT_PREF_KEY = "ui_font_pref_v1";
+
+export async function saveUiFontPreference(
+  store: KeyValueStore,
+  font: UiFontFamily
+): Promise<void> {
+  await store.setItem(UI_FONT_PREF_KEY, font);
+}
+
+export async function loadUiFontPreference(
+  store: KeyValueStore
+): Promise<UiFontFamily> {
+  const raw = await store.getItem(UI_FONT_PREF_KEY);
+  if (!raw) return DEFAULT_UI_FONT;
+  const trimmed = raw.trim();
+  return isUiFontFamily(trimmed) ? trimmed : DEFAULT_UI_FONT;
+}
 
 export async function saveCoworkerPreferences(
   store: KeyValueStore,
@@ -795,6 +934,7 @@ export async function saveCoworkerPreferences(
     map[cw.id] = {
       modelChoice: cw.modelChoice,
       reasoningEffort: cw.reasoningEffort,
+      speedTier: cw.speedTier ?? DEFAULT_SPEED_TIER,
       hostDeviceId: cw.hostDeviceId ?? null,
     };
   }
@@ -824,17 +964,19 @@ export function applyCoworkerPreferences(
     coworkers: state.coworkers.map((cw) => {
       const saved = prefs[cw.id];
       if (!saved) return cw;
-      const effort =
-        saved.reasoningEffort === "none" ||
-        saved.reasoningEffort === "low" ||
-        saved.reasoningEffort === "medium" ||
-        saved.reasoningEffort === "high"
-          ? saved.reasoningEffort
-          : cw.reasoningEffort;
+      const effort: ReasoningEffort = isReasoningEffort(saved.reasoningEffort)
+        ? saved.reasoningEffort === "none"
+          ? "low"
+          : saved.reasoningEffort
+        : cw.reasoningEffort;
+      const speedTier: SpeedTier = isSpeedTier(saved.speedTier)
+        ? saved.speedTier
+        : (cw.speedTier ?? DEFAULT_SPEED_TIER);
       return {
         ...cw,
         modelChoice: saved.modelChoice ?? cw.modelChoice,
         reasoningEffort: effort,
+        speedTier,
         hostDeviceId:
           saved.hostDeviceId !== undefined ? saved.hostDeviceId : cw.hostDeviceId,
       };
@@ -888,6 +1030,8 @@ export function createForgedCoworker(
     runtimeMode: "local_free",
     cloudVmState: "local_only",
     hostDeviceId: input.hostDeviceId ?? state.currentDevice.deviceId,
+    isOrchestrator: false,
+    pinned: true,
   };
 
   const nextCoworkers = [...state.coworkers, coworker];
@@ -1110,15 +1254,36 @@ export function dismissSpawnProposal(
 
 export function createBotFromSpawnProposal(
   state: AppState,
-  proposalId: string
+  proposalId: string,
+  callerBotId?: string
 ): {
   nextState: AppState;
   coworker: CoWorker | null;
   specialistRequest: SpecialistModelCreationRequest | null;
+  refusal?: string;
 } {
   const proposal = state.spawnProposals.find((p) => p.id === proposalId);
   if (!proposal) {
     return { nextState: state, coworker: null, specialistRequest: null };
+  }
+  const effectiveCallerId =
+    callerBotId ??
+    state.conversations.find((c) => c.id === proposal.conversationId)?.coworkerId ??
+    state.selectedCoworkerId;
+  const caller = state.coworkers.find((c) => c.id === effectiveCallerId);
+  if (caller && !caller.isOrchestrator) {
+    const orchestratorName =
+      state.coworkers.find((c) => c.isOrchestrator)?.name ?? "Eigna";
+    const refusal = `${caller.name} cannot spawn new Bots. Only ${orchestratorName} (Orchestrator) can create new Bots.`;
+    return {
+      nextState: {
+        ...state,
+        statusBanner: refusal,
+      },
+      coworker: null,
+      specialistRequest: null,
+      refusal,
+    };
   }
   const decision = effectiveSpawnDecision(proposal);
 
@@ -1409,4 +1574,233 @@ export function setCoworkerHostDevice(
     cloudUpgradeNotice: null,
     statusBanner: `${target.name} assigned to ${devLabel}.`,
   });
+}
+
+export function isOrchestratorBot(state: AppState, botId: string): boolean {
+  return Boolean(state.coworkers.find((c) => c.id === botId)?.isOrchestrator);
+}
+
+export function toggleBotPin(state: AppState, botId: string): AppState {
+  return {
+    ...state,
+    coworkers: state.coworkers.map((c) =>
+      c.id === botId ? { ...c, pinned: !(c.pinned ?? true) } : c
+    ),
+  };
+}
+
+export function createBotGroup(
+  state: AppState,
+  name: string,
+  memberBotIds: readonly string[]
+): { nextState: AppState; group: BotGroup | null; error: string | null } {
+  const cleanName = name.trim();
+  if (!cleanName) {
+    return { nextState: state, group: null, error: "Group name cannot be empty." };
+  }
+  const uniqueIds: string[] = [];
+  for (const rawId of memberBotIds) {
+    const cleanId = rawId.trim();
+    if (!cleanId) continue;
+    if (!state.coworkers.some((c) => c.id === cleanId)) {
+      return {
+        nextState: state,
+        group: null,
+        error: `Unknown Bot '${cleanId}'. Groups can only include existing created Bots.`,
+      };
+    }
+    if (!uniqueIds.includes(cleanId)) {
+      uniqueIds.push(cleanId);
+    }
+  }
+  if (uniqueIds.length < 2) {
+    return {
+      nextState: state,
+      group: null,
+      error: "A Bot Group requires at least 2 existing created Bots.",
+    };
+  }
+
+  let groupNum = state.groups.length + 1;
+  let groupId = `grp-${groupNum}`;
+  while (state.groups.some((g) => g.id === groupId)) {
+    groupNum += 1;
+    groupId = `grp-${groupNum}`;
+  }
+  const convId = `conv-grp-${Date.now()}-${state.conversations.length + 1}`;
+  const groupConv: ConversationSummary = {
+    id: convId,
+    title: cleanName,
+    coworkerId: uniqueIds[0],
+    preview: `Group chat with ${uniqueIds.length} Bots.`,
+    updatedAt: "Now",
+    hasUnread: false,
+    groupId,
+  };
+  const group: BotGroup = {
+    id: groupId,
+    name: cleanName,
+    memberBotIds: uniqueIds,
+    pinned: true,
+    createdAt: "Just now",
+    activeConversationId: convId,
+  };
+
+  return {
+    nextState: {
+      ...state,
+      groups: [...state.groups, group],
+      conversations: [groupConv, ...state.conversations],
+      messagesByConversation: {
+        ...state.messagesByConversation,
+        [convId]: [],
+      },
+      statusBanner: `Created group ${cleanName}.`,
+    },
+    group,
+    error: null,
+  };
+}
+
+export function toggleGroupPin(state: AppState, groupId: string): AppState {
+  return {
+    ...state,
+    groups: state.groups.map((g) =>
+      g.id === groupId ? { ...g, pinned: !g.pinned } : g
+    ),
+  };
+}
+
+export function deleteBotGroup(state: AppState, groupId: string): AppState {
+  return {
+    ...state,
+    groups: state.groups.filter((g) => g.id !== groupId),
+    activeGroupId: state.activeGroupId === groupId ? null : state.activeGroupId,
+  };
+}
+
+export function openBotGroup(state: AppState, groupId: string): AppState {
+  const group = state.groups.find((g) => g.id === groupId);
+  if (!group) return state;
+  const firstMember = group.memberBotIds[0] ?? state.selectedCoworkerId;
+  const existingConv = group.activeConversationId
+    ? state.conversations.find((c) => c.id === group.activeConversationId)
+    : undefined;
+  if (existingConv) {
+    return {
+      ...state,
+      route: "chat",
+      drawerOpen: false,
+      activeGroupId: group.id,
+      selectedConversationId: existingConv.id,
+      selectedCoworkerId: firstMember,
+      conversations: state.conversations.map((c) =>
+        c.id === existingConv.id ? { ...c, hasUnread: false } : c
+      ),
+    };
+  }
+  const convId = `conv-grp-${Date.now()}-${state.conversations.length + 1}`;
+  const groupConv: ConversationSummary = {
+    id: convId,
+    title: group.name,
+    coworkerId: firstMember,
+    preview: `Group chat with ${group.memberBotIds.length} Bots.`,
+    updatedAt: "Now",
+    hasUnread: false,
+    groupId: group.id,
+  };
+  return {
+    ...state,
+    route: "chat",
+    drawerOpen: false,
+    activeGroupId: group.id,
+    selectedConversationId: convId,
+    selectedCoworkerId: firstMember,
+    groups: state.groups.map((g) =>
+      g.id === group.id ? { ...g, activeConversationId: convId } : g
+    ),
+    conversations: [groupConv, ...state.conversations],
+    messagesByConversation: {
+      ...state.messagesByConversation,
+      [convId]: [],
+    },
+  };
+}
+
+/**
+ * Opens `botId`'s current active non-group conversation in Chat, reusing an existing
+ * conversation rather than creating duplicate empty threads.
+ */
+export function openBotWorkspace(state: AppState, botId: string): AppState {
+  const current = state.conversations.find(
+    (c) =>
+      c.id === state.selectedConversationId &&
+      c.coworkerId === botId &&
+      !c.groupId
+  );
+  const existing =
+    current ??
+    state.conversations.find((c) => c.coworkerId === botId && !c.groupId);
+  if (existing) {
+    return {
+      ...state,
+      route: "chat",
+      drawerOpen: false,
+      activeGroupId: null,
+      selectedCoworkerId: botId,
+      selectedConversationId: existing.id,
+      conversations: state.conversations.map((c) =>
+        c.id === existing.id ? { ...c, hasUnread: false } : c
+      ),
+    };
+  }
+  return {
+    ...startNewConversation(state, botId),
+    activeGroupId: null,
+  };
+}
+
+/**
+ * Resolves which member Bot inside `groupId` should answer `messageText`:
+ * 1. Explicit `@BotName` or `@botId` mention matching a member of `groupId` (longest match wins).
+ * 2. Orchestrator Bot if present among `groupId`'s members.
+ * 3. First member Bot in `groupId`.
+ */
+export function resolveGroupTurnTarget(
+  state: AppState,
+  groupId: string,
+  messageText: string
+): string | null {
+  const group = state.groups.find((g) => g.id === groupId);
+  if (!group) return null;
+  const members = group.memberBotIds
+    .map((id) => state.coworkers.find((c) => c.id === id))
+    .filter((c): c is CoWorker => Boolean(c));
+  if (members.length === 0) return null;
+
+  const lower = messageText.toLowerCase();
+  let bestLen = -1;
+  let bestId: string | null = null;
+  for (let i = 0; i < lower.length; i += 1) {
+    if (lower[i] !== "@") continue;
+    const afterAt = lower.slice(i + 1);
+    for (const member of members) {
+      const fullName = member.name.toLowerCase();
+      const firstWord = fullName.split(/\s+/)[0] ?? "";
+      const candidates = [fullName, member.id.toLowerCase(), firstWord];
+      for (const cand of candidates) {
+        if (!cand || !afterAt.startsWith(cand)) continue;
+        const nextChar = afterAt[cand.length];
+        const boundaryOk = !nextChar || !/[a-z0-9_-]/i.test(nextChar);
+        if (boundaryOk && cand.length > bestLen) {
+          bestLen = cand.length;
+          bestId = member.id;
+        }
+      }
+    }
+  }
+  if (bestId) return bestId;
+
+  const orchestrator = members.find((m) => Boolean(m.isOrchestrator));
+  return orchestrator ? orchestrator.id : members[0].id;
 }

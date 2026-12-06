@@ -1,19 +1,513 @@
-use crate::api::{ChatMessage, EignaModelTier, DEFAULT_EIGNA_MODEL_ID};
+use crate::api::{
+    BotHandoffEvent, ChatMessage, EignaModelTier, GeneratedMediaAsset, GeneratedMediaKind,
+    HandoffKind, HandoffStatus, DEFAULT_EIGNA_MODEL_ID,
+};
 use crate::avatar::{derive_coworker_bot_dna, embedded_image_for};
 use crate::bot_spawner::SpawnDecision;
-use crate::engines::{EngineKind, ReasoningEffort, SetCoworkerEnginePayload};
+use crate::engines::{
+    capabilities_for_model, deduplicate_antigravity_models, effort_position_in_stops,
+    interpolate_effort_position, normalize_antigravity_base_model, supported_efforts_for,
+    supported_speed_tiers_for, AttachmentRoute, EngineKind, MediaGenMode, ModelCapabilities,
+    ReasoningEffort, SetCoworkerEnginePayload, SpeedSupport, VideoAspectPreset,
+    VIDEO_DURATION_OPTIONS,
+};
 use crate::harness_icons::{render_harness_avatar_badge, render_harness_inline_icon};
+use crate::permissions::{open_target, reveal_path_in_file_manager};
 use crate::plugin_icons::plugin_icon_for;
-use crate::state::{AppState, SettingsTab, EIGNA_ACCOUNT_ENGINE_ID};
-use crate::theme::EignaBotsTheme;
+use crate::state::{AppState, BotPanelTab, SettingsTab, EIGNA_ACCOUNT_ENGINE_ID};
+use crate::theme::{
+    harness_effort_palette_for_model, ui_mono_font_family, EignaBotsTheme, HarnessEffortPalette,
+    ThemeMode,
+};
 use crate::turns::{extract_sent_files, sanitize_markdown_links, server_carries_turn, ChannelWork};
 use crate::views::approvals::apply_approval_decision;
+use crate::views::bot_panel;
 use crate::views::shell::EignaBotsShell;
 use gpui::{
-    div, img, prelude::*, px, AnyElement, ClipboardItem, Context, FontWeight, ObjectFit,
-    SharedString,
+    div, ease_out_quint, hsla, img, point, prelude::*, pulsating_between, px, svg, Animation,
+    AnimationExt, AnyElement, BoxShadow, ClipboardItem, Context, ElementId, FontWeight, ObjectFit,
+    Rgba, SharedString,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const EFFORT_RAIL_WIDTH: f32 = 310.0; // 336px popover - 24px padding - 2px border
+const EFFORT_RAIL_HEIGHT: f32 = 28.0;
+const EFFORT_TRACK_HEIGHT: f32 = 6.0;
+const EFFORT_THUMB_SIZE: f32 = 16.0;
+const EFFORT_DETENT_SIZE: f32 = 6.0;
+const EFFORT_ANIM_MS: u64 = 220;
+
+/// Progressive energy profile for the Reasoning Effort Bar across all 7 intensity levels
+/// (`None` -> `Low` -> `Medium` -> `High` -> `XHigh` -> `Max` -> `Ultra`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EffortAnimProfile {
+    pub fill_alpha: f32,
+    pub shimmer_period_ms: Option<u64>,
+    pub shimmer_alpha: f32,
+    pub glow_alpha: f32,
+    pub track_height_px: f32,
+}
+
+/// Returns progressively more intense fill, shimmer cadence, glow aura, and track thickness
+/// as reasoning effort increases (`None` stays completely calm and still).
+pub fn effort_animation_profile(effort: ReasoningEffort) -> EffortAnimProfile {
+    match effort {
+        ReasoningEffort::None => EffortAnimProfile {
+            fill_alpha: 0.0,
+            shimmer_period_ms: None,
+            shimmer_alpha: 0.0,
+            glow_alpha: 0.0,
+            track_height_px: 6.0,
+        },
+        ReasoningEffort::Low => EffortAnimProfile {
+            fill_alpha: 0.60,
+            shimmer_period_ms: Some(2600),
+            shimmer_alpha: 0.24,
+            glow_alpha: 0.14,
+            track_height_px: 6.0,
+        },
+        ReasoningEffort::Medium => EffortAnimProfile {
+            fill_alpha: 0.78,
+            shimmer_period_ms: Some(1850),
+            shimmer_alpha: 0.38,
+            glow_alpha: 0.26,
+            track_height_px: 6.5,
+        },
+        ReasoningEffort::High => EffortAnimProfile {
+            fill_alpha: 0.92,
+            shimmer_period_ms: Some(1250),
+            shimmer_alpha: 0.54,
+            glow_alpha: 0.42,
+            track_height_px: 7.5,
+        },
+        ReasoningEffort::XHigh => EffortAnimProfile {
+            fill_alpha: 0.96,
+            shimmer_period_ms: Some(920),
+            shimmer_alpha: 0.66,
+            glow_alpha: 0.54,
+            track_height_px: 8.0,
+        },
+        ReasoningEffort::Max => EffortAnimProfile {
+            fill_alpha: 1.0,
+            shimmer_period_ms: Some(740),
+            shimmer_alpha: 0.76,
+            glow_alpha: 0.66,
+            track_height_px: 8.5,
+        },
+        ReasoningEffort::Ultra => EffortAnimProfile {
+            fill_alpha: 1.0,
+            shimmer_period_ms: Some(580),
+            shimmer_alpha: 0.86,
+            glow_alpha: 0.78,
+            track_height_px: 9.0,
+        },
+    }
+}
+
+fn effort_intensity_factor(effort: ReasoningEffort) -> f32 {
+    match effort {
+        ReasoningEffort::None => 0.0,
+        ReasoningEffort::Low => 0.22,
+        ReasoningEffort::Medium => 0.44,
+        ReasoningEffort::High => 0.66,
+        ReasoningEffort::XHigh => 0.80,
+        ReasoningEffort::Max => 0.92,
+        ReasoningEffort::Ultra => 1.0,
+    }
+}
+
+/// Computes exact midpoint-bounded hit-zone & label widths for `stop_count` stops inside
+/// `rail_width` so every detent dot sits centered in its column and widths sum to `rail_width`.
+pub fn effort_stop_zone_widths(stop_count: usize, rail_width: f32, thumb_size: f32) -> Vec<f32> {
+    if stop_count == 0 {
+        return Vec::new();
+    }
+    if stop_count == 1 {
+        return vec![rail_width];
+    }
+    let travel = (rail_width - thumb_size).max(0.0);
+    let centers: Vec<f32> = (0..stop_count)
+        .map(|i| (thumb_size / 2.0) + (i as f32 / (stop_count - 1) as f32) * travel)
+        .collect();
+    let midpoints: Vec<f32> = centers.windows(2).map(|w| (w[0] + w[1]) / 2.0).collect();
+    (0..stop_count)
+        .map(|i| {
+            let left = if i == 0 { 0.0 } else { midpoints[i - 1] };
+            let right = if i == stop_count - 1 {
+                rail_width
+            } else {
+                midpoints[i]
+            };
+            (right - left).max(0.0)
+        })
+        .collect()
+}
+
+/// Horizontal left offset (px) for the luminous shimmer ribbon inside a filled bar of width `fill_w`:
+/// starts completely off the left edge (`-shimmer_w`) at `delta = 0.0` and exits past the right edge
+/// (`fill_w + shimmer_w`) at `delta = 1.0`.
+pub fn shimmer_offset_px(fill_w: f32, shimmer_w: f32, delta: f32) -> f32 {
+    let t = delta.clamp(0.0, 1.0);
+    let safe_fill = fill_w.max(0.0);
+    let safe_shimmer = shimmer_w.max(0.0);
+    -safe_shimmer + (safe_fill + 2.0 * safe_shimmer) * t
+}
+
+fn with_alpha(color: Rgba, alpha: f32) -> Rgba {
+    Rgba {
+        a: alpha.clamp(0.0, 1.0),
+        ..color
+    }
+}
+
+fn blend_rgba(from: Rgba, to: Rgba, t: f32) -> Rgba {
+    let t = t.clamp(0.0, 1.0);
+    Rgba {
+        r: from.r + (to.r - from.r) * t,
+        g: from.g + (to.g - from.g) * t,
+        b: from.b + (to.b - from.b) * t,
+        a: from.a + (to.a - from.a) * t,
+    }
+}
+
+fn rgba_luminance(c: Rgba) -> f32 {
+    0.299 * c.r + 0.587 * c.g + 0.114 * c.b
+}
+
+/// True for dark-mode obsidian palettes (Cursor / Grok `#1E2026`) that need a crisp silver-white
+/// edge highlight on dark surfaces so the black bar & thumb stay unmistakably legible.
+fn is_dark_obsidian_palette(palette: &HarnessEffortPalette, mode: ThemeMode) -> bool {
+    mode == ThemeMode::Dark && rgba_luminance(palette.primary) < 0.20
+}
+
+fn effort_accent_color(palette: &HarnessEffortPalette, mode: ThemeMode) -> Rgba {
+    if is_dark_obsidian_palette(palette, mode) {
+        palette.highlight
+    } else {
+        palette.primary
+    }
+}
+
+fn render_zap_bolts(count: usize, size_px: f32, color: Rgba) -> AnyElement {
+    let mut row = div().flex().items_center().flex_shrink_0();
+    for idx in 0..count {
+        let mut icon = svg()
+            .path("icons/zap.svg")
+            .size(px(size_px))
+            .text_color(color);
+        if idx > 0 {
+            icon = icon.ml(px(-2.0));
+        }
+        row = row.child(icon);
+    }
+    row.into_any_element()
+}
+
+fn effort_fill_color(palette: &HarnessEffortPalette, effort: ReasoningEffort, pct: f32) -> Rgba {
+    let profile = effort_animation_profile(effort);
+    let alpha = if effort == ReasoningEffort::None {
+        (pct.clamp(0.0, 1.0) * 0.60).clamp(0.0, 0.60)
+    } else {
+        profile.fill_alpha
+    };
+    with_alpha(palette.primary, alpha)
+}
+
+fn effort_badge_dot_color(
+    theme: &EignaBotsTheme,
+    palette: &HarnessEffortPalette,
+    effort: ReasoningEffort,
+) -> Rgba {
+    let accent = effort_accent_color(palette, theme.mode);
+    match effort {
+        ReasoningEffort::None => theme.ink_faint,
+        ReasoningEffort::Low => with_alpha(accent, 0.78),
+        ReasoningEffort::Medium => with_alpha(accent, 0.90),
+        ReasoningEffort::High
+        | ReasoningEffort::XHigh
+        | ReasoningEffort::Max
+        | ReasoningEffort::Ultra => accent,
+    }
+}
+
+/// Renders the harness-colored fill bar with progressive shimmer & glow aura, dynamic N-stop
+/// detents, and gliding circular thumb at `current_pct`.
+fn apply_effort_rail_layers(
+    el: gpui::Div,
+    current_pct: f32,
+    theme: EignaBotsTheme,
+    palette: HarnessEffortPalette,
+    engine_kind: EngineKind,
+    effort: ReasoningEffort,
+    stops: &[ReasoningEffort],
+) -> gpui::Div {
+    let pct = current_pct.clamp(0.0, 1.0);
+    let profile = effort_animation_profile(effort);
+    let intensity = effort_intensity_factor(effort);
+    let track_h = profile.track_height_px;
+    let track_top = (EFFORT_RAIL_HEIGHT - track_h) / 2.0;
+    let detent_top = (EFFORT_RAIL_HEIGHT - EFFORT_DETENT_SIZE) / 2.0;
+    let thumb_top = (EFFORT_RAIL_HEIGHT - EFFORT_THUMB_SIZE) / 2.0;
+    let thumb_travel = EFFORT_RAIL_WIDTH - EFFORT_THUMB_SIZE;
+    let thumb_left = pct * thumb_travel;
+    let fill_width = pct * EFFORT_RAIL_WIDTH;
+    let fill_color = effort_fill_color(&palette, effort, pct);
+    let obsidian_dark = is_dark_obsidian_palette(&palette, theme.mode);
+    let accent = effort_accent_color(&palette, theme.mode);
+    let is_energized = effort != ReasoningEffort::None;
+    let is_breathing = effort.rank() >= ReasoningEffort::Medium.rank();
+    let lit_detent_color = if rgba_luminance(palette.primary) > 0.85 {
+        with_alpha(gpui::rgb(0x0d0e10), 0.42)
+    } else {
+        with_alpha(
+            blend_rgba(palette.highlight, gpui::rgb(0xffffff), 0.35),
+            if is_energized { 0.88 } else { 0.45 },
+        )
+    };
+
+    let detents: Vec<AnyElement> = stops
+        .iter()
+        .copied()
+        .map(|stop| {
+            let stop_pct = effort_position_in_stops(stop, stops);
+            let center_x = (EFFORT_THUMB_SIZE / 2.0) + stop_pct * thumb_travel;
+            let detent_left = center_x - (EFFORT_DETENT_SIZE / 2.0);
+            let is_passed = pct > 0.001 && stop_pct <= pct + 0.001;
+            div()
+                .absolute()
+                .left(px(detent_left))
+                .top(px(detent_top))
+                .size(px(EFFORT_DETENT_SIZE))
+                .rounded_full()
+                .bg(if is_passed {
+                    lit_detent_color
+                } else {
+                    theme.line_strong
+                })
+                .into_any_element()
+        })
+        .collect();
+
+    let aura_layer: Option<AnyElement> = if fill_width > 0.5 && profile.glow_alpha > 0.0 {
+        if is_breathing {
+            profile.shimmer_period_ms.map(|period_ms| {
+                let glow_id = ElementId::Name(SharedString::from(format!(
+                    "effort-bar-glow-{engine_kind:?}-{}",
+                    effort.wire_value()
+                )));
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(track_top))
+                    .w(px(fill_width))
+                    .h(px(track_h))
+                    .rounded_full()
+                    .with_animation(
+                        glow_id,
+                        Animation::new(Duration::from_millis(period_ms))
+                            .repeat()
+                            .with_easing(pulsating_between(0.58, 1.0)),
+                        move |aura, pulse| {
+                            let blur = (7.5 + 8.5 * intensity) + (4.0 + 4.5 * intensity) * pulse;
+                            let spread = (0.6 + 1.4 * intensity) + (0.6 + 1.2 * intensity) * pulse;
+                            let glow_col = with_alpha(palette.glow, profile.glow_alpha * pulse);
+                            aura.bg(with_alpha(palette.glow, profile.glow_alpha * 0.24 * pulse))
+                                .shadow(vec![BoxShadow {
+                                    color: glow_col.into(),
+                                    offset: point(px(0.0), px(0.0)),
+                                    blur_radius: px(blur),
+                                    spread_radius: px(spread),
+                                }])
+                        },
+                    )
+                    .into_any_element()
+            })
+        } else {
+            Some(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(track_top))
+                    .w(px(fill_width))
+                    .h(px(track_h))
+                    .rounded_full()
+                    .shadow(vec![BoxShadow {
+                        color: with_alpha(palette.glow, profile.glow_alpha).into(),
+                        offset: point(px(0.0), px(0.0)),
+                        blur_radius: px(7.0),
+                        spread_radius: px(0.8),
+                    }])
+                    .into_any_element(),
+            )
+        }
+    } else {
+        None
+    };
+
+    let fill_layer: Option<AnyElement> = if fill_width > 0.5 {
+        let mut fill_bar = div()
+            .absolute()
+            .left_0()
+            .top(px(track_top))
+            .w(px(fill_width))
+            .h(px(track_h))
+            .rounded_full()
+            .overflow_hidden()
+            .bg(fill_color);
+
+        if obsidian_dark {
+            fill_bar = fill_bar
+                .border_1()
+                .border_color(with_alpha(palette.highlight, 0.36));
+        }
+
+        if let Some(period_ms) = profile.shimmer_period_ms {
+            if fill_width > 4.0 && profile.shimmer_alpha > 0.0 {
+                let shimmer_w = (fill_width * 0.42).clamp(34.0, 86.0);
+                let shimmer_id = ElementId::Name(SharedString::from(format!(
+                    "effort-bar-shimmer-{engine_kind:?}-{}",
+                    effort.wire_value()
+                )));
+                let sheen_core = blend_rgba(palette.highlight, gpui::rgb(0xffffff), 0.45);
+                let shimmer_layer = div().relative().size_full().with_animation(
+                    shimmer_id,
+                    Animation::new(Duration::from_millis(period_ms)).repeat(),
+                    move |track, delta| {
+                        let x = shimmer_offset_px(fill_width, shimmer_w, delta);
+                        track.child(
+                            div()
+                                .absolute()
+                                .left(px(x))
+                                .top_0()
+                                .w(px(shimmer_w))
+                                .h_full()
+                                .rounded_full()
+                                .bg(with_alpha(palette.highlight, profile.shimmer_alpha * 0.38))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .w(px(shimmer_w * 0.62))
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(with_alpha(
+                                            palette.highlight,
+                                            profile.shimmer_alpha * 0.66,
+                                        ))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .w(px(shimmer_w * 0.28))
+                                                .h_full()
+                                                .rounded_full()
+                                                .bg(with_alpha(
+                                                    sheen_core,
+                                                    profile.shimmer_alpha * 0.92,
+                                                )),
+                                        ),
+                                ),
+                        )
+                    },
+                );
+                fill_bar = fill_bar.child(shimmer_layer);
+            }
+        }
+
+        Some(fill_bar.into_any_element())
+    } else {
+        None
+    };
+
+    let base_thumb_shadow = BoxShadow {
+        color: hsla(0.0, 0.0, 0.0, 0.24),
+        offset: point(px(0.0), px(1.5)),
+        blur_radius: px(4.0),
+        spread_radius: px(0.0),
+    };
+
+    let thumb_base = div()
+        .absolute()
+        .left(px(thumb_left))
+        .top(px(thumb_top))
+        .size(px(EFFORT_THUMB_SIZE))
+        .rounded_full()
+        .bg(theme.surface_2)
+        .border_2()
+        .border_color(if is_energized {
+            accent
+        } else {
+            theme.line_strong
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(is_energized, |t| {
+            t.child(
+                div()
+                    .size(px(5.0))
+                    .rounded_full()
+                    .bg(with_alpha(accent, profile.fill_alpha)),
+            )
+        });
+
+    let thumb_el: AnyElement = if is_breathing {
+        if let Some(period_ms) = profile.shimmer_period_ms {
+            let thumb_glow_id = ElementId::Name(SharedString::from(format!(
+                "effort-thumb-glow-{engine_kind:?}-{}",
+                effort.wire_value()
+            )));
+            thumb_base
+                .with_animation(
+                    thumb_glow_id,
+                    Animation::new(Duration::from_millis(period_ms))
+                        .repeat()
+                        .with_easing(pulsating_between(0.55, 1.0)),
+                    move |thumb, pulse| {
+                        let blur = (6.5 + 5.5 * intensity) + (3.0 + 3.5 * intensity) * pulse;
+                        let spread = (0.6 + 1.2 * intensity) + (0.6 + 1.1 * intensity) * pulse;
+                        thumb.shadow(vec![
+                            base_thumb_shadow.clone(),
+                            BoxShadow {
+                                color: with_alpha(palette.glow, profile.glow_alpha * pulse).into(),
+                                offset: point(px(0.0), px(0.0)),
+                                blur_radius: px(blur),
+                                spread_radius: px(spread),
+                            },
+                        ])
+                    },
+                )
+                .into_any_element()
+        } else {
+            thumb_base
+                .shadow(vec![base_thumb_shadow])
+                .into_any_element()
+        }
+    } else if is_energized && profile.glow_alpha > 0.0 {
+        thumb_base
+            .shadow(vec![
+                base_thumb_shadow,
+                BoxShadow {
+                    color: with_alpha(palette.glow, profile.glow_alpha).into(),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(6.5),
+                    spread_radius: px(0.8),
+                },
+            ])
+            .into_any_element()
+    } else {
+        thumb_base
+            .shadow(vec![base_thumb_shadow])
+            .into_any_element()
+    };
+
+    el.when_some(aura_layer, |layer, aura| layer.child(aura))
+        .when_some(fill_layer, |layer, fill| layer.child(fill))
+        .children(detents)
+        .child(thumb_el)
+}
 
 /// Condenses a notable routing receipt into a quiet 2-3 word badge for Chat messages.
 /// Routine private/local receipts return `None` so chat messages stay uncluttered.
@@ -59,8 +553,10 @@ pub fn select_conversation(state: &mut AppState, conversation_id: &str) -> bool 
     };
     let conv_id = conv.id.clone();
     let cw_id = conv.coworker_id.clone();
+    let group_id = conv.group_id.clone();
     state.selected_conversation_id = conv_id.clone();
     state.selected_coworker_id = cw_id;
+    state.active_group_id = group_id;
     state.clear_conversation_unread(&conv_id);
     if let Some(cw) = state.coworker_by_id(&state.selected_coworker_id) {
         state.computer.active_coworker = cw.name.clone();
@@ -99,6 +595,9 @@ pub fn append_user_message(state: &mut AppState, raw_content: &str) -> Option<Ch
         engine_label: None,
         routing_receipt: None,
         reasoning_content: None,
+        handoffs: Vec::new(),
+        sender_bot_id: None,
+        generated_media: None,
     };
 
     state.push_message(&channel_id, message.clone());
@@ -186,6 +685,753 @@ pub fn active_model_label(state: &AppState) -> String {
     }
 }
 
+fn handoff_status_pill(
+    kind: HandoffKind,
+    status: HandoffStatus,
+    theme: &EignaBotsTheme,
+) -> (&'static str, Rgba, Rgba) {
+    match status {
+        HandoffStatus::Running => ("Running", theme.info_bg, theme.info_ink),
+        HandoffStatus::Refused => ("Blocked", theme.danger_bg, theme.danger_ink),
+        HandoffStatus::Completed => match kind {
+            HandoffKind::BotSpawned | HandoffKind::GroupCreated => {
+                ("Created", theme.ok_bg, theme.ok_ink)
+            }
+            HandoffKind::BotToBot | HandoffKind::HarnessSubAgent => {
+                ("Replied", theme.ok_bg, theme.ok_ink)
+            }
+            HandoffKind::PolicyRefused => ("Blocked", theme.danger_bg, theme.danger_ink),
+        },
+    }
+}
+
+fn render_handoff_cards(
+    state: &AppState,
+    handoffs: &[BotHandoffEvent],
+    msg_id: &str,
+    theme: &EignaBotsTheme,
+    harness_palette: &HarnessEffortPalette,
+    cx: &mut Context<EignaBotsShell>,
+) -> Vec<AnyElement> {
+    handoffs
+        .iter()
+        .enumerate()
+        .map(|(hidx, ev)| {
+            let from_outfit = state
+                .coworker_by_id(&ev.from_bot_id)
+                .and_then(|c| c.outfit_id.as_deref());
+            let from_dna = derive_coworker_bot_dna(&state.company, &ev.from_bot_id, from_outfit);
+
+            let to_bot = ev
+                .to_bot_id
+                .as_deref()
+                .and_then(|id| state.coworker_by_id(id));
+
+            let arrow_color = match ev.kind {
+                HandoffKind::GroupCreated => theme.ok_ink,
+                HandoffKind::PolicyRefused => theme.danger_ink,
+                HandoffKind::BotToBot | HandoffKind::HarnessSubAgent | HandoffKind::BotSpawned => {
+                    harness_palette.primary
+                }
+            };
+
+            let card_bg = if ev.kind == HandoffKind::PolicyRefused {
+                theme.danger_bg
+            } else {
+                theme.surface_2
+            };
+            let card_border = if ev.kind == HandoffKind::PolicyRefused {
+                theme.danger_ink
+            } else {
+                theme.line
+            };
+            let (status_label, status_bg, status_ink) =
+                handoff_status_pill(ev.kind, ev.status, theme);
+
+            let target_node: AnyElement = if let Some(target_cw) = to_bot {
+                let target_dna = derive_coworker_bot_dna(
+                    &state.company,
+                    &target_cw.id,
+                    target_cw.outfit_id.as_deref(),
+                );
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .py(px(3.0))
+                    .rounded_full()
+                    .bg(theme.canvas)
+                    .border_1()
+                    .border_color(theme.line)
+                    .child(
+                        div()
+                            .size(px(20.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .overflow_hidden()
+                            .child(
+                                img(target_dna.image())
+                                    .size_full()
+                                    .rounded_full()
+                                    .object_fit(ObjectFit::Cover),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.ink)
+                            .child(ev.to_name.clone()),
+                    )
+                    .into_any_element()
+            } else {
+                let target_icon = if ev.kind == HandoffKind::GroupCreated {
+                    "icons/users.svg"
+                } else {
+                    "icons/bot.svg"
+                };
+                let target_tint = if ev.kind == HandoffKind::PolicyRefused {
+                    theme.danger_ink
+                } else {
+                    arrow_color
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2p5()
+                    .py(px(3.0))
+                    .rounded_full()
+                    .bg(theme.canvas)
+                    .border_1()
+                    .border_color(theme.line)
+                    .child(
+                        svg()
+                            .path(target_icon)
+                            .size(px(12.5))
+                            .text_color(target_tint),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.ink)
+                            .child(ev.to_name.clone()),
+                    )
+                    .into_any_element()
+            };
+
+            let open_group = ev.target_group_id.clone();
+            let open_conv = ev.target_conversation_id.clone();
+            let open_bot = ev.to_bot_id.clone();
+            let can_open = open_group.is_some() || open_conv.is_some() || open_bot.is_some();
+
+            div()
+                .w_full()
+                .p_3()
+                .rounded(px(14.0))
+                .bg(card_bg)
+                .border_1()
+                .border_color(card_border)
+                .flex()
+                .flex_col()
+                .gap_2()
+                // Visual flow row: <(From Bot) ────▶ (Target Bot / Sub-Agent)> + status badge
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                // From Bot node
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_2()
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .bg(theme.canvas)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .child(
+                                            div()
+                                                .size(px(20.0))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .overflow_hidden()
+                                                .child(
+                                                    img(from_dna.image())
+                                                        .size_full()
+                                                        .rounded_full()
+                                                        .object_fit(ObjectFit::Cover),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ink)
+                                                .child(ev.from_bot_name.clone()),
+                                        ),
+                                )
+                                // Brand-colored handoff connector line + arrow
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .w(px(26.0))
+                                                .h(px(2.0))
+                                                .rounded_full()
+                                                .bg(arrow_color),
+                                        )
+                                        .child(
+                                            svg()
+                                                .path("icons/arrow-right.svg")
+                                                .size(px(13.0))
+                                                .text_color(arrow_color),
+                                        ),
+                                )
+                                // Target Bot / Sub-Agent / Group node
+                                .child(target_node),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(status_bg)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(status_ink)
+                                .child(status_label),
+                        ),
+                )
+                // Summary line + optional Open -> action
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .line_height(px(17.0))
+                                .text_color(if ev.kind == HandoffKind::PolicyRefused {
+                                    theme.danger_ink
+                                } else {
+                                    theme.soft
+                                })
+                                .child(ev.summary.clone()),
+                        )
+                        .when(can_open, |row| {
+                            row.child(
+                                div()
+                                    .id(SharedString::from(format!("handoff-open-{msg_id}-{hidx}")))
+                                    .flex_shrink_0()
+                                    .px_2p5()
+                                    .py(px(3.5))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.canvas)
+                                    .border_1()
+                                    .border_color(theme.line_strong)
+                                    .hover(|s| s.bg(theme.surface_3))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.ink)
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        if let Some(ref gid) = open_group {
+                                            this.open_bot_group(gid, cx);
+                                        } else if let Some(ref cid) = open_conv {
+                                            select_conversation(&mut this.state, cid);
+                                            this.state.route = crate::state::Route::Chat;
+                                            this.update_composer_placeholder(cx);
+                                            this.persist_state();
+                                            cx.notify();
+                                        } else if let Some(ref bid) = open_bot {
+                                            this.open_bot_workspace(bid, cx);
+                                        }
+                                    }))
+                                    .child("Open")
+                                    .child(
+                                        svg()
+                                            .path("icons/arrow-right.svg")
+                                            .size(px(11.0))
+                                            .text_color(theme.ink),
+                                    ),
+                            )
+                        }),
+                )
+                .into_any_element()
+        })
+        .collect()
+}
+
+/// Renders compact monochrome capability pills for Model Picker rows (capped to prevent overflow).
+pub(crate) fn render_capability_chips(
+    caps: &ModelCapabilities,
+    max_chips: usize,
+    theme: &EignaBotsTheme,
+) -> Vec<AnyElement> {
+    caps.tags()
+        .into_iter()
+        .take(max_chips)
+        .map(|tag| {
+            let is_media_gen = tag == "Video Gen" || tag == "Image Gen";
+            let is_duplex = tag == "Duplex Live";
+            div()
+                .flex_shrink_0()
+                .px_1p5()
+                .py(px(1.0))
+                .rounded_full()
+                .bg(if is_media_gen {
+                    theme.info_bg
+                } else if is_duplex {
+                    theme.ok_bg
+                } else {
+                    theme.sunk
+                })
+                .border_1()
+                .border_color(theme.hairline_subtle)
+                .text_size(px(9.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if is_media_gen {
+                    theme.info_ink
+                } else if is_duplex {
+                    theme.ok_ink
+                } else {
+                    theme.muted
+                })
+                .child(tag)
+                .into_any_element()
+        })
+        .collect()
+}
+
+/// Renders the inline Video / Image generation controls bar when the active model supports media generation.
+pub(crate) fn render_media_generation_bar(
+    id_prefix: &'static str,
+    caps: &ModelCapabilities,
+    active_mode: MediaGenMode,
+    state: &AppState,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let show_mode_toggle = caps.video_gen && caps.image_gen;
+    let has_ref_image = state
+        .attached_file_meta
+        .as_ref()
+        .is_some_and(|m| m.is_image && m.reference_image_b64.is_some());
+
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_1p5()
+        .when(show_mode_toggle, |row| {
+            row.child(
+                div()
+                    .p(px(2.0))
+                    .rounded_full()
+                    .bg(theme.sunk)
+                    .border_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .children(
+                        [MediaGenMode::Video, MediaGenMode::Image]
+                            .into_iter()
+                            .map(|m| {
+                                let is_sel = active_mode == m;
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "{id_prefix}-media-mode-{}",
+                                        m.label().to_ascii_lowercase()
+                                    )))
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(if is_sel {
+                                        theme.accent
+                                    } else {
+                                        gpui::rgba(0x00000000)
+                                    })
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_sel { theme.accent_ink } else { theme.soft })
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        this.set_media_gen_mode(m, cx);
+                                    }))
+                                    .child(m.label())
+                            }),
+                    ),
+            )
+        })
+        .when(active_mode == MediaGenMode::Video, |row| {
+            row.child(div().flex().items_center().flex_wrap().gap_1().children(
+                VideoAspectPreset::ALL.into_iter().map(|preset| {
+                    let is_sel = state.video_aspect_preset == preset;
+                    div()
+                        .id(SharedString::from(format!(
+                            "{id_prefix}-video-aspect-{}",
+                            preset.wire_size()
+                        )))
+                        .px_2()
+                        .py(px(2.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(if is_sel { theme.surface } else { theme.sunk })
+                        .border_1()
+                        .border_color(if is_sel {
+                            theme.line_strong
+                        } else {
+                            theme.hairline_subtle
+                        })
+                        .text_size(px(10.5))
+                        .font_weight(if is_sel {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_sel { theme.ink } else { theme.muted })
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.set_video_aspect_preset(preset, cx);
+                        }))
+                        .child(preset.label())
+                }),
+            ))
+            .child(div().flex().items_center().gap_1().children(
+                VIDEO_DURATION_OPTIONS.into_iter().map(|secs| {
+                    let is_sel = state.video_duration_secs == secs;
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-video-secs-{secs}")))
+                        .px_2()
+                        .py(px(2.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(if is_sel { theme.surface } else { theme.sunk })
+                        .border_1()
+                        .border_color(if is_sel {
+                            theme.line_strong
+                        } else {
+                            theme.hairline_subtle
+                        })
+                        .text_size(px(10.5))
+                        .font_weight(if is_sel {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if is_sel { theme.ink } else { theme.muted })
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.set_video_duration_secs(secs, cx);
+                        }))
+                        .child(format!("{secs}s"))
+                }),
+            ))
+            .when(caps.image_in && !has_ref_image, |el| {
+                el.child(
+                    div()
+                        .id(SharedString::from(format!("{id_prefix}-video-ref-img")))
+                        .px_2()
+                        .py(px(2.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(theme.sunk)
+                        .border_1()
+                        .border_color(theme.hairline_subtle)
+                        .hover(|s| s.border_color(theme.line_strong).text_color(theme.ink))
+                        .text_size(px(10.5))
+                        .text_color(theme.muted)
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.trigger_file_attach(cx);
+                        }))
+                        .child("+ Ref image"),
+                )
+            })
+        })
+        .when(active_mode == MediaGenMode::Image, |row| {
+            row.child(
+                div()
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(theme.sunk)
+                    .border_1()
+                    .border_color(theme.hairline_subtle)
+                    .text_size(px(10.5))
+                    .text_color(theme.muted)
+                    .child("1024x1024 · PNG"),
+            )
+        })
+        .into_any_element()
+}
+
+/// Renders the voice control cleanly separating real-time `Live Duplex` (only for duplex models)
+/// from standard mic `Dictate` (`/v1/audio/transcriptions`).
+pub(crate) fn render_voice_mode_control(
+    id_prefix: &'static str,
+    caps: &ModelCapabilities,
+    state: &AppState,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    if caps.audio_duplex_live {
+        let active = state.live_duplex_active;
+        div()
+            .id(SharedString::from(format!("{id_prefix}-live-duplex-btn")))
+            .flex_shrink_0()
+            .px_2p5()
+            .py_1()
+            .rounded_full()
+            .cursor_pointer()
+            .bg(if active { theme.ok_bg } else { theme.sunk })
+            .border_1()
+            .border_color(if active { theme.ok_ink } else { theme.line })
+            .hover(|s| s.border_color(theme.line_strong))
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if active { theme.ok_ink } else { theme.ink })
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.toggle_live_duplex_action(cx);
+            }))
+            .child(div().size(px(6.0)).rounded_full().bg(if active {
+                theme.ok_ink
+            } else {
+                theme.muted
+            }))
+            .child(if active {
+                "Live Duplex · On"
+            } else {
+                "Live Duplex"
+            })
+            .into_any_element()
+    } else {
+        let active = state.voice_dictation_active;
+        div()
+            .id(SharedString::from(format!("{id_prefix}-dictate-btn")))
+            .flex_shrink_0()
+            .px_2p5()
+            .py_1()
+            .rounded_full()
+            .cursor_pointer()
+            .bg(if active {
+                theme.info_bg
+            } else {
+                gpui::rgba(0x00000000)
+            })
+            .border_1()
+            .border_color(if active {
+                theme.info_ink
+            } else {
+                theme.hairline_subtle
+            })
+            .hover(|s| s.bg(theme.sunk).text_color(theme.ink))
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if active { theme.info_ink } else { theme.soft })
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.toggle_dictation_action(cx);
+            }))
+            .child(if active { "Dictating…" } else { "Dictate" })
+            .into_any_element()
+    }
+}
+
+/// Renders the Generated Media Card inside an assistant bubble for saved MP4 videos and PNG images.
+fn render_generated_media_card(
+    msg_id: &str,
+    asset: &GeneratedMediaAsset,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let badge_text = match asset.kind {
+        GeneratedMediaKind::Video => {
+            let aspect = VideoAspectPreset::badge_for_size(&asset.size);
+            match asset.seconds {
+                Some(secs) => format!("VIDEO · {aspect} · {secs}s"),
+                None => format!("VIDEO · {aspect}"),
+            }
+        }
+        GeneratedMediaKind::Image => format!("IMAGE · {}", asset.size),
+    };
+    let open_label = match asset.kind {
+        GeneratedMediaKind::Video => "Open Video",
+        GeneratedMediaKind::Image => "Open Image",
+    };
+    let filename = std::path::Path::new(&asset.path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&asset.path)
+        .to_string();
+    let path_open = asset.path.clone();
+    let path_reveal = asset.path.clone();
+    let path_copy = asset.path.clone();
+    let path_display = asset.path.clone();
+    let model_label = asset.model_id.clone();
+
+    div()
+        .w_full()
+        .p_3()
+        .rounded(px(14.0))
+        .bg(theme.surface_2)
+        .border_1()
+        .border_color(theme.line)
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .px_2()
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(theme.info_bg)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.info_ink)
+                        .child(badge_text),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(theme.sunk)
+                        .text_size(px(10.5))
+                        .text_color(theme.soft)
+                        .child(model_label),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.ink)
+                        .child(filename),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .font_family(ui_mono_font_family())
+                        .text_size(px(10.5))
+                        .text_color(theme.muted)
+                        .child(path_display),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("media-open-{msg_id}")))
+                        .px_2p5()
+                        .py_1()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(theme.accent)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.accent_ink)
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            if let Err(err) = open_target(&path_open) {
+                                this.state.status_banner = Some(err);
+                                cx.notify();
+                            }
+                        }))
+                        .child(open_label),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("media-reveal-{msg_id}")))
+                        .px_2p5()
+                        .py_1()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(theme.canvas)
+                        .border_1()
+                        .border_color(theme.line)
+                        .hover(|s| s.border_color(theme.line_strong))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.ink)
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            if let Err(err) = reveal_path_in_file_manager(&path_reveal) {
+                                this.state.status_banner = Some(err);
+                                cx.notify();
+                            }
+                        }))
+                        .child("Reveal in Finder"),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("media-copy-{msg_id}")))
+                        .px_2p5()
+                        .py_1()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(theme.canvas)
+                        .border_1()
+                        .border_color(theme.line)
+                        .hover(|s| s.border_color(theme.line_strong))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.soft)
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(path_copy.clone()));
+                            this.state.status_banner = Some("Copied path.".into());
+                            cx.notify();
+                        }))
+                        .child("Copy path"),
+                ),
+        )
+        .into_any_element()
+}
+
 pub fn render_chat(
     shell: &EignaBotsShell,
     theme: &EignaBotsTheme,
@@ -198,6 +1444,12 @@ pub fn render_chat(
         .find(|c| c.id == state.selected_conversation_id)
         .or_else(|| state.conversations.first());
 
+    let active_group = state
+        .active_group_id
+        .as_deref()
+        .or_else(|| active_conv.and_then(|c| c.group_id.as_deref()))
+        .and_then(|gid| state.group_by_id(gid));
+
     let active_cw_id = active_conv
         .map(|c| c.coworker_id.as_str())
         .unwrap_or(state.selected_coworker_id.as_str());
@@ -205,6 +1457,8 @@ pub fn render_chat(
     let active_cw = state
         .coworker_by_id(active_cw_id)
         .or_else(|| state.coworkers.first());
+
+    let active_is_orchestrator = active_cw.is_some_and(|c| c.is_orchestrator);
 
     let (cw_id, cw_name, cw_desc, cw_outfit) = match active_cw {
         Some(cw) => (
@@ -218,8 +1472,8 @@ pub fn render_chat(
         ),
         None => (
             "cw-general",
-            "General Assistant",
-            "Ready to help.",
+            "Eigna",
+            "Default orchestrator · runs tasks, spawns specialist Bots and Groups",
             Some("b01"),
         ),
     };
@@ -230,8 +1484,14 @@ pub fn render_chat(
     let active_bot = derive_coworker_bot_dna(&state.company, cw_id, cw_outfit);
     let active_engine_label = shell.effective_engine_label_for_conversation(conv_id);
     let picker_model_label = state.conversation_picker_model_label(conv_id);
-    let active_effort = state.coworker_reasoning_effort(cw_id);
     let active_engine_kind = state.resolved_engine_kind_for_conversation(conv_id);
+    let active_model_id = state.resolved_model_id_for_conversation(conv_id);
+    let active_effort_stops = supported_efforts_for(active_engine_kind, &active_model_id);
+    let active_effort = state.coworker_reasoning_effort_for_conversation(conv_id);
+    let active_speed_support = supported_speed_tiers_for(active_engine_kind, &active_model_id);
+    let active_speed_tier = state.coworker_speed_tier_for_conversation(conv_id);
+    let active_harness_palette =
+        harness_effort_palette_for_model(active_engine_kind, &active_model_id, state.theme_mode);
     let active_placement = state.bot_device_placement(cw_id);
     let chat_device_dot = if active_placement.online {
         theme.ok_ink
@@ -299,30 +1559,45 @@ pub fn render_chat(
                 })
                 .collect();
 
+            let handoff_cards = render_handoff_cards(
+                state,
+                &msg.handoffs,
+                &msg.id,
+                theme,
+                &active_harness_palette,
+                cx,
+            );
+
             if is_user {
                 div()
                     .w_full()
                     .flex()
-                    .justify_end()
+                    .flex_col()
+                    .gap_2()
                     .child(
-                        div()
-                            .max_w(px(480.0))
-                            .px_4()
-                            .py_3()
-                            .rounded(px(16.0))
-                            .bg(theme.surface_2)
-                            .border_1()
-                            .border_color(theme.hairline_subtle)
-                            .text_color(theme.ink)
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .text_sm()
-                                    .line_height(px(21.0))
-                                    .child(safe_text),
-                            ),
+                        div().w_full().flex().justify_end().child(
+                            div()
+                                .max_w(px(480.0))
+                                .px_4()
+                                .py_3()
+                                .rounded(px(16.0))
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.hairline_subtle)
+                                .text_color(theme.ink)
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .line_height(px(21.0))
+                                        .child(safe_text),
+                                ),
+                        ),
                     )
+                    .when(!handoff_cards.is_empty(), |el| {
+                        el.child(div().flex().flex_col().gap_2().children(handoff_cards))
+                    })
                     .into_any_element()
             } else {
                 let copy_text = msg.content.clone();
@@ -335,7 +1610,20 @@ pub fn render_chat(
                     .map(|m| m.content.clone())
                     .unwrap_or_else(|| "Conversation prompt".into());
                 let learn_reply = msg.content.clone();
-                let learn_cw_id = cw_id.to_string();
+                let learn_cw_id = msg
+                    .sender_bot_id
+                    .clone()
+                    .unwrap_or_else(|| cw_id.to_string());
+                let sender_bot_chip = if active_group.is_some() || msg.sender_bot_id.is_some() {
+                    let s_id = msg.sender_bot_id.as_deref().unwrap_or(cw_id);
+                    state.coworker_by_id(s_id).map(|b| {
+                        let dna =
+                            derive_coworker_bot_dna(&state.company, &b.id, b.outfit_id.as_deref());
+                        (b.name.clone(), dna.image())
+                    })
+                } else {
+                    None
+                };
                 let engine_badge = msg.engine_label.clone();
                 let routing_receipt = msg.routing_receipt.clone();
                 let thinking_trace = msg
@@ -368,7 +1656,8 @@ pub fn render_chat(
                     .flex_col()
                     .gap_2()
                     .when(
-                        routing_receipt.is_some()
+                        sender_bot_chip.is_some()
+                            || routing_receipt.is_some()
                             || engine_badge.is_some()
                             || obs_status_chip.is_some(),
                         |el| {
@@ -390,6 +1679,37 @@ pub fn render_chat(
                                     .items_center()
                                     .flex_wrap()
                                     .gap_2()
+                                    .when_some(sender_bot_chip, |row, (bot_name, bot_img)| {
+                                        row.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .pr_1()
+                                                .child(
+                                                    div()
+                                                        .size(px(20.0))
+                                                        .flex_shrink_0()
+                                                        .rounded_full()
+                                                        .overflow_hidden()
+                                                        .border_1()
+                                                        .border_color(theme.line)
+                                                        .child(
+                                                            img(bot_img)
+                                                                .size_full()
+                                                                .rounded_full()
+                                                                .object_fit(ObjectFit::Cover),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.ink)
+                                                        .child(bot_name),
+                                                ),
+                                        )
+                                    })
                                     .when_some(meta_pill, |row, (label, pill_bg, pill_ink)| {
                                         row.child(
                                             div()
@@ -488,6 +1808,9 @@ pub fn render_chat(
                                 }),
                         )
                     })
+                    .when(!handoff_cards.is_empty(), |el| {
+                        el.child(div().flex().flex_col().gap_2().children(handoff_cards))
+                    })
                     .child(
                         div()
                             .w_full()
@@ -497,6 +1820,9 @@ pub fn render_chat(
                             .text_color(theme.ink)
                             .child(safe_text),
                     )
+                    .when_some(msg.generated_media.as_ref(), |el, asset| {
+                        el.child(render_generated_media_card(&msg.id, asset, theme, cx))
+                    })
                     .when(!file_chips.is_empty(), |el| {
                         el.child(
                             div()
@@ -673,6 +1999,8 @@ pub fn render_chat(
         })
         .collect();
 
+    let active_effort_profile = effort_animation_profile(active_effort);
+
     // Build anchored top-right Model + Reasoning Effort dropdown popover when open (per conversation).
     let anchored_picker_overlay: Option<AnyElement> = if state.engine_picker_open {
         let mut model_rows: Vec<AnyElement> = Vec::new();
@@ -727,6 +2055,9 @@ pub fn render_chat(
                     .into_any_element(),
             };
 
+            let eigna_caps = state.capabilities_for_eigna_id(&model_id);
+            let eigna_cap_chips = render_capability_chips(&eigna_caps, 2, theme);
+
             model_rows.push(
                 div()
                     .id(SharedString::from(format!("picker-eigna-model-{model_id}")))
@@ -760,6 +2091,8 @@ pub fn render_chat(
                         );
                         this.state.warming_model_id = None;
                         this.state.engine_picker_open = false;
+                        this.state.effort_anim_from = None;
+                        this.update_composer_placeholder(cx);
                         this.persist_state();
                         this.state.status_banner = Some(format!("Using {click_model_name}."));
                         cx.notify();
@@ -776,15 +2109,31 @@ pub fn render_chat(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.5))
-                                    .font_weight(if is_active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(theme.ink)
-                                    .child(model_name),
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .font_weight(if is_active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(theme.ink)
+                                            .child(model_name),
+                                    )
+                                    .when(!eigna_cap_chips.is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .gap_1()
+                                                .children(eigna_cap_chips),
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -839,7 +2188,11 @@ pub fn render_chat(
             .collect();
         let mut harness_rows: Vec<AnyElement> = Vec::new();
         for acc in external_harnesses {
-            let models = acc.available_models();
+            let models = if acc.kind == EngineKind::Antigravity {
+                deduplicate_antigravity_models(&acc.available_models())
+            } else {
+                acc.available_models()
+            };
             let account_is_bound = current_bound_id.as_deref() == Some(acc.id.as_str());
 
             if models.is_empty() {
@@ -878,6 +2231,7 @@ pub fn render_chat(
                                 None,
                             );
                             this.state.engine_picker_open = false;
+                            this.state.effort_anim_from = None;
                             this.persist_state();
                             this.state.status_banner = Some(format!("Using {acc_label}."));
                             cx.notify();
@@ -984,10 +2338,27 @@ pub fn render_chat(
                 let acc_label = acc.label.clone();
                 let conv_for_model = conv_id.to_string();
                 let click_model_id = model_id.clone();
+                let current_override_norm = current_model_override.as_deref().map(|m| {
+                    if acc.kind == EngineKind::Antigravity {
+                        normalize_antigravity_base_model(m)
+                    } else {
+                        m.to_string()
+                    }
+                });
+                let default_model_norm = acc.model_id.as_deref().map(|m| {
+                    if acc.kind == EngineKind::Antigravity {
+                        normalize_antigravity_base_model(m)
+                    } else {
+                        m.to_string()
+                    }
+                });
                 let is_active = account_is_bound
-                    && (current_model_override.as_deref() == Some(model_id.as_str())
-                        || (current_model_override.is_none()
-                            && acc.model_id.as_deref() == Some(model_id.as_str())));
+                    && (current_override_norm.as_deref() == Some(model_id.as_str())
+                        || (current_override_norm.is_none()
+                            && default_model_norm.as_deref() == Some(model_id.as_str())));
+
+                let model_caps = capabilities_for_model(acc.kind, &model_id);
+                let cap_chips = render_capability_chips(&model_caps, 2, theme);
 
                 harness_rows.push(
                     div()
@@ -1016,6 +2387,8 @@ pub fn render_chat(
                                 Some(click_model_id.clone()),
                             );
                             this.state.engine_picker_open = false;
+                            this.state.effort_anim_from = None;
+                            this.update_composer_placeholder(cx);
                             this.persist_state();
                             this.state.status_banner =
                                 Some(format!("Using {acc_label} · {click_model_id}."));
@@ -1033,15 +2406,31 @@ pub fn render_chat(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
-                                        .text_size(px(12.5))
-                                        .font_weight(if is_active {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(theme.ink)
-                                        .child(model_id),
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(12.5))
+                                                .font_weight(if is_active {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(theme.ink)
+                                                .child(model_id),
+                                        )
+                                        .when(!cap_chips.is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .flex_wrap()
+                                                    .gap_1()
+                                                    .children(cap_chips),
+                                            )
+                                        }),
                                 ),
                         )
                         .when(is_active, |el| {
@@ -1058,59 +2447,391 @@ pub fn render_chat(
             }
         }
 
-        // Reasoning effort 4-pill segmented row: Off | Low | Medium | High
-        let effort_pills: Vec<AnyElement> = ReasoningEffort::ALL
-            .into_iter()
-            .map(|effort| {
-                let is_selected = active_effort == effort;
-                let agent_for_effort = cw_id.to_string();
+        // Dynamic N-stop Animated Reasoning Effort Bar (3..=6 stops per harness/model; no "Off")
+        let target_pct = effort_position_in_stops(active_effort, &active_effort_stops);
+        let theme_copy = *theme;
+        let palette_copy = active_harness_palette;
+        let stops_for_anim = active_effort_stops.clone();
+        let animated_rail_layer: AnyElement = match state.effort_anim_from {
+            Some(from_pct) if (from_pct - target_pct).abs() > f32::EPSILON => {
+                let anim_id = ElementId::Name(SharedString::from(format!(
+                    "effort-bar-glide-{}",
+                    state.effort_anim_seq
+                )));
                 div()
+                    .absolute()
+                    .inset_0()
+                    .with_animation(
+                        anim_id,
+                        Animation::new(Duration::from_millis(EFFORT_ANIM_MS))
+                            .with_easing(ease_out_quint()),
+                        move |el, delta| {
+                            let current_pct =
+                                interpolate_effort_position(from_pct, target_pct, delta);
+                            apply_effort_rail_layers(
+                                el,
+                                current_pct,
+                                theme_copy,
+                                palette_copy,
+                                active_engine_kind,
+                                active_effort,
+                                &stops_for_anim,
+                            )
+                        },
+                    )
+                    .into_any_element()
+            }
+            _ => apply_effort_rail_layers(
+                div().absolute().inset_0(),
+                target_pct,
+                theme_copy,
+                palette_copy,
+                active_engine_kind,
+                active_effort,
+                &active_effort_stops,
+            )
+            .into_any_element(),
+        };
+
+        let stop_count = active_effort_stops.len();
+        let zone_widths = effort_stop_zone_widths(stop_count, EFFORT_RAIL_WIDTH, EFFORT_THUMB_SIZE);
+        let effort_zone_pairs: Vec<(ReasoningEffort, f32)> = active_effort_stops
+            .iter()
+            .copied()
+            .zip(zone_widths)
+            .collect();
+
+        let effort_hit_zones: Vec<AnyElement> = effort_zone_pairs
+            .iter()
+            .copied()
+            .map(|(effort, zone_w)| {
+                let conv_for_effort = conv_id.to_string();
+                div()
+                    .id(SharedString::from(format!(
+                        "picker-effort-track-{}",
+                        effort.wire_value()
+                    )))
+                    .w(px(zone_w))
+                    .h_full()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        if this
+                            .state
+                            .coworker_reasoning_effort_for_conversation(&conv_for_effort)
+                            != effort
+                        {
+                            this.state
+                                .set_conversation_reasoning_effort(&conv_for_effort, effort);
+                            this.persist_state();
+                            cx.notify();
+                        }
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+
+        let stop_label_font_px = if stop_count >= 5 { 10.5 } else { 11.0 };
+        let effort_stop_labels: Vec<AnyElement> = effort_zone_pairs
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (effort, zone_w))| {
+                let is_selected = active_effort == effort;
+                let conv_for_effort = conv_id.to_string();
+                let selected_color = active_harness_palette.badge_ink;
+                let mut label_el = div()
                     .id(SharedString::from(format!(
                         "picker-effort-{}",
                         effort.wire_value()
                     )))
-                    .flex_1()
-                    .py_1p5()
-                    .rounded_full()
+                    .w(px(zone_w))
+                    .py_0p5()
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .bg(if is_selected {
-                        theme.accent
+                    .whitespace_nowrap()
+                    .text_size(px(stop_label_font_px))
+                    .font_weight(if is_selected {
+                        FontWeight::SEMIBOLD
                     } else {
-                        theme.sunk
-                    })
-                    .border_1()
-                    .border_color(if is_selected {
-                        theme.accent
-                    } else {
-                        theme.line
+                        FontWeight::MEDIUM
                     })
                     .text_color(if is_selected {
-                        theme.accent_ink
+                        selected_color
                     } else {
-                        theme.soft
+                        theme.muted
                     })
                     .hover(|s| {
                         if is_selected {
                             s
                         } else {
-                            s.text_color(theme.ink).border_color(theme.line_strong)
+                            s.text_color(theme.ink)
                         }
                     })
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.state
-                            .set_coworker_reasoning_effort(&agent_for_effort, effort);
-                        this.persist_state();
-                        cx.notify();
-                    }))
-                    .child(effort.label())
+                        if this
+                            .state
+                            .coworker_reasoning_effort_for_conversation(&conv_for_effort)
+                            != effort
+                        {
+                            this.state
+                                .set_conversation_reasoning_effort(&conv_for_effort, effort);
+                            this.persist_state();
+                            cx.notify();
+                        }
+                    }));
+                label_el = if idx == 0 {
+                    label_el.justify_start()
+                } else if idx + 1 == stop_count {
+                    label_el.justify_end()
+                } else {
+                    label_el.justify_center()
+                };
+                label_el
+                    .child(effort.short_label(stop_count))
                     .into_any_element()
             })
             .collect();
+
+        let track_top = (EFFORT_RAIL_HEIGHT - EFFORT_TRACK_HEIGHT) / 2.0;
+        let is_effort_energized = active_effort != ReasoningEffort::None;
+        let active_accent = effort_accent_color(&active_harness_palette, state.theme_mode);
+        let active_badge_dot =
+            effort_badge_dot_color(theme, &active_harness_palette, active_effort);
+        let badge_intensity = effort_intensity_factor(active_effort);
+        let badge_border_color = if is_effort_energized {
+            with_alpha(active_accent, 0.30 + 0.55 * badge_intensity)
+        } else {
+            theme.line
+        };
+        let badge_dot_el: AnyElement = if active_effort.rank() >= ReasoningEffort::Medium.rank() {
+            if let Some(period_ms) = active_effort_profile.shimmer_period_ms {
+                let badge_dot_id = ElementId::Name(SharedString::from(format!(
+                    "effort-badge-dot-{active_engine_kind:?}-{}",
+                    active_effort.wire_value()
+                )));
+                div()
+                    .size(px(6.0))
+                    .rounded_full()
+                    .with_animation(
+                        badge_dot_id,
+                        Animation::new(Duration::from_millis(period_ms))
+                            .repeat()
+                            .with_easing(pulsating_between(0.45, 1.0)),
+                        move |dot, pulse| {
+                            dot.bg(with_alpha(active_accent, pulse))
+                                .shadow(vec![BoxShadow {
+                                    color: with_alpha(
+                                        active_harness_palette.glow,
+                                        active_effort_profile.glow_alpha * pulse,
+                                    )
+                                    .into(),
+                                    offset: point(px(0.0), px(0.0)),
+                                    blur_radius: px(3.5 + 3.5 * badge_intensity),
+                                    spread_radius: px(0.4 + 0.8 * badge_intensity),
+                                }])
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .size(px(6.0))
+                    .rounded_full()
+                    .bg(active_badge_dot)
+                    .into_any_element()
+            }
+        } else {
+            div()
+                .size(px(6.0))
+                .rounded_full()
+                .bg(active_badge_dot)
+                .into_any_element()
+        };
+
+        // Per-model Speed Tier section (Codex Standard/Fast/Ultrafast or Eigna Dedicated GPU Ultra-fast)
+        let speed_section: Option<AnyElement> = match &active_speed_support {
+            SpeedSupport::None => None,
+            SpeedSupport::AlwaysUltrafastDedicated => Some(
+                div()
+                    .pt_2p5()
+                    .border_t_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(render_zap_bolts(2, 13.0, theme.ink))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.ink)
+                                    .child("Ultra-fast"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded_full()
+                            .bg(theme.sunk)
+                            .border_1()
+                            .border_color(theme.line)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.soft)
+                            .child("Dedicated GPU"),
+                    )
+                    .into_any_element(),
+            ),
+            SpeedSupport::Selectable(tiers) => {
+                let tier_pills: Vec<AnyElement> = tiers
+                    .iter()
+                    .copied()
+                    .map(|tier| {
+                        let is_selected = active_speed_tier == tier;
+                        let conv_for_speed = conv_id.to_string();
+                        let bolts = tier.bolt_count();
+                        let bolt_color = if is_selected {
+                            active_accent
+                        } else {
+                            theme.muted
+                        };
+                        div()
+                            .id(SharedString::from(format!(
+                                "picker-speed-{}",
+                                tier.wire_value()
+                            )))
+                            .flex_1()
+                            .py(px(5.0))
+                            .px_1p5()
+                            .rounded(px(7.0))
+                            .cursor_pointer()
+                            .bg(if is_selected {
+                                active_harness_palette.badge_bg
+                            } else {
+                                gpui::rgba(0x00000000)
+                            })
+                            .border_1()
+                            .border_color(if is_selected {
+                                with_alpha(active_accent, 0.55)
+                            } else {
+                                gpui::rgba(0x00000000)
+                            })
+                            .hover(|s| {
+                                if is_selected {
+                                    s
+                                } else {
+                                    s.bg(theme.surface_2)
+                                }
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.0))
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                if this
+                                    .state
+                                    .coworker_speed_tier_for_conversation(&conv_for_speed)
+                                    != tier
+                                {
+                                    this.state
+                                        .set_conversation_speed_tier(&conv_for_speed, tier);
+                                    this.persist_state();
+                                    cx.notify();
+                                }
+                            }))
+                            .when(bolts > 0, |el| {
+                                el.child(render_zap_bolts(bolts, 12.0, bolt_color))
+                            })
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.0))
+                                    .font_weight(if is_selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if is_selected {
+                                        active_harness_palette.badge_ink
+                                    } else {
+                                        theme.muted
+                                    })
+                                    .child(tier.label()),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+
+                Some(
+                    div()
+                        .pt_2p5()
+                        .border_t_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.soft)
+                                        .child("Speed"),
+                                )
+                                .when(active_speed_tier.bolt_count() > 0, |row| {
+                                    row.child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.5))
+                                            .rounded_full()
+                                            .bg(active_harness_palette.badge_bg)
+                                            .border_1()
+                                            .border_color(with_alpha(active_accent, 0.45))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .child(render_zap_bolts(
+                                                active_speed_tier.bolt_count(),
+                                                10.5,
+                                                active_accent,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(active_harness_palette.badge_ink)
+                                                    .child(active_speed_tier.label()),
+                                            ),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w(px(EFFORT_RAIL_WIDTH))
+                                .p(px(2.0))
+                                .rounded(px(9.0))
+                                .bg(theme.sunk)
+                                .border_1()
+                                .border_color(theme.line)
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .children(tier_pills),
+                        )
+                        .into_any_element(),
+                )
+            }
+        };
 
         let has_external_harnesses = !harness_rows.is_empty();
 
@@ -1121,6 +2842,7 @@ pub fn render_chat(
                 .inset_0()
                 .on_click(cx.listener(|this, _ev, _window, cx| {
                     this.state.engine_picker_open = false;
+                    this.state.effort_anim_from = None;
                     cx.notify();
                 }))
                 .child(
@@ -1131,7 +2853,7 @@ pub fn render_chat(
                         .right(px(20.0))
                         .w(px(336.0))
                         .max_w_full()
-                        .p_3()
+                        .p(px(12.0))
                         .rounded(px(16.0))
                         .bg(theme.surface_2)
                         .border_1()
@@ -1172,6 +2894,7 @@ pub fn render_chat(
                                                 .hover(|s| s.text_color(theme.ink))
                                                 .on_click(cx.listener(|this, _ev, _window, cx| {
                                                     this.state.engine_picker_open = false;
+                                                    this.state.effort_anim_from = None;
                                                     cx.notify();
                                                 }))
                                                 .child("×"),
@@ -1203,7 +2926,7 @@ pub fn render_chat(
                                         }),
                                 ),
                         )
-                        // Reasoning effort row: Off | Low | Medium | High
+                        // Animated Reasoning Effort Bar: Off | Low | Medium | High
                         .child(
                             div()
                                 .pt_2p5()
@@ -1211,24 +2934,90 @@ pub fn render_chat(
                                 .border_color(theme.line)
                                 .flex()
                                 .flex_col()
-                                .gap_2()
+                                .gap_1p5()
                                 .child(
                                     div()
-                                        .px_1()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.soft)
-                                        .child("Reasoning effort"),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.soft)
+                                                .child("Reasoning effort"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(2.0))
+                                                .rounded_full()
+                                                .bg(if is_effort_energized {
+                                                    active_harness_palette.badge_bg
+                                                } else {
+                                                    theme.sunk
+                                                })
+                                                .border_1()
+                                                .border_color(badge_border_color)
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(badge_dot_el)
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(if is_effort_energized {
+                                                            active_harness_palette.badge_ink
+                                                        } else {
+                                                            theme.muted
+                                                        })
+                                                        .child(active_effort.label()),
+                                                ),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .w_full()
+                                        .w(px(EFFORT_RAIL_WIDTH))
+                                        .h(px(EFFORT_RAIL_HEIGHT))
+                                        .relative()
                                         .flex()
                                         .items_center()
-                                        .gap_1p5()
-                                        .children(effort_pills),
+                                        // Recessed pill track
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .top(px(track_top))
+                                                .w_full()
+                                                .h(px(EFFORT_TRACK_HEIGHT))
+                                                .rounded_full()
+                                                .bg(theme.sunk)
+                                                .border_1()
+                                                .border_color(theme.line),
+                                        )
+                                        // Synchronized animated fill, detents, and gliding thumb
+                                        .child(animated_rail_layer)
+                                        // 4 interactive click zones across the full rail
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .flex()
+                                                .items_center()
+                                                .children(effort_hit_zones),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(EFFORT_RAIL_WIDTH))
+                                        .flex()
+                                        .items_center()
+                                        .children(effort_stop_labels),
                                 ),
                         )
+                        // Per-model Speed Tier section (Codex Fast/Ultrafast or Eigna Dedicated GPU)
+                        .when_some(speed_section, |el, speed| el.child(speed))
                         // Manage Harnesses link
                         .child(
                             div()
@@ -1258,9 +3047,235 @@ pub fn render_chat(
     let header_pill_icon: AnyElement =
         render_harness_inline_icon(active_engine_kind, state.theme_mode, 15.0);
 
-    div()
+    // Header left block: Group chat (stacked avatars + clickable @member pills) OR single Bot
+    let header_left: AnyElement = if let Some(group) = active_group {
+        let group_members: Vec<_> = group
+            .member_bot_ids
+            .iter()
+            .filter_map(|id| state.coworker_by_id(id))
+            .collect();
+        let first_img = group_members.first().map(|m| {
+            derive_coworker_bot_dna(&state.company, &m.id, m.outfit_id.as_deref()).image()
+        });
+        let second_img = group_members.get(1).map(|m| {
+            derive_coworker_bot_dna(&state.company, &m.id, m.outfit_id.as_deref()).image()
+        });
+        let member_pills: Vec<_> = group_members
+            .iter()
+            .map(|m| {
+                let mention_str = format!("@{} ", m.name);
+                let pill_label = format!("@{}", m.name);
+                div()
+                    .id(SharedString::from(format!("chat-group-pill-{}", m.id)))
+                    .flex_shrink_0()
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(theme.surface_2)
+                    .border_1()
+                    .border_color(theme.line)
+                    .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.soft)
+                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                        this.insert_group_mention(&mention_str, window, cx);
+                    }))
+                    .child(pill_label)
+            })
+            .collect();
+
+        div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                div()
+                    .relative()
+                    .w(px(34.0))
+                    .h(px(28.0))
+                    .flex_shrink_0()
+                    .when_some(first_img, |el, img_src| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px(2.0))
+                                .size(px(22.0))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(theme.canvas)
+                                .child(
+                                    img(img_src)
+                                        .size_full()
+                                        .rounded_full()
+                                        .object_fit(ObjectFit::Cover),
+                                ),
+                        )
+                    })
+                    .when_some(second_img, |el, img_src| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .right_0()
+                                .bottom(px(1.0))
+                                .size(px(22.0))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(theme.canvas)
+                                .child(
+                                    img(img_src)
+                                        .size_full()
+                                        .rounded_full()
+                                        .object_fit(ObjectFit::Cover),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.ink)
+                    .child(group.name.clone()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .px_2()
+                    .py(px(1.5))
+                    .rounded_full()
+                    .bg(theme.surface_2)
+                    .border_1()
+                    .border_color(theme.line)
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.muted)
+                    .child(format!("{} bots", group.member_bot_ids.len())),
+            )
+            .children(member_pills)
+            .into_any_element()
+    } else {
+        div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_2p5()
+            .child(
+                div()
+                    .id("chat-top-face")
+                    .size(px(28.0))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .bg(theme.sunk)
+                    .border_1()
+                    .border_color(theme.line)
+                    .on_click({
+                        let id = cw_id.to_string();
+                        cx.listener(move |this, _ev, _window, cx| {
+                            this.state.inspected_coworker_id = Some(id.clone());
+                            cx.notify();
+                        })
+                    })
+                    .child(
+                        img(active_bot.image())
+                            .size_full()
+                            .rounded_full()
+                            .object_fit(ObjectFit::Cover),
+                    ),
+            )
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.ink)
+                    .child(cw_name.to_string()),
+            )
+            .when(active_is_orchestrator, |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_2()
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(theme.info_bg)
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.info_ink)
+                        .child("Orchestrator"),
+                )
+            })
+            .child(
+                div()
+                    .id("chat-host-device-pill")
+                    .flex_shrink_0()
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(theme.sunk)
+                    .border_1()
+                    .border_color(theme.line)
+                    .hover(|s| s.bg(theme.raised).border_color(theme.line_strong))
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.soft)
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.state.open_right_panel(BotPanelTab::Screen);
+                        cx.notify();
+                    }))
+                    .child(div().size(px(6.0)).rounded_full().bg(chat_device_dot))
+                    .child(chat_device_label),
+            )
+            .when(is_carrying_turn, |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_2p5()
+                        .py(px(2.0))
+                        .rounded_full()
+                        .bg(theme.warn_bg)
+                        .text_color(theme.warn_ink)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Thinking"),
+                )
+            })
+            .into_any_element()
+    };
+
+    let right_panel = if state.right_panel_open {
+        Some(bot_panel::render_bot_right_panel(
+            shell,
+            theme,
+            active_cw,
+            active_group,
+            conv_id,
+            cx,
+        ))
+    } else {
+        None
+    };
+
+    let right_panel_open = state.right_panel_open;
+
+    let center_chat_col = div()
         .relative()
-        .size_full()
+        .flex_1()
+        .min_w_0()
+        .h_full()
         .flex()
         .flex_col()
         // Top conversation header bar
@@ -1275,127 +3290,8 @@ pub fn render_chat(
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap_2p5()
-                        .child(
-                            div()
-                                .id("chat-top-face")
-                                .size(px(28.0))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .overflow_hidden()
-                                .cursor_pointer()
-                                .bg(theme.sunk)
-                                .border_1()
-                                .border_color(theme.line)
-                                .on_click({
-                                    let id = cw_id.to_string();
-                                    cx.listener(move |this, _ev, _window, cx| {
-                                        this.state.inspected_coworker_id = Some(id.clone());
-                                        cx.notify();
-                                    })
-                                })
-                                .child(
-                                    img(active_bot.image())
-                                        .size_full()
-                                        .rounded_full()
-                                        .object_fit(ObjectFit::Cover),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(14.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.ink)
-                                .child(cw_name.to_string()),
-                        )
-                        .child(
-                            div()
-                                .id("chat-host-device-pill")
-                                .flex_shrink_0()
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .bg(theme.sunk)
-                                .border_1()
-                                .border_color(theme.line)
-                                .hover(|s| s.bg(theme.raised))
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.soft)
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.state.open_settings(SettingsTab::Devices);
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .size(px(6.0))
-                                        .rounded_full()
-                                        .bg(chat_device_dot),
-                                )
-                                .child(chat_device_label),
-                        )
-                        .when(is_carrying_turn, |el| {
-                            el.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px_2p5()
-                                    .py(px(2.0))
-                                    .rounded_full()
-                                    .bg(theme.warn_bg)
-                                    .text_color(theme.warn_ink)
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child("Thinking"),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id("chat-eigna-only-pill")
-                                .flex_shrink_0()
-                                .px_2p5()
-                                .py(px(2.0))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .bg(if state.eigna_only_mode {
-                                    theme.ok_bg
-                                } else {
-                                    theme.sunk
-                                })
-                                .border_1()
-                                .border_color(if state.eigna_only_mode {
-                                    theme.ok_ink
-                                } else {
-                                    theme.line
-                                })
-                                .text_color(if state.eigna_only_mode {
-                                    theme.ok_ink
-                                } else {
-                                    theme.soft
-                                })
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.state.open_settings(SettingsTab::General);
-                                    cx.notify();
-                                }))
-                                .child(if state.eigna_only_mode {
-                                    "Private · Eigna"
-                                } else {
-                                    "Hybrid · Private in Eigna"
-                                }),
-                        ),
-                )
-                // Top-right OpenBot-style [icon] <Model Name> · <Effort> ⌄ pill + compact + New
+                .child(header_left)
+                // Top-right [icon] <Model Name> · <Effort> ⌄ pill + Right Panel Toggle button
                 .child(
                     div()
                         .flex_shrink_0()
@@ -1426,6 +3322,7 @@ pub fn render_chat(
                                 .gap_1p5()
                                 .on_click(cx.listener(|this, _ev, _window, cx| {
                                     this.state.engine_picker_open = !this.state.engine_picker_open;
+                                    this.state.effort_anim_from = None;
                                     cx.notify();
                                 }))
                                 .child(div().flex_shrink_0().child(header_pill_icon))
@@ -1439,6 +3336,32 @@ pub fn render_chat(
                                         .child(picker_model_label),
                                 )
                                 .child(div().text_xs().text_color(theme.ink_faint).child("·"))
+                                .when(active_effort != ReasoningEffort::None, |el| {
+                                    let dot_color = effort_badge_dot_color(
+                                        theme,
+                                        &active_harness_palette,
+                                        active_effort,
+                                    );
+                                    let pill_intensity = effort_intensity_factor(active_effort);
+                                    let mut dot = div()
+                                        .size(px(5.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(dot_color);
+                                    if active_effort_profile.glow_alpha > 0.0 {
+                                        dot = dot.shadow(vec![BoxShadow {
+                                            color: with_alpha(
+                                                active_harness_palette.glow,
+                                                active_effort_profile.glow_alpha * 0.85,
+                                            )
+                                            .into(),
+                                            offset: point(px(0.0), px(0.0)),
+                                            blur_radius: px(3.5 + 3.5 * pill_intensity),
+                                            spread_radius: px(0.5),
+                                        }]);
+                                    }
+                                    el.child(dot)
+                                })
                                 .child(
                                     div()
                                         .text_xs()
@@ -1446,32 +3369,57 @@ pub fn render_chat(
                                         .text_color(theme.soft)
                                         .child(active_effort.label()),
                                 )
+                                .when(
+                                    matches!(active_speed_support, SpeedSupport::Selectable(_))
+                                        && active_speed_tier.bolt_count() > 0,
+                                    |el| {
+                                        el.child(render_zap_bolts(
+                                            active_speed_tier.bolt_count(),
+                                            11.0,
+                                            effort_accent_color(
+                                                &active_harness_palette,
+                                                state.theme_mode,
+                                            ),
+                                        ))
+                                    },
+                                )
                                 .child(div().text_xs().text_color(theme.muted).child("▾")),
                         )
                         .child(
                             div()
-                                .id("chat-new-thread-btn")
-                                .h(px(30.0))
-                                .px_2p5()
+                                .id("chat-right-panel-toggle")
+                                .size(px(30.0))
                                 .rounded_full()
                                 .cursor_pointer()
-                                .bg(theme.surface_2)
+                                .bg(if right_panel_open {
+                                    theme.surface_3
+                                } else {
+                                    theme.surface_2
+                                })
                                 .border_1()
-                                .border_color(theme.line)
+                                .border_color(if right_panel_open {
+                                    theme.line_strong
+                                } else {
+                                    theme.line
+                                })
+                                .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.ink)
-                                .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
-                                .on_click({
-                                    let id = cw_id.to_string();
-                                    cx.listener(move |this, _ev, window, cx| {
-                                        this.start_new_conversation(Some(id.clone()), window, cx);
-                                    })
-                                })
-                                .child("New chat"),
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.state.toggle_right_panel();
+                                    cx.notify();
+                                }))
+                                .child(
+                                    svg()
+                                        .path("icons/panel-right.svg")
+                                        .size(px(15.0))
+                                        .text_color(if right_panel_open {
+                                            theme.ink
+                                        } else {
+                                            theme.soft
+                                        }),
+                                ),
                         ),
                 ),
         )
@@ -1537,8 +3485,80 @@ pub fn render_chat(
                         .flex()
                         .flex_col()
                         .gap_6()
-                        // Minimal Bot intro
-                        .child(
+                        // Minimal Bot or Group intro
+                        .child(if let Some(group) = active_group {
+                            let member_names: Vec<String> = group
+                                .member_bot_ids
+                                .iter()
+                                .filter_map(|id| state.coworker_by_id(id).map(|c| c.name.clone()))
+                                .collect();
+                            let avatars: Vec<_> = group
+                                .member_bot_ids
+                                .iter()
+                                .take(3)
+                                .filter_map(|id| state.coworker_by_id(id))
+                                .map(|m| {
+                                    let dna = derive_coworker_bot_dna(
+                                        &state.company,
+                                        &m.id,
+                                        m.outfit_id.as_deref(),
+                                    );
+                                    div()
+                                        .size(px(40.0))
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .border_2()
+                                        .border_color(theme.canvas)
+                                        .bg(theme.sunk)
+                                        .child(
+                                            img(dna.image())
+                                                .size_full()
+                                                .rounded_full()
+                                                .object_fit(ObjectFit::Cover),
+                                        )
+                                })
+                                .collect();
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .flex_shrink_0()
+                                        .children(avatars),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(18.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink)
+                                                .child(group.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .text_size(px(13.0))
+                                                .line_height(px(19.0))
+                                                .text_color(theme.soft)
+                                                .child(format!(
+                                                    "{}. Type @BotName to direct a specific Bot.",
+                                                    member_names.join(" · ")
+                                                )),
+                                        ),
+                                )
+                                .into_any_element()
+                        } else {
                             div()
                                 .flex()
                                 .items_center()
@@ -1591,8 +3611,9 @@ pub fn render_chat(
                                                 .text_color(theme.soft)
                                                 .child(cw_desc.to_string()),
                                         ),
-                                ),
-                        )
+                                )
+                                .into_any_element()
+                        })
                         // Thread messages (only show setup prompt if no model connected)
                         .when(
                             message_rows.is_empty()
@@ -2143,7 +4164,29 @@ pub fn render_chat(
                             ),
                     )
                 })
-                .child(
+                .child({
+                    let active_caps = state.active_capabilities_for_conversation(conv_id);
+                    let active_media_mode = state.effective_media_mode(&active_caps);
+                    let media_bar = active_media_mode.map(|mode| {
+                        render_media_generation_bar("chat", &active_caps, mode, state, theme, cx)
+                    });
+                    let voice_control =
+                        render_voice_mode_control("chat", &active_caps, state, theme, cx);
+                    let attach_badge: Option<&'static str> =
+                        state.attached_file_meta.as_ref().and_then(|meta| {
+                            if meta.is_video && meta.route == AttachmentRoute::ViaTools {
+                                Some("Video · tools")
+                            } else if active_media_mode == Some(MediaGenMode::Video)
+                                && meta.is_image
+                            {
+                                Some("Reference frame")
+                            } else {
+                                None
+                            }
+                        });
+                    let progress_note = state.media_gen_progress.clone();
+                    let composer_notice = state.composer_notice.clone();
+
                     div()
                         .w(px(640.0))
                         .max_w_full()
@@ -2156,12 +4199,50 @@ pub fn render_chat(
                         .flex()
                         .flex_col()
                         .gap_3()
+                        .when_some(composer_notice, |el, notice| {
+                            el.child(
+                                div()
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(10.0))
+                                    .bg(theme.warn_bg)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .text_color(theme.warn_ink)
+                                            .child(notice),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("chat-dismiss-composer-notice")
+                                            .px_1p5()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(theme.warn_ink)
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.state.composer_notice = None;
+                                                cx.notify();
+                                            }))
+                                            .child("×"),
+                                    ),
+                            )
+                        })
+                        .when_some(media_bar, |el, bar| el.child(bar))
                         .when_some(state.attached_file.as_ref(), |el, (fname, _)| {
                             el.child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap_2()
                                     .px_3()
                                     .py_1()
                                     .rounded_full()
@@ -2170,9 +4251,32 @@ pub fn render_chat(
                                     .border_color(theme.line)
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .text_color(theme.ink)
-                                            .child(format!("📎 {fname}")),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(theme.ink)
+                                                    .child(format!("📎 {fname}")),
+                                            )
+                                            .when_some(attach_badge, |row, badge| {
+                                                row.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px_1p5()
+                                                        .py(px(1.0))
+                                                        .rounded_full()
+                                                        .bg(theme.info_bg)
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.info_ink)
+                                                        .child(badge),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -2183,7 +4287,7 @@ pub fn render_chat(
                                             .text_color(theme.muted)
                                             .hover(|s| s.text_color(theme.ink))
                                             .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                this.state.attached_file = None;
+                                                this.state.clear_attachment();
                                                 cx.notify();
                                             }))
                                             .child("×"),
@@ -2217,7 +4321,7 @@ pub fn render_chat(
                                                 }))
                                                 .child("+"),
                                         )
-                                        .child(
+                                        .child(if active_group.is_none() && active_is_orchestrator {
                                             div()
                                                 .id("chat-spawn-bot-btn")
                                                 .px_2p5()
@@ -2241,61 +4345,129 @@ pub fn render_chat(
                                                         );
                                                     },
                                                 ))
-                                                .child("Spawn Bot"),
-                                        ),
+                                                .child("Spawn Bot")
+                                                .into_any_element()
+                                        } else {
+                                            let preselect_id = cw_id.to_string();
+                                            div()
+                                                .id("chat-new-group-btn")
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.soft)
+                                                .hover(|s| {
+                                                    s.bg(theme.sunk)
+                                                        .border_color(theme.line_strong)
+                                                        .text_color(theme.ink)
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _ev, window, cx| {
+                                                        this.open_create_group_modal(
+                                                            Some(&preselect_id),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(
+                                                    svg()
+                                                        .path("icons/users.svg")
+                                                        .size(px(12.0))
+                                                        .text_color(theme.soft),
+                                                )
+                                                .child("New Group")
+                                                .into_any_element()
+                                        }),
                                 )
-                                .child(div().flex().items_center().gap_2().child(
-                                    if is_carrying_turn {
-                                        div()
-                                            .id("chat-composer-stop")
-                                            .px_3()
-                                            .py_1p5()
-                                            .rounded_full()
-                                            .cursor_pointer()
-                                            .bg(theme.danger_bg)
-                                            .text_color(theme.danger_ink)
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                this.stop_running_turn(cx);
-                                            }))
-                                            .child("Stop")
-                                            .into_any_element()
-                                    } else {
-                                        div()
-                                            .id("chat-send-circle")
-                                            .size(px(32.0))
-                                            .rounded_full()
-                                            .cursor_pointer()
-                                            .bg(if has_draft_or_file {
-                                                theme.accent
-                                            } else {
-                                                theme.sunk
-                                            })
-                                            .text_color(if has_draft_or_file {
-                                                theme.accent_ink
-                                            } else {
-                                                theme.muted
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                let draft =
-                                                    this.chat_composer.read(cx).text().to_string();
-                                                this.send_chat_message(draft, cx);
-                                            }))
-                                            .child("↑")
-                                            .into_any_element()
-                                    },
-                                )),
-                        ),
-                ),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .when_some(progress_note, |row, note| {
+                                            row.child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(2.0))
+                                                    .rounded_full()
+                                                    .bg(theme.info_bg)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.info_ink)
+                                                    .child(note),
+                                            )
+                                        })
+                                        .child(voice_control)
+                                        .child(if is_carrying_turn {
+                                            div()
+                                                .id("chat-composer-stop")
+                                                .px_3()
+                                                .py_1p5()
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(theme.danger_bg)
+                                                .text_color(theme.danger_ink)
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.stop_running_turn(cx);
+                                                }))
+                                                .child("Stop")
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .id("chat-send-circle")
+                                                .size(px(32.0))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(if has_draft_or_file {
+                                                    theme.accent
+                                                } else {
+                                                    theme.sunk
+                                                })
+                                                .text_color(if has_draft_or_file {
+                                                    theme.accent_ink
+                                                } else {
+                                                    theme.muted
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    let draft = this
+                                                        .chat_composer
+                                                        .read(cx)
+                                                        .text()
+                                                        .to_string();
+                                                    this.send_chat_message(draft, cx);
+                                                }))
+                                                .child("↑")
+                                                .into_any_element()
+                                        }),
+                                ),
+                        )
+                }),
         )
         // Floating anchored top-right Model + Effort dropdown popover
-        .when_some(anchored_picker_overlay, |el, overlay| el.child(overlay))
+        .when_some(anchored_picker_overlay, |el, overlay| el.child(overlay));
+
+    div()
+        .size_full()
+        .flex()
+        .flex_row()
+        .overflow_hidden()
+        .child(center_chat_col)
+        .when_some(right_panel, |el, panel| el.child(panel))
         .into_any_element()
 }
 
@@ -2348,6 +4520,7 @@ mod tests {
             missing: Vec::new(),
             serving_state: None,
             protocol_uri: None,
+            capabilities: None,
         });
         assert_eq!(active_model_label(&state), "Eigna Coding · v2.0.0");
     }
@@ -2385,5 +4558,170 @@ mod tests {
             compact_receipt_label("Privacy Shield · Blocked Restricted (PHI) · 0 bytes sent"),
             Some("Blocked · Private".into())
         );
+    }
+
+    #[test]
+    fn animated_effort_bar_geometry_and_harness_palette_stay_within_bounds() {
+        let thumb_travel = EFFORT_RAIL_WIDTH - EFFORT_THUMB_SIZE;
+
+        // Verify exact dynamic geometry across 3, 4, 5, and 6 stops (sum == EFFORT_RAIL_WIDTH).
+        let scales = [
+            supported_efforts_for(EngineKind::Eigna, "eigna-base"),
+            supported_efforts_for(EngineKind::Antigravity, "gemini-4-neon"),
+            supported_efforts_for(EngineKind::ClaudeCode, "opus"),
+            supported_efforts_for(EngineKind::Codex, "gpt-6.2-sol"),
+        ];
+        assert_eq!(
+            scales.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![3, 4, 5, 6]
+        );
+
+        for stops in &scales {
+            let widths = effort_stop_zone_widths(stops.len(), EFFORT_RAIL_WIDTH, EFFORT_THUMB_SIZE);
+            assert_eq!(widths.len(), stops.len());
+            let total_w: f32 = widths.iter().sum();
+            assert!(
+                (total_w - EFFORT_RAIL_WIDTH).abs() < 1e-4,
+                "zone widths for {} stops must sum to {EFFORT_RAIL_WIDTH}, got {total_w}",
+                stops.len()
+            );
+            assert!(
+                widths.iter().all(|&w| w > 30.0),
+                "every stop column must have comfortable hit width"
+            );
+
+            for &stop in stops {
+                let pct = effort_position_in_stops(stop, stops);
+                let thumb_left = pct * thumb_travel;
+                let thumb_right = thumb_left + EFFORT_THUMB_SIZE;
+                let fill_width = pct * EFFORT_RAIL_WIDTH;
+                assert!(thumb_left >= 0.0 && thumb_right <= EFFORT_RAIL_WIDTH);
+                assert!(
+                    fill_width >= thumb_left - 1e-4 && fill_width <= thumb_right + 1e-4,
+                    "fill right ({fill_width}) should stay cleanly inside thumb bounds [{thumb_left}, {thumb_right}]"
+                );
+            }
+        }
+
+        // Harness fill and badge colors track active engine brand hues in both Light and Dark modes.
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let theme = EignaBotsTheme::for_mode(mode);
+            for kind in EngineKind::ALL {
+                let palette = crate::theme::harness_effort_palette(kind, mode);
+                let off_fill = effort_fill_color(&palette, ReasoningEffort::None, 0.0);
+                let low_fill = effort_fill_color(&palette, ReasoningEffort::Low, 0.0);
+                let med_fill = effort_fill_color(&palette, ReasoningEffort::Medium, 0.25);
+                let high_fill = effort_fill_color(&palette, ReasoningEffort::High, 0.5);
+                let xhigh_fill = effort_fill_color(&palette, ReasoningEffort::XHigh, 0.75);
+                let max_fill = effort_fill_color(&palette, ReasoningEffort::Max, 0.85);
+                let ultra_fill = effort_fill_color(&palette, ReasoningEffort::Ultra, 1.0);
+                assert!((off_fill.a).abs() < 1e-6);
+                assert!(low_fill.a > off_fill.a && low_fill.a < med_fill.a);
+                assert!(med_fill.a < high_fill.a && high_fill.a < xhigh_fill.a);
+                assert!(xhigh_fill.a < max_fill.a && (max_fill.a - 1.0).abs() < 1e-6);
+                assert!((ultra_fill.a - 1.0).abs() < 1e-6);
+                assert!((ultra_fill.r - palette.primary.r).abs() < 1e-6);
+                assert!((ultra_fill.g - palette.primary.g).abs() < 1e-6);
+                assert!((ultra_fill.b - palette.primary.b).abs() < 1e-6);
+                assert_eq!(
+                    effort_badge_dot_color(&theme, &palette, ReasoningEffort::None),
+                    theme.ink_faint
+                );
+                let expected_accent = effort_accent_color(&palette, mode);
+                assert_eq!(
+                    effort_badge_dot_color(&theme, &palette, ReasoningEffort::High),
+                    expected_accent
+                );
+                assert_eq!(
+                    effort_badge_dot_color(&theme, &palette, ReasoningEffort::Ultra),
+                    expected_accent
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn effort_animation_profile_scales_intensity_and_cadence_strictly_with_effort() {
+        let off = effort_animation_profile(ReasoningEffort::None);
+        let low = effort_animation_profile(ReasoningEffort::Low);
+        let med = effort_animation_profile(ReasoningEffort::Medium);
+        let high = effort_animation_profile(ReasoningEffort::High);
+        let xhigh = effort_animation_profile(ReasoningEffort::XHigh);
+        let max = effort_animation_profile(ReasoningEffort::Max);
+        let ultra = effort_animation_profile(ReasoningEffort::Ultra);
+
+        // Off is completely calm and still.
+        assert_eq!(off.shimmer_period_ms, None);
+        assert_eq!(off.fill_alpha, 0.0);
+        assert_eq!(off.shimmer_alpha, 0.0);
+        assert_eq!(off.glow_alpha, 0.0);
+
+        // Fill, shimmer, and glow alphas scale strictly across all 7 levels.
+        assert!(off.fill_alpha < low.fill_alpha);
+        assert!(low.fill_alpha < med.fill_alpha);
+        assert!(med.fill_alpha < high.fill_alpha);
+        assert!(high.fill_alpha < xhigh.fill_alpha);
+        assert!(xhigh.fill_alpha < max.fill_alpha);
+        assert!((max.fill_alpha - 1.0).abs() < 1e-6);
+        assert!((ultra.fill_alpha - 1.0).abs() < 1e-6);
+
+        assert!(off.shimmer_alpha < low.shimmer_alpha);
+        assert!(low.shimmer_alpha < med.shimmer_alpha);
+        assert!(med.shimmer_alpha < high.shimmer_alpha);
+        assert!(high.shimmer_alpha < xhigh.shimmer_alpha);
+        assert!(xhigh.shimmer_alpha < max.shimmer_alpha);
+        assert!(max.shimmer_alpha < ultra.shimmer_alpha);
+
+        assert!(off.glow_alpha < low.glow_alpha);
+        assert!(low.glow_alpha < med.glow_alpha);
+        assert!(med.glow_alpha < high.glow_alpha);
+        assert!(high.glow_alpha < xhigh.glow_alpha);
+        assert!(xhigh.glow_alpha < max.glow_alpha);
+        assert!(max.glow_alpha < ultra.glow_alpha);
+
+        // Shimmer period strictly shortens (faster sweep) Low -> Ultra.
+        let periods = [
+            low.shimmer_period_ms.unwrap(),
+            med.shimmer_period_ms.unwrap(),
+            high.shimmer_period_ms.unwrap(),
+            xhigh.shimmer_period_ms.unwrap(),
+            max.shimmer_period_ms.unwrap(),
+            ultra.shimmer_period_ms.unwrap(),
+        ];
+        assert_eq!(periods, [2600, 1850, 1250, 920, 740, 580]);
+        for pair in periods.windows(2) {
+            assert!(pair[0] > pair[1]);
+        }
+
+        // Track thickness scales monotonically and stays well below thumb diameter.
+        assert!(off.track_height_px <= low.track_height_px);
+        assert!(low.track_height_px < med.track_height_px);
+        assert!(med.track_height_px < high.track_height_px);
+        assert!(high.track_height_px < xhigh.track_height_px);
+        assert!(xhigh.track_height_px < max.track_height_px);
+        assert!(max.track_height_px < ultra.track_height_px);
+        assert!(ultra.track_height_px < EFFORT_THUMB_SIZE);
+    }
+
+    #[test]
+    fn shimmer_offset_sweeps_from_off_left_edge_to_past_right_edge() {
+        let fill_w = 206.0;
+        let shimmer_w = 64.0;
+
+        let start = shimmer_offset_px(fill_w, shimmer_w, 0.0);
+        let mid = shimmer_offset_px(fill_w, shimmer_w, 0.5);
+        let end = shimmer_offset_px(fill_w, shimmer_w, 1.0);
+
+        // Starts completely off left edge (right edge at 0).
+        assert!((start + shimmer_w).abs() < 1e-5);
+        // Strictly progresses left-to-right.
+        assert!(start < mid && mid < end);
+        // Exits completely past right edge (left edge >= fill_w).
+        assert!(end >= fill_w);
+        assert!((end - (fill_w + shimmer_w)).abs() < 1e-5);
+
+        // Out-of-range deltas clamp safely to start/end.
+        assert_eq!(shimmer_offset_px(fill_w, shimmer_w, -0.4), start);
+        assert_eq!(shimmer_offset_px(fill_w, shimmer_w, 1.8), end);
     }
 }

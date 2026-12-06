@@ -7,11 +7,13 @@
 //! own-weight specialist model is recommended and wires creation.
 
 use crate::api::{
-    eigna_model_uri, EignaModelTier, ModelItem, DEFAULT_EIGNA_MODEL_ID, EIGNA_ORIGIN_HEADER_VALUE,
-    EIGNA_PROTOCOL_HEADER, EIGNA_PROTOCOL_HEADER_VALUE,
+    eigna_model_uri, BotHandoffEvent, CoWorker, EignaModelTier, HandoffKind, HandoffStatus,
+    ModelItem, DEFAULT_EIGNA_MODEL_ID, EIGNA_ORIGIN_HEADER_VALUE, EIGNA_PROTOCOL_HEADER,
+    EIGNA_PROTOCOL_HEADER_VALUE,
 };
 use crate::engines::{DetectedLocalEngine, EngineAccount, EngineKind};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::time::Duration;
 
 pub const TRAINING_METHOD_OWN_WEIGHTS: &str = "own_weights_specialist";
@@ -165,6 +167,8 @@ pub struct BotRequestProfile {
 pub struct BotSpawnProposal {
     pub id: String,
     pub conversation_id: String,
+    #[serde(default)]
+    pub caller_bot_id: String,
     pub source_prompt: String,
     pub proposed_name: String,
     pub proposed_role: String,
@@ -177,6 +181,423 @@ pub struct BotSpawnProposal {
     pub override_decision: Option<SpawnDecision>,
     pub status: SpawnProposalStatus,
     pub creation_note: Option<String>,
+}
+
+/// Structured refusal returned when a Bot violates governance policy (e.g. a non-orchestrator
+/// Bot attempting to spawn a new Bot, or an invalid group creation directive).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum BotActionRefusal {
+    OrchestratorOnly {
+        caller_bot_id: String,
+        caller_bot_name: String,
+        orchestrator_name: String,
+    },
+    UnknownCaller {
+        caller_bot_id: String,
+    },
+    InvalidGroupRequest {
+        reason: String,
+    },
+}
+
+impl fmt::Display for BotActionRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OrchestratorOnly {
+                caller_bot_name,
+                orchestrator_name,
+                ..
+            } => write!(
+                f,
+                "{caller_bot_name} cannot spawn new Bots. Only {orchestrator_name} (Orchestrator) can create new Bots."
+            ),
+            Self::UnknownCaller { caller_bot_id } => {
+                write!(f, "Unknown caller Bot '{caller_bot_id}'.")
+            }
+            Self::InvalidGroupRequest { reason } => write!(f, "{reason}"),
+        }
+    }
+}
+
+/// Structured `[SPAWN_BOT: ...]` directive emitted by an orchestrator Bot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpawnBotDirective {
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub instructions: String,
+    #[serde(default)]
+    pub outfit_id: Option<String>,
+}
+
+/// Structured `[CREATE_GROUP: ...]` directive (allowed from ANY Bot).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateGroupDirective {
+    pub name: String,
+    #[serde(alias = "memberBotIds", alias = "bots")]
+    pub members: Vec<String>,
+}
+
+/// Structured `[ASK_BOT: {"to": "...", "message": "..."}]` or `@BotName` delegation directive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AskBotDirective {
+    pub to: String,
+    pub message: String,
+}
+
+/// Enforces the strict orchestrator-only spawn policy against `coworkers`.
+pub fn verify_orchestrator_caller<'a>(
+    coworkers: &'a [CoWorker],
+    caller_bot_id: &str,
+) -> Result<&'a CoWorker, BotActionRefusal> {
+    let caller = coworkers
+        .iter()
+        .find(|cw| cw.id == caller_bot_id)
+        .ok_or_else(|| BotActionRefusal::UnknownCaller {
+            caller_bot_id: caller_bot_id.to_string(),
+        })?;
+    if !caller.is_orchestrator {
+        let orchestrator_name = coworkers
+            .iter()
+            .find(|cw| cw.is_orchestrator)
+            .map(|cw| cw.name.clone())
+            .unwrap_or_else(|| "Eigna".to_string());
+        return Err(BotActionRefusal::OrchestratorOnly {
+            caller_bot_id: caller.id.clone(),
+            caller_bot_name: caller.name.clone(),
+            orchestrator_name,
+        });
+    }
+    Ok(caller)
+}
+
+/// Extracts bracketed directives of the form `[TAG: payload]`, handling nested JSON braces/brackets.
+fn extract_bracket_directive_payloads(text: &str, tag: &str) -> Vec<String> {
+    let prefix = format!("[{tag}:");
+    let mut results = Vec::new();
+    let mut search_from = 0usize;
+
+    while let Some(rel) = text[search_from..].find(&prefix) {
+        let start = search_from + rel + prefix.len();
+        let bytes = text.as_bytes();
+        let mut i = start;
+        let mut bracket_depth = 1i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut end_idx = None;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_string = true,
+                    b'[' => bracket_depth += 1,
+                    b']' => {
+                        bracket_depth -= 1;
+                        if bracket_depth == 0 {
+                            end_idx = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+
+        if let Some(end) = end_idx {
+            let payload = text[start..end].trim();
+            if !payload.is_empty() {
+                results.push(payload.to_string());
+            }
+            search_from = end + 1;
+        } else {
+            break;
+        }
+    }
+
+    results
+}
+
+/// Parses `[SPAWN_BOT: {"name": "...", "role": "...", "instructions": "..."}]` or `[SPAWN_BOT: Name]`.
+pub fn parse_spawn_bot_directives(text: &str) -> Vec<SpawnBotDirective> {
+    let mut out = Vec::new();
+    for payload in extract_bracket_directive_payloads(text, "SPAWN_BOT") {
+        if payload.starts_with('{') {
+            if let Ok(mut parsed) = serde_json::from_str::<SpawnBotDirective>(&payload) {
+                parsed.name = parsed.name.trim().to_string();
+                if !parsed.name.is_empty() {
+                    out.push(parsed);
+                }
+            }
+        } else {
+            let clean = payload.trim().trim_matches('"').trim().to_string();
+            if !clean.is_empty() {
+                out.push(SpawnBotDirective {
+                    name: clean,
+                    role: String::new(),
+                    instructions: String::new(),
+                    outfit_id: None,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Parses `[CREATE_GROUP: {"name": "Launch Crew", "members": ["Coding Bot", "Research Scout"]}]`.
+pub fn parse_create_group_directives(text: &str) -> Vec<CreateGroupDirective> {
+    let mut out = Vec::new();
+    for payload in extract_bracket_directive_payloads(text, "CREATE_GROUP") {
+        if let Ok(mut parsed) = serde_json::from_str::<CreateGroupDirective>(&payload) {
+            parsed.name = parsed.name.trim().to_string();
+            parsed.members = parsed
+                .members
+                .into_iter()
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty())
+                .collect();
+            if !parsed.name.is_empty() {
+                out.push(parsed);
+            }
+        }
+    }
+    out
+}
+
+/// Detects natural-language group creation requests (EN & ES) referencing existing created Bots.
+/// Example: `"Create a group called Release Crew with Coding Bot and Research Scout"`.
+pub fn detect_create_group_intent(
+    prompt: &str,
+    existing_bots: &[CoWorker],
+) -> Option<CreateGroupDirective> {
+    let normalized = normalize_search_text(prompt);
+    if normalized.is_empty() {
+        return None;
+    }
+    let has_group_verb = [
+        "create a group",
+        "create group",
+        "make a group",
+        "start a group",
+        "new group",
+        "form a group",
+        "crea un grupo",
+        "crear un grupo",
+        "haz un grupo",
+        "nuevo grupo",
+    ]
+    .iter()
+    .any(|p| normalized.contains(p));
+    if !has_group_verb {
+        return None;
+    }
+
+    // Match existing created Bots mentioned by name or ID in the prompt.
+    let mut matched_ids = Vec::new();
+    for bot in existing_bots {
+        let name_norm = normalize_search_text(&bot.name);
+        let id_norm = normalize_search_text(&bot.id);
+        if (!name_norm.is_empty() && normalized.contains(&name_norm))
+            || (!id_norm.is_empty() && contains_word(&normalized, &id_norm))
+        {
+            matched_ids.push(bot.id.clone());
+        }
+    }
+    if matched_ids.len() < 2 {
+        return None;
+    }
+
+    let group_name =
+        extract_group_name_from_prompt(prompt).unwrap_or_else(|| "Bot Group".to_string());
+    Some(CreateGroupDirective {
+        name: group_name,
+        members: matched_ids,
+    })
+}
+
+fn extract_group_name_from_prompt(prompt: &str) -> Option<String> {
+    // Check quoted name first (e.g. `Create a group "Launch Crew" with ...`).
+    if let Some(q1) = prompt.find('"') {
+        if let Some(q2) = prompt[q1 + 1..].find('"') {
+            let candidate = prompt[q1 + 1..q1 + 1 + q2].trim();
+            if !candidate.is_empty() {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    // Use ASCII lowercasing so byte indices map 1:1 to `prompt` even with Unicode chars like `İ`.
+    let lower = prompt.to_ascii_lowercase();
+    for marker in ["called ", "named ", "llamado ", "con nombre "] {
+        if let Some(pos) = lower.find(marker) {
+            let after_start = pos + marker.len();
+            if !prompt.is_char_boundary(after_start) {
+                continue;
+            }
+            let after = prompt[after_start..].trim();
+            let after_lower = after.to_ascii_lowercase();
+            let end = [" with ", " using ", " for ", " con ", " para ", "\n"]
+                .iter()
+                .filter_map(|stop| after_lower.find(stop))
+                .min()
+                .unwrap_or(after.len());
+            let clean = after
+                .get(..end)
+                .unwrap_or(after)
+                .trim()
+                .trim_matches(['"', '\'', ':', '.', ',']);
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parses `[ASK_BOT: {"to": "Coding Bot", "message": "..."}]` and `@BotName` delegations
+/// referencing real existing Bots in `existing_bots` (excluding `caller_bot_id`).
+pub fn parse_ask_bot_directives(
+    text: &str,
+    existing_bots: &[CoWorker],
+    caller_bot_id: &str,
+) -> Vec<AskBotDirective> {
+    let mut out = Vec::new();
+
+    for payload in extract_bracket_directive_payloads(text, "ASK_BOT") {
+        if let Ok(mut parsed) = serde_json::from_str::<AskBotDirective>(&payload) {
+            parsed.to = parsed.to.trim().to_string();
+            parsed.message = parsed.message.trim().to_string();
+            if !parsed.to.is_empty() {
+                out.push(parsed);
+            }
+        }
+    }
+
+    // Also parse `@BotName` delegations against created Bots (longest name first to avoid partial match).
+    let mut bots_sorted: Vec<&CoWorker> = existing_bots
+        .iter()
+        .filter(|b| b.id != caller_bot_id && !b.name.trim().is_empty())
+        .collect();
+    bots_sorted.sort_by(|a, b| b.name.len().cmp(&a.name.len()));
+
+    // ASCII lowercasing guarantees identical byte offsets with `text` for all UTF-8 inputs.
+    let lower = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let mut search = 0usize;
+    while let Some(rel) = text[search..].find('@') {
+        let at_idx = search + rel;
+        let boundary_ok = at_idx == 0
+            || bytes[at_idx - 1].is_ascii_whitespace()
+            || matches!(bytes[at_idx - 1], b'(' | b'[' | b':' | b'-');
+        if boundary_ok {
+            let after_lower = &lower[at_idx + 1..];
+            let after_orig = &text[at_idx + 1..];
+            if let Some(bot) = bots_sorted.iter().find(|b| {
+                let name_low = b.name.to_ascii_lowercase();
+                if !after_lower.starts_with(&name_low) {
+                    return false;
+                }
+                let next_ch = after_lower
+                    .get(name_low.len()..)
+                    .and_then(|s| s.chars().next());
+                next_ch.is_none_or(|c| !c.is_ascii_alphanumeric())
+            }) {
+                let tail = after_orig.get(bot.name.len()..).unwrap_or("").trim();
+                let line_end = tail.find('\n').unwrap_or(tail.len());
+                let msg = tail[..line_end]
+                    .trim_start_matches([':', ',', '-', ' '])
+                    .trim();
+                let summary = if msg.is_empty() {
+                    format!("Delegated to {}", bot.name)
+                } else {
+                    msg.chars().take(120).collect()
+                };
+                if !out.iter().any(|existing| {
+                    existing.to.eq_ignore_ascii_case(&bot.name)
+                        || existing.to.eq_ignore_ascii_case(&bot.id)
+                }) {
+                    out.push(AskBotDirective {
+                        to: bot.name.clone(),
+                        message: summary,
+                    });
+                }
+                let next_search = (at_idx + 1 + bot.name.len()).min(text.len());
+                search = if text.is_char_boundary(next_search) {
+                    next_search
+                } else {
+                    at_idx + 1
+                };
+                continue;
+            }
+        }
+        search = at_idx + 1;
+    }
+
+    out
+}
+
+/// Resolves a Bot name or ID case-insensitively against `existing_bots`.
+pub fn resolve_existing_bot<'a>(
+    existing_bots: &'a [CoWorker],
+    query: &str,
+) -> Option<&'a CoWorker> {
+    let clean = query.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    existing_bots
+        .iter()
+        .find(|b| b.id.eq_ignore_ascii_case(clean) || b.name.eq_ignore_ascii_case(clean))
+}
+
+/// Converts parsed `[ASK_BOT: ...]` / `@BotName` delegations into typed `BotHandoffEvent` items
+/// linked to real created target Bots.
+pub fn build_bot_to_bot_handoffs(
+    caller: &CoWorker,
+    existing_bots: &[CoWorker],
+    response_text: &str,
+    id_prefix: &str,
+) -> Vec<BotHandoffEvent> {
+    let directives = parse_ask_bot_directives(response_text, existing_bots, &caller.id);
+    let mut events = Vec::new();
+    for (idx, directive) in directives.into_iter().enumerate() {
+        if let Some(target) = resolve_existing_bot(existing_bots, &directive.to) {
+            if target.id == caller.id {
+                continue;
+            }
+            let summary = if directive.message.trim().is_empty() {
+                format!("Delegated task to {}", target.name)
+            } else {
+                directive.message.chars().take(120).collect()
+            };
+            events.push(BotHandoffEvent {
+                id: format!("{id_prefix}-b2b-{}", idx + 1),
+                from_bot_id: caller.id.clone(),
+                from_bot_name: caller.name.clone(),
+                to_bot_id: Some(target.id.clone()),
+                to_name: target.name.clone(),
+                kind: HandoffKind::BotToBot,
+                status: HandoffStatus::Completed,
+                summary,
+                target_conversation_id: None,
+                target_group_id: None,
+            });
+        }
+    }
+    events
 }
 
 impl BotSpawnProposal {
@@ -1919,6 +2340,37 @@ pub fn decide_model_for_bot(
     evaluate_bot_spawn_request(description, role_hint, existing_models, &[], &[])
 }
 
+/// Builds a conversational Bot-Spawns-Bot proposal card with strict orchestrator-only governance.
+/// Returns `Err(BotActionRefusal::OrchestratorOnly)` whenever a non-orchestrator Bot is asked to spawn a Bot.
+#[allow(clippy::too_many_arguments)]
+pub fn build_bot_spawn_proposal_for_caller(
+    caller_bot_id: &str,
+    coworkers: &[CoWorker],
+    conversation_id: &str,
+    prompt: &str,
+    existing_models: &[ModelItem],
+    engine_accounts: &[EngineAccount],
+    detected_local: &[DetectedLocalEngine],
+    proposal_id: String,
+) -> Result<Option<BotSpawnProposal>, BotActionRefusal> {
+    if !detect_spawn_intent(prompt) {
+        return Ok(None);
+    }
+    let caller = verify_orchestrator_caller(coworkers, caller_bot_id)?;
+    let mut proposal = build_bot_spawn_proposal(
+        conversation_id,
+        prompt,
+        existing_models,
+        engine_accounts,
+        detected_local,
+        proposal_id,
+    );
+    if let Some(ref mut p) = proposal {
+        p.caller_bot_id = caller.id.clone();
+    }
+    Ok(proposal)
+}
+
 /// Builds a conversational Bot-Spawns-Bot proposal card with full harness/model awareness.
 pub fn build_bot_spawn_proposal(
     conversation_id: &str,
@@ -1941,6 +2393,7 @@ pub fn build_bot_spawn_proposal(
     Some(BotSpawnProposal {
         id: proposal_id,
         conversation_id: conversation_id.to_string(),
+        caller_bot_id: String::new(),
         source_prompt: prompt.trim().to_string(),
         proposed_name: profile.proposed_name,
         proposed_role: profile.proposed_role,
@@ -2011,6 +2464,7 @@ pub fn build_forge_recommendation_with_harnesses(
     Some(BotSpawnProposal {
         id: "forge-live-rec".into(),
         conversation_id: "forge".into(),
+        caller_bot_id: String::new(),
         source_prompt: combined,
         proposed_name,
         proposed_role,
@@ -2075,6 +2529,7 @@ pub fn build_queued_specialist_model_item(
         missing: vec!["training_run".into()],
         serving_state: Some(status.to_string()),
         protocol_uri: uri,
+        capabilities: None,
     }
 }
 
@@ -2276,6 +2731,7 @@ mod tests {
             missing: Vec::new(),
             serving_state: Some("ready".into()),
             protocol_uri: None,
+            capabilities: None,
         }
     }
 
@@ -2788,7 +3244,7 @@ mod tests {
         assert_eq!(prop_c.proposed_name, "Claude Opus 5.5 Bot");
         assert_eq!(
             prop_c.effective_decision().badge_label(),
-            "Using Local Antigravity · claude-opus-5-5-high"
+            "Using Local Antigravity · claude-opus-5-5"
         );
         match prop_c.effective_decision() {
             SpawnDecision::UseHarnessModel {
@@ -2800,7 +3256,7 @@ mod tests {
             } => {
                 assert_eq!(engine_account_id.as_deref(), Some("eng-antigravity-local"));
                 assert_eq!(*engine_kind, EngineKind::Antigravity);
-                assert_eq!(model_id, "claude-opus-5-5-high");
+                assert_eq!(model_id, "claude-opus-5-5");
                 assert_eq!(*auto_connect_kind, None);
             }
             other => panic!("expected UseHarnessModel for (c), got {other:?}"),
@@ -2816,5 +3272,132 @@ mod tests {
         ));
         prop_c.toggle_override(&models);
         assert!(prop_c.effective_decision().is_harness());
+    }
+
+    fn sample_bot(id: &str, name: &str, is_orchestrator: bool) -> CoWorker {
+        CoWorker {
+            id: id.into(),
+            name: name.into(),
+            role: "Role".into(),
+            status: "idle".into(),
+            responsibilities: vec!["Help".into()],
+            ownerless: false,
+            outfit_id: Some("b01".into()),
+            system_prompt: None,
+            model_id: None,
+            harness_id: None,
+            reasoning_effort: crate::engines::ReasoningEffort::Medium,
+            speed_tier: crate::engines::SpeedTier::Standard,
+            runtime_mode: eigna_sandboxd::SandboxRuntimeMode::LocalFree,
+            cloud_vm_state: eigna_sandboxd::CloudVmPowerState::LocalOnly,
+            host_device_id: None,
+            is_orchestrator,
+            pinned: true,
+        }
+    }
+
+    #[test]
+    fn enforces_orchestrator_only_spawn_policy_for_callers() {
+        let bots = vec![
+            sample_bot("cw-general", "General Assistant", true),
+            sample_bot("cw-coding", "Coding Bot", false),
+            sample_bot("cw-research", "Research Scout", false),
+        ];
+
+        // Non-orchestrator MUST be refused cleanly.
+        let refused = build_bot_spawn_proposal_for_caller(
+            "cw-coding",
+            &bots,
+            "conv-2",
+            "Create a Rust billing bot",
+            &[],
+            &[],
+            &[],
+            "sp-refused".into(),
+        );
+        assert!(matches!(
+            refused,
+            Err(BotActionRefusal::OrchestratorOnly { ref caller_bot_id, .. })
+                if caller_bot_id == "cw-coding"
+        ));
+
+        // Orchestrator succeeds and records caller_bot_id.
+        let allowed = build_bot_spawn_proposal_for_caller(
+            "cw-general",
+            &bots,
+            "conv-1",
+            "Create a Rust billing bot",
+            &[],
+            &[],
+            &[],
+            "sp-ok".into(),
+        )
+        .expect("orchestrator should be allowed")
+        .expect("spawn intent should produce proposal");
+        assert_eq!(allowed.caller_bot_id, "cw-general");
+        assert_eq!(allowed.proposed_name, "Rust Billing Bot");
+    }
+
+    #[test]
+    fn parses_spawn_group_and_bot_to_bot_directives_and_mentions() {
+        let bots = vec![
+            sample_bot("cw-general", "General Assistant", true),
+            sample_bot("cw-coding", "Coding Bot", false),
+            sample_bot("cw-research", "Research Scout", false),
+        ];
+
+        let spawns = parse_spawn_bot_directives(
+            r#"I will spin one up: [SPAWN_BOT: {"name": "Security Auditor", "role": "AppSec", "instructions": "Review auth paths"}]"#,
+        );
+        assert_eq!(spawns.len(), 1);
+        assert_eq!(spawns[0].name, "Security Auditor");
+        assert_eq!(spawns[0].role, "AppSec");
+
+        let groups = parse_create_group_directives(
+            r#"Creating group now: [CREATE_GROUP: {"name": "Release Crew", "members": ["Coding Bot", "Research Scout"]}]"#,
+        );
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "Release Crew");
+        assert_eq!(groups[0].members, vec!["Coding Bot", "Research Scout"]);
+
+        let nl_group = detect_create_group_intent(
+            "Create a group called Launch Squad with Coding Bot and Research Scout",
+            &bots,
+        )
+        .expect("should detect natural-language group request");
+        assert_eq!(nl_group.name, "Launch Squad");
+        assert_eq!(nl_group.members, vec!["cw-coding", "cw-research"]);
+
+        let handoffs = build_bot_to_bot_handoffs(
+            &bots[0],
+            &bots,
+            r#"[ASK_BOT: {"to": "Coding Bot", "message": "Audit the migration"}]
+Also ping @Research Scout to compare benchmarks. Ignore email user@coding.bot"#,
+            "h-1",
+        );
+        assert_eq!(handoffs.len(), 2);
+        assert_eq!(handoffs[0].kind, HandoffKind::BotToBot);
+        assert_eq!(handoffs[0].to_bot_id.as_deref(), Some("cw-coding"));
+        assert_eq!(handoffs[0].summary, "Audit the migration");
+        assert_eq!(handoffs[1].to_bot_id.as_deref(), Some("cw-research"));
+        assert!(handoffs[1].summary.contains("compare benchmarks"));
+
+        // Unicode length-changing characters (`İ`) and Spanish accents/emojis must never panic.
+        let unicode_group = detect_create_group_intent(
+            "İSTANBUL crea un grupo llamado Diseño Español 🚀 con Coding Bot y Research Scout",
+            &bots,
+        )
+        .expect("should detect Spanish Unicode group request without panicking");
+        assert_eq!(unicode_group.name, "Diseño Español 🚀");
+
+        let unicode_handoffs = build_bot_to_bot_handoffs(
+            &bots[0],
+            &bots,
+            "İnfo: @Coding Bot revisa el código español — rápido 🚀",
+            "h-utf8",
+        );
+        assert_eq!(unicode_handoffs.len(), 1);
+        assert_eq!(unicode_handoffs[0].to_bot_id.as_deref(), Some("cw-coding"));
+        assert!(unicode_handoffs[0].summary.contains("código español"));
     }
 }

@@ -6,7 +6,24 @@ use crate::views::shell::EignaBotsShell;
 use gpui::{div, img, prelude::*, px, AnyElement, Context, FontWeight, ObjectFit};
 
 pub const APP_EIGNA_URL: &str = "https://app.eigna.ai";
+pub const EIGNA_WAITLIST_URL: &str = "https://eigna.ai/waitlist";
+pub const ACCESS_DENIED_TITLE: &str = "Access Denied";
+pub const ACCESS_DENIED_DEFAULT_BODY: &str =
+    "This account does not have access yet. Join the waitlist to request early access.";
 pub const LOGIN_SUBTITLE: &str = "AI of your own, Bots of your own";
+
+pub fn sanitize_access_denied_copy(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word.eq_ignore_ascii_case("hq"))
+    {
+        ACCESS_DENIED_DEFAULT_BODY.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 pub fn render_onboarding(
     shell: &EignaBotsShell,
@@ -16,7 +33,7 @@ pub fn render_onboarding(
     let state = &shell.state;
     let is_approved = state.is_hq_approved();
 
-    // Interactive action block below the subtitle (enforces strict P0 HQ Whitelist Gate).
+    // Interactive action block below the subtitle (enforces strict Workspace Admin Approval Gate).
     let action_block: AnyElement = if is_approved {
         if let Some(account) = &state.eigna_account {
             div()
@@ -38,7 +55,7 @@ pub fn render_onboarding(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.ok_ink)
                         .child(format!(
-                            "{} · {} · HQ approved",
+                            "{} · {} · Approved",
                             account.display_name(),
                             account.org_name
                         )),
@@ -202,88 +219,93 @@ pub fn render_onboarding(
                     )
                     .into_any_element()
             }
-            EignaSignInState::NotApproved(msg) => div()
-                .w(px(380.0))
-                .max_w_full()
-                .p_4()
-                .rounded(px(16.0))
-                .bg(theme.warn_bg)
-                .border_1()
-                .border_color(theme.warn_ink)
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.warn_ink)
-                                .text_center()
-                                .child("HQ approval required"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .line_height(px(18.0))
-                                .text_color(theme.warn_ink)
-                                .text_center()
-                                .child(msg.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id("onboarding-open-app-eigna-unapproved")
-                                .px_4()
-                                .py_1p5()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .bg(theme.accent)
-                                .text_color(theme.accent_ink)
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    if let Err(err) = open_target(APP_EIGNA_URL) {
-                                        this.state.status_banner = Some(err);
-                                        cx.notify();
-                                    }
-                                }))
-                                .child("Request access"),
-                        )
-                        .child(
-                            div()
-                                .id("onboarding-sign-in-eigna-retry")
-                                .px_4()
-                                .py_1p5()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .bg(theme.surface_2)
-                                .border_1()
-                                .border_color(theme.line)
-                                .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
-                                .text_color(theme.ink)
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.trigger_eigna_browser_sign_in(cx);
-                                }))
-                                .child("Switch account"),
-                        ),
-                )
-                .into_any_element(),
+            EignaSignInState::NotApproved(msg) => {
+                let clean_body = sanitize_access_denied_copy(msg);
+                div()
+                    .w(px(380.0))
+                    .max_w_full()
+                    .p_4()
+                    .rounded(px(16.0))
+                    .bg(theme.warn_bg)
+                    .border_1()
+                    .border_color(theme.warn_ink)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.warn_ink)
+                                    .text_center()
+                                    .child(ACCESS_DENIED_TITLE),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .line_height(px(18.0))
+                                    .text_color(theme.warn_ink)
+                                    .text_center()
+                                    .child(clean_body),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("onboarding-open-waitlist-unapproved")
+                                    .px_4()
+                                    .py_1p5()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.accent)
+                                    .text_color(theme.accent_ink)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        if let Err(err) = open_target(EIGNA_WAITLIST_URL) {
+                                            this.state.status_banner = Some(err);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("Join waitlist"),
+                            )
+                            .child(
+                                div()
+                                    .id("onboarding-sign-in-eigna-retry")
+                                    .px_4()
+                                    .py_1p5()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.surface_2)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .hover(|s| {
+                                        s.bg(theme.surface_3).border_color(theme.line_strong)
+                                    })
+                                    .text_color(theme.ink)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.trigger_eigna_browser_sign_in(cx);
+                                    }))
+                                    .child("Sign in with another account"),
+                            ),
+                    )
+                    .into_any_element()
+            }
             other => {
                 let is_starting = matches!(other, EignaSignInState::Starting);
                 let err_msg = match other {
@@ -392,7 +414,7 @@ pub fn render_onboarding(
                 .text_color(theme.soft)
                 .child(LOGIN_SUBTITLE),
         )
-        // Primary sign-in action / inline browser wait / HQ approval gate
+        // Primary sign-in action / inline browser wait / workspace approval gate
         .child(div().pt_3().flex().justify_center().child(action_block))
         .into_any_element()
 }
@@ -402,7 +424,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn login_subtitle_matches_brand_copy() {
+    fn login_subtitle_and_access_denied_waitlist_gate_match_brand_copy() {
         assert_eq!(LOGIN_SUBTITLE, "AI of your own, Bots of your own");
+        assert_eq!(ACCESS_DENIED_TITLE, "Access Denied");
+        assert_eq!(EIGNA_WAITLIST_URL, "https://eigna.ai/waitlist");
+        assert!(!ACCESS_DENIED_TITLE.contains("HQ"));
+        assert!(!ACCESS_DENIED_DEFAULT_BODY.contains("HQ"));
+
+        let cleaned = sanitize_access_denied_copy("Not approved in HQ yet.");
+        assert_eq!(cleaned, ACCESS_DENIED_DEFAULT_BODY);
+        assert!(!cleaned.contains("HQ"));
+
+        let custom = sanitize_access_denied_copy("Invite pending review.");
+        assert_eq!(custom, "Invite pending review.");
     }
 }

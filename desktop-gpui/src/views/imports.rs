@@ -74,6 +74,7 @@ pub fn run_local_session_import(
             has_unread: false,
             engine_account_id: None,
             model_override: None,
+            group_id: None,
         },
     );
     state
