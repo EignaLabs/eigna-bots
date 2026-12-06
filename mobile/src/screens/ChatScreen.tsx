@@ -1218,44 +1218,6 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           </View>
         ) : null}
 
-        <View style={styles.composerUtilityRow}>
-          {isOrchestrator && !activeGroup ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => {
-                const clean = draft.trim();
-                if (!clean) {
-                  setDraft("Create a ");
-                  return;
-                }
-                setDraft("");
-                onTriggerSpawnFromText(clean);
-              }}
-              style={[
-                styles.spawnActionChip,
-                { backgroundColor: theme.surface2, borderColor: theme.line },
-              ]}
-            >
-              <Text style={[styles.spawnActionText, { color: theme.soft }]}>
-                Spawn Bot
-              </Text>
-            </Pressable>
-          ) : onOpenCreateGroup ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => onOpenCreateGroup(activeCw.id)}
-              style={[
-                styles.spawnActionChip,
-                { backgroundColor: theme.surface2, borderColor: theme.line },
-              ]}
-            >
-              <Text style={[styles.spawnActionText, { color: theme.soft }]}>
-                New Group
-              </Text>
-            </Pressable>
-          ) : null}
-        </View>
-
         <Composer
           value={draft}
           onChangeText={setDraft}
@@ -1316,6 +1278,22 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             setLiveDuplexActive(false);
             setComposerNotice(next ? AUDIO_TRANSCRIPTION_NOTICE : null);
           }}
+          onOpenCreateGroup={
+            onOpenCreateGroup ? () => onOpenCreateGroup(activeCw.id) : undefined
+          }
+          onTriggerSpawnBot={
+            isOrchestrator && !activeGroup
+              ? () => {
+                  const clean = draft.trim();
+                  if (!clean) {
+                    setDraft("Create a ");
+                    return;
+                  }
+                  setDraft("");
+                  onTriggerSpawnFromText(clean);
+                }
+              : undefined
+          }
           notice={
             composerNotice === LIVE_DUPLEX_SELECTED_NOTICE &&
             !activeCapabilities.audioDuplexLive
@@ -1652,21 +1630,6 @@ const styles = StyleSheet.create({
     fontFamily: FONTS.regular,
     fontSize: 12.5,
     lineHeight: 18,
-  },
-  composerUtilityRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-  },
-  spawnActionChip: {
-    paddingHorizontal: 11,
-    paddingVertical: 5,
-    borderRadius: 999,
-    borderWidth: 1,
-  },
-  spawnActionText: {
-    fontFamily: FONTS.medium,
-    fontSize: 12,
   },
   groupAvatarStack: {
     flexDirection: "row",

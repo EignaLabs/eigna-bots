@@ -48,9 +48,35 @@ const ICON_LOCK_SVG: &[u8] = include_bytes!("../assets/icons/lock.svg");
 const ICON_PLAY_SVG: &[u8] = include_bytes!("../assets/icons/play.svg");
 const ICON_PAUSE_SVG: &[u8] = include_bytes!("../assets/icons/pause.svg");
 const ICON_AUDIO_LINES_SVG: &[u8] = include_bytes!("../assets/icons/audio-lines.svg");
+const ICON_MIC_SVG: &[u8] = include_bytes!("../assets/icons/mic.svg");
+const ICON_PAPERCLIP_SVG: &[u8] = include_bytes!("../assets/icons/paperclip.svg");
+const ICON_EIGNA_MARK_SVG: &[u8] = include_bytes!("../assets/icons/eigna-mark.svg");
+const ICON_EIGNA_VOICE_0_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voice-0.svg");
+const ICON_EIGNA_VOICE_1_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voice-1.svg");
+const ICON_EIGNA_VOICE_2_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voice-2.svg");
+const ICON_EIGNA_VOICE_3_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voice-3.svg");
+const ICON_EIGNA_VOICE_4_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voice-4.svg");
+const ICON_EIGNA_VOICE_5_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voice-5.svg");
+const ICON_EIGNA_VOICE_6_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voice-6.svg");
+const ICON_EIGNA_VOICE_7_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voice-7.svg");
+
+/// Static official 7-crossing Eigna vesica mark path served through `EmbeddedAssets`.
+pub const EIGNA_MARK_ICON_PATH: &str = "icons/eigna-mark.svg";
+
+/// Ordered 8-frame animated 7-crossing Eigna voice wave SVG paths for duplex voice models.
+pub const EIGNA_VOICE_FRAME_PATHS: [&str; 8] = [
+    "icons/eigna-voice-0.svg",
+    "icons/eigna-voice-1.svg",
+    "icons/eigna-voice-2.svg",
+    "icons/eigna-voice-3.svg",
+    "icons/eigna-voice-4.svg",
+    "icons/eigna-voice-5.svg",
+    "icons/eigna-voice-6.svg",
+    "icons/eigna-voice-7.svg",
+];
 
 /// Embedded vector SVG icons served to GPUI `svg().path(...)` without filesystem dependencies.
-pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 24] = [
+pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 35] = [
     ("icons/settings.svg", ICON_SETTINGS_SVG),
     ("icons/laptop.svg", ICON_LAPTOP_SVG),
     ("icons/refresh-cw.svg", ICON_REFRESH_CW_SVG),
@@ -75,6 +101,17 @@ pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 24] = [
     ("icons/play.svg", ICON_PLAY_SVG),
     ("icons/pause.svg", ICON_PAUSE_SVG),
     ("icons/audio-lines.svg", ICON_AUDIO_LINES_SVG),
+    ("icons/mic.svg", ICON_MIC_SVG),
+    ("icons/paperclip.svg", ICON_PAPERCLIP_SVG),
+    ("icons/eigna-mark.svg", ICON_EIGNA_MARK_SVG),
+    ("icons/eigna-voice-0.svg", ICON_EIGNA_VOICE_0_SVG),
+    ("icons/eigna-voice-1.svg", ICON_EIGNA_VOICE_1_SVG),
+    ("icons/eigna-voice-2.svg", ICON_EIGNA_VOICE_2_SVG),
+    ("icons/eigna-voice-3.svg", ICON_EIGNA_VOICE_3_SVG),
+    ("icons/eigna-voice-4.svg", ICON_EIGNA_VOICE_4_SVG),
+    ("icons/eigna-voice-5.svg", ICON_EIGNA_VOICE_5_SVG),
+    ("icons/eigna-voice-6.svg", ICON_EIGNA_VOICE_6_SVG),
+    ("icons/eigna-voice-7.svg", ICON_EIGNA_VOICE_7_SVG),
 ];
 
 /// Zero-dependency GPUI `AssetSource` serving embedded vector SVG icons for `svg().path(...)`.
@@ -899,6 +936,8 @@ mod tests {
             "icons/play.svg",
             "icons/pause.svg",
             "icons/audio-lines.svg",
+            "icons/mic.svg",
+            "icons/paperclip.svg",
         ];
 
         for path in expected_paths {
@@ -925,8 +964,47 @@ mod tests {
             );
         }
 
+        // Verify official 7-crossing Eigna mark and all 8 animated voice wave frames.
+        let mut eigna_svg_paths = vec![EIGNA_MARK_ICON_PATH];
+        eigna_svg_paths.extend(EIGNA_VOICE_FRAME_PATHS);
+        let mut frame_bodies: Vec<String> = Vec::new();
+        for path in &eigna_svg_paths {
+            let bytes = assets
+                .load(path)
+                .expect("asset load should not fail")
+                .unwrap_or_else(|| panic!("missing embedded Eigna svg asset: {path}"));
+            let text = std::str::from_utf8(&bytes).expect("svg must be valid utf-8");
+            assert!(
+                text.contains("<svg ") && text.contains("</svg>"),
+                "{path} must be a complete <svg> document"
+            );
+            assert!(
+                text.contains("viewBox=\"0 0 433.01 651.8\""),
+                "{path} must preserve the official Eigna viewBox"
+            );
+            assert!(
+                text.contains("fill=\"currentColor\""),
+                "{path} must inherit fill currentColor"
+            );
+            let crossing_count = text.matches("<path d=\"M").count();
+            assert_eq!(
+                crossing_count, 7,
+                "{path} must contain all 7 official Eigna crossings"
+            );
+            if *path != EIGNA_MARK_ICON_PATH {
+                frame_bodies.push(text.to_string());
+            }
+        }
+        assert_eq!(frame_bodies.len(), EIGNA_VOICE_FRAME_PATHS.len());
+        for pair in frame_bodies.windows(2) {
+            assert_ne!(
+                pair[0], pair[1],
+                "consecutive Eigna voice animation frames must animate"
+            );
+        }
+
         assert!(assets.load("icons/does-not-exist.svg").unwrap().is_none());
         let listed = assets.list("icons").unwrap();
-        assert_eq!(listed.len(), expected_paths.len());
+        assert_eq!(listed.len(), expected_paths.len() + eigna_svg_paths.len());
     }
 }

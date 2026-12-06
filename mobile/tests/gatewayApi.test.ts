@@ -559,7 +559,7 @@ describe("Eigna Gateway API client (recorded mocks only)", () => {
           serving_state: { expected_seconds: 0, state: "ready" },
         },
         {
-          id: "roman-video-v1",
+          id: "studio-video-v1",
           business: "media",
           readiness: "ready",
           serving_state: { state: "warming", expected_seconds: 45 },
@@ -581,8 +581,8 @@ describe("Eigna Gateway API client (recorded mocks only)", () => {
     const byId = new Map(models.map((m) => [m.id, m]));
     expect(byId.get("eigna-base")?.servingState).toBe("ready");
     expect(byId.get("eigna-base")?.status).toBe("ready");
-    expect(byId.get("roman-video-v1")?.servingState).toBe("warming");
-    expect(byId.get("roman-video-v1")?.status).toBe("warming");
+    expect(byId.get("studio-video-v1")?.servingState).toBe("warming");
+    expect(byId.get("studio-video-v1")?.status).toBe("warming");
     expect(byId.get("xray-demo")?.servingState).toBe("asleep");
     expect(byId.get("xray-demo")?.status).toBe("asleep");
     expect(byId.get("legacy-string-state")?.servingState).toBe("ready");

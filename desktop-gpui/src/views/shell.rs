@@ -1616,6 +1616,16 @@ impl EignaBotsShell {
 
     pub fn set_media_gen_mode(&mut self, mode: MediaGenMode, cx: &mut Context<Self>) {
         self.state.media_gen_mode = mode;
+        self.state.composer_media_mode_dismissed = false;
+        self.state.composer_plus_menu_open = false;
+        self.state.composer_notice = None;
+        self.update_composer_placeholder(cx);
+        cx.notify();
+    }
+
+    pub fn dismiss_media_gen_mode(&mut self, cx: &mut Context<Self>) {
+        self.state.composer_media_mode_dismissed = true;
+        self.state.composer_plus_menu_open = false;
         self.state.composer_notice = None;
         self.update_composer_placeholder(cx);
         cx.notify();
@@ -1626,8 +1636,22 @@ impl EignaBotsShell {
         cx.notify();
     }
 
+    pub fn cycle_video_aspect_preset(&mut self, cx: &mut Context<Self>) {
+        self.state.video_aspect_preset = self.state.video_aspect_preset.next();
+        cx.notify();
+    }
+
     pub fn set_video_duration_secs(&mut self, seconds: u32, cx: &mut Context<Self>) {
         self.state.video_duration_secs = if seconds == 5 { 5 } else { 3 };
+        cx.notify();
+    }
+
+    pub fn toggle_video_duration_secs(&mut self, cx: &mut Context<Self>) {
+        self.state.video_duration_secs = if self.state.video_duration_secs == 5 {
+            3
+        } else {
+            5
+        };
         cx.notify();
     }
 
@@ -1680,6 +1704,7 @@ impl EignaBotsShell {
     pub fn open_bot_workspace(&mut self, bot_id: &str, cx: &mut Context<Self>) {
         self.state.open_bot_workspace(bot_id);
         self.state.engine_picker_open = false;
+        self.state.composer_plus_menu_open = false;
         self.state.sidebar_create_menu_open = false;
         self.state.user_menu_open = false;
         self.update_composer_placeholder(cx);
@@ -1690,6 +1715,7 @@ impl EignaBotsShell {
     pub fn open_bot_group(&mut self, group_id: &str, cx: &mut Context<Self>) {
         if self.state.open_bot_group(group_id).is_some() {
             self.state.engine_picker_open = false;
+            self.state.composer_plus_menu_open = false;
             self.state.sidebar_create_menu_open = false;
             self.state.user_menu_open = false;
             self.update_composer_placeholder(cx);
@@ -1706,6 +1732,7 @@ impl EignaBotsShell {
     ) {
         if self.state.create_group_conversation(group_id).is_some() {
             self.state.engine_picker_open = false;
+            self.state.composer_plus_menu_open = false;
             self.state.clear_attachment();
             self.state.clear_reference_video();
             self.chat_composer.update(cx, |input, cx| input.clear(cx));
@@ -1785,6 +1812,7 @@ impl EignaBotsShell {
         self.state.create_conversation(&cw_id, None);
         self.state.route = Route::Chat;
         self.state.engine_picker_open = false;
+        self.state.composer_plus_menu_open = false;
         self.state.clear_attachment();
         self.state.clear_reference_video();
         self.chat_composer.update(cx, |input, cx| input.clear(cx));
@@ -1960,6 +1988,7 @@ impl EignaBotsShell {
         }
         self.chat_composer.update(cx, |input, cx| input.clear(cx));
         self.state.engine_picker_open = false;
+        self.state.composer_plus_menu_open = false;
         self.persist_state();
 
         let account = self
@@ -4788,6 +4817,7 @@ impl Render for EignaBotsShell {
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.state.route = route;
                         this.state.engine_picker_open = false;
+                        this.state.composer_plus_menu_open = false;
                         this.state.user_menu_open = false;
                         cx.notify();
                     }))
@@ -4923,6 +4953,7 @@ impl Render for EignaBotsShell {
                                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                                 this.state.route = Route::Home;
                                                 this.state.engine_picker_open = false;
+                                                this.state.composer_plus_menu_open = false;
                                                 this.state.sidebar_create_menu_open = false;
                                                 cx.notify();
                                             }))

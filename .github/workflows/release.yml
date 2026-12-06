@@ -508,11 +508,10 @@ jobs:
 
           published_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           release_notes = (
-              f"Eigna Bots v{version}: inline visual image and video preview cards with click-to-play chat playback, "
-              "asset-type animated shimmer skeletons for video, image, and audio, "
-              "overflow-free composer toolbar with crisp vector icons, immediate media readiness for newly created Bots, "
-              "race-free progress pill clearing, locked Test VM gating without an active Eigna Cloud plan with Unlimited tier support, "
-              "and official Apple Developer ID signed and notarized macOS release."
+              f"Eigna Bots v{version}: refined composer with a circular + floating menu for attachments, "
+              "Import, New Group, and Model Capabilities, non-invasive Model Capabilities footer and compact active mode chip, "
+              "icon-only circular microphone button, animated Eigna circular Talk button for full-duplex voice models, "
+              "full Desktop and Mobile parity, and official Apple Developer ID signed and notarized macOS release."
           )
 
           platforms = {}
@@ -580,13 +579,14 @@ jobs:
         run: |
           set -euo pipefail
           cat > release-assets/RELEASE_NOTES.md <<EOF
-          Native GPU-accelerated Eigna Bots v${VERSION} feature release.
+          Native GPU-accelerated Eigna Bots v${VERSION} patch release.
 
           - Official Apple Developer ID signed, notarized, and stapled macOS Apple Silicon (.dmg)
-          - Inline visual image and video preview cards with click-to-play playback directly inside chat
-          - Asset-type animated shimmer skeleton cards for video (9:16, 16:9, 1:1), image, and audio waveform generation
-          - Overflow-free composer toolbar with crisp vector icons and immediate media readiness on brand-new Bots
-          - Race-free clearing of video generation progress pills and padlock-locked Test VM gating without an active Eigna Cloud plan (including Unlimited tier support)
+          - Prominent circular \`+\` button opening a dark floating popover menu for attachments, Import, New Group, and Model Capabilities
+          - Non-invasive \`Model Capabilities\` footer below the composer card with a compact single-chip active mode indicator
+          - Icon-only circular Microphone button replacing the text dictate pill
+          - Animated Eigna circular Talk button for full-duplex voice models (automatically hidden on non-duplex models)
+          - Full Desktop and Mobile composer parity
           - Verified SHA-256 checksums in \`SHA256SUMS.txt\` and auto-updater \`manifest.json\`
           EOF
 

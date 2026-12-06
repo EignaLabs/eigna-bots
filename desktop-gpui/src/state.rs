@@ -326,6 +326,8 @@ pub struct AppState {
     pub keep_source_audio: bool,
     pub composer_notice: Option<String>,
     pub media_gen_mode: MediaGenMode,
+    pub composer_media_mode_dismissed: bool,
+    pub composer_plus_menu_open: bool,
     pub video_aspect_preset: VideoAspectPreset,
     pub video_duration_secs: u32,
     pub live_duplex_active: bool,
@@ -508,6 +510,8 @@ impl AppState {
             keep_source_audio: true,
             composer_notice: None,
             media_gen_mode: MediaGenMode::Video,
+            composer_media_mode_dismissed: false,
+            composer_plus_menu_open: false,
             video_aspect_preset: VideoAspectPreset::Portrait9x16,
             video_duration_secs: 3,
             live_duplex_active: false,
@@ -628,6 +632,20 @@ impl AppState {
         if next {
             self.company_switcher_open = false;
             self.engine_picker_open = false;
+            self.composer_plus_menu_open = false;
+            self.effort_anim_from = None;
+        }
+    }
+
+    /// Toggles the composer `+` popover menu and closes competing popovers.
+    pub fn toggle_composer_plus_menu(&mut self) {
+        let next = !self.composer_plus_menu_open;
+        self.composer_plus_menu_open = next;
+        if next {
+            self.engine_picker_open = false;
+            self.company_switcher_open = false;
+            self.user_menu_open = false;
+            self.sidebar_create_menu_open = false;
             self.effort_anim_from = None;
         }
     }
@@ -635,6 +653,7 @@ impl AppState {
     /// Dismisses every open popover / modal (used on Escape and route changes).
     pub fn close_all_popovers(&mut self) -> bool {
         let any_open = self.engine_picker_open
+            || self.composer_plus_menu_open
             || self.company_switcher_open
             || self.user_menu_open
             || self.update_modal_open
@@ -643,6 +662,7 @@ impl AppState {
             || self.cloud_subscribe_modal_open
             || self.inspected_coworker_id.is_some();
         self.engine_picker_open = false;
+        self.composer_plus_menu_open = false;
         self.effort_anim_from = None;
         self.company_switcher_open = false;
         self.user_menu_open = false;
@@ -738,6 +758,7 @@ impl AppState {
         self.route = Route::Settings;
         self.settings_tab = tab;
         self.engine_picker_open = false;
+        self.composer_plus_menu_open = false;
         self.company_switcher_open = false;
         self.user_menu_open = false;
         self.update_modal_open = false;
@@ -1589,7 +1610,7 @@ impl AppState {
     /// Computes the active media generation mode for `caps` (defaulting to `Video` when `video_gen`).
     pub fn effective_media_mode(&self, caps: &ModelCapabilities) -> Option<MediaGenMode> {
         let modes = caps.available_media_modes();
-        if modes.is_empty() {
+        if modes.is_empty() || (self.composer_media_mode_dismissed && caps.text_out && caps.tools) {
             None
         } else if modes.contains(&self.media_gen_mode) {
             Some(self.media_gen_mode)
@@ -1731,6 +1752,8 @@ impl AppState {
 
     /// Synchronizes media mode, live duplex toggle, and staged attachment whenever the active model changes.
     pub fn sync_composer_for_capabilities(&mut self, caps: &ModelCapabilities) {
+        self.composer_plus_menu_open = false;
+        self.composer_media_mode_dismissed = false;
         if !caps.audio_duplex_live {
             self.live_duplex_active = false;
         }
@@ -2943,6 +2966,7 @@ impl AppState {
 
     pub fn open_create_group_modal(&mut self, preselect_bot_id: Option<&str>) {
         self.sidebar_create_menu_open = false;
+        self.composer_plus_menu_open = false;
         self.user_menu_open = false;
         self.company_switcher_open = false;
         self.create_group_error = None;

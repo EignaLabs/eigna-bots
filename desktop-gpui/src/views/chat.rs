@@ -5,11 +5,11 @@ use crate::api::{
 use crate::avatar::{derive_coworker_bot_dna, embedded_image_for};
 use crate::bot_spawner::SpawnDecision;
 use crate::engines::{
-    capabilities_for_model, deduplicate_antigravity_models, effort_position_in_stops,
-    interpolate_effort_position, normalize_antigravity_base_model, supported_efforts_for,
-    supported_speed_tiers_for, AttachmentRoute, EngineKind, MediaGenMode, ModelCapabilities,
-    ReasoningEffort, SetCoworkerEnginePayload, SpeedSupport, VideoAspectPreset,
-    VIDEO_DURATION_OPTIONS,
+    capabilities_for_model, composer_plus_menu_items, deduplicate_antigravity_models,
+    effort_position_in_stops, interpolate_effort_position, normalize_antigravity_base_model,
+    supported_efforts_for, supported_speed_tiers_for, AttachmentRoute, ComposerPlusAction,
+    EngineKind, MediaGenMode, ModelCapabilities, ReasoningEffort, SetCoworkerEnginePayload,
+    SpeedSupport, VideoAspectPreset,
 };
 use crate::executor::{
     collect_extracted_video_frames, video_frames_dir_for_mp4, video_poster_path_for_mp4,
@@ -23,7 +23,7 @@ use crate::state::{
 };
 use crate::theme::{
     harness_effort_palette_for_model, ui_mono_font_family, EignaBotsTheme, HarnessEffortPalette,
-    ThemeMode,
+    ThemeMode, EIGNA_MARK_ICON_PATH, EIGNA_VOICE_FRAME_PATHS,
 };
 use crate::turns::{extract_sent_files, sanitize_markdown_links, server_carries_turn, ChannelWork};
 use crate::views::approvals::apply_approval_decision;
@@ -1043,10 +1043,325 @@ pub(crate) fn render_capability_chips(
         .collect()
 }
 
-/// Renders the inline Video / Motion / Swap / Image generation controls bar when the active model supports media generation.
-/// Organized into explicit stacked rows (no nested `flex_wrap` inside `flex_wrap`) so GPUI/Taffy always
-/// measures exact card height and the composer bottom toolbar never overflows its rounded border.
-pub(crate) fn render_media_generation_bar(
+/// Anchor mode for the floating composer `+` popover menu across Chat and Home views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComposerPlusAnchor {
+    AboveChatComposer,
+    CenteredHomeComposer,
+}
+
+/// Renders the bold, prominent `36x36` circular `+` trigger inside the composer bottom bar.
+pub(crate) fn render_composer_plus_button(
+    id_prefix: &'static str,
+    menu_open: bool,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("{id_prefix}-composer-plus-btn")))
+        .size(px(36.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(if menu_open {
+            theme.sunk
+        } else {
+            gpui::rgba(0x00000000)
+        })
+        .border_1()
+        .border_color(if menu_open {
+            theme.line_strong
+        } else {
+            gpui::rgba(0x00000000)
+        })
+        .hover(|s| s.bg(theme.sunk))
+        .on_click(cx.listener(|this, _ev, _window, cx| {
+            this.state.toggle_composer_plus_menu();
+            cx.notify();
+        }))
+        .child(
+            svg()
+                .path("icons/plus.svg")
+                .size(px(20.0))
+                .text_color(if menu_open { theme.ink } else { theme.soft }),
+        )
+        .into_any_element()
+}
+
+/// Renders the floating `+` popover menu with attach/workspace actions and a non-invasive
+/// `Model Capabilities` section gated strictly to the active model's real capabilities.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_composer_plus_menu_overlay(
+    id_prefix: &'static str,
+    caps: &ModelCapabilities,
+    active_media_mode: Option<MediaGenMode>,
+    state: &AppState,
+    theme: &EignaBotsTheme,
+    anchor: ComposerPlusAnchor,
+    preselect_bot_id: Option<String>,
+    include_spawn_bot: bool,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let (primary_items, capability_items) = composer_plus_menu_items(caps, include_spawn_bot);
+
+    let render_row = |item: crate::engines::ComposerPlusMenuItem,
+                      is_active: bool,
+                      preselect: Option<String>,
+                      cx: &mut Context<EignaBotsShell>|
+     -> AnyElement {
+        let action = item.action;
+        let is_eigna_mark = item.icon_path == EIGNA_MARK_ICON_PATH;
+        let icon_color = if is_active { theme.ok_ink } else { theme.soft };
+        let icon_el: AnyElement = if is_eigna_mark {
+            svg()
+                .path(item.icon_path)
+                .w(px(11.0))
+                .h(px(16.5))
+                .flex_shrink_0()
+                .text_color(icon_color)
+                .into_any_element()
+        } else {
+            svg()
+                .path(item.icon_path)
+                .size(px(16.0))
+                .flex_shrink_0()
+                .text_color(icon_color)
+                .into_any_element()
+        };
+
+        div()
+            .id(SharedString::from(format!(
+                "{id_prefix}-plus-item-{}",
+                item.id_slug
+            )))
+            .w_full()
+            .px_2p5()
+            .py_2()
+            .rounded(px(10.0))
+            .cursor_pointer()
+            .bg(if is_active {
+                theme.ok_bg
+            } else {
+                gpui::rgba(0x00000000)
+            })
+            .hover(|s| s.bg(theme.sunk))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2p5()
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                this.state.composer_plus_menu_open = false;
+                match action {
+                    ComposerPlusAction::AddPhotosAndFiles => {
+                        this.trigger_file_attach(cx);
+                    }
+                    ComposerPlusAction::AddReferenceImage => {
+                        this.trigger_ref_image_attach(cx);
+                    }
+                    ComposerPlusAction::AddDrivingVideo => {
+                        this.trigger_ref_video_attach(cx);
+                    }
+                    ComposerPlusAction::ImportSessions => {
+                        this.state.open_settings(SettingsTab::Imports);
+                        cx.notify();
+                    }
+                    ComposerPlusAction::NewGroup => {
+                        this.open_create_group_modal(preselect.as_deref(), window, cx);
+                    }
+                    ComposerPlusAction::SpawnBot => {
+                        this.trigger_inline_spawn_from_composer(window, cx);
+                    }
+                    ComposerPlusAction::CreateVideo => {
+                        this.set_media_gen_mode(MediaGenMode::Video, cx);
+                    }
+                    ComposerPlusAction::MotionTransfer => {
+                        this.set_media_gen_mode(MediaGenMode::Motion, cx);
+                    }
+                    ComposerPlusAction::CharacterSwap => {
+                        this.set_media_gen_mode(MediaGenMode::Swap, cx);
+                    }
+                    ComposerPlusAction::CreateImage => {
+                        this.set_media_gen_mode(MediaGenMode::Image, cx);
+                    }
+                    ComposerPlusAction::TalkLive => {
+                        this.toggle_live_duplex_action(cx);
+                    }
+                }
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .size(px(26.0))
+                            .flex_shrink_0()
+                            .rounded(px(8.0))
+                            .bg(theme.surface_3)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon_el),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.ink)
+                                    .child(item.title),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.muted)
+                                    .child(item.subtitle),
+                            ),
+                    ),
+            )
+            .when(is_active, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(div().size(px(6.0)).rounded_full().bg(theme.ok_ink))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ok_ink)
+                                .child("Active"),
+                        ),
+                )
+            })
+            .into_any_element()
+    };
+
+    let primary_rows: Vec<AnyElement> = primary_items
+        .into_iter()
+        .map(|item| render_row(item, false, preselect_bot_id.clone(), cx))
+        .collect();
+
+    let capability_rows: Vec<AnyElement> = capability_items
+        .into_iter()
+        .map(|item| {
+            let is_active = match item.action {
+                ComposerPlusAction::CreateVideo => active_media_mode == Some(MediaGenMode::Video),
+                ComposerPlusAction::MotionTransfer => {
+                    active_media_mode == Some(MediaGenMode::Motion)
+                }
+                ComposerPlusAction::CharacterSwap => active_media_mode == Some(MediaGenMode::Swap),
+                ComposerPlusAction::CreateImage => active_media_mode == Some(MediaGenMode::Image),
+                ComposerPlusAction::TalkLive => state.live_duplex_active,
+                _ => false,
+            };
+            render_row(item, is_active, preselect_bot_id.clone(), cx)
+        })
+        .collect();
+
+    let menu_card = div()
+        .id(SharedString::from(format!("{id_prefix}-plus-menu-card")))
+        .w(px(320.0))
+        .max_w_full()
+        .max_h(px(430.0))
+        .overflow_y_scroll()
+        .p_2()
+        .rounded(px(16.0))
+        .bg(theme.surface_2)
+        .border_1()
+        .border_color(theme.line_strong)
+        .shadow(vec![BoxShadow {
+            color: hsla(0.0, 0.0, 0.0, 0.28),
+            offset: point(px(0.0), px(8.0)),
+            blur_radius: px(24.0),
+            spread_radius: px(0.0),
+        }])
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .on_click(|_ev, _window, cx| {
+            cx.stop_propagation();
+        })
+        .children(primary_rows)
+        .when(!capability_rows.is_empty(), |card| {
+            card.child(
+                div()
+                    .my_1()
+                    .pt_2()
+                    .px_2p5()
+                    .border_t_1()
+                    .border_color(theme.hairline_subtle)
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.muted)
+                    .child("Model Capabilities"),
+            )
+            .children(capability_rows)
+        });
+
+    let backdrop = div()
+        .id(SharedString::from(format!(
+            "{id_prefix}-plus-menu-backdrop"
+        )))
+        .absolute()
+        .inset_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .on_click(cx.listener(|this, _ev, _window, cx| {
+            this.state.composer_plus_menu_open = false;
+            cx.notify();
+        }));
+
+    match anchor {
+        ComposerPlusAnchor::AboveChatComposer => backdrop
+            .justify_end()
+            .px_6()
+            .pb(px(138.0))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(640.0))
+                    .flex()
+                    .justify_start()
+                    .child(menu_card),
+            )
+            .into_any_element(),
+        ComposerPlusAnchor::CenteredHomeComposer => backdrop
+            .justify_center()
+            .px_8()
+            .py_6()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(624.0))
+                    .flex()
+                    .justify_start()
+                    .child(menu_card),
+            )
+            .into_any_element(),
+    }
+}
+
+/// Renders at most ONE super compact inline active-mode chip beside the `+` button so pure media
+/// models keep aspect/duration controls reachable without cluttering the composer with pill rows.
+pub(crate) fn render_compact_active_mode_chip(
     id_prefix: &'static str,
     caps: &ModelCapabilities,
     active_mode: MediaGenMode,
@@ -1054,56 +1369,184 @@ pub(crate) fn render_media_generation_bar(
     theme: &EignaBotsTheme,
     cx: &mut Context<EignaBotsShell>,
 ) -> AnyElement {
-    let available_modes = caps.available_media_modes();
-    let show_mode_toggle = available_modes.len() > 1;
-    let has_ref_image = state
-        .attached_file_meta
-        .as_ref()
-        .is_some_and(|m| m.is_image && m.reference_image_b64.is_some());
+    let icon_path = if active_mode == MediaGenMode::Image {
+        "icons/image.svg"
+    } else {
+        "icons/film.svg"
+    };
+    let can_dismiss_to_text = caps.text_out && caps.tools;
+
+    div()
+        .flex_shrink_0()
+        .h(px(28.0))
+        .px_2()
+        .rounded_full()
+        .bg(theme.sunk)
+        .border_1()
+        .border_color(theme.line)
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .id(SharedString::from(format!(
+                    "{id_prefix}-compact-mode-trigger"
+                )))
+                .px_1()
+                .rounded_full()
+                .cursor_pointer()
+                .hover(|s| s.text_color(theme.ink))
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.ink)
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.state.toggle_composer_plus_menu();
+                    cx.notify();
+                }))
+                .child(
+                    svg()
+                        .path(icon_path)
+                        .size(px(12.0))
+                        .flex_shrink_0()
+                        .text_color(theme.soft),
+                )
+                .child(active_mode.label()),
+        )
+        .when(active_mode != MediaGenMode::Image, |chip| {
+            chip.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "{id_prefix}-compact-aspect-cycle"
+                    )))
+                    .px_1p5()
+                    .py(px(1.5))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.hairline_subtle)
+                    .hover(|s| s.border_color(theme.line_strong).text_color(theme.ink))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.soft)
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.cycle_video_aspect_preset(cx);
+                    }))
+                    .child(state.video_aspect_preset.label()),
+            )
+        })
+        .when(active_mode == MediaGenMode::Video, |chip| {
+            chip.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "{id_prefix}-compact-duration-toggle"
+                    )))
+                    .px_1p5()
+                    .py(px(1.5))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(theme.surface)
+                    .border_1()
+                    .border_color(theme.hairline_subtle)
+                    .hover(|s| s.border_color(theme.line_strong).text_color(theme.ink))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.soft)
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.toggle_video_duration_secs(cx);
+                    }))
+                    .child(format!("{}s", state.video_duration_secs)),
+            )
+        })
+        .when(active_mode == MediaGenMode::Image, |chip| {
+            chip.child(
+                div()
+                    .px_1()
+                    .text_size(px(10.0))
+                    .text_color(theme.muted)
+                    .child("1024px"),
+            )
+        })
+        .when(can_dismiss_to_text, |chip| {
+            chip.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "{id_prefix}-compact-mode-clear"
+                    )))
+                    .px_1()
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .text_color(theme.muted)
+                    .hover(|s| s.text_color(theme.ink))
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.dismiss_media_gen_mode(cx);
+                    }))
+                    .child("×"),
+            )
+        })
+        .into_any_element()
+}
+
+/// Renders a single slender strip ONLY when Motion or Swap mode is active, exposing the required
+/// driving video attachment, performer consent toggle, and source audio toggle cleanly.
+pub(crate) fn render_video_edit_strip(
+    id_prefix: &'static str,
+    state: &AppState,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
     let ref_video_name = state.ref_video_name.clone();
     let consent_confirmed = state.performer_consent_confirmed;
     let keep_audio = state.keep_source_audio;
 
-    let mode_toggle = show_mode_toggle.then(|| {
+    let ref_vid_control: AnyElement = if let Some(vname) = ref_video_name {
         div()
             .flex_shrink_0()
-            .p(px(2.0))
-            .rounded_full()
-            .bg(theme.sunk)
-            .border_1()
-            .border_color(theme.line)
             .flex()
             .items_center()
-            .gap(px(2.0))
-            .children(available_modes.into_iter().map(|m| {
-                let is_sel = active_mode == m;
+            .gap_1p5()
+            .px_2p5()
+            .py(px(3.0))
+            .rounded_full()
+            .bg(theme.surface)
+            .border_1()
+            .border_color(theme.line_strong)
+            .child(
+                svg()
+                    .path("icons/film.svg")
+                    .size(px(12.0))
+                    .flex_shrink_0()
+                    .text_color(theme.ink),
+            )
+            .child(
                 div()
-                    .id(SharedString::from(format!(
-                        "{id_prefix}-media-mode-{}",
-                        m.label().to_ascii_lowercase()
-                    )))
-                    .px_2()
-                    .py(px(2.0))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(if is_sel {
-                        theme.accent
-                    } else {
-                        gpui::rgba(0x00000000)
-                    })
-                    .text_size(px(11.0))
+                    .max_w(px(140.0))
+                    .truncate()
+                    .text_size(px(10.5))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(if is_sel { theme.accent_ink } else { theme.soft })
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.set_media_gen_mode(m, cx);
+                    .text_color(theme.ink)
+                    .child(vname),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-clear-ref-video")))
+                    .px_1()
+                    .cursor_pointer()
+                    .text_size(px(10.5))
+                    .text_color(theme.muted)
+                    .hover(|s| s.text_color(theme.ink))
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.clear_ref_video_action(cx);
                     }))
-                    .child(m.label())
-            }))
-    });
-
-    let ref_image_pill = |btn_id: String, label: &'static str, cx: &mut Context<EignaBotsShell>| {
+                    .child("×"),
+            )
+            .into_any_element()
+    } else {
         div()
-            .id(SharedString::from(btn_id))
+            .id(SharedString::from(format!("{id_prefix}-ref-video-btn")))
             .flex_shrink_0()
             .px_2p5()
             .py(px(3.0))
@@ -1111,70 +1554,29 @@ pub(crate) fn render_media_generation_bar(
             .cursor_pointer()
             .bg(theme.sunk)
             .border_1()
-            .border_color(theme.line)
-            .hover(|s| {
-                s.bg(theme.surface)
-                    .border_color(theme.line_strong)
-                    .text_color(theme.ink)
-            })
+            .border_color(theme.line_strong)
+            .hover(|s| s.bg(theme.surface).text_color(theme.ink))
             .flex()
             .items_center()
             .gap_1p5()
             .text_size(px(10.5))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.soft)
+            .text_color(theme.ink)
             .on_click(cx.listener(|this, _ev, _window, cx| {
-                this.trigger_ref_image_attach(cx);
+                this.trigger_ref_video_attach(cx);
             }))
             .child(
                 svg()
-                    .path("icons/image.svg")
-                    .size(px(12.5))
+                    .path("icons/film.svg")
+                    .size(px(12.0))
                     .flex_shrink_0()
                     .text_color(theme.ink),
             )
-            .child(label)
+            .child("Driving video")
+            .into_any_element()
     };
 
-    let render_aspect_pills = |aspect_prefix: &'static str, cx: &mut Context<EignaBotsShell>| {
-        VideoAspectPreset::ALL
-            .into_iter()
-            .map(|preset| {
-                let is_sel = state.video_aspect_preset == preset;
-                div()
-                    .id(SharedString::from(format!(
-                        "{id_prefix}-{aspect_prefix}-aspect-{}",
-                        preset.wire_size()
-                    )))
-                    .flex_shrink_0()
-                    .px_2()
-                    .py(px(2.5))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(if is_sel { theme.surface } else { theme.sunk })
-                    .border_1()
-                    .border_color(if is_sel {
-                        theme.line_strong
-                    } else {
-                        theme.hairline_subtle
-                    })
-                    .text_size(px(10.5))
-                    .font_weight(if is_sel {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if is_sel { theme.ink } else { theme.muted })
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.set_video_aspect_preset(preset, cx);
-                    }))
-                    .child(preset.label())
-            })
-            .collect::<Vec<_>>()
-    };
-
-    // Row 1: Mode switcher + primary reference button or image spec badge.
-    let mut row_one = div()
+    div()
         .w_full()
         .min_w_0()
         .flex_shrink_0()
@@ -1182,372 +1584,246 @@ pub(crate) fn render_media_generation_bar(
         .items_center()
         .flex_wrap()
         .gap_1p5()
-        .when_some(mode_toggle, |row, toggle| row.child(toggle));
-
-    match active_mode {
-        MediaGenMode::Video => {
-            if caps.image_in && !has_ref_image {
-                row_one = row_one.child(ref_image_pill(
-                    format!("{id_prefix}-video-ref-img"),
-                    "Ref image",
-                    cx,
-                ));
-            }
-        }
-        MediaGenMode::Motion | MediaGenMode::Swap => {
-            let ref_vid_control: AnyElement = if let Some(vname) = ref_video_name {
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .px_2p5()
-                    .py(px(3.0))
-                    .rounded_full()
-                    .bg(theme.surface)
-                    .border_1()
-                    .border_color(theme.line_strong)
-                    .child(
-                        svg()
-                            .path("icons/film.svg")
-                            .size(px(12.5))
-                            .flex_shrink_0()
-                            .text_color(theme.ink),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(150.0))
-                            .truncate()
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.ink)
-                            .child(vname),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("{id_prefix}-clear-ref-video")))
-                            .px_1()
-                            .cursor_pointer()
-                            .text_size(px(10.5))
-                            .text_color(theme.muted)
-                            .hover(|s| s.text_color(theme.ink))
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.clear_ref_video_action(cx);
-                            }))
-                            .child("×"),
-                    )
-                    .into_any_element()
-            } else {
-                div()
-                    .id(SharedString::from(format!("{id_prefix}-ref-video-btn")))
-                    .flex_shrink_0()
-                    .px_2p5()
-                    .py(px(3.0))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(theme.sunk)
-                    .border_1()
-                    .border_color(theme.line_strong)
-                    .hover(|s| s.bg(theme.surface).text_color(theme.ink))
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.ink)
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.trigger_ref_video_attach(cx);
-                    }))
-                    .child(
-                        svg()
-                            .path("icons/film.svg")
-                            .size(px(12.5))
-                            .flex_shrink_0()
-                            .text_color(theme.ink),
-                    )
-                    .child("Ref video")
-                    .into_any_element()
-            };
-            row_one = row_one.child(ref_vid_control);
-        }
-        MediaGenMode::Image => {
-            row_one = row_one.child(
-                div()
-                    .flex_shrink_0()
-                    .px_2()
-                    .py(px(2.5))
-                    .rounded_full()
-                    .bg(theme.sunk)
-                    .border_1()
-                    .border_color(theme.hairline_subtle)
-                    .text_size(px(10.5))
-                    .text_color(theme.muted)
-                    .child("1024x1024 · PNG"),
-            );
-            if caps.image_in && !has_ref_image {
-                row_one = row_one.child(ref_image_pill(
-                    format!("{id_prefix}-image-ref-img"),
-                    "Ref image",
-                    cx,
-                ));
-            }
-        }
-    }
-
-    let mut stack = div()
-        .w_full()
-        .min_w_0()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap_1p5()
-        .child(row_one);
-
-    if active_mode == MediaGenMode::Video {
-        let aspect_pills = render_aspect_pills("video", cx);
-        let duration_pills = VIDEO_DURATION_OPTIONS.into_iter().map(|secs| {
-            let is_sel = state.video_duration_secs == secs;
+        .child(ref_vid_control)
+        .child(
             div()
-                .id(SharedString::from(format!("{id_prefix}-video-secs-{secs}")))
+                .id(SharedString::from(format!("{id_prefix}-consent-toggle")))
                 .flex_shrink_0()
-                .px_2()
+                .px_2p5()
                 .py(px(2.5))
                 .rounded_full()
                 .cursor_pointer()
-                .bg(if is_sel { theme.surface } else { theme.sunk })
+                .bg(if consent_confirmed {
+                    theme.ok_bg
+                } else {
+                    theme.warn_bg
+                })
                 .border_1()
-                .border_color(if is_sel {
+                .border_color(if consent_confirmed {
+                    theme.ok_ink
+                } else {
+                    theme.line
+                })
+                .hover(|s| s.border_color(theme.line_strong))
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if consent_confirmed {
+                    theme.ok_ink
+                } else {
+                    theme.warn_ink
+                })
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.toggle_performer_consent_action(cx);
+                }))
+                .child(if consent_confirmed {
+                    "✓ Consent confirmed"
+                } else {
+                    "☐ Confirm performer consent"
+                }),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-keep-audio-toggle")))
+                .flex_shrink_0()
+                .px_2p5()
+                .py(px(2.5))
+                .rounded_full()
+                .cursor_pointer()
+                .bg(if keep_audio {
+                    theme.info_bg
+                } else {
+                    theme.sunk
+                })
+                .border_1()
+                .border_color(if keep_audio {
                     theme.line_strong
                 } else {
                     theme.hairline_subtle
                 })
+                .hover(|s| s.border_color(theme.line_strong))
                 .text_size(px(10.5))
-                .font_weight(if is_sel {
-                    FontWeight::SEMIBOLD
+                .font_weight(if keep_audio {
+                    FontWeight::MEDIUM
                 } else {
                     FontWeight::NORMAL
                 })
-                .text_color(if is_sel { theme.ink } else { theme.muted })
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    this.set_video_duration_secs(secs, cx);
+                .text_color(if keep_audio {
+                    theme.info_ink
+                } else {
+                    theme.muted
+                })
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.toggle_keep_source_audio_action(cx);
                 }))
-                .child(format!("{secs}s"))
-        });
-
-        stack = stack.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap_1()
-                .children(aspect_pills)
-                .child(
-                    div()
-                        .px_0p5()
-                        .text_size(px(10.5))
-                        .text_color(theme.ink_faint)
-                        .child("·"),
-                )
-                .children(duration_pills),
-        );
-    } else if active_mode.is_video_edit() {
-        let aspect_pills = render_aspect_pills("edit", cx);
-        let mut row_two = div()
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_1()
-            .children(aspect_pills);
-        if caps.image_in && !has_ref_image {
-            row_two = row_two.child(ref_image_pill(
-                format!("{id_prefix}-character-img-btn"),
-                "Character",
-                cx,
-            ));
-        }
-
-        let row_three = div()
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap_1p5()
-            .child(
-                div()
-                    .id(SharedString::from(format!("{id_prefix}-consent-toggle")))
-                    .flex_shrink_0()
-                    .px_2p5()
-                    .py(px(2.5))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(if consent_confirmed {
-                        theme.ok_bg
-                    } else {
-                        theme.warn_bg
-                    })
-                    .border_1()
-                    .border_color(if consent_confirmed {
-                        theme.ok_ink
-                    } else {
-                        theme.line
-                    })
-                    .hover(|s| s.border_color(theme.line_strong))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if consent_confirmed {
-                        theme.ok_ink
-                    } else {
-                        theme.warn_ink
-                    })
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.toggle_performer_consent_action(cx);
-                    }))
-                    .child(if consent_confirmed {
-                        "✓ Consent confirmed"
-                    } else {
-                        "☐ Confirm performer consent"
-                    }),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("{id_prefix}-keep-audio-toggle")))
-                    .flex_shrink_0()
-                    .px_2p5()
-                    .py(px(2.5))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(if keep_audio {
-                        theme.info_bg
-                    } else {
-                        theme.sunk
-                    })
-                    .border_1()
-                    .border_color(if keep_audio {
-                        theme.line_strong
-                    } else {
-                        theme.hairline_subtle
-                    })
-                    .hover(|s| s.border_color(theme.line_strong))
-                    .text_size(px(10.5))
-                    .font_weight(if keep_audio {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if keep_audio {
-                        theme.info_ink
-                    } else {
-                        theme.muted
-                    })
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.toggle_keep_source_audio_action(cx);
-                    }))
-                    .child(if keep_audio {
-                        "♪ Keep audio"
-                    } else {
-                        "♪ Keep audio · Off"
-                    }),
-            );
-
-        stack = stack
-            .child(row_two)
-            .child(row_three)
-            .when(!has_ref_image, |el| {
-                el.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex_shrink_0()
-                        .text_size(px(10.5))
-                        .text_color(theme.muted)
-                        .child(
-                            "Optional · uses trained org character (e.g. Roman) if named in prompt",
-                        ),
-                )
-            });
-    }
-
-    stack.into_any_element()
+                .child(if keep_audio {
+                    "♪ Keep audio"
+                } else {
+                    "♪ Keep audio · Off"
+                }),
+        )
+        .into_any_element()
 }
 
-/// Renders the voice control cleanly separating real-time `Live Duplex` (only for duplex models)
-/// from standard mic `Dictate` (`/v1/audio/transcriptions`).
-pub(crate) fn render_voice_mode_control(
-    id_prefix: &'static str,
+/// Renders the quiet, non-invasive `Model Capabilities` informational row tucked beneath the composer.
+pub(crate) fn render_model_capabilities_caption(
     caps: &ModelCapabilities,
-    state: &AppState,
+    theme: &EignaBotsTheme,
+    max_w_px: f32,
+) -> AnyElement {
+    div()
+        .w_full()
+        .max_w(px(max_w_px))
+        .pt_1p5()
+        .px_2()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .truncate()
+                .text_size(px(11.0))
+                .text_color(theme.ink_faint)
+                .child(caps.capabilities_caption()),
+        )
+        .into_any_element()
+}
+
+/// Renders the crisp icon-only `34x34` Microphone button for dictation (`/v1/audio/transcriptions`),
+/// replacing the old text `"Dictate"` pill.
+pub(crate) fn render_dictate_mic_button(
+    id_prefix: &'static str,
+    active: bool,
     theme: &EignaBotsTheme,
     cx: &mut Context<EignaBotsShell>,
 ) -> AnyElement {
-    if caps.audio_duplex_live {
-        let active = state.live_duplex_active;
-        div()
-            .id(SharedString::from(format!("{id_prefix}-live-duplex-btn")))
-            .flex_shrink_0()
-            .px_2p5()
-            .py_1()
-            .rounded_full()
-            .cursor_pointer()
-            .bg(if active { theme.ok_bg } else { theme.sunk })
-            .border_1()
-            .border_color(if active { theme.ok_ink } else { theme.line })
-            .hover(|s| s.border_color(theme.line_strong))
-            .flex()
-            .items_center()
-            .gap_1()
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(if active { theme.ok_ink } else { theme.ink })
-            .on_click(cx.listener(|this, _ev, _window, cx| {
-                this.toggle_live_duplex_action(cx);
-            }))
-            .child(div().size(px(6.0)).rounded_full().bg(if active {
-                theme.ok_ink
-            } else {
-                theme.muted
-            }))
-            .child(if active {
-                "Live Duplex · Selected"
-            } else {
-                "Live Duplex"
-            })
+    let info_ink = theme.info_ink;
+    div()
+        .id(SharedString::from(format!("{id_prefix}-dictate-btn")))
+        .relative()
+        .size(px(34.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(if active {
+            theme.info_bg
+        } else {
+            gpui::rgba(0x00000000)
+        })
+        .border_1()
+        .border_color(if active {
+            theme.info_ink
+        } else {
+            gpui::rgba(0x00000000)
+        })
+        .hover(|s| s.bg(theme.sunk))
+        .on_click(cx.listener(|this, _ev, _window, cx| {
+            this.toggle_dictation_action(cx);
+        }))
+        .child(
+            svg()
+                .path("icons/mic.svg")
+                .size(px(18.0))
+                .text_color(if active { theme.info_ink } else { theme.soft }),
+        )
+        .when(active, |btn| {
+            btn.child(
+                div()
+                    .absolute()
+                    .top(px(5.0))
+                    .right(px(5.0))
+                    .size(px(6.0))
+                    .rounded_full()
+                    .with_animation(
+                        ElementId::Name(SharedString::from(format!(
+                            "{id_prefix}-dictate-pulse-dot"
+                        ))),
+                        Animation::new(Duration::from_millis(900))
+                            .repeat()
+                            .with_easing(pulsating_between(0.35, 1.0)),
+                        move |dot, alpha| dot.bg(with_alpha(info_ink, alpha)),
+                    ),
+            )
+        })
+        .into_any_element()
+}
+
+/// Renders the animated 7-crossing Eigna Mark circular hero Talk button strictly when
+/// `caps.audio_duplex_live == true` (zero animation work on non-duplex models).
+pub(crate) fn render_duplex_eigna_talk_button(
+    id_prefix: &'static str,
+    active: bool,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let cycle_ms = if active { 720 } else { 1120 };
+    let button_bg = if active { theme.ok_ink } else { theme.accent };
+    let icon_color = if active {
+        theme.canvas
+    } else {
+        theme.accent_ink
+    };
+    let halo_color = if active { theme.ok_ink } else { theme.accent };
+    let anim_id = ElementId::Name(SharedString::from(format!(
+        "{id_prefix}-eigna-duplex-wave-{}",
+        if active { "active" } else { "idle" }
+    )));
+
+    let base_btn = div()
+        .id(SharedString::from(format!("{id_prefix}-live-duplex-btn")))
+        .size(px(36.0))
+        .flex_shrink_0()
+        .rounded_full()
+        .cursor_pointer()
+        .bg(button_bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_click(cx.listener(|this, _ev, _window, cx| {
+            this.toggle_live_duplex_action(cx);
+        }));
+
+    let animated_mark = div().flex().items_center().justify_center().with_animation(
+        anim_id,
+        Animation::new(Duration::from_millis(cycle_ms)).repeat(),
+        move |slot, delta| {
+            let frame_count = EIGNA_VOICE_FRAME_PATHS.len();
+            let frame_idx = ((delta * frame_count as f32) as usize) % frame_count;
+            let frame_path = EIGNA_VOICE_FRAME_PATHS[frame_idx];
+            slot.child(
+                svg()
+                    .path(frame_path)
+                    .w(px(13.3))
+                    .h(px(20.0))
+                    .text_color(icon_color),
+            )
+        },
+    );
+
+    if active {
+        base_btn
+            .child(animated_mark)
+            .with_animation(
+                ElementId::Name(SharedString::from(format!("{id_prefix}-eigna-duplex-glow"))),
+                Animation::new(Duration::from_millis(950))
+                    .repeat()
+                    .with_easing(pulsating_between(0.45, 1.0)),
+                move |btn, pulse| {
+                    btn.shadow(vec![BoxShadow {
+                        color: with_alpha(halo_color, 0.45 * pulse).into(),
+                        offset: point(px(0.0), px(0.0)),
+                        blur_radius: px(8.0 + 6.0 * pulse),
+                        spread_radius: px(1.0 + 1.5 * pulse),
+                    }])
+                },
+            )
             .into_any_element()
     } else {
-        let active = state.voice_dictation_active;
-        div()
-            .id(SharedString::from(format!("{id_prefix}-dictate-btn")))
-            .flex_shrink_0()
-            .px_2p5()
-            .py_1()
-            .rounded_full()
-            .cursor_pointer()
-            .bg(if active {
-                theme.info_bg
-            } else {
-                gpui::rgba(0x00000000)
-            })
-            .border_1()
-            .border_color(if active {
-                theme.info_ink
-            } else {
-                theme.hairline_subtle
-            })
-            .hover(|s| s.bg(theme.sunk).text_color(theme.ink))
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(if active { theme.info_ink } else { theme.soft })
-            .on_click(cx.listener(|this, _ev, _window, cx| {
-                this.toggle_dictation_action(cx);
-            }))
-            .child(if active { "Dictate · Clip" } else { "Dictate" })
+        base_btn
+            .hover(|s| s.opacity(0.90))
+            .child(animated_mark)
             .into_any_element()
     }
 }
@@ -4486,7 +4762,11 @@ pub fn render_chat(
                                 .items_center()
                                 .gap_1p5()
                                 .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.state.engine_picker_open = !this.state.engine_picker_open;
+                                    let next = !this.state.engine_picker_open;
+                                    this.state.engine_picker_open = next;
+                                    if next {
+                                        this.state.composer_plus_menu_open = false;
+                                    }
                                     this.state.effort_anim_from = None;
                                     cx.notify();
                                 }))
@@ -5375,11 +5655,41 @@ pub fn render_chat(
                     } else {
                         has_draft_or_file
                     };
-                    let media_bar = active_media_mode.map(|mode| {
-                        render_media_generation_bar("chat", &active_caps, mode, state, theme, cx)
+                    let video_edit_strip = active_media_mode
+                        .filter(|mode| mode.is_video_edit())
+                        .map(|_| render_video_edit_strip("chat", state, theme, cx));
+                    let compact_mode_chip = active_media_mode.map(|mode| {
+                        render_compact_active_mode_chip(
+                            "chat",
+                            &active_caps,
+                            mode,
+                            state,
+                            theme,
+                            cx,
+                        )
                     });
-                    let voice_control =
-                        render_voice_mode_control("chat", &active_caps, state, theme, cx);
+                    let plus_btn = render_composer_plus_button(
+                        "chat",
+                        state.composer_plus_menu_open,
+                        theme,
+                        cx,
+                    );
+                    let mic_btn = render_dictate_mic_button(
+                        "chat",
+                        state.voice_dictation_active,
+                        theme,
+                        cx,
+                    );
+                    let duplex_talk_btn = active_caps.audio_duplex_live.then(|| {
+                        render_duplex_eigna_talk_button(
+                            "chat",
+                            state.live_duplex_active,
+                            theme,
+                            cx,
+                        )
+                    });
+                    let capabilities_caption =
+                        render_model_capabilities_caption(&active_caps, theme, 640.0);
                     let attach_badge: Option<&'static str> =
                         state.attached_file_meta.as_ref().and_then(|meta| {
                             if meta.is_video && meta.route == AttachmentRoute::ViaTools {
@@ -5409,304 +5719,276 @@ pub fn render_chat(
                         .flatten();
                     let composer_notice = state.composer_notice.clone();
 
+                    let send_circle = div()
+                        .id("chat-send-circle")
+                        .size(px(34.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(if composer_ready {
+                            theme.accent
+                        } else {
+                            theme.sunk
+                        })
+                        .text_color(if composer_ready {
+                            theme.accent_ink
+                        } else {
+                            theme.muted
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            let draft = this
+                                .chat_composer
+                                .read(cx)
+                                .text()
+                                .to_string();
+                            this.send_chat_message(draft, cx);
+                        }))
+                        .child("↑");
+
                     div()
                         .w_full()
                         .max_w(px(640.0))
                         .min_w_0()
                         .flex_shrink_0()
-                        .px_4()
-                        .py_3p5()
-                        .rounded(px(20.0))
-                        .bg(theme.surface_2)
-                        .border_1()
-                        .border_color(theme.line)
-                        .hover(|s| s.border_color(theme.line_strong))
                         .flex()
                         .flex_col()
-                        .gap_2p5()
-                        .when_some(composer_notice, |el, notice| {
-                            el.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded(px(10.0))
-                                    .bg(theme.warn_bg)
-                                    .border_1()
-                                    .border_color(theme.line)
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_xs()
-                                            .text_color(theme.warn_ink)
-                                            .child(notice),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("chat-dismiss-composer-notice")
-                                            .px_1p5()
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(theme.warn_ink)
-                                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                this.state.composer_notice = None;
-                                                cx.notify();
-                                            }))
-                                            .child("×"),
-                                    ),
-                            )
-                        })
-                        .when_some(media_bar, |el, bar| el.child(bar))
-                        .when_some(state.attached_file.as_ref(), |el, (fname, _)| {
-                            el.child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_full()
-                                    .bg(theme.sunk)
-                                    .border_1()
-                                    .border_color(theme.line)
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .when(attach_is_image || attach_is_video, |row| {
-                                                row.child(
-                                                    svg()
-                                                        .path(if attach_is_video {
-                                                            "icons/film.svg"
-                                                        } else {
-                                                            "icons/image.svg"
-                                                        })
-                                                        .size(px(12.5))
-                                                        .flex_shrink_0()
-                                                        .text_color(theme.soft),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_xs()
-                                                    .text_color(theme.ink)
-                                                    .child(if attach_is_image || attach_is_video {
-                                                        fname.clone()
-                                                    } else {
-                                                        format!("📎 {fname}")
-                                                    }),
-                                            )
-                                            .when_some(attach_badge, |row, badge| {
-                                                row.child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .px_1p5()
-                                                        .py(px(1.0))
-                                                        .rounded_full()
-                                                        .bg(theme.info_bg)
-                                                        .text_size(px(10.0))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(theme.info_ink)
-                                                        .child(badge),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("chat-clear-attachment")
-                                            .px_1p5()
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(theme.muted)
-                                            .hover(|s| s.text_color(theme.ink))
-                                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                this.state.clear_attachment();
-                                                cx.notify();
-                                            }))
-                                            .child("×"),
-                                    ),
-                            )
-                        })
-                        .child(shell.chat_composer.clone())
+                        .items_center()
                         .child(
                             div()
                                 .w_full()
                                 .min_w_0()
                                 .flex_shrink_0()
+                                .px_4()
+                                .py_3p5()
+                                .rounded(px(22.0))
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.line)
+                                .hover(|s| s.border_color(theme.line_strong))
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
+                                .flex_col()
+                                .gap_2p5()
+                                .when_some(composer_notice, |el, notice| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded(px(10.0))
+                                            .bg(theme.warn_bg)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .text_color(theme.warn_ink)
+                                                    .child(notice),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("chat-dismiss-composer-notice")
+                                                    .px_1p5()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .text_color(theme.warn_ink)
+                                                    .on_click(cx.listener(
+                                                        |this, _ev, _window, cx| {
+                                                            this.state.composer_notice = None;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child("×"),
+                                            ),
+                                    )
+                                })
+                                .when_some(video_edit_strip, |el, strip| el.child(strip))
+                                .when_some(state.attached_file.as_ref(), |el, (fname, _)| {
+                                    el.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_full()
+                                            .bg(theme.sunk)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .when(attach_is_image || attach_is_video, |row| {
+                                                        row.child(
+                                                            svg()
+                                                                .path(if attach_is_video {
+                                                                    "icons/film.svg"
+                                                                } else {
+                                                                    "icons/image.svg"
+                                                                })
+                                                                .size(px(12.5))
+                                                                .flex_shrink_0()
+                                                                .text_color(theme.soft),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .text_color(theme.ink)
+                                                            .child(
+                                                                if attach_is_image
+                                                                    || attach_is_video
+                                                                {
+                                                                    fname.clone()
+                                                                } else {
+                                                                    format!("📎 {fname}")
+                                                                },
+                                                            ),
+                                                    )
+                                                    .when_some(attach_badge, |row, badge| {
+                                                        row.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .px_1p5()
+                                                                .py(px(1.0))
+                                                                .rounded_full()
+                                                                .bg(theme.info_bg)
+                                                                .text_size(px(10.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme.info_ink)
+                                                                .child(badge),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("chat-clear-attachment")
+                                                    .px_1p5()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .text_color(theme.muted)
+                                                    .hover(|s| s.text_color(theme.ink))
+                                                    .on_click(cx.listener(
+                                                        |this, _ev, _window, cx| {
+                                                            this.state.clear_attachment();
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child("×"),
+                                            ),
+                                    )
+                                })
+                                .child(shell.chat_composer.clone())
                                 .child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex_shrink_0()
                                         .flex()
                                         .items_center()
+                                        .justify_between()
                                         .gap_2()
                                         .child(
                                             div()
-                                                .id("chat-attach-file-btn")
-                                                .px_2p5()
-                                                .py_1()
-                                                .rounded_full()
-                                                .cursor_pointer()
-                                                .text_sm()
-                                                .text_color(theme.soft)
-                                                .hover(|s| s.bg(theme.sunk).text_color(theme.ink))
-                                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                    this.trigger_file_attach(cx);
-                                                }))
-                                                .child("+"),
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(plus_btn)
+                                                .when_some(compact_mode_chip, |row, chip| {
+                                                    row.child(chip)
+                                                }),
                                         )
-                                        .child(if active_group.is_none() && active_is_orchestrator {
+                                        .child(
                                             div()
-                                                .id("chat-spawn-bot-btn")
-                                                .px_2p5()
-                                                .py_1()
-                                                .rounded_full()
-                                                .cursor_pointer()
-                                                .border_1()
-                                                .border_color(theme.line)
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.soft)
-                                                .hover(|s| {
-                                                    s.bg(theme.sunk)
-                                                        .border_color(theme.line_strong)
-                                                        .text_color(theme.ink)
-                                                })
-                                                .on_click(cx.listener(
-                                                    |this, _ev, window, cx| {
-                                                        this.trigger_inline_spawn_from_composer(
-                                                            window, cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .child("Spawn Bot")
-                                                .into_any_element()
-                                        } else {
-                                            let preselect_id = cw_id.to_string();
-                                            div()
-                                                .id("chat-new-group-btn")
-                                                .px_2p5()
-                                                .py_1()
-                                                .rounded_full()
-                                                .cursor_pointer()
-                                                .border_1()
-                                                .border_color(theme.line)
                                                 .flex()
                                                 .items_center()
-                                                .gap_1()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.soft)
-                                                .hover(|s| {
-                                                    s.bg(theme.sunk)
-                                                        .border_color(theme.line_strong)
-                                                        .text_color(theme.ink)
+                                                .gap_1p5()
+                                                .when_some(progress_note, |row, note| {
+                                                    row.child(
+                                                        div()
+                                                            .px_2()
+                                                            .py(px(2.0))
+                                                            .rounded_full()
+                                                            .bg(theme.info_bg)
+                                                            .text_size(px(10.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme.info_ink)
+                                                            .child(note),
+                                                    )
                                                 })
-                                                .on_click(cx.listener(
-                                                    move |this, _ev, window, cx| {
-                                                        this.open_create_group_modal(
-                                                            Some(&preselect_id),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .child(
-                                                    svg()
-                                                        .path("icons/users.svg")
-                                                        .size(px(12.0))
-                                                        .text_color(theme.soft),
-                                                )
-                                                .child("New Group")
-                                                .into_any_element()
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .when_some(progress_note, |row, note| {
-                                            row.child(
-                                                div()
-                                                    .px_2()
-                                                    .py(px(2.0))
-                                                    .rounded_full()
-                                                    .bg(theme.info_bg)
-                                                    .text_size(px(10.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(theme.info_ink)
-                                                    .child(note),
-                                            )
-                                        })
-                                        .child(voice_control)
-                                        .child(if is_carrying_turn {
-                                            div()
-                                                .id("chat-composer-stop")
-                                                .px_3()
-                                                .py_1p5()
-                                                .rounded_full()
-                                                .cursor_pointer()
-                                                .bg(theme.danger_bg)
-                                                .text_color(theme.danger_ink)
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                    this.stop_running_turn(cx);
-                                                }))
-                                                .child("Stop")
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .id("chat-send-circle")
-                                                .size(px(32.0))
-                                                .rounded_full()
-                                                .cursor_pointer()
-                                                .bg(if composer_ready {
-                                                    theme.accent
+                                                .child(mic_btn)
+                                                .child(if is_carrying_turn {
+                                                    div()
+                                                        .id("chat-composer-stop")
+                                                        .px_3()
+                                                        .py_1p5()
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .bg(theme.danger_bg)
+                                                        .text_color(theme.danger_ink)
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .on_click(cx.listener(
+                                                            |this, _ev, _window, cx| {
+                                                                this.stop_running_turn(cx);
+                                                            },
+                                                        ))
+                                                        .child("Stop")
+                                                        .into_any_element()
+                                                } else if let Some(talk_btn) = duplex_talk_btn {
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .when(composer_ready, |row| {
+                                                            row.child(send_circle)
+                                                        })
+                                                        .child(talk_btn)
+                                                        .into_any_element()
                                                 } else {
-                                                    theme.sunk
-                                                })
-                                                .text_color(if composer_ready {
-                                                    theme.accent_ink
-                                                } else {
-                                                    theme.muted
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                    let draft = this
-                                                        .chat_composer
-                                                        .read(cx)
-                                                        .text()
-                                                        .to_string();
-                                                    this.send_chat_message(draft, cx);
-                                                }))
-                                                .child("↑")
-                                                .into_any_element()
-                                        }),
+                                                    send_circle.into_any_element()
+                                                }),
+                                        ),
                                 ),
                         )
+                        .child(capabilities_caption)
                 }),
         )
+        // Floating composer `+` popover menu (anchored above the composer)
+        .when(state.composer_plus_menu_open, |el| {
+            let active_caps = state.active_capabilities_for_conversation(conv_id);
+            let active_media_mode = state.effective_media_mode(&active_caps);
+            el.child(render_composer_plus_menu_overlay(
+                "chat",
+                &active_caps,
+                active_media_mode,
+                state,
+                theme,
+                ComposerPlusAnchor::AboveChatComposer,
+                Some(cw_id.to_string()),
+                active_group.is_none() && active_is_orchestrator,
+                cx,
+            ))
+        })
         // Floating anchored top-right Model + Effort dropdown popover
         .when_some(anchored_picker_overlay, |el, overlay| el.child(overlay));
 
@@ -6208,5 +6490,163 @@ mod tests {
             .attached_file_meta
             .as_ref()
             .is_some_and(|m| m.is_image && m.reference_image_b64.is_some()));
+    }
+
+    #[test]
+    fn composer_plus_menu_and_model_capabilities_summary_gate_strictly_by_capabilities() {
+        // 1. Text-only model: NO media or duplex items in Model Capabilities section.
+        let text_caps = ModelCapabilities::text_only();
+        let (text_primary, text_model_caps) = composer_plus_menu_items(&text_caps, false);
+        assert_eq!(
+            text_primary.iter().map(|i| i.action).collect::<Vec<_>>(),
+            vec![
+                ComposerPlusAction::AddPhotosAndFiles,
+                ComposerPlusAction::ImportSessions,
+                ComposerPlusAction::NewGroup,
+            ]
+        );
+        assert!(text_model_caps.is_empty());
+        assert_eq!(text_caps.summary_labels(), vec!["Text"]);
+        assert_eq!(
+            text_caps.capabilities_caption(),
+            "Model Capabilities · Text"
+        );
+
+        // 2. wl-31-video-v2 (Video + Motion + Swap + Image): exposes all 4 media capabilities + ref/driving media attach.
+        let video_caps = ModelCapabilities {
+            text_in: true,
+            text_out: true,
+            image_in: true,
+            video_in_native: false,
+            video_via_tools: false,
+            audio_file_in: false,
+            audio_duplex_live: false,
+            image_gen: true,
+            video_gen: true,
+            video_edit: true,
+            tools: false,
+        };
+        let (vid_primary, vid_model_caps) = composer_plus_menu_items(&video_caps, true);
+        assert_eq!(
+            vid_primary.iter().map(|i| i.action).collect::<Vec<_>>(),
+            vec![
+                ComposerPlusAction::AddPhotosAndFiles,
+                ComposerPlusAction::AddReferenceImage,
+                ComposerPlusAction::AddDrivingVideo,
+                ComposerPlusAction::ImportSessions,
+                ComposerPlusAction::NewGroup,
+                ComposerPlusAction::SpawnBot,
+            ]
+        );
+        assert_eq!(
+            vid_model_caps.iter().map(|i| i.action).collect::<Vec<_>>(),
+            vec![
+                ComposerPlusAction::CreateVideo,
+                ComposerPlusAction::MotionTransfer,
+                ComposerPlusAction::CharacterSwap,
+                ComposerPlusAction::CreateImage,
+            ]
+        );
+        assert_eq!(
+            video_caps.capabilities_caption(),
+            "Model Capabilities · Video · Motion · Swap · Image"
+        );
+
+        // 3. eigna-voice-duplex (Duplex Voice + Vision): exposes Talk live using official Eigna mark SVG.
+        let duplex_caps = ModelCapabilities {
+            text_in: true,
+            text_out: true,
+            image_in: true,
+            video_in_native: false,
+            video_via_tools: false,
+            audio_file_in: true,
+            audio_duplex_live: true,
+            image_gen: false,
+            video_gen: false,
+            video_edit: false,
+            tools: false,
+        };
+        let (_, duplex_model_caps) = composer_plus_menu_items(&duplex_caps, false);
+        assert_eq!(duplex_model_caps.len(), 1);
+        assert_eq!(duplex_model_caps[0].action, ComposerPlusAction::TalkLive);
+        assert_eq!(duplex_model_caps[0].icon_path, EIGNA_MARK_ICON_PATH);
+        assert_eq!(
+            duplex_caps.capabilities_caption(),
+            "Model Capabilities · Duplex Voice · Vision"
+        );
+
+        // 4. Copy compliance across all generated captions & menu items (no forbidden terms or '--').
+        for caps in [&text_caps, &video_caps, &duplex_caps] {
+            let caption = caps.capabilities_caption();
+            let lower = caption.to_ascii_lowercase();
+            assert!(!lower.contains("beta"));
+            assert!(!lower.contains("connector"));
+            assert!(!lower.contains("integration"));
+            assert!(!lower.contains("coworker"));
+            assert!(!caption.contains("--"));
+            assert!(!caption.contains('\u{2014}'));
+            let (primary, cap_items) = composer_plus_menu_items(caps, true);
+            for item in primary.into_iter().chain(cap_items) {
+                for text in [item.title, item.subtitle] {
+                    let lc = text.to_ascii_lowercase();
+                    assert!(!lc.contains("beta"));
+                    assert!(!lc.contains("connector"));
+                    assert!(!lc.contains("integration"));
+                    assert!(!lc.contains("coworker"));
+                    assert!(!text.contains("--"));
+                    assert!(!text.contains('\u{2014}'));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn composer_plus_menu_toggle_dismissal_and_video_preset_cycling() {
+        let mut state = AppState::bootstrap();
+        assert!(!state.composer_plus_menu_open);
+
+        // Opening + menu closes competing engine picker.
+        state.engine_picker_open = true;
+        state.toggle_composer_plus_menu();
+        assert!(state.composer_plus_menu_open);
+        assert!(!state.engine_picker_open);
+
+        // Escape / close_all_popovers dismisses + menu.
+        assert!(state.close_all_popovers());
+        assert!(!state.composer_plus_menu_open);
+
+        // Conversation switch closes + menu cleanly.
+        state.toggle_composer_plus_menu();
+        let conv2 = state.create_conversation("cw-general", Some("Other".into()));
+        assert!(select_conversation(&mut state, &conv2));
+        assert!(!state.composer_plus_menu_open);
+
+        // VideoAspectPreset cycles cleanly through all 4 stops and wraps.
+        assert_eq!(
+            VideoAspectPreset::Portrait9x16.next(),
+            VideoAspectPreset::Landscape16x9
+        );
+        assert_eq!(
+            VideoAspectPreset::Landscape16x9.next(),
+            VideoAspectPreset::Hd720p16x9
+        );
+        assert_eq!(
+            VideoAspectPreset::Hd720p16x9.next(),
+            VideoAspectPreset::Hd720p9x16
+        );
+        assert_eq!(
+            VideoAspectPreset::Hd720p9x16.next(),
+            VideoAspectPreset::Portrait9x16
+        );
+
+        // Dictation and live duplex remain mutually exclusive.
+        let duplex_caps = ModelCapabilities {
+            audio_duplex_live: true,
+            ..ModelCapabilities::text_only()
+        };
+        state.voice_dictation_active = true;
+        assert_eq!(state.toggle_live_duplex(&duplex_caps), Ok(true));
+        assert!(state.live_duplex_active);
+        assert!(!state.voice_dictation_active);
     }
 }

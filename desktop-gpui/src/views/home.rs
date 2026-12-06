@@ -1,10 +1,12 @@
 use crate::avatar::derive_coworker_bot_dna;
 use crate::engines::{capabilities_for_model, AttachmentRoute, EngineKind, MediaGenMode};
 use crate::harness_icons::render_harness_inline_icon;
-use crate::state::{Route, SettingsTab};
+use crate::state::Route;
 use crate::theme::EignaBotsTheme;
 use crate::views::chat::{
-    render_capability_chips, render_media_generation_bar, render_voice_mode_control,
+    render_capability_chips, render_compact_active_mode_chip, render_composer_plus_button,
+    render_composer_plus_menu_overlay, render_dictate_mic_button, render_duplex_eigna_talk_button,
+    render_model_capabilities_caption, render_video_edit_strip, ComposerPlusAnchor,
 };
 use crate::views::shell::EignaBotsShell;
 use gpui::{
@@ -487,7 +489,11 @@ pub fn render_home(
         })
         .collect();
 
+    let home_active_caps = state.active_capabilities_for_coworker(&state.selected_coworker_id);
+    let home_active_media_mode = state.effective_media_mode(&home_active_caps);
+
     div()
+        .relative()
         .size_full()
         .flex()
         .flex_col()
@@ -606,27 +612,33 @@ pub fn render_home(
                 .when_some(home_engine_popover, |el, pop| el.child(pop))
                 // Floating elevated Composer card with real TextInput
                 .child({
-                    let active_caps =
-                        state.active_capabilities_for_coworker(&state.selected_coworker_id);
-                    let active_media_mode = state.effective_media_mode(&active_caps);
+                    let active_caps = &home_active_caps;
+                    let active_media_mode = home_active_media_mode;
                     let composer_ready =
                         if active_media_mode.is_some_and(MediaGenMode::is_video_edit) {
                             state.ref_video_b64.is_some() && state.performer_consent_confirmed
                         } else {
                             has_draft_or_file
                         };
-                    let media_bar = active_media_mode.map(|gen_mode| {
-                        render_media_generation_bar(
-                            "home",
-                            &active_caps,
-                            gen_mode,
-                            state,
-                            theme,
-                            cx,
-                        )
+                    let video_edit_strip = active_media_mode
+                        .filter(|mode| mode.is_video_edit())
+                        .map(|_| render_video_edit_strip("home", state, theme, cx));
+                    let compact_mode_chip = active_media_mode.map(|mode| {
+                        render_compact_active_mode_chip("home", active_caps, mode, state, theme, cx)
                     });
-                    let voice_control =
-                        render_voice_mode_control("home", &active_caps, state, theme, cx);
+                    let plus_btn = render_composer_plus_button(
+                        "home",
+                        state.composer_plus_menu_open,
+                        theme,
+                        cx,
+                    );
+                    let mic_btn =
+                        render_dictate_mic_button("home", state.voice_dictation_active, theme, cx);
+                    let duplex_talk_btn = active_caps.audio_duplex_live.then(|| {
+                        render_duplex_eigna_talk_button("home", state.live_duplex_active, theme, cx)
+                    });
+                    let capabilities_caption =
+                        render_model_capabilities_caption(active_caps, theme, 624.0);
                     let attach_badge: Option<&'static str> =
                         state.attached_file_meta.as_ref().and_then(|meta| {
                             if meta.is_video && meta.route == AttachmentRoute::ViaTools {
@@ -653,249 +665,266 @@ pub fn render_home(
                         .is_some_and(|meta| meta.is_video);
                     let composer_notice = state.composer_notice.clone();
 
+                    let send_circle = div()
+                        .id("home-composer-send")
+                        .size(px(34.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(if composer_ready {
+                            theme.accent
+                        } else {
+                            theme.sunk
+                        })
+                        .text_color(if composer_ready {
+                            theme.accent_ink
+                        } else {
+                            theme.muted
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            let draft = this.home_composer.read(cx).text().to_string();
+                            this.submit_from_home(draft, cx);
+                        }))
+                        .child("↑");
+
                     div()
                         .w_full()
                         .min_w_0()
                         .flex_shrink_0()
-                        .p_4()
-                        .rounded(px(20.0))
-                        .bg(theme.surface_2)
-                        .border_1()
-                        .border_color(theme.line)
-                        .hover(|s| s.border_color(theme.line_strong))
                         .flex()
                         .flex_col()
-                        .gap_3()
-                        .when_some(composer_notice, |el, notice| {
-                            el.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded(px(10.0))
-                                    .bg(theme.warn_bg)
-                                    .border_1()
-                                    .border_color(theme.line)
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_xs()
-                                            .text_color(theme.warn_ink)
-                                            .child(notice),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("home-dismiss-composer-notice")
-                                            .px_1p5()
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(theme.warn_ink)
-                                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                this.state.composer_notice = None;
-                                                cx.notify();
-                                            }))
-                                            .child("×"),
-                                    ),
-                            )
-                        })
-                        .when_some(media_bar, |el, bar| el.child(bar))
-                        .when_some(state.attached_file.as_ref(), |el, (fname, _)| {
-                            el.child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_full()
-                                    .bg(theme.sunk)
-                                    .border_1()
-                                    .border_color(theme.line)
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .when(attach_is_image || attach_is_video, |row| {
-                                                row.child(
-                                                    svg()
-                                                        .path(if attach_is_video {
-                                                            "icons/film.svg"
-                                                        } else {
-                                                            "icons/image.svg"
-                                                        })
-                                                        .size(px(12.5))
-                                                        .flex_shrink_0()
-                                                        .text_color(theme.soft),
-                                                )
-                                            })
-                                            .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_xs()
-                                                    .text_color(theme.ink)
-                                                    .child(if attach_is_image || attach_is_video {
-                                                        fname.clone()
-                                                    } else {
-                                                        format!("📎 {fname}")
-                                                    }),
-                                            )
-                                            .when_some(attach_badge, |row, badge| {
-                                                row.child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .px_1p5()
-                                                        .py(px(1.0))
-                                                        .rounded_full()
-                                                        .bg(theme.info_bg)
-                                                        .text_size(px(10.0))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(theme.info_ink)
-                                                        .child(badge),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("home-clear-attachment")
-                                            .px_1p5()
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(theme.muted)
-                                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                this.state.clear_attachment();
-                                                cx.notify();
-                                            }))
-                                            .child("×"),
-                                    ),
-                            )
-                        })
-                        .child(shell.home_composer.clone())
+                        .items_center()
                         .child(
                             div()
                                 .w_full()
                                 .min_w_0()
                                 .flex_shrink_0()
+                                .p_4()
+                                .rounded(px(22.0))
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.line)
+                                .hover(|s| s.border_color(theme.line_strong))
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
+                                .flex_col()
+                                .gap_3()
+                                .when_some(composer_notice, |el, notice| {
+                                    el.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded(px(10.0))
+                                            .bg(theme.warn_bg)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_xs()
+                                                    .text_color(theme.warn_ink)
+                                                    .child(notice),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("home-dismiss-composer-notice")
+                                                    .px_1p5()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .text_color(theme.warn_ink)
+                                                    .on_click(cx.listener(
+                                                        |this, _ev, _window, cx| {
+                                                            this.state.composer_notice = None;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child("×"),
+                                            ),
+                                    )
+                                })
+                                .when_some(video_edit_strip, |el, strip| el.child(strip))
+                                .when_some(state.attached_file.as_ref(), |el, (fname, _)| {
+                                    el.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_full()
+                                            .bg(theme.sunk)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .when(
+                                                        attach_is_image || attach_is_video,
+                                                        |row| {
+                                                            row.child(
+                                                                svg()
+                                                                    .path(if attach_is_video {
+                                                                        "icons/film.svg"
+                                                                    } else {
+                                                                        "icons/image.svg"
+                                                                    })
+                                                                    .size(px(12.5))
+                                                                    .flex_shrink_0()
+                                                                    .text_color(theme.soft),
+                                                            )
+                                                        },
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .text_color(theme.ink)
+                                                            .child(
+                                                                if attach_is_image
+                                                                    || attach_is_video
+                                                                {
+                                                                    fname.clone()
+                                                                } else {
+                                                                    format!("📎 {fname}")
+                                                                },
+                                                            ),
+                                                    )
+                                                    .when_some(attach_badge, |row, badge| {
+                                                        row.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .px_1p5()
+                                                                .py(px(1.0))
+                                                                .rounded_full()
+                                                                .bg(theme.info_bg)
+                                                                .text_size(px(10.0))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme.info_ink)
+                                                                .child(badge),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("home-clear-attachment")
+                                                    .px_1p5()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .text_color(theme.muted)
+                                                    .on_click(cx.listener(
+                                                        |this, _ev, _window, cx| {
+                                                            this.state.clear_attachment();
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child("×"),
+                                            ),
+                                    )
+                                })
+                                .child(shell.home_composer.clone())
                                 .child(
                                     div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex_shrink_0()
                                         .flex()
                                         .items_center()
+                                        .justify_between()
                                         .gap_2()
                                         .child(
                                             div()
-                                                .id("home-attach-btn")
-                                                .px_2p5()
-                                                .py_1()
-                                                .rounded_full()
-                                                .cursor_pointer()
-                                                .text_sm()
-                                                .text_color(theme.soft)
-                                                .hover(|s| s.bg(theme.sunk).text_color(theme.ink))
-                                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                    this.trigger_file_attach(cx);
-                                                }))
-                                                .child("+"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("home-import-shortcut")
-                                                .px_2p5()
-                                                .py_1()
-                                                .rounded_full()
-                                                .cursor_pointer()
-                                                .text_xs()
-                                                .text_color(theme.soft)
-                                                .hover(|s| s.bg(theme.sunk).text_color(theme.ink))
-                                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                    this.state.open_settings(SettingsTab::Imports);
-                                                    cx.notify();
-                                                }))
-                                                .child("Import"),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(voice_control)
-                                        .child(
-                                            div()
-                                                .id("home-engine-pill")
-                                                .px_3()
-                                                .py_1()
-                                                .rounded_full()
-                                                .cursor_pointer()
                                                 .flex()
                                                 .items_center()
                                                 .gap_1p5()
-                                                .bg(theme.sunk)
-                                                .border_1()
-                                                .border_color(theme.line)
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.ink)
-                                                .hover(|s| s.bg(theme.surface))
-                                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                    this.state.engine_picker_open =
-                                                        !this.state.engine_picker_open;
-                                                    cx.notify();
-                                                }))
-                                                .child(render_harness_inline_icon(
-                                                    active_engine_kind,
-                                                    mode,
-                                                    15.0,
-                                                ))
-                                                .child(format!("{engine_label} ▾")),
+                                                .child(plus_btn)
+                                                .when_some(compact_mode_chip, |row, chip| {
+                                                    row.child(chip)
+                                                }),
                                         )
                                         .child(
                                             div()
-                                                .id("home-composer-send")
-                                                .size(px(32.0))
-                                                .rounded_full()
-                                                .cursor_pointer()
-                                                .bg(if composer_ready {
-                                                    theme.accent
-                                                } else {
-                                                    theme.sunk
-                                                })
-                                                .text_color(if composer_ready {
-                                                    theme.accent_ink
-                                                } else {
-                                                    theme.muted
-                                                })
                                                 .flex()
                                                 .items_center()
-                                                .justify_center()
-                                                .text_sm()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                    let draft = this
-                                                        .home_composer
-                                                        .read(cx)
-                                                        .text()
-                                                        .to_string();
-                                                    this.submit_from_home(draft, cx);
-                                                }))
-                                                .child("↑"),
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .id("home-engine-pill")
+                                                        .max_w(px(180.0))
+                                                        .px_3()
+                                                        .py_1()
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .bg(theme.sunk)
+                                                        .border_1()
+                                                        .border_color(theme.line)
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.ink)
+                                                        .hover(|s| s.bg(theme.surface))
+                                                        .on_click(cx.listener(
+                                                            |this, _ev, _window, cx| {
+                                                                let next =
+                                                                    !this.state.engine_picker_open;
+                                                                this.state.engine_picker_open =
+                                                                    next;
+                                                                if next {
+                                                                    this.state
+                                                                        .composer_plus_menu_open =
+                                                                        false;
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(render_harness_inline_icon(
+                                                            active_engine_kind,
+                                                            mode,
+                                                            15.0,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .child(format!("{engine_label} ▾")),
+                                                        ),
+                                                )
+                                                .child(mic_btn)
+                                                .child(if let Some(talk_btn) = duplex_talk_btn {
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .when(composer_ready, |row| {
+                                                            row.child(send_circle)
+                                                        })
+                                                        .child(talk_btn)
+                                                        .into_any_element()
+                                                } else {
+                                                    send_circle.into_any_element()
+                                                }),
                                         ),
                                 ),
                         )
+                        .child(capabilities_caption)
                 })
                 // Quiet specialist Bot pills (hidden when only the default orchestrator exists)
                 .when(!custom_bot_pills.is_empty(), |el| {
@@ -912,5 +941,18 @@ pub fn render_home(
                     )
                 }),
         )
+        .when(state.composer_plus_menu_open, |el| {
+            el.child(render_composer_plus_menu_overlay(
+                "home",
+                &home_active_caps,
+                home_active_media_mode,
+                state,
+                theme,
+                ComposerPlusAnchor::CenteredHomeComposer,
+                None,
+                false,
+                cx,
+            ))
+        })
         .into_any_element()
 }

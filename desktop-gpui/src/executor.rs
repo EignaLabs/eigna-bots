@@ -5518,8 +5518,8 @@ mod tests {
                     "serving_state": {"expected_seconds": 0, "state": "ready"}
                 },
                 {
-                    "id": "roman-video-v1",
-                    "name": "Roman Studio Video",
+                    "id": "studio-video-v1",
+                    "name": "Studio Video",
                     "business": "media",
                     "readiness": "ready",
                     "serving_state": {"state": "warming", "expected_seconds": 45}
@@ -5544,7 +5544,7 @@ mod tests {
         assert_eq!(base.serving_state.as_deref(), Some("ready"));
         assert_eq!(base.status, "ready");
 
-        let video = models.iter().find(|m| m.id == "roman-video-v1").unwrap();
+        let video = models.iter().find(|m| m.id == "studio-video-v1").unwrap();
         assert_eq!(video.serving_state.as_deref(), Some("warming"));
         assert_eq!(video.status, "warming");
 

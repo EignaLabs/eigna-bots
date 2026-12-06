@@ -6,9 +6,16 @@ import {
   capabilitiesForModel,
   capabilityTags,
   composerPlaceholderForCapabilities,
+  composerPlusMenuItems,
   effectiveMediaMode,
+  EIGNA_MARK_BASE_CROSSINGS,
+  EIGNA_MARK_VIEWBOX,
+  eignaVoiceWavePaths,
+  formatModelCapabilitiesCaption,
   isImageAttachment,
   LIVE_DUPLEX_SELECTED_NOTICE,
+  modelCapabilitiesSummary,
+  nextVideoAspectSize,
   parseCodexModelsCacheModalities,
   parseEignaModelCapabilities,
   textOnlyCapabilities,
@@ -304,7 +311,7 @@ describe("Dynamic ModelCapabilities engine (mobile parity)", () => {
     expect(fromTopLevel[0].capabilities?.videoEdit).toBe(true);
 
     // Explicit `video_edit: false` overrides inferred flags and hides Motion/Swap.
-    const disabled = parseEignaModelCapabilities("roman-video-only", "media", {
+    const disabled = parseEignaModelCapabilities("studio-video-only", "media", {
       video_generation: true,
       video_input: true,
       video_edit: false,
@@ -348,5 +355,79 @@ describe("Dynamic ModelCapabilities engine (mobile parity)", () => {
         consentConfirmed: true,
       })
     ).toEqual({ ok: true });
+  });
+
+  it("gates composer + menu items, Model Capabilities caption, preset cycling, and 7-crossing Eigna voice animation", () => {
+    const textOnly = textOnlyCapabilities();
+    const textMenu = composerPlusMenuItems(textOnly, {
+      includeNewGroup: true,
+      includeImport: true,
+    });
+    expect(textMenu.attachActions.map((i) => i.id)).toEqual([
+      "add_files",
+      "import_sessions",
+      "new_group",
+    ]);
+    expect(textMenu.capabilityActions).toEqual([]);
+    expect(modelCapabilitiesSummary(textOnly)).toEqual(["Text"]);
+    expect(formatModelCapabilitiesCaption(textOnly)).toBe(
+      "Model Capabilities · Text"
+    );
+
+    const mediaCaps = parseEignaModelCapabilities("wl-31-video-v2", "media", {
+      video_generation: true,
+      image_generation: true,
+      image_input: true,
+      video_edit: true,
+    });
+    const mediaMenu = composerPlusMenuItems(mediaCaps, {
+      includeNewGroup: true,
+      includeSpawnBot: true,
+    });
+    expect(mediaMenu.attachActions.map((i) => i.id)).toEqual([
+      "add_files",
+      "add_ref_image",
+      "add_driving_video",
+      "new_group",
+      "spawn_bot",
+    ]);
+    expect(mediaMenu.capabilityActions.map((i) => i.id)).toEqual([
+      "create_video",
+      "motion_transfer",
+      "character_swap",
+      "create_image",
+    ]);
+    expect(formatModelCapabilitiesCaption(mediaCaps)).toBe(
+      "Model Capabilities · Video · Motion · Swap · Image"
+    );
+
+    const duplexCaps = parseEignaModelCapabilities("eigna-voice-duplex", "voice", {
+      audio_duplex: true,
+      image_input: true,
+    });
+    const duplexMenu = composerPlusMenuItems(duplexCaps);
+    expect(duplexMenu.capabilityActions.map((i) => i.id)).toEqual(["talk_live"]);
+    expect(formatModelCapabilitiesCaption(duplexCaps)).toBe(
+      "Model Capabilities · Duplex Voice · Vision"
+    );
+
+    // Aspect preset cycling wraps through all 4 presets.
+    expect(nextVideoAspectSize("480x832")).toBe("832x480");
+    expect(nextVideoAspectSize("832x480")).toBe("1280x720");
+    expect(nextVideoAspectSize("1280x720")).toBe("720x1280");
+    expect(nextVideoAspectSize("720x1280")).toBe("480x832");
+
+    // Official 7-crossing Eigna vesica geometry & animated wave frames.
+    expect(EIGNA_MARK_VIEWBOX).toBe("0 0 433.01 651.8");
+    expect(EIGNA_MARK_BASE_CROSSINGS).toHaveLength(7);
+    const f0 = eignaVoiceWavePaths(0);
+    const f4 = eignaVoiceWavePaths(Math.PI);
+    expect(f0).toHaveLength(7);
+    expect(f4).toHaveLength(7);
+    expect(f0).not.toEqual(f4);
+    for (const d of [...f0, ...f4]) {
+      expect(d.startsWith("M")).toBe(true);
+      expect(d.endsWith("Z")).toBe(true);
+    }
   });
 });

@@ -1133,6 +1133,14 @@ impl VideoAspectPreset {
             other => other,
         }
     }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL
+            .iter()
+            .position(|preset| *preset == self)
+            .unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
 }
 
 pub const VIDEO_DURATION_OPTIONS: [u32; 2] = [3, 5];
@@ -1321,6 +1329,180 @@ impl ModelCapabilities {
             Err("Only live duplex models support real-time audio.".into())
         }
     }
+
+    /// Quiet, human-readable labels for the non-invasive `Model Capabilities` footer beneath the composer.
+    pub fn summary_labels(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.video_gen {
+            out.push("Video");
+        }
+        if self.video_edit {
+            out.push("Motion");
+            out.push("Swap");
+        }
+        if self.image_gen {
+            out.push("Image");
+        }
+        if self.audio_duplex_live {
+            out.push("Duplex Voice");
+        }
+        if self.video_in_native && !self.video_gen {
+            out.push("Video Input");
+        } else if self.video_via_tools && !self.video_gen {
+            out.push("Video Tools");
+        }
+        if self.image_in && !self.supports_media_generation() {
+            out.push("Vision");
+        }
+        if self.audio_file_in && !self.audio_duplex_live {
+            out.push("Audio");
+        }
+        if self.tools {
+            out.push("Tools");
+        }
+        if out.is_empty() && self.text_in {
+            out.push("Text");
+        }
+        out
+    }
+
+    /// Formats the quiet informational caption rendered below the composer card.
+    pub fn capabilities_caption(&self) -> String {
+        format!("Model Capabilities · {}", self.summary_labels().join(" · "))
+    }
+}
+
+/// Action kinds offered inside the composer `+` popover menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerPlusAction {
+    AddPhotosAndFiles,
+    AddReferenceImage,
+    AddDrivingVideo,
+    ImportSessions,
+    NewGroup,
+    SpawnBot,
+    CreateVideo,
+    MotionTransfer,
+    CharacterSwap,
+    CreateImage,
+    TalkLive,
+}
+
+/// Static descriptor for a single row inside the composer `+` popover menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComposerPlusMenuItem {
+    pub action: ComposerPlusAction,
+    pub id_slug: &'static str,
+    pub icon_path: &'static str,
+    pub title: &'static str,
+    pub subtitle: &'static str,
+}
+
+/// Builds `(attach_and_workspace_actions, model_capability_actions)` strictly gated by `caps`.
+pub fn composer_plus_menu_items(
+    caps: &ModelCapabilities,
+    include_spawn_bot: bool,
+) -> (Vec<ComposerPlusMenuItem>, Vec<ComposerPlusMenuItem>) {
+    let mut primary = vec![ComposerPlusMenuItem {
+        action: ComposerPlusAction::AddPhotosAndFiles,
+        id_slug: "add-files",
+        icon_path: "icons/paperclip.svg",
+        title: "Add photos & files",
+        subtitle: "Upload from computer",
+    }];
+
+    if caps.image_in || caps.video_gen || caps.video_edit {
+        primary.push(ComposerPlusMenuItem {
+            action: ComposerPlusAction::AddReferenceImage,
+            id_slug: "add-ref-image",
+            icon_path: "icons/image.svg",
+            title: "Add reference image",
+            subtitle: "Character or first-frame image",
+        });
+    }
+
+    if caps.video_edit {
+        primary.push(ComposerPlusMenuItem {
+            action: ComposerPlusAction::AddDrivingVideo,
+            id_slug: "add-driving-video",
+            icon_path: "icons/film.svg",
+            title: "Add driving video",
+            subtitle: "Performer video for Motion or Swap",
+        });
+    }
+
+    primary.push(ComposerPlusMenuItem {
+        action: ComposerPlusAction::ImportSessions,
+        id_slug: "import-sessions",
+        icon_path: "icons/folder.svg",
+        title: "Import sessions",
+        subtitle: "Bring chats from other tools",
+    });
+
+    primary.push(ComposerPlusMenuItem {
+        action: ComposerPlusAction::NewGroup,
+        id_slug: "new-group",
+        icon_path: "icons/users.svg",
+        title: "New Group",
+        subtitle: "Collaborate with multiple Bots",
+    });
+
+    if include_spawn_bot {
+        primary.push(ComposerPlusMenuItem {
+            action: ComposerPlusAction::SpawnBot,
+            id_slug: "spawn-bot",
+            icon_path: "icons/bot.svg",
+            title: "Spawn Bot",
+            subtitle: "Create a specialist Bot",
+        });
+    }
+
+    let mut capabilities = Vec::new();
+    if caps.video_gen {
+        capabilities.push(ComposerPlusMenuItem {
+            action: ComposerPlusAction::CreateVideo,
+            id_slug: "cap-video",
+            icon_path: "icons/film.svg",
+            title: "Create video",
+            subtitle: "Generate a video clip",
+        });
+    }
+    if caps.video_edit {
+        capabilities.push(ComposerPlusMenuItem {
+            action: ComposerPlusAction::MotionTransfer,
+            id_slug: "cap-motion",
+            icon_path: "icons/play.svg",
+            title: "Motion transfer",
+            subtitle: "Animate character from a video",
+        });
+        capabilities.push(ComposerPlusMenuItem {
+            action: ComposerPlusAction::CharacterSwap,
+            id_slug: "cap-swap",
+            icon_path: "icons/users.svg",
+            title: "Character swap",
+            subtitle: "Swap character into a video",
+        });
+    }
+    if caps.image_gen {
+        capabilities.push(ComposerPlusMenuItem {
+            action: ComposerPlusAction::CreateImage,
+            id_slug: "cap-image",
+            icon_path: "icons/image.svg",
+            title: "Create image",
+            subtitle: "Generate a still image",
+        });
+    }
+    if caps.audio_duplex_live {
+        capabilities.push(ComposerPlusMenuItem {
+            action: ComposerPlusAction::TalkLive,
+            id_slug: "cap-talk-live",
+            icon_path: crate::theme::EIGNA_MARK_ICON_PATH,
+            title: "Talk live",
+            subtitle: "Real-time full-duplex voice",
+        });
+    }
+
+    (primary, capabilities)
 }
 
 /// Returns true when a JSON `techniques` array includes a consented character motion or swap technique.

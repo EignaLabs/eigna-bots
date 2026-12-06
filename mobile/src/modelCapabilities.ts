@@ -123,6 +123,183 @@ export function capabilityTags(caps: ModelCapabilities): string[] {
   return out;
 }
 
+export function nextVideoAspectSize(currentSize: string): string {
+  const idx = VIDEO_ASPECT_PRESETS.findIndex((p) => p.size === currentSize.trim());
+  const nextIdx = idx < 0 ? 0 : (idx + 1) % VIDEO_ASPECT_PRESETS.length;
+  return VIDEO_ASPECT_PRESETS[nextIdx]?.size ?? VIDEO_ASPECT_PRESETS[0].size;
+}
+
+export function modelCapabilitiesSummary(caps: ModelCapabilities): string[] {
+  const out: string[] = [];
+  if (caps.videoGen) out.push("Video");
+  if (caps.videoEdit) {
+    out.push("Motion");
+    out.push("Swap");
+  }
+  if (caps.imageGen) out.push("Image");
+  if (caps.audioDuplexLive) out.push("Duplex Voice");
+  if (caps.videoInNative && !caps.videoGen) out.push("Video Input");
+  else if (caps.videoViaTools && !caps.videoGen) out.push("Video Tools");
+  if (caps.imageIn && !supportsMediaGeneration(caps)) out.push("Vision");
+  if (caps.audioFileIn && !caps.audioDuplexLive) out.push("Audio");
+  if (caps.tools) out.push("Tools");
+  if (out.length === 0 && caps.textIn) out.push("Text");
+  return out;
+}
+
+export function formatModelCapabilitiesCaption(caps: ModelCapabilities): string {
+  return `Model Capabilities · ${modelCapabilitiesSummary(caps).join(" · ")}`;
+}
+
+export type ComposerPlusActionId =
+  | "add_files"
+  | "add_ref_image"
+  | "add_driving_video"
+  | "import_sessions"
+  | "new_group"
+  | "spawn_bot"
+  | "create_video"
+  | "motion_transfer"
+  | "character_swap"
+  | "create_image"
+  | "talk_live";
+
+export interface ComposerPlusMenuItem {
+  readonly id: ComposerPlusActionId;
+  readonly title: string;
+  readonly subtitle: string;
+}
+
+export function composerPlusMenuItems(
+  caps: ModelCapabilities,
+  options?: {
+    includeFiles?: boolean;
+    includeImport?: boolean;
+    includeNewGroup?: boolean;
+    includeSpawnBot?: boolean;
+  }
+): {
+  attachActions: ComposerPlusMenuItem[];
+  capabilityActions: ComposerPlusMenuItem[];
+} {
+  const attachActions: ComposerPlusMenuItem[] = [];
+  if (options?.includeFiles !== false) {
+    attachActions.push({
+      id: "add_files",
+      title: "Add photos & files",
+      subtitle: "Upload from device",
+    });
+  }
+  if (caps.imageIn || caps.videoGen || caps.videoEdit) {
+    attachActions.push({
+      id: "add_ref_image",
+      title: "Add reference image",
+      subtitle: "Character or first-frame image",
+    });
+  }
+  if (caps.videoEdit) {
+    attachActions.push({
+      id: "add_driving_video",
+      title: "Add driving video",
+      subtitle: "Performer video for Motion or Swap",
+    });
+  }
+  if (options?.includeImport) {
+    attachActions.push({
+      id: "import_sessions",
+      title: "Import sessions",
+      subtitle: "Bring chats from other tools",
+    });
+  }
+  if (options?.includeNewGroup) {
+    attachActions.push({
+      id: "new_group",
+      title: "New Group",
+      subtitle: "Collaborate with multiple Bots",
+    });
+  }
+  if (options?.includeSpawnBot) {
+    attachActions.push({
+      id: "spawn_bot",
+      title: "Spawn Bot",
+      subtitle: "Create a specialist Bot",
+    });
+  }
+
+  const capabilityActions: ComposerPlusMenuItem[] = [];
+  if (caps.videoGen) {
+    capabilityActions.push({
+      id: "create_video",
+      title: "Create video",
+      subtitle: "Generate a video clip",
+    });
+  }
+  if (caps.videoEdit) {
+    capabilityActions.push({
+      id: "motion_transfer",
+      title: "Motion transfer",
+      subtitle: "Animate character from a video",
+    });
+    capabilityActions.push({
+      id: "character_swap",
+      title: "Character swap",
+      subtitle: "Swap character into a video",
+    });
+  }
+  if (caps.imageGen) {
+    capabilityActions.push({
+      id: "create_image",
+      title: "Create image",
+      subtitle: "Generate a still image",
+    });
+  }
+  if (caps.audioDuplexLive) {
+    capabilityActions.push({
+      id: "talk_live",
+      title: "Talk live",
+      subtitle: "Real-time full-duplex voice",
+    });
+  }
+
+  return { attachActions, capabilityActions };
+}
+
+export const EIGNA_MARK_VIEWBOX = "0 0 433.01 651.8";
+
+export const EIGNA_MARK_BASE_CROSSINGS: readonly string[] = [
+  "M120.76 25.9L216.51 51.8L312.25 25.9L216.51 0Z",
+  "M48.96 125.9L216.51 151.18L384.06 125.9L216.51 100.62Z",
+  "M11.71 225.9L216.51 251.09L421.31 225.9L216.51 200.71Z",
+  "M0 325.9L216.51 351.07L433.01 325.9L216.51 300.73Z",
+  "M11.71 425.9L216.51 451.09L421.31 425.9L216.51 400.71Z",
+  "M48.96 525.9L216.51 551.18L384.06 525.9L216.51 500.62Z",
+  "M120.76 625.9L216.51 651.8L312.25 625.9L216.51 600Z",
+] as const;
+
+const EIGNA_CROSSING_GEOMETRY: readonly [number, number, number][] = [
+  [25.9, 95.745, 25.9],
+  [125.9, 167.55, 25.28],
+  [225.9, 204.8, 25.19],
+  [325.9, 216.505, 25.17],
+  [425.9, 204.8, 25.19],
+  [525.9, 167.55, 25.28],
+  [625.9, 95.745, 25.9],
+];
+
+export function eignaVoiceWavePaths(phaseRad: number): string[] {
+  const cx = 216.51;
+  return EIGNA_CROSSING_GEOMETRY.map(([cy, hw, hh], i) => {
+    const wave = 0.5 + 0.5 * Math.sin(phaseRad - i * 0.85);
+    const sx = 0.54 + 0.46 * wave;
+    const sy = 0.82 + 0.18 * wave;
+    const left = Math.max(0, cx - hw * sx);
+    const right = Math.min(433.01, cx + hw * sx);
+    const top = Math.max(0, cy - hh * sy);
+    const bottom = Math.min(651.8, cy + hh * sy);
+    return `M${left.toFixed(2)} ${cy.toFixed(2)}L${cx.toFixed(2)} ${bottom.toFixed(2)}L${right.toFixed(2)} ${cy.toFixed(2)}L${cx.toFixed(2)} ${top.toFixed(2)}Z`;
+  });
+}
+
 export function normalizedFileExtension(pathOrExt: string): string {
   const trimmed = pathOrExt.trim();
   if (!trimmed) return "";
