@@ -491,7 +491,7 @@ pub fn parse_ask_bot_directives(
         .iter()
         .filter(|b| b.id != caller_bot_id && !b.name.trim().is_empty())
         .collect();
-    bots_sorted.sort_by(|a, b| b.name.len().cmp(&a.name.len()));
+    bots_sorted.sort_by_key(|a| std::cmp::Reverse(a.name.len()));
 
     // ASCII lowercasing guarantees identical byte offsets with `text` for all UTF-8 inputs.
     let lower = text.to_ascii_lowercase();

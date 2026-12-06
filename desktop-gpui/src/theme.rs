@@ -594,8 +594,10 @@ mod tests {
             let slice = &data[name + storage_off + off..name + storage_off + off + len];
             let decoded = if pid == 0 || pid == 3 {
                 let units: Vec<u16> = slice
-                    .chunks_exact(2)
-                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_be_bytes(*c))
                     .collect();
                 String::from_utf16(&units).ok()
             } else if pid == 1 {

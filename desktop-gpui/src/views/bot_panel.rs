@@ -222,7 +222,7 @@ pub fn extract_panel_files_with_workspace_dir(
                     len,
                 ));
             }
-            disk_files.sort_by(|a, b| b.0.cmp(&a.0));
+            disk_files.sort_by_key(|a| std::cmp::Reverse(a.0));
             for (_, fname, full_path, len) in disk_files.into_iter().take(40) {
                 if seen.insert(fname.to_ascii_lowercase()) {
                     let size_note = if len >= 1_048_576 {
