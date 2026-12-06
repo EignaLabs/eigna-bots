@@ -77,7 +77,7 @@ export function scrubForLearning(input: string): ScrubbedResult {
 
   // Prefixed API keys & tokens
   replacePattern(
-    /\b(?:eigna_sk_|sk-ant-|sk-proj-|sk-or-v1-|xai-|ghp_|gho_|github_pat_|AKIA[A-Z0-9]{16}|AIza[A-Za-z0-9_-]{20,}|xox[bp]-|sk-[A-Za-z0-9_-]{16,})[A-Za-z0-9._-]*/g,
+    /\b(?:(?:eigna_sk_|eigna_pq1_[A-Za-z0-9_-]{10,}|eigna_dlg_[A-Za-z0-9_-]{6,}|sk-ant-|sk-proj-|sk-or-v1-|xai-|ghp_|gho_|github_pat_|AKIA[A-Z0-9]{16}|AIza[A-Za-z0-9_-]{20,}|xox[bp]-|sk-[A-Za-z0-9_-]{16,})[A-Za-z0-9._-]*|eigna_[0-9a-fA-F]{64}\b)/g,
     "SECRET",
     () => {
       hadSecrets = true;

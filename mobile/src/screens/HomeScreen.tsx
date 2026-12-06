@@ -15,8 +15,11 @@ import {
   SpeedTier,
 } from "../lib/gatewayApi";
 import {
+  AUDIO_TRANSCRIPTION_NOTICE,
   capabilitiesForModel,
+  LIVE_DUPLEX_SELECTED_NOTICE,
   MediaGenMode,
+  validateLiveDuplex,
   VideoDurationSeconds,
 } from "../modelCapabilities";
 import { FONTS } from "../theme/tokens";
@@ -49,6 +52,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const [videoSeconds, setVideoSeconds] = useState<VideoDurationSeconds>(3);
   const [liveDuplexActive, setLiveDuplexActive] = useState(false);
   const [voiceDictationActive, setVoiceDictationActive] = useState(false);
+  const [composerNotice, setComposerNotice] = useState<string | null>(null);
 
   const modelLabel = effectiveModelLabelForCoworker(
     state,
@@ -110,14 +114,35 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         onChangeVideoSeconds={setVideoSeconds}
         liveDuplexActive={activeCapabilities.audioDuplexLive && liveDuplexActive}
         onToggleLiveDuplex={() => {
-          setLiveDuplexActive((prev) => !prev);
+          if (liveDuplexActive) {
+            setLiveDuplexActive(false);
+            setComposerNotice(null);
+            return;
+          }
+          const check = validateLiveDuplex(activeCapabilities);
+          if (!check.ok) {
+            setLiveDuplexActive(false);
+            setComposerNotice(check.error);
+            return;
+          }
+          setLiveDuplexActive(true);
           setVoiceDictationActive(false);
+          setComposerNotice(LIVE_DUPLEX_SELECTED_NOTICE);
         }}
         voiceDictationActive={voiceDictationActive}
         onToggleDictation={() => {
-          setVoiceDictationActive((prev) => !prev);
+          const next = !voiceDictationActive;
+          setVoiceDictationActive(next);
           setLiveDuplexActive(false);
+          setComposerNotice(next ? AUDIO_TRANSCRIPTION_NOTICE : null);
         }}
+        notice={
+          composerNotice === LIVE_DUPLEX_SELECTED_NOTICE &&
+          !activeCapabilities.audioDuplexLive
+            ? null
+            : composerNotice
+        }
+        onDismissNotice={() => setComposerNotice(null)}
       />
 
       {/* Quiet specialist Bot pills (hidden when only the default orchestrator exists) */}

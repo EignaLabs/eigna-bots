@@ -508,9 +508,10 @@ jobs:
 
           published_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           release_notes = (
-              f"Eigna Bots v{version}: dynamic model capabilities and composer gating, "
-              "native video and image generation, encrypted local storage with OS keychain vault, "
-              "3-column Bots and Groups roster, and official Apple Developer ID signed and notarized macOS release."
+              f"Eigna Bots v{version}: multiline word-wrapped composer with inline caret and click-to-place cursor, "
+              "expanded API key prefix redaction, automatic image resizing for large reference images, "
+              "DICOM medical image support, improved model serving status parsing, "
+              "and official Apple Developer ID signed and notarized macOS release."
           )
 
           platforms = {}
@@ -578,12 +579,13 @@ jobs:
         run: |
           set -euo pipefail
           cat > release-assets/RELEASE_NOTES.md <<EOF
-          Native GPU-accelerated Eigna Bots v${VERSION} release.
+          Native GPU-accelerated Eigna Bots v${VERSION} patch release.
 
           - Official Apple Developer ID signed, notarized, and stapled macOS Apple Silicon (.dmg)
-          - Dynamic model capabilities, composer gating, and native video and image generation
-          - Encrypted local state with OS keychain vault and 3-column Bots and Groups roster
-          - Animated per-harness effort bar, curated font pack, and UTF-8 crash protection
+          - Multiline composer word wrapping, inline caret, single-line horizontal scroll, bounds clipping, and click-to-place cursor
+          - Expanded Privacy Shield redaction across all Eigna API key prefixes
+          - Automatic resizing for oversized reference images and DICOM medical imaging support
+          - Improved object-shaped model serving status parsing and clearer voice mode copy
           - Verified SHA-256 checksums in \`SHA256SUMS.txt\` and auto-updater \`manifest.json\`
           EOF
 

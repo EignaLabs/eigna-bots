@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { parseEignaModelsResponse } from "../src/lib/gatewayApi";
 import {
+  AUDIO_TRANSCRIPTION_NOTICE,
   capabilitiesForModel,
   capabilityTags,
   composerPlaceholderForCapabilities,
   effectiveMediaMode,
+  isImageAttachment,
+  LIVE_DUPLEX_SELECTED_NOTICE,
   parseCodexModelsCacheModalities,
   parseEignaModelCapabilities,
   textOnlyCapabilities,
@@ -193,5 +196,37 @@ describe("Dynamic ModelCapabilities engine (mobile parity)", () => {
       "720x1280",
     ]);
     expect([...VIDEO_DURATION_OPTIONS]).toEqual([3, 5]);
+  });
+
+  it("classifies .dcm and .dicom files as medical images and provides honest voice notices", () => {
+    expect(isImageAttachment("chest_pa.dcm")).toBe(true);
+    expect(isImageAttachment("/studies/scan_001.DICOM")).toBe(true);
+
+    const xrayCaps = parseEignaModelCapabilities("xray-demo");
+    expect(xrayCaps.imageIn).toBe(true);
+    expect(validateAttachment(xrayCaps, "chest_pa.dcm")).toEqual({
+      ok: true,
+      route: "direct",
+    });
+    expect(validateAttachment(xrayCaps, "study/scan.dicom")).toEqual({
+      ok: true,
+      route: "direct",
+    });
+
+    const textOnly = textOnlyCapabilities();
+    const dcmErr = validateAttachment(textOnly, "chest_pa.dcm");
+    expect(dcmErr.ok).toBe(false);
+    if (!dcmErr.ok) {
+      expect(dcmErr.error).toContain("doesn't accept images");
+    }
+    const dicomErr = validateAttachment(textOnly, "study.dicom");
+    expect(dicomErr.ok).toBe(false);
+
+    expect(LIVE_DUPLEX_SELECTED_NOTICE).toContain("real-time mic streaming finishes connecting");
+    expect(AUDIO_TRANSCRIPTION_NOTICE).toContain("/v1/audio/transcriptions");
+    expect(LIVE_DUPLEX_SELECTED_NOTICE).not.toContain("--");
+    expect(LIVE_DUPLEX_SELECTED_NOTICE).not.toContain("\u2014");
+    expect(AUDIO_TRANSCRIPTION_NOTICE).not.toContain("--");
+    expect(AUDIO_TRANSCRIPTION_NOTICE).not.toContain("\u2014");
   });
 });

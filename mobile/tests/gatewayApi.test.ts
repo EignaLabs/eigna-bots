@@ -547,4 +547,45 @@ describe("Eigna Gateway API client (recorded mocks only)", () => {
     expect(capturedHeaders[PQ_AUTH_HEADER_NAMES.auth]).toBe(PQ_AUTH_SCHEME_V1);
     expect(capturedHeaders.Authorization).toBeUndefined();
   });
+
+  it("parses both string and object-shaped serving_state payloads on GET /v1/models", () => {
+    const raw = JSON.stringify({
+      object: "list",
+      data: [
+        {
+          id: "eigna-base",
+          variant: "base",
+          readiness: "ready",
+          serving_state: { expected_seconds: 0, state: "ready" },
+        },
+        {
+          id: "roman-video-v1",
+          business: "media",
+          readiness: "ready",
+          serving_state: { state: "warming", expected_seconds: 45 },
+        },
+        {
+          id: "xray-demo",
+          business: "healthcare",
+          serving_state: { state: "asleep", expected_seconds: 90 },
+        },
+        {
+          id: "legacy-string-state",
+          business: "coding",
+          serving_state: "ready",
+        },
+      ],
+    });
+
+    const models = parseEignaModelsResponse(raw);
+    const byId = new Map(models.map((m) => [m.id, m]));
+    expect(byId.get("eigna-base")?.servingState).toBe("ready");
+    expect(byId.get("eigna-base")?.status).toBe("ready");
+    expect(byId.get("roman-video-v1")?.servingState).toBe("warming");
+    expect(byId.get("roman-video-v1")?.status).toBe("warming");
+    expect(byId.get("xray-demo")?.servingState).toBe("asleep");
+    expect(byId.get("xray-demo")?.status).toBe("asleep");
+    expect(byId.get("legacy-string-state")?.servingState).toBe("ready");
+    expect(byId.get("legacy-string-state")?.status).toBe("ready");
+  });
 });

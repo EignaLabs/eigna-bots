@@ -632,10 +632,15 @@ export function parseEignaModelsResponse(rawText: string): ModelItem[] {
       }
     }
 
-    const servingState =
-      typeof item.serving_state === "string" && item.serving_state.trim()
-        ? item.serving_state.trim()
-        : null;
+    let servingState: string | null = null;
+    if (typeof item.serving_state === "string" && item.serving_state.trim()) {
+      servingState = item.serving_state.trim();
+    } else if (item.serving_state && typeof item.serving_state === "object") {
+      const stateVal = (item.serving_state as Record<string, unknown>).state;
+      if (typeof stateVal === "string" && stateVal.trim()) {
+        servingState = stateVal.trim();
+      }
+    }
 
     const missing = Array.isArray(item.missing)
       ? item.missing

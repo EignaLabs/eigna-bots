@@ -154,4 +154,23 @@ describe("Cross-Harness Auto-Learning Capture (collector -> Bucket -> v(n+1))", 
     await clearStoredLearningObservations(store);
     expect(await loadLearningObservations(store)).toEqual([]);
   });
+
+  it("scrubs all production Eigna API key prefixes without false positives", () => {
+    const legacyHex = `eigna_${"0123456789abcdef".repeat(4)}`;
+    const sample = [
+      "eigna_sk_live_9876543210abcdef",
+      "eigna_pq1_AbCdEf0123456789_-xyz1234",
+      "eigna_dlg_0123456789abcdef",
+      legacyHex,
+      "eigna_model_v1",
+    ].join(" ");
+    const res = scrubForLearning(sample);
+    expect(res.hadSecrets).toBe(true);
+    expect(res.redactionCount).toBe(4);
+    expect(res.text).not.toContain("eigna_sk_");
+    expect(res.text).not.toContain("eigna_pq1_");
+    expect(res.text).not.toContain("eigna_dlg_");
+    expect(res.text).not.toContain(legacyHex);
+    expect(res.text).toContain("eigna_model_v1");
+  });
 });

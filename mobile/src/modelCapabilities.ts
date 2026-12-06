@@ -98,9 +98,24 @@ export function normalizedFileExtension(pathOrExt: string): string {
   return ext.trim().replace(/^\.+/, "").toLowerCase();
 }
 
-const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "gif", "bmp", "heic"]);
+const IMAGE_EXTS = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "webp",
+  "gif",
+  "bmp",
+  "heic",
+  "dcm",
+  "dicom",
+]);
 const VIDEO_EXTS = new Set(["mp4", "mov", "webm", "mkv", "m4v", "avi"]);
 const AUDIO_EXTS = new Set(["wav", "mp3", "m4a", "ogg", "flac", "aac"]);
+
+export const LIVE_DUPLEX_SELECTED_NOTICE =
+  "Live Duplex voice mode selected. Attach an audio clip or use text while real-time mic streaming finishes connecting.";
+export const AUDIO_TRANSCRIPTION_NOTICE =
+  "Audio transcription uses /v1/audio/transcriptions. Attach a .wav or .mp3 clip.";
 
 export function isImageAttachment(pathOrExt: string): boolean {
   return IMAGE_EXTS.has(normalizedFileExtension(pathOrExt));
@@ -233,6 +248,8 @@ export function parseEignaModelCapabilities(
     biz === "vision" ||
     id.includes("vision") ||
     id.includes("radiology") ||
+    id.includes("xray") ||
+    id.includes("x-ray") ||
     id.includes("vlm") ||
     id.includes("multimodal") ||
     id.includes("omni");

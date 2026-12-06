@@ -1140,7 +1140,7 @@ pub fn normalized_file_extension(path_or_ext: &str) -> String {
 pub fn is_image_attachment(path_or_ext: &str) -> bool {
     matches!(
         normalized_file_extension(path_or_ext).as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "heic"
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "heic" | "dcm" | "dicom"
     )
 }
 
@@ -1315,6 +1315,8 @@ pub fn parse_eigna_model_capabilities(
         || biz == "vision"
         || id.contains("vision")
         || id.contains("radiology")
+        || id.contains("xray")
+        || id.contains("x-ray")
         || id.contains("vlm")
         || id.contains("multimodal")
         || id.contains("omni");
@@ -3320,5 +3322,28 @@ model = "ignored-section-model"
         assert_eq!(VideoAspectPreset::Hd720p16x9.wire_size(), "1280x720");
         assert_eq!(VideoAspectPreset::Hd720p9x16.wire_size(), "720x1280");
         assert_eq!(VideoAspectPreset::badge_for_size("480x832"), "9:16");
+
+        // Radiology DICOM attachments (.dcm / .dicom) are accepted by vision/radiology models
+        // and blocked cleanly on text-only models.
+        assert!(is_image_attachment("chest_pa.dcm"));
+        assert!(is_image_attachment("/studies/scan_001.DICOM"));
+        let xray_caps = parse_eigna_model_capabilities("xray-demo", None, None);
+        assert!(xray_caps.image_in);
+        assert_eq!(
+            xray_caps.validate_attachment("chest_pa.dcm"),
+            Ok(AttachmentRoute::Direct)
+        );
+        assert_eq!(
+            xray_caps.validate_attachment("/studies/scan_001.dicom"),
+            Ok(AttachmentRoute::Direct)
+        );
+        assert!(text_only
+            .validate_attachment("chest_pa.dcm")
+            .unwrap_err()
+            .contains("doesn't accept images"));
+        assert!(text_only
+            .validate_attachment("study.dicom")
+            .unwrap_err()
+            .contains("doesn't accept images"));
     }
 }

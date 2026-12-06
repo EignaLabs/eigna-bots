@@ -240,7 +240,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 { color: liveDuplexActive ? theme.okInk : theme.ink },
               ]}
             >
-              {liveDuplexActive ? "Live Duplex · On" : "Live Duplex"}
+              {liveDuplexActive ? "Live Duplex · Selected" : "Live Duplex"}
             </Text>
           </Pressable>
         ) : onToggleDictation ? (
@@ -261,7 +261,7 @@ export const Composer: React.FC<ComposerProps> = ({
                 { color: voiceDictationActive ? theme.infoInk : theme.soft },
               ]}
             >
-              {voiceDictationActive ? "Dictating..." : "Dictate"}
+              {voiceDictationActive ? "Dictate · Clip" : "Dictate"}
             </Text>
           </Pressable>
         ) : null}

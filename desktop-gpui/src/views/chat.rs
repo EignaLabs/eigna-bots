@@ -1231,7 +1231,7 @@ pub(crate) fn render_voice_mode_control(
                 theme.muted
             }))
             .child(if active {
-                "Live Duplex · On"
+                "Live Duplex · Selected"
             } else {
                 "Live Duplex"
             })
@@ -1263,7 +1263,7 @@ pub(crate) fn render_voice_mode_control(
             .on_click(cx.listener(|this, _ev, _window, cx| {
                 this.toggle_dictation_action(cx);
             }))
-            .child(if active { "Dictating…" } else { "Dictate" })
+            .child(if active { "Dictate · Clip" } else { "Dictate" })
             .into_any_element()
     }
 }
@@ -4190,6 +4190,7 @@ pub fn render_chat(
                     div()
                         .w(px(640.0))
                         .max_w_full()
+                        .min_w_0()
                         .p_3p5()
                         .rounded(px(20.0))
                         .bg(theme.surface_2)

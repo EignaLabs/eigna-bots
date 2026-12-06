@@ -411,8 +411,16 @@ fn find_pem_blocks(input: &str, spans: &mut Vec<ReplacementSpan>) {
 }
 
 fn find_prefixed_secrets(input: &str, spans: &mut Vec<ReplacementSpan>) {
-    let prefixes: [(&str, usize, &'static str, Sensitivity); 13] = [
+    let prefixes: [(&str, usize, &'static str, Sensitivity); 16] = [
         ("eigna_sk_", 12, "Eigna API key", Sensitivity::Sensitive),
+        ("eigna_pq1_", 20, "Eigna PQ API key", Sensitivity::Sensitive),
+        (
+            "eigna_dlg_",
+            16,
+            "Eigna delegation token",
+            Sensitivity::Sensitive,
+        ),
+        ("eigna_", 70, "Eigna API key", Sensitivity::Sensitive),
         ("sk-ant-", 16, "Anthropic API key", Sensitivity::Sensitive),
         ("sk-proj-", 16, "OpenAI project key", Sensitivity::Sensitive),
         (
@@ -455,6 +463,11 @@ fn find_prefixed_secrets(input: &str, spans: &mut Vec<ReplacementSpan>) {
                     && input.as_bytes()[start + 4..end]
                         .iter()
                         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            } else if prefix == "eigna_" {
+                len == 70
+                    && input.as_bytes()[start + 6..start + 70]
+                        .iter()
+                        .all(|b| b.is_ascii_hexdigit())
             } else {
                 len >= min_len
             };
@@ -1025,5 +1038,47 @@ mod tests {
         // Eigna encrypted model (non-external) -> allowed unmasked!
         let viol4_eigna = policy.evaluate(phi, &v4, false);
         assert!(viol4_eigna.is_empty());
+    }
+
+    #[test]
+    fn redacts_all_production_eigna_key_prefixes_without_false_positives() {
+        let sk_key = "eigna_sk_live_9876543210abcdef";
+        let pq_key = "eigna_pq1_AbCdEf0123456789_-xyz1234";
+        let dlg_key = "eigna_dlg_0123456789abcdef";
+        let legacy_hex = "eigna_0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdef";
+        assert_eq!(legacy_hex.len(), 70);
+
+        let prompt =
+            format!("Keys: {sk_key}, {pq_key}, {dlg_key}, and {legacy_hex} for eigna_model_v1.");
+        let verdict = scan_prompt(&prompt);
+        assert_eq!(verdict.sensitivity, Sensitivity::Sensitive);
+        assert_eq!(verdict.redacted_count(), 4);
+        assert!(!verdict.redacted_text.contains(sk_key));
+        assert!(!verdict.redacted_text.contains(pq_key));
+        assert!(!verdict.redacted_text.contains(dlg_key));
+        assert!(!verdict.redacted_text.contains(legacy_hex));
+        assert!(verdict.redacted_text.contains("[EIGNA_SECRET_1]"));
+        assert!(verdict.redacted_text.contains("[EIGNA_SECRET_2]"));
+        assert!(verdict.redacted_text.contains("[EIGNA_SECRET_3]"));
+        assert!(verdict.redacted_text.contains("[EIGNA_SECRET_4]"));
+        assert!(verdict.redacted_text.contains("eigna_model_v1"));
+        assert_eq!(
+            restore_tokens(&verdict.redacted_text, &verdict.token_map),
+            prompt
+        );
+
+        // Non-secret identifiers and non-64-hex legacy strings must stay Public.
+        let safe = scan_prompt(
+            "Use eigna_model_v1 with eigna_base or eigna_not_hex_0123456789abcdef0123456789abcdef0123456789abcdef012345.",
+        );
+        assert_eq!(safe.sensitivity, Sensitivity::Public);
+        assert!(safe.findings.is_empty());
+        assert!(safe.token_map.is_empty());
+
+        // 65 hex characters after `eigna_` must not match exact 64-hex legacy keys.
+        let too_long_hex = format!("token eigna_{}a", "f".repeat(64));
+        let v_long = scan_prompt(&too_long_hex);
+        assert_eq!(v_long.sensitivity, Sensitivity::Public);
+        assert!(v_long.token_map.is_empty());
     }
 }

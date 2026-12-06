@@ -635,6 +635,7 @@ pub fn render_home(
 
                     div()
                         .w_full()
+                        .min_w_0()
                         .p_4()
                         .rounded(px(20.0))
                         .bg(theme.surface_2)

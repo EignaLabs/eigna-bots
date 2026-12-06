@@ -68,7 +68,6 @@ use crate::vm_runtime::{
 use crate::zk_data::{
     reveal_recovery_secret_from_dir, SystemPasskeyVerifier, ZkRecordKind, REVEALED_SECRET_TTL_SECS,
 };
-use base64::Engine as _;
 use gpui::{
     div, img, prelude::*, px, rgba, svg, AnyElement, ClipboardItem, Context, Entity, FocusHandle,
     Focusable, FontWeight, IntoElement, KeyDownEvent, ObjectFit, PathPromptOptions, Render, Rgba,
@@ -203,6 +202,12 @@ fn parse_start_theme() -> Option<ThemeMode> {
         _ => None,
     }
 }
+
+const LIVE_DUPLEX_SELECTED_BANNER: &str = "Live Duplex voice mode selected. Attach an audio clip or use text while real-time mic streaming finishes connecting.";
+const LIVE_DUPLEX_OFF_BANNER: &str = "Live Duplex voice mode turned off.";
+const DICTATION_SELECTED_BANNER: &str =
+    "Audio transcription uses /v1/audio/transcriptions. Attach a .wav or .mp3 clip.";
+const DICTATION_OFF_BANNER: &str = "Audio transcription mode turned off.";
 
 impl EignaBotsShell {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -1627,10 +1632,10 @@ impl EignaBotsShell {
         let caps = self.state.active_composer_capabilities();
         match self.state.toggle_live_duplex(&caps) {
             Ok(true) => {
-                self.state.status_banner = Some("Live Duplex audio session active.".into());
+                self.state.status_banner = Some(LIVE_DUPLEX_SELECTED_BANNER.into());
             }
             Ok(false) => {
-                self.state.status_banner = Some("Live Duplex audio paused.".into());
+                self.state.status_banner = Some(LIVE_DUPLEX_OFF_BANNER.into());
             }
             Err(err) => {
                 self.state.status_banner = Some(err);
@@ -1643,10 +1648,9 @@ impl EignaBotsShell {
         self.state.voice_dictation_active = !self.state.voice_dictation_active;
         if self.state.voice_dictation_active {
             self.state.live_duplex_active = false;
-            self.state.status_banner =
-                Some("Mic dictation ready (/v1/audio/transcriptions).".into());
+            self.state.status_banner = Some(DICTATION_SELECTED_BANNER.into());
         } else {
-            self.state.status_banner = Some("Mic dictation stopped.".into());
+            self.state.status_banner = Some(DICTATION_OFF_BANNER.into());
         }
         cx.notify();
     }
@@ -3030,6 +3034,7 @@ impl EignaBotsShell {
                 match picked {
                     Ok(Some((name, snippet, path_str, ref_image_b64))) => {
                         let caps = shell.state.active_composer_capabilities();
+                        let has_ref_image = ref_image_b64.is_some();
                         match shell.state.stage_attachment_with_capabilities(
                             name.clone(),
                             snippet,
@@ -3044,7 +3049,7 @@ impl EignaBotsShell {
                             Ok(AttachmentRoute::Direct) => {
                                 let in_video_mode = shell.state.effective_media_mode(&caps)
                                     == Some(MediaGenMode::Video)
-                                    && is_image_attachment(&name);
+                                    && has_ref_image;
                                 shell.state.status_banner = Some(if in_video_mode {
                                     format!("Attached {name} as reference frame.")
                                 } else {
@@ -3723,20 +3728,20 @@ pub fn read_attached_file_snippet(path: &Path) -> Result<(String, String), Strin
     Ok((name, snippet))
 }
 
-/// Reads an attached file for the composer, also encoding image files (<= 12 MiB) to base64
-/// for Image-to-Video reference frames.
+/// Reads an attached file for the composer, encoding raster image files to base64
+/// (downscaling images over 5 MB client-side) for Image-to-Video reference frames.
 pub fn read_attached_file_for_composer(
     path: &Path,
 ) -> Result<(String, String, String, Option<String>), String> {
     let (name, snippet) = read_attached_file_snippet(path)?;
     let path_str = path.to_string_lossy().to_string();
-    let ref_b64 = if is_image_attachment(&name) {
+    let is_dicom = matches!(
+        crate::engines::normalized_file_extension(&name).as_str(),
+        "dcm" | "dicom"
+    );
+    let ref_b64 = if is_image_attachment(&name) && !is_dicom {
         let bytes = std::fs::read(path).map_err(|err| format!("Could not read {name}: {err}"))?;
-        if bytes.len() <= 12 * 1024 * 1024 {
-            Some(base64::engine::general_purpose::STANDARD.encode(&bytes))
-        } else {
-            None
-        }
+        Some(crate::executor::encode_reference_image_b64(&bytes)?)
     } else {
         None
     };
@@ -7279,5 +7284,63 @@ mod tests {
             handoff_poll_error_decision("Sign-in check returned HTTP 500.", 2);
         assert_eq!(backoff_500, 0);
         assert!(detail_500.unwrap_or_default().contains("HTTP 500"));
+    }
+
+    #[test]
+    fn read_attached_file_for_composer_resizes_large_images_errors_on_corrupt_and_allows_dicom() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "eigna-bots-ref-img-test-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Small PNG encodes directly.
+        let small_path = dir.join("small.png");
+        let small_img = image::RgbImage::from_pixel(8, 8, image::Rgb([10, 20, 30]));
+        let mut small_png = Vec::new();
+        image::DynamicImage::ImageRgb8(small_img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut small_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        std::fs::write(&small_path, &small_png).unwrap();
+        let (name, _snippet, _p, ref_b64) = read_attached_file_for_composer(&small_path).unwrap();
+        assert_eq!(name, "small.png");
+        assert!(ref_b64.is_some());
+
+        // Oversized (> 5 MB) corrupt PNG surfaces a clear error instead of silently dropping.
+        let bad_path = dir.join("corrupt.png");
+        std::fs::write(&bad_path, vec![0x99u8; 5_100_000]).unwrap();
+        let err = read_attached_file_for_composer(&bad_path).unwrap_err();
+        assert!(err.contains("could not be decoded"));
+
+        // Medical DICOM scan does not fail raster reference-frame encoding.
+        let dicom_path = dir.join("chest.dcm");
+        std::fs::write(&dicom_path, b"DICM_STUDY_HEADER").unwrap();
+        let (dname, _dsnippet, _dp, dref) = read_attached_file_for_composer(&dicom_path).unwrap();
+        assert_eq!(dname, "chest.dcm");
+        assert!(dref.is_none());
+
+        // Honest voice toggle banners never claim active live mic streaming or use double dashes.
+        for banner in [
+            LIVE_DUPLEX_SELECTED_BANNER,
+            LIVE_DUPLEX_OFF_BANNER,
+            DICTATION_SELECTED_BANNER,
+            DICTATION_OFF_BANNER,
+        ] {
+            assert!(!banner.contains("--"));
+            assert!(!banner.contains('\u{2014}'));
+            assert!(!banner.to_ascii_lowercase().contains("session active"));
+        }
+        assert!(LIVE_DUPLEX_SELECTED_BANNER.contains("real-time mic streaming finishes connecting"));
+        assert!(DICTATION_SELECTED_BANNER.contains("/v1/audio/transcriptions"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1406,7 +1406,10 @@ pub fn parse_eigna_models_response(raw: &str) -> Result<Vec<ModelItem>, String> 
         });
         let serving_state = item
             .get("serving_state")
-            .and_then(|v| v.as_str())
+            .and_then(|v| {
+                v.as_str()
+                    .or_else(|| v.get("state").and_then(|s| s.as_str()))
+            })
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
@@ -3212,6 +3215,64 @@ fn save_generated_png(workspace_dir: &std::path::Path, b64_json: &str) -> Result
     std::fs::write(&path, &bytes)
         .map_err(|e| format!("Failed saving generated image to {}: {e}", path.display()))?;
     Ok(path)
+}
+
+const MAX_DIRECT_REFERENCE_IMAGE_BYTES: usize = 5_000_000;
+const MAX_REFERENCE_IMAGE_DIMENSION: u32 = 1280;
+const MAX_REFERENCE_IMAGE_B64_BYTES: usize = 7_500_000;
+
+/// Encodes an Image-to-Video reference frame to standard base64, staying safely below
+/// the gateway's 8 MiB `reference_image_b64` / 10 MiB request body cap.
+///
+/// Images up to 5 MB encode directly. Larger images are decoded, resized preserving aspect
+/// ratio to at most 1280px on the longest edge (`Lanczos3`), and encoded as JPEG (quality 85).
+/// Returns an explicit error instead of silently dropping undecodable or oversized files.
+pub fn encode_reference_image_b64(bytes: &[u8]) -> Result<String, String> {
+    if bytes.is_empty() {
+        return Err("Reference image file is empty.".into());
+    }
+    if bytes.len() <= MAX_DIRECT_REFERENCE_IMAGE_BYTES {
+        return Ok(base64::engine::general_purpose::STANDARD.encode(bytes));
+    }
+
+    let img = image::load_from_memory(bytes).map_err(|err| {
+        format!(
+            "Reference image ({:.1} MiB) exceeds 5 MB and could not be decoded for resizing: {err}",
+            bytes.len() as f64 / (1024.0 * 1024.0)
+        )
+    })?;
+    let resized = if img.width() > MAX_REFERENCE_IMAGE_DIMENSION
+        || img.height() > MAX_REFERENCE_IMAGE_DIMENSION
+    {
+        img.resize(
+            MAX_REFERENCE_IMAGE_DIMENSION,
+            MAX_REFERENCE_IMAGE_DIMENSION,
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else {
+        img
+    };
+
+    let rgb = resized.to_rgb8();
+    let mut encoded_img = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut encoded_img, 85);
+    encoder
+        .encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|err| format!("Failed encoding resized reference image: {err}"))?;
+
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&encoded_img);
+    if b64.len() > MAX_REFERENCE_IMAGE_B64_BYTES {
+        return Err(format!(
+            "Resized reference image still exceeds the 7.5 MB upload limit ({:.1} MB encoded).",
+            b64.len() as f64 / 1_000_000.0
+        ));
+    }
+    Ok(b64)
 }
 
 fn sleep_with_cancel(duration: Duration, cancel: &AtomicBool) -> bool {
@@ -5078,5 +5139,120 @@ mod tests {
         assert!(err.contains("PNG"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_string_and_object_serving_state_in_gateway_models() {
+        let recorded = r#"{
+            "object": "list",
+            "data": [
+                {
+                    "id": "eigna-base",
+                    "name": "Eigna Base",
+                    "variant": "base",
+                    "readiness": "ready",
+                    "serving_state": {"expected_seconds": 0, "state": "ready"}
+                },
+                {
+                    "id": "roman-video-v1",
+                    "name": "Roman Studio Video",
+                    "business": "media",
+                    "readiness": "ready",
+                    "serving_state": {"state": "warming", "expected_seconds": 45}
+                },
+                {
+                    "id": "xray-demo",
+                    "name": "X-Ray Demo",
+                    "business": "healthcare",
+                    "serving_state": {"state": "asleep", "expected_seconds": 90}
+                },
+                {
+                    "id": "legacy-string-state",
+                    "name": "Legacy String",
+                    "business": "coding",
+                    "serving_state": "ready"
+                }
+            ]
+        }"#;
+
+        let models = parse_eigna_models_response(recorded).unwrap();
+        let base = models.iter().find(|m| m.id == "eigna-base").unwrap();
+        assert_eq!(base.serving_state.as_deref(), Some("ready"));
+        assert_eq!(base.status, "ready");
+
+        let video = models.iter().find(|m| m.id == "roman-video-v1").unwrap();
+        assert_eq!(video.serving_state.as_deref(), Some("warming"));
+        assert_eq!(video.status, "warming");
+
+        let xray = models.iter().find(|m| m.id == "xray-demo").unwrap();
+        assert_eq!(xray.serving_state.as_deref(), Some("asleep"));
+        assert_eq!(xray.status, "asleep");
+
+        let legacy = models
+            .iter()
+            .find(|m| m.id == "legacy-string-state")
+            .unwrap();
+        assert_eq!(legacy.serving_state.as_deref(), Some("ready"));
+        assert_eq!(legacy.status, "ready");
+    }
+
+    #[test]
+    fn encode_reference_image_b64_passes_small_png_and_downscales_oversized_image() {
+        // 1. Small PNG (<= 5 MB) encodes directly without re-encoding.
+        let small_img = image::RgbImage::from_pixel(16, 16, image::Rgb([24, 128, 220]));
+        let mut small_png = Vec::new();
+        image::DynamicImage::ImageRgb8(small_img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut small_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        assert!(small_png.len() <= MAX_DIRECT_REFERENCE_IMAGE_BYTES);
+        let small_b64 = encode_reference_image_b64(&small_png).unwrap();
+        let small_decoded = base64::engine::general_purpose::STANDARD
+            .decode(&small_b64)
+            .unwrap();
+        assert_eq!(small_decoded, small_png);
+
+        // 2. Oversized image (> 5 MB) resizes preserving aspect ratio (2000x1000 -> 1280x640)
+        //    and encodes cleanly below the 7.5 MB base64 cap (< 8 MiB gateway limit).
+        let big_img = image::RgbImage::from_fn(2000, 1000, |x, y| {
+            image::Rgb([
+                ((x * 13 + y * 7) % 256) as u8,
+                ((x * 5 + y * 17) % 256) as u8,
+                ((x * 19 + y * 3) % 256) as u8,
+            ])
+        });
+        let mut big_bmp = Vec::new();
+        image::DynamicImage::ImageRgb8(big_img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut big_bmp),
+                image::ImageFormat::Bmp,
+            )
+            .unwrap();
+        assert!(
+            big_bmp.len() > MAX_DIRECT_REFERENCE_IMAGE_BYTES,
+            "expected synthetic BMP > 5 MB, got {} bytes",
+            big_bmp.len()
+        );
+
+        let downscaled_b64 = encode_reference_image_b64(&big_bmp).unwrap();
+        assert!(downscaled_b64.len() <= MAX_REFERENCE_IMAGE_B64_BYTES);
+        assert!(downscaled_b64.len() < 8 * 1024 * 1024);
+
+        let decoded_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&downscaled_b64)
+            .unwrap();
+        let decoded_img = image::load_from_memory(&decoded_bytes).unwrap();
+        assert_eq!(decoded_img.width(), 1280);
+        assert_eq!(decoded_img.height(), 640);
+
+        // 3. Undecodable > 5 MB payload returns a clear error (never silently drops).
+        let corrupt = vec![0x42u8; MAX_DIRECT_REFERENCE_IMAGE_BYTES + 128];
+        let err = encode_reference_image_b64(&corrupt).unwrap_err();
+        assert!(err.contains("could not be decoded"));
+
+        // 4. Empty input fails cleanly.
+        assert!(encode_reference_image_b64(&[]).is_err());
     }
 }
