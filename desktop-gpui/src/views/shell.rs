@@ -43,8 +43,9 @@ use crate::permissions::{prompt_accessibility_access, PermissionKind, Permission
 use crate::pq_vault::PqVaultIdentity;
 use crate::router::{route_turn, RouteRequest};
 use crate::state::{
-    cloud_subscribe_url, initials_for_name, sidebar_profile_lines, AppState, CloudPlanTier,
-    CloudVmPowerState, EignaSignInState, QuotaError, Route, SandboxRuntimeMode, SettingsTab,
+    asset_skeleton_kind_for, cloud_subscribe_url, initials_for_name, sidebar_profile_lines,
+    ActiveMediaGeneration, AppState, AssetSkeletonKind, CloudPlanTier, CloudVmPowerState,
+    EignaSignInState, QuotaError, Route, SandboxRuntimeMode, SettingsTab,
 };
 use crate::storage::{
     default_config_dir, export_encrypted_backup, issue_and_store_hq_entitlement,
@@ -63,8 +64,8 @@ use crate::views::{
     approvals, chat, coworkers, forge, home, models, onboarding, routines, settings,
 };
 use crate::vm_runtime::{
-    exec_in_shared_vm, inspect_shared_vm, reset_shared_vm, sleep_shared_vm,
-    validate_remote_ssh_host, wake_shared_vm, VmPowerState,
+    exec_in_shared_vm, humanize_vm_runtime_error, inspect_shared_vm, reset_shared_vm,
+    sleep_shared_vm, validate_remote_ssh_host, wake_shared_vm, VmPowerState,
 };
 use crate::zk_data::{
     reveal_recovery_secret_from_dir, SystemPasskeyVerifier, ZkRecordKind, REVEALED_SECRET_TTL_SECS,
@@ -1197,7 +1198,7 @@ impl EignaBotsShell {
                             Some(format!("Shared VM ready ({cid}) for all Bots."));
                     }
                     Err(err) => {
-                        shell.state.status_banner = Some(format!("Shared VM wake failed: {err}"));
+                        shell.state.status_banner = Some(humanize_vm_runtime_error(&err));
                     }
                 }
                 cx.notify();
@@ -1291,7 +1292,7 @@ impl EignaBotsShell {
                         shell.state.status_banner = Some("Shared VM check passed.".into());
                     }
                     Err(err) => {
-                        shell.state.status_banner = Some(format!("Shared VM check failed: {err}"));
+                        shell.state.status_banner = Some(humanize_vm_runtime_error(&err));
                     }
                 }
                 cx.notify();
@@ -1886,6 +1887,8 @@ impl EignaBotsShell {
         if let Some(prev_cancel) = self.active_run_cancel.take() {
             prev_cancel.store(true, Ordering::Relaxed);
         }
+        self.active_run_id = self.active_run_id.wrapping_add(1);
+        self.state.clear_media_gen_progress();
         let active_group_ctx = self.state.active_group_id.clone().or_else(|| {
             self.state
                 .conversation_by_id(&conv_id)
@@ -1972,6 +1975,7 @@ impl EignaBotsShell {
             model_override
                 .as_deref()
                 .or(self.state.selected_model_id.as_deref())
+                .or_else(|| self.state.models.first().map(|m| m.id.as_str()))
         } else {
             model_override.as_deref()
         };
@@ -2037,15 +2041,12 @@ impl EignaBotsShell {
             let run_id = self.active_run_id;
             let initial_progress = match media_mode {
                 MediaGenMode::Video => "Generating video...".to_string(),
-                MediaGenMode::Motion => "Generating motion video...".to_string(),
-                MediaGenMode::Swap => "Generating character swap...".to_string(),
+                MediaGenMode::Motion => "Transferring motion...".to_string(),
+                MediaGenMode::Swap => "Swapping character...".to_string(),
                 MediaGenMode::Image => "Generating image...".to_string(),
             };
             let shared_progress = Arc::new(Mutex::new(Some(initial_progress.clone())));
             let finished = Arc::new(AtomicBool::new(false));
-            self.state.media_gen_progress = Some(initial_progress);
-            cx.notify();
-
             let gateway_url = base_url.clone();
             let model_id_bg = model_id.clone();
             let model_label = self
@@ -2055,13 +2056,36 @@ impl EignaBotsShell {
                 .find(|m| m.id == *model_id)
                 .map(|m| m.name.clone())
                 .unwrap_or_else(|| model_id.clone());
+            let video_size = self.state.video_aspect_preset.wire_size().to_string();
+            let video_seconds = self.state.video_duration_secs;
+            let skeleton_kind = asset_skeleton_kind_for(Some(media_mode), false)
+                .unwrap_or(AssetSkeletonKind::Video);
+            let active_size = if media_mode == MediaGenMode::Image {
+                "1024x1024".to_string()
+            } else {
+                video_size.clone()
+            };
+            self.state.media_gen_progress = Some(initial_progress);
+            self.state.active_media_gen = Some(ActiveMediaGeneration {
+                conversation_id: conv_id.clone(),
+                skeleton_kind,
+                mode: Some(media_mode),
+                size: active_size,
+                seconds: if media_mode == MediaGenMode::Image {
+                    None
+                } else {
+                    Some(video_seconds)
+                },
+                model_id: model_id.clone(),
+                model_label: model_label.clone(),
+            });
+            cx.notify();
+
             let api_key_bg = api_key.clone();
             let cookie_bg = session_cookie.clone();
             let delegation_bg = delegation_token.clone();
             let uri_bg = eigna_uri.clone();
             let bot_id_bg = effective_cw_id.clone();
-            let video_size = self.state.video_aspect_preset.wire_size().to_string();
-            let video_seconds = self.state.video_duration_secs;
             let ref_image_b64 = attached_meta.and_then(|m| m.reference_image_b64);
 
             let worker_progress = Arc::clone(&shared_progress);
@@ -2112,6 +2136,9 @@ impl EignaBotsShell {
                         generate_eigna_image(&req)
                     }
                 };
+                if let Ok(mut guard) = worker_progress.lock() {
+                    *guard = None;
+                }
                 worker_done.store(true, Ordering::Release);
                 res
             });
@@ -2125,18 +2152,29 @@ impl EignaBotsShell {
                         std::thread::sleep(std::time::Duration::from_millis(250));
                     })
                     .await;
-                let latest = poll_progress.lock().ok().and_then(|g| g.clone());
                 let is_done = poll_done.load(Ordering::Acquire);
+                let latest = if is_done {
+                    None
+                } else {
+                    poll_progress.lock().ok().and_then(|g| g.clone())
+                };
                 let keep = this
                     .update(cx, |shell, cx| {
-                        if shell.active_run_id != run_id {
+                        if shell.active_run_id != run_id || is_done || !shell.state.thinking {
+                            if shell.active_run_id == run_id
+                                && (shell.state.media_gen_progress.is_some()
+                                    || shell.state.active_media_gen.is_some())
+                            {
+                                shell.state.clear_media_gen_progress();
+                                cx.notify();
+                            }
                             return false;
                         }
                         if shell.state.media_gen_progress != latest {
                             shell.state.media_gen_progress = latest;
                             cx.notify();
                         }
-                        !is_done
+                        true
                     })
                     .unwrap_or(false);
                 if !keep {
@@ -2154,7 +2192,7 @@ impl EignaBotsShell {
                         return;
                     }
                     shell.active_run_cancel = None;
-                    shell.state.media_gen_progress = None;
+                    shell.state.clear_media_gen_progress();
                     shell.state.ack_turn_started(&conv_id_bg);
                     shell.state.mark_turn_stopped();
 
@@ -2165,20 +2203,20 @@ impl EignaBotsShell {
                                 (GeneratedMediaKind::Video, MediaGenMode::Motion) => {
                                     let aspect = VideoAspectPreset::badge_for_size(&asset.size);
                                     let secs = asset.seconds.unwrap_or(3);
-                                    format!("Generated {aspect} · {secs}s motion video saved to your Bot workspace.")
+                                    format!("Generated {aspect} · {secs}s motion video.")
                                 }
                                 (GeneratedMediaKind::Video, MediaGenMode::Swap) => {
                                     let aspect = VideoAspectPreset::badge_for_size(&asset.size);
                                     let secs = asset.seconds.unwrap_or(3);
-                                    format!("Generated {aspect} · {secs}s character swap video saved to your Bot workspace.")
+                                    format!("Generated {aspect} · {secs}s character swap video.")
                                 }
                                 (GeneratedMediaKind::Video, _) => {
                                     let aspect = VideoAspectPreset::badge_for_size(&asset.size);
                                     let secs = asset.seconds.unwrap_or(3);
-                                    format!("Generated {aspect} · {secs}s video saved to your Bot workspace.")
+                                    format!("Generated {aspect} · {secs}s video.")
                                 }
                                 (GeneratedMediaKind::Image, _) => {
-                                    format!("Generated {} image saved to your Bot workspace.", asset.size)
+                                    format!("Generated {} image.", asset.size)
                                 }
                             };
                             let receipt = match (asset.kind, media_mode) {
@@ -2666,7 +2704,7 @@ impl EignaBotsShell {
             cancel.store(true, Ordering::Relaxed);
         }
         self.active_run_id = self.active_run_id.wrapping_add(1);
-        self.state.media_gen_progress = None;
+        self.state.clear_media_gen_progress();
         chat::stop_active_turn(&mut self.state);
         cx.notify();
     }
@@ -3167,6 +3205,169 @@ impl EignaBotsShell {
                     Ok(None) => {}
                     Err(err) => {
                         shell.state.composer_notice = Some(err.clone());
+                        shell.state.status_banner = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn trigger_ref_image_attach(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select reference image (.png, .jpg, .webp)".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = match receiver.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(path) => cx
+                        .background_executor()
+                        .spawn(async move { read_attached_file_for_composer(&path) })
+                        .await
+                        .map(Some),
+                    None => Ok(None),
+                },
+                Ok(Ok(None)) | Err(_) => Ok(None),
+                Ok(Err(err)) => Err(format!("Could not open image picker: {err}")),
+            };
+            this.update(cx, |shell, cx| {
+                match picked {
+                    Ok(Some((name, snippet, path_str, ref_image_b64))) => {
+                        if !is_image_attachment(&name) {
+                            let err = "Select an image file (.png, .jpg, or .webp) as the reference frame."
+                                .to_string();
+                            shell.state.composer_notice = Some(err.clone());
+                            shell.state.status_banner = Some(err);
+                            cx.notify();
+                            return;
+                        }
+                        let caps = shell.state.active_composer_capabilities();
+                        let has_ref_image = ref_image_b64.is_some();
+                        if shell
+                            .state
+                            .stage_attachment_with_capabilities(
+                                name.clone(),
+                                snippet,
+                                Some(path_str),
+                                ref_image_b64,
+                                &caps,
+                            )
+                            .is_ok()
+                        {
+                            let mode = shell.state.effective_media_mode(&caps);
+                            shell.state.status_banner = Some(
+                                if mode.is_some_and(MediaGenMode::is_video_edit) && has_ref_image {
+                                    format!("Attached {name} as target character photo.")
+                                } else {
+                                    format!("Attached {name} as reference image.")
+                                },
+                            );
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        shell.state.composer_notice = Some(err.clone());
+                        shell.state.status_banner = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn toggle_inline_video_playback(
+        &mut self,
+        msg_id: String,
+        frame_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if frame_count == 0 {
+            return;
+        }
+        if self.state.playing_video_msg_id.as_deref() == Some(msg_id.as_str()) {
+            self.state.stop_inline_video_playback();
+            cx.notify();
+            return;
+        }
+        self.state.playing_video_seq = self.state.playing_video_seq.wrapping_add(1);
+        let seq = self.state.playing_video_seq;
+        self.state.playing_video_msg_id = Some(msg_id.clone());
+        self.state.playing_video_frame_idx = 0;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .spawn(async move {
+                    std::thread::sleep(std::time::Duration::from_millis(180));
+                })
+                .await;
+            let keep = this
+                .update(cx, |shell, cx| {
+                    if shell.state.playing_video_seq != seq
+                        || shell.state.playing_video_msg_id.as_deref() != Some(msg_id.as_str())
+                    {
+                        return false;
+                    }
+                    shell.state.playing_video_frame_idx =
+                        (shell.state.playing_video_frame_idx + 1) % frame_count;
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    pub fn trigger_save_media_copy(&mut self, source_path: String, cx: &mut Context<Self>) {
+        let src = std::path::PathBuf::from(&source_path);
+        let suggested = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("eigna-media")
+            .to_string();
+        let default_dir = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .map(|h| h.join("Downloads"))
+            .filter(|d| d.is_dir())
+            .or_else(|| src.parent().map(std::path::Path::to_path_buf))
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let receiver = cx.prompt_for_new_path(&default_dir, Some(&suggested));
+        cx.spawn(async move |this, cx| {
+            let outcome = match receiver.await {
+                Ok(Ok(Some(dest))) => cx
+                    .background_executor()
+                    .spawn(async move {
+                        std::fs::copy(&src, &dest)
+                            .map(|_| {
+                                dest.file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("copy")
+                                    .to_string()
+                            })
+                            .map_err(|e| format!("Could not save copy: {e}"))
+                    })
+                    .await
+                    .map(Some),
+                Ok(Ok(None)) | Err(_) => Ok(None),
+                Ok(Err(err)) => Err(format!("Could not open save dialog: {err}")),
+            };
+            this.update(cx, |shell, cx| {
+                match outcome {
+                    Ok(Some(saved_name)) => {
+                        shell.state.status_banner = Some(format!("Saved copy as {saved_name}."));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
                         shell.state.status_banner = Some(err);
                     }
                 }

@@ -55,7 +55,7 @@ pub fn cloud_subscribe_url(plan: CloudPlanTier) -> String {
     let plan_slug = match plan {
         CloudPlanTier::FreeLocal | CloudPlanTier::ProCloud => "pro_cloud",
         CloudPlanTier::TeamPower => "team",
-        CloudPlanTier::EnterpriseSwiss => "enterprise",
+        CloudPlanTier::EnterpriseSwiss | CloudPlanTier::Unlimited => "enterprise",
     };
     format!("{EIGNA_CLOUD_BILLING_URL}?plan={plan_slug}&source=eigna-bots")
 }
@@ -256,6 +256,42 @@ pub fn initials_for_name(name: &str) -> String {
     format!("{first}{second}").trim().to_uppercase()
 }
 
+/// Asset skeleton visual variant shown inside the assistant chat bubble while generating media or voice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetSkeletonKind {
+    Video,
+    Image,
+    Audio,
+}
+
+/// Derives the asset-type shimmer skeleton kind for an in-flight turn.
+/// Returns `None` for standard text turns so normal chat displays `Thinking…`.
+pub fn asset_skeleton_kind_for(
+    media_mode: Option<MediaGenMode>,
+    is_voice_or_audio: bool,
+) -> Option<AssetSkeletonKind> {
+    match media_mode {
+        Some(MediaGenMode::Video | MediaGenMode::Motion | MediaGenMode::Swap) => {
+            Some(AssetSkeletonKind::Video)
+        }
+        Some(MediaGenMode::Image) => Some(AssetSkeletonKind::Image),
+        None if is_voice_or_audio => Some(AssetSkeletonKind::Audio),
+        None => None,
+    }
+}
+
+/// Transient metadata describing an active media/voice generation turn for asset-type skeleton rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveMediaGeneration {
+    pub conversation_id: String,
+    pub skeleton_kind: AssetSkeletonKind,
+    pub mode: Option<MediaGenMode>,
+    pub size: String,
+    pub seconds: Option<u32>,
+    pub model_id: String,
+    pub model_label: String,
+}
+
 /// Metadata for the file currently staged in the Chat/Home composer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachedFileMeta {
@@ -295,6 +331,11 @@ pub struct AppState {
     pub live_duplex_active: bool,
     pub voice_dictation_active: bool,
     pub media_gen_progress: Option<String>,
+    pub active_media_gen: Option<ActiveMediaGeneration>,
+    // Transient inline video preview playback state (never persisted)
+    pub playing_video_msg_id: Option<String>,
+    pub playing_video_frame_idx: usize,
+    pub playing_video_seq: u64,
     pub sidebar_search_query: String,
     pub approvals: Vec<ApprovalItem>,
     pub plugins: Vec<PluginItem>,
@@ -472,6 +513,10 @@ impl AppState {
             live_duplex_active: false,
             voice_dictation_active: false,
             media_gen_progress: None,
+            active_media_gen: None,
+            playing_video_msg_id: None,
+            playing_video_frame_idx: 0,
+            playing_video_seq: 0,
             sidebar_search_query: String::new(),
             approvals: Vec::new(),
             plugins: Vec::new(),
@@ -651,6 +696,25 @@ impl AppState {
         } else {
             false
         }
+    }
+
+    /// Returns `true` when the workspace holds an active Eigna Cloud subscription
+    /// (`Pro Cloud`, `Team`, or `Enterprise`).
+    pub fn has_active_cloud_subscription(&self) -> bool {
+        self.cloud_quota.plan.allows_cloud()
+    }
+
+    /// Unconditionally clears transient media generation progress & skeleton metadata.
+    pub fn clear_media_gen_progress(&mut self) {
+        self.media_gen_progress = None;
+        self.active_media_gen = None;
+    }
+
+    /// Stops any active inline chat video frame-strip preview playback.
+    pub fn stop_inline_video_playback(&mut self) {
+        self.playing_video_msg_id = None;
+        self.playing_video_frame_idx = 0;
+        self.playing_video_seq = self.playing_video_seq.wrapping_add(1);
     }
 
     /// Returns the live action label for the Updates row inside the sidebar user dropdown.
@@ -1120,9 +1184,14 @@ impl AppState {
         self.selected_conversation_id = id.clone();
         self.selected_coworker_id = coworker_id.to_string();
         self.active_group_id = None;
+        self.clear_media_gen_progress();
+        self.stop_inline_video_playback();
+        self.composer_notice = None;
         if let Some(cw) = self.coworker_by_id(coworker_id) {
             self.computer.active_coworker = cw.name.clone();
         }
+        let caps = self.active_capabilities_for_conversation(&id);
+        self.sync_composer_for_capabilities(&caps);
         id
     }
 
@@ -1210,6 +1279,7 @@ impl AppState {
     pub fn mark_turn_stopped(&mut self) {
         self.carried_work.retain(|entry| entry.kind != "turn");
         self.thinking = false;
+        self.clear_media_gen_progress();
     }
 
     /// Switches the active model mid-conversation without resetting the thread.
@@ -1970,6 +2040,7 @@ impl AppState {
         self.coworker_selected_model_id(agent_id)
             .map(str::to_string)
             .or_else(|| self.selected_model_id.clone())
+            .or_else(|| self.models.first().map(|m| m.id.clone()))
             .unwrap_or_else(|| DEFAULT_EIGNA_MODEL_ID.to_string())
     }
 
@@ -2006,6 +2077,7 @@ impl AppState {
         clean_model
             .map(str::to_string)
             .or_else(|| self.selected_model_id.clone())
+            .or_else(|| self.models.first().map(|m| m.id.clone()))
             .unwrap_or_else(|| DEFAULT_EIGNA_MODEL_ID.to_string())
     }
 
@@ -2938,9 +3010,14 @@ impl AppState {
         self.selected_conversation_id = target_id.clone();
         self.route = Route::Chat;
         self.clear_conversation_unread(&target_id);
+        self.clear_media_gen_progress();
+        self.stop_inline_video_playback();
+        self.composer_notice = None;
         if let Some(cw) = self.coworker_by_id(bot_id) {
             self.computer.active_coworker = cw.name.clone();
         }
+        let caps = self.active_capabilities_for_conversation(&target_id);
+        self.sync_composer_for_capabilities(&caps);
         target_id
     }
 
@@ -2978,6 +3055,11 @@ impl AppState {
         self.selected_conversation_id = new_id.clone();
         self.selected_coworker_id = default_bot_id;
         self.route = Route::Chat;
+        self.clear_media_gen_progress();
+        self.stop_inline_video_playback();
+        self.composer_notice = None;
+        let caps = self.active_capabilities_for_conversation(&new_id);
+        self.sync_composer_for_capabilities(&caps);
         Some(new_id)
     }
 
@@ -3349,6 +3431,11 @@ impl AppState {
         self.selected_coworker_id = first_member;
         self.route = Route::Chat;
         self.clear_conversation_unread(&conv_id);
+        self.clear_media_gen_progress();
+        self.stop_inline_video_playback();
+        self.composer_notice = None;
+        let caps = self.active_capabilities_for_conversation(&conv_id);
+        self.sync_composer_for_capabilities(&caps);
         Some(conv_id)
     }
 

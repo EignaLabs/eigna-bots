@@ -206,7 +206,7 @@ pub fn extract_panel_files_with_workspace_dir(
                 let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                if fname.starts_with('.') {
+                if fname.starts_with('.') || fname.ends_with("-poster.jpg") {
                     continue;
                 }
                 let meta = entry.metadata().ok();
@@ -307,14 +307,73 @@ pub fn build_terminal_lines(
     if state.thinking || server_carries_turn(&state.carried_work) {
         lines.push((true, "# Bot is running the current task...".into()));
     } else if lines.len() == 1 {
-        lines.push((
-            false,
+        let idle_hint = if is_test_vm_enabled(state) {
             "No commands executed in this session yet. Click Run VM check or ask the Bot to run a task."
-                .into(),
-        ));
+        } else {
+            "No commands executed in this session yet. Ask the Bot to run a task to see live output."
+        };
+        lines.push((false, idle_hint.into()));
     }
 
     lines
+}
+
+/// Returns `true` when `Test VM` / `Run VM check` is unlocked (active Eigna Cloud subscription).
+/// Users on `FreeLocal` see a disabled locked button with a padlock icon and zero click handler.
+pub fn is_test_vm_enabled(state: &AppState) -> bool {
+    state.has_active_cloud_subscription()
+}
+
+fn render_test_vm_button(
+    id: &'static str,
+    label: &'static str,
+    compact: bool,
+    enabled: bool,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let base = div()
+        .id(id)
+        .rounded_full()
+        .bg(theme.surface_2)
+        .border_1()
+        .border_color(theme.line)
+        .flex()
+        .items_center()
+        .gap_1()
+        .font_weight(FontWeight::MEDIUM);
+
+    let sized = if compact {
+        base.px_2p5().py(px(2.5)).text_size(px(10.5))
+    } else {
+        base.px_3().py_1().text_xs()
+    };
+
+    if enabled {
+        sized
+            .cursor_pointer()
+            .text_color(theme.ink)
+            .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
+            .on_click(cx.listener(|this, _ev, _window, cx| {
+                this.trigger_shared_vm_check(cx);
+            }))
+            .child(label)
+            .into_any_element()
+    } else {
+        sized
+            .opacity(0.55)
+            .cursor_not_allowed()
+            .text_color(theme.muted)
+            .child(
+                svg()
+                    .path("icons/lock.svg")
+                    .size(px(if compact { 10.5 } else { 11.5 }))
+                    .flex_shrink_0()
+                    .text_color(theme.muted),
+            )
+            .child(label)
+            .into_any_element()
+    }
 }
 
 /// Renders the approved 3rd-column right sidebar (`aside.comp`, `400px`) inside every Bot or Group view.
@@ -346,6 +405,7 @@ pub fn render_bot_right_panel(
     let is_carrying_turn = state.thinking || server_carries_turn(&state.carried_work);
     let vm_running = state.shared_vm_status.power_state == VmPowerState::Running;
     let vm_busy = state.shared_vm_busy;
+    let test_vm_enabled = is_test_vm_enabled(state);
     let is_local = runtime_mode == SandboxRuntimeMode::LocalFree;
     let is_cloud = runtime_mode == SandboxRuntimeMode::EignaCloud;
 
@@ -978,27 +1038,14 @@ pub fn render_bot_right_panel(
                                     .text_color(theme.muted)
                                     .child(ws_path.clone()),
                             )
-                            .child(
-                                div()
-                                    .id("bot-panel-screen-check-btn")
-                                    .px_2p5()
-                                    .py(px(2.5))
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .bg(theme.surface_2)
-                                    .border_1()
-                                    .border_color(theme.line)
-                                    .hover(|s| {
-                                        s.bg(theme.surface_3).border_color(theme.line_strong)
-                                    })
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.ink)
-                                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                                        this.trigger_shared_vm_check(cx);
-                                    }))
-                                    .child("Test VM"),
-                            ),
+                            .child(render_test_vm_button(
+                                "bot-panel-screen-check-btn",
+                                "Test VM",
+                                true,
+                                test_vm_enabled,
+                                theme,
+                                cx,
+                            )),
                     )
                     .into_any_element()
             } else {
@@ -1066,27 +1113,14 @@ pub fn render_bot_right_panel(
                                     }))
                                     .child("Wake now"),
                             )
-                            .child(
-                                div()
-                                    .id("bot-panel-idle-test-btn")
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .bg(theme.surface_2)
-                                    .border_1()
-                                    .border_color(theme.line)
-                                    .hover(|s| {
-                                        s.bg(theme.surface_3).border_color(theme.line_strong)
-                                    })
-                                    .text_color(theme.ink)
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                                        this.trigger_shared_vm_check(cx);
-                                    }))
-                                    .child("Test VM"),
-                            ),
+                            .child(render_test_vm_button(
+                                "bot-panel-idle-test-btn",
+                                "Test VM",
+                                false,
+                                test_vm_enabled,
+                                theme,
+                                cx,
+                            )),
                     )
                     .into_any_element()
             };
@@ -1474,25 +1508,14 @@ pub fn render_bot_right_panel(
                                 .text_color(theme.ink)
                                 .child("Live terminal"),
                         )
-                        .child(
-                            div()
-                                .id("bot-panel-term-run-check")
-                                .px_2p5()
-                                .py(px(3.5))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .bg(theme.surface_2)
-                                .border_1()
-                                .border_color(theme.line)
-                                .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.ink)
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.trigger_shared_vm_check(cx);
-                                }))
-                                .child("Run VM check"),
-                        ),
+                        .child(render_test_vm_button(
+                            "bot-panel-term-run-check",
+                            "Run VM check",
+                            true,
+                            test_vm_enabled,
+                            theme,
+                            cx,
+                        )),
                 )
                 .child(
                     div()
@@ -2038,9 +2061,12 @@ mod tests {
                     seconds: Some(3),
                     prompt: "Sunset reel".into(),
                     model_id: "studio-video-v1".into(),
+                    poster_path: None,
+                    preview_frames: Vec::new(),
                 }),
             },
         );
+        std::fs::write(tmp.join("video-vid_7-poster.jpg"), b"poster").unwrap();
 
         let files = extract_panel_files_with_workspace_dir(&state, &conv_id, Some(&tmp));
         assert!(files.iter().any(|f| {
@@ -2050,6 +2076,7 @@ mod tests {
                 && f.note.contains("3s")
         }));
         assert!(files.iter().any(|f| f.name == "image-123.png"));
+        assert!(!files.iter().any(|f| f.name.ends_with("-poster.jpg")));
 
         // Verify platform reveal command specs.
         assert_eq!(
@@ -2062,5 +2089,27 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn locks_test_vm_without_cloud_subscription_and_unlocks_on_paid_or_unlimited_plans() {
+        use crate::state::{CloudPlanTier, CloudQuotaSnapshot};
+
+        let mut state = AppState::bootstrap();
+        assert_eq!(state.cloud_quota.plan, CloudPlanTier::FreeLocal);
+        assert!(!is_test_vm_enabled(&state));
+
+        for active_plan in [
+            CloudPlanTier::ProCloud,
+            CloudPlanTier::TeamPower,
+            CloudPlanTier::EnterpriseSwiss,
+            CloudPlanTier::Unlimited,
+        ] {
+            state.cloud_quota = CloudQuotaSnapshot::for_plan(active_plan);
+            assert!(
+                is_test_vm_enabled(&state),
+                "expected Test VM unlocked for {active_plan:?}"
+            );
+        }
     }
 }

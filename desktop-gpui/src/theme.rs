@@ -42,9 +42,15 @@ const ICON_FOLDER_SVG: &[u8] = include_bytes!("../assets/icons/folder.svg");
 const ICON_MESSAGE_SQUARE_SVG: &[u8] = include_bytes!("../assets/icons/message-square.svg");
 const ICON_ARROW_RIGHT_SVG: &[u8] = include_bytes!("../assets/icons/arrow-right.svg");
 const ICON_ZAP_SVG: &[u8] = include_bytes!("../assets/icons/zap.svg");
+const ICON_IMAGE_SVG: &[u8] = include_bytes!("../assets/icons/image.svg");
+const ICON_FILM_SVG: &[u8] = include_bytes!("../assets/icons/film.svg");
+const ICON_LOCK_SVG: &[u8] = include_bytes!("../assets/icons/lock.svg");
+const ICON_PLAY_SVG: &[u8] = include_bytes!("../assets/icons/play.svg");
+const ICON_PAUSE_SVG: &[u8] = include_bytes!("../assets/icons/pause.svg");
+const ICON_AUDIO_LINES_SVG: &[u8] = include_bytes!("../assets/icons/audio-lines.svg");
 
 /// Embedded vector SVG icons served to GPUI `svg().path(...)` without filesystem dependencies.
-pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 18] = [
+pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 24] = [
     ("icons/settings.svg", ICON_SETTINGS_SVG),
     ("icons/laptop.svg", ICON_LAPTOP_SVG),
     ("icons/refresh-cw.svg", ICON_REFRESH_CW_SVG),
@@ -63,6 +69,12 @@ pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 18] = [
     ("icons/message-square.svg", ICON_MESSAGE_SQUARE_SVG),
     ("icons/arrow-right.svg", ICON_ARROW_RIGHT_SVG),
     ("icons/zap.svg", ICON_ZAP_SVG),
+    ("icons/image.svg", ICON_IMAGE_SVG),
+    ("icons/film.svg", ICON_FILM_SVG),
+    ("icons/lock.svg", ICON_LOCK_SVG),
+    ("icons/play.svg", ICON_PLAY_SVG),
+    ("icons/pause.svg", ICON_PAUSE_SVG),
+    ("icons/audio-lines.svg", ICON_AUDIO_LINES_SVG),
 ];
 
 /// Zero-dependency GPUI `AssetSource` serving embedded vector SVG icons for `svg().path(...)`.
@@ -881,6 +893,12 @@ mod tests {
             "icons/message-square.svg",
             "icons/arrow-right.svg",
             "icons/zap.svg",
+            "icons/image.svg",
+            "icons/film.svg",
+            "icons/lock.svg",
+            "icons/play.svg",
+            "icons/pause.svg",
+            "icons/audio-lines.svg",
         ];
 
         for path in expected_paths {

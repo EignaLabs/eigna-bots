@@ -101,7 +101,8 @@ export type CloudPlanTier =
   | "free_local"
   | "pro_cloud"
   | "team_power"
-  | "enterprise_swiss";
+  | "enterprise_swiss"
+  | "unlimited";
 
 export interface CloudQuotaSnapshot {
   plan: CloudPlanTier;
@@ -164,6 +165,16 @@ export function cloudPlanMeta(plan: CloudPlanTier): CloudPlanMeta {
         idleAutoPauseMinutes: 5,
         includedCreditsCents: 49900,
       };
+    case "unlimited":
+      return {
+        displayName: "Unlimited",
+        priceLabel: "Unlimited",
+        maxSavedCloudBots: null,
+        maxActiveCloudVms: 25,
+        includedVmHoursPerMonth: null,
+        idleAutoPauseMinutes: 5,
+        includedCreditsCents: 100000,
+      };
   }
 }
 
@@ -178,7 +189,7 @@ export function cloudSubscribeUrl(
   const slug =
     plan === "team" || plan === "team_power"
       ? "team"
-      : plan === "enterprise_swiss"
+      : plan === "enterprise_swiss" || plan === "unlimited"
         ? "enterprise"
         : "pro_cloud";
   return `${EIGNA_CLOUD_BILLING_URL}?plan=${slug}&source=${source}`;
@@ -287,6 +298,28 @@ export interface ConversationSummary {
   groupId?: string | null;
 }
 
+export type AssetSkeletonKind = "video" | "image" | "audio";
+
+export interface GeneratedMediaAttachment {
+  kind: "video" | "image";
+  uri: string;
+  posterUri?: string | null;
+  size: string;
+  seconds?: number;
+  prompt?: string;
+  modelId: string;
+}
+
+export interface ActiveMediaGeneration {
+  conversationId: string;
+  skeletonKind: AssetSkeletonKind;
+  mode?: "video" | "motion" | "swap" | "image" | null;
+  size: string;
+  seconds?: number;
+  modelId: string;
+  modelLabel: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -297,6 +330,7 @@ export interface ChatMessage {
   reasoningContent?: string | null;
   handoffs?: BotHandoffEvent[];
   senderBotId?: string;
+  generatedMedia?: GeneratedMediaAttachment | null;
 }
 
 export interface ApprovalItem {
@@ -383,6 +417,8 @@ export interface AppState {
   cloudQuota: CloudQuotaSnapshot;
   cloudUpgradeNotice: string | null;
   thinking: boolean;
+  mediaGenProgress: string | null;
+  activeMediaGen: ActiveMediaGeneration | null;
   statusBanner: string | null;
   helpfulMessageIds: string[];
   searchQuery: string;
@@ -450,6 +486,8 @@ export function createInitialAppState(): AppState {
     cloudQuota: createDefaultCloudQuota("free_local"),
     cloudUpgradeNotice: null,
     thinking: false,
+    mediaGenProgress: null,
+    activeMediaGen: null,
     statusBanner: null,
     helpfulMessageIds: [],
     searchQuery: "",
@@ -509,6 +547,116 @@ export function totalAttentionCount(state: AppState): number {
   return unread + pending;
 }
 
+export function isTestVmEnabled(state: AppState): boolean {
+  return state.cloudQuota.plan !== "free_local";
+}
+
+export function clearMediaGenState(state: AppState): AppState {
+  return {
+    ...state,
+    thinking: false,
+    mediaGenProgress: null,
+    activeMediaGen: null,
+  };
+}
+
+export function assetSkeletonKindFor(
+  mode: "video" | "motion" | "swap" | "image" | null,
+  voiceOrAudio: boolean
+): AssetSkeletonKind | null {
+  if (mode === "video" || mode === "motion" || mode === "swap") {
+    return "video";
+  }
+  if (mode === "image") {
+    return "image";
+  }
+  return voiceOrAudio ? "audio" : null;
+}
+
+function parseDimensions(size: string): { w: number; h: number } | null {
+  const clean = size.trim().toLowerCase();
+  const sep = clean.includes("x") ? "x" : clean.includes(":") ? ":" : null;
+  if (!sep) return null;
+  const [wRaw, hRaw] = clean.split(sep);
+  const w = Number.parseInt(wRaw ?? "", 10);
+  const h = Number.parseInt(hRaw ?? "", 10);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+    return null;
+  }
+  return { w, h };
+}
+
+export function mediaSkeletonDimensions(
+  kind: AssetSkeletonKind,
+  size: string
+): { width: number; height: number } {
+  const parsed = parseDimensions(size);
+  if (kind === "video") {
+    if (parsed && parsed.h > parsed.w) return { width: 200, height: 355 };
+    if (parsed && parsed.w > parsed.h) return { width: 320, height: 180 };
+    return { width: 240, height: 240 };
+  }
+  if (kind === "image") {
+    if (parsed && parsed.h > parsed.w) return { width: 220, height: 294 };
+    if (parsed && parsed.w > parsed.h) return { width: 320, height: 212 };
+    return { width: 260, height: 260 };
+  }
+  return { width: 320, height: 96 };
+}
+
+export function inlineVideoDimensions(size: string): { width: number; height: number } {
+  const parsed = parseDimensions(size);
+  if (parsed && parsed.h > parsed.w) return { width: 220, height: 390 };
+  if (parsed && parsed.w > parsed.h) return { width: 340, height: 192 };
+  return { width: 260, height: 260 };
+}
+
+export function parseProgressPercent(progress?: string | null): number | null {
+  if (!progress) return null;
+  const match = progress.match(/(\d{1,3})\s*%/);
+  if (!match) return null;
+  const n = Number.parseInt(match[1], 10);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(0, Math.min(100, n));
+}
+
+export function skeletonStatusLabel(active: ActiveMediaGeneration): string {
+  if (active.skeletonKind === "audio") return "Generating audio...";
+  if (active.skeletonKind === "image") return "Generating image...";
+  if (active.mode === "motion") return "Transferring motion...";
+  if (active.mode === "swap") return "Swapping character...";
+  const aspect =
+    active.size === "480x832"
+      ? "9:16"
+      : active.size === "832x480"
+        ? "16:9"
+        : active.size === "1280x720"
+          ? "720p"
+          : active.size === "720x1280"
+            ? "720p 9:16"
+            : active.size;
+  return active.seconds
+    ? `Generating ${aspect} · ${active.seconds}s video...`
+    : `Generating ${aspect} video...`;
+}
+
+export function generatedMediaBadgeLabel(asset: GeneratedMediaAttachment): string {
+  if (asset.kind === "image") {
+    return `IMAGE · ${asset.size}`;
+  }
+  const aspect =
+    asset.size === "480x832"
+      ? "9:16"
+      : asset.size === "832x480"
+        ? "16:9"
+        : asset.size === "1280x720"
+          ? "720p"
+          : asset.size === "720x1280"
+            ? "720p 9:16"
+            : asset.size;
+  return asset.seconds ? `VIDEO · ${aspect} · ${asset.seconds}s` : `VIDEO · ${aspect}`;
+}
+
 export function selectConversation(state: AppState, conversationId: string): AppState {
   const conv = state.conversations.find((c) => c.id === conversationId);
   if (!conv) return state;
@@ -519,6 +667,8 @@ export function selectConversation(state: AppState, conversationId: string): App
     activeGroupId: conv.groupId ?? null,
     selectedConversationId: conv.id,
     selectedCoworkerId: conv.coworkerId,
+    mediaGenProgress: null,
+    activeMediaGen: null,
     conversations: state.conversations.map((c) =>
       c.id === conversationId ? { ...c, hasUnread: false } : c
     ),
@@ -568,6 +718,8 @@ export function startNewConversation(state: AppState, coworkerId?: string): AppS
     drawerOpen: false,
     selectedCoworkerId: cwId,
     selectedConversationId: id,
+    mediaGenProgress: null,
+    activeMediaGen: null,
     conversations: [conv, ...state.conversations],
     messagesByConversation: {
       ...state.messagesByConversation,

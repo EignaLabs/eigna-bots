@@ -945,6 +945,7 @@ impl Render for TextInput {
 
         if self.state.multiline {
             container = container
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .max_h(px(180.0))

@@ -7,7 +7,9 @@ use crate::views::chat::{
     render_capability_chips, render_media_generation_bar, render_voice_mode_control,
 };
 use crate::views::shell::EignaBotsShell;
-use gpui::{div, img, prelude::*, px, AnyElement, Context, FontWeight, ObjectFit, SharedString};
+use gpui::{
+    div, img, prelude::*, px, svg, AnyElement, Context, FontWeight, ObjectFit, SharedString,
+};
 
 pub fn render_home(
     shell: &EignaBotsShell,
@@ -495,8 +497,8 @@ pub fn render_home(
         .py_6()
         .child(
             div()
-                .w(px(624.0))
-                .max_w_full()
+                .w_full()
+                .max_w(px(624.0))
                 .flex()
                 .flex_col()
                 .gap_5()
@@ -641,11 +643,20 @@ pub fn render_home(
                                 None
                             }
                         });
+                    let attach_is_image = state
+                        .attached_file_meta
+                        .as_ref()
+                        .is_some_and(|meta| meta.is_image);
+                    let attach_is_video = state
+                        .attached_file_meta
+                        .as_ref()
+                        .is_some_and(|meta| meta.is_video);
                     let composer_notice = state.composer_notice.clone();
 
                     div()
                         .w_full()
                         .min_w_0()
+                        .flex_shrink_0()
                         .p_4()
                         .rounded(px(20.0))
                         .bg(theme.surface_2)
@@ -654,10 +665,11 @@ pub fn render_home(
                         .hover(|s| s.border_color(theme.line_strong))
                         .flex()
                         .flex_col()
-                        .gap_4()
+                        .gap_3()
                         .when_some(composer_notice, |el, notice| {
                             el.child(
                                 div()
+                                    .flex_shrink_0()
                                     .px_3()
                                     .py_1p5()
                                     .rounded(px(10.0))
@@ -695,6 +707,9 @@ pub fn render_home(
                         .when_some(state.attached_file.as_ref(), |el, (fname, _)| {
                             el.child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -712,12 +727,29 @@ pub fn render_home(
                                             .flex()
                                             .items_center()
                                             .gap_1p5()
+                                            .when(attach_is_image || attach_is_video, |row| {
+                                                row.child(
+                                                    svg()
+                                                        .path(if attach_is_video {
+                                                            "icons/film.svg"
+                                                        } else {
+                                                            "icons/image.svg"
+                                                        })
+                                                        .size(px(12.5))
+                                                        .flex_shrink_0()
+                                                        .text_color(theme.soft),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .truncate()
                                                     .text_xs()
                                                     .text_color(theme.ink)
-                                                    .child(format!("📎 {fname}")),
+                                                    .child(if attach_is_image || attach_is_video {
+                                                        fname.clone()
+                                                    } else {
+                                                        format!("📎 {fname}")
+                                                    }),
                                             )
                                             .when_some(attach_badge, |row, badge| {
                                                 row.child(
@@ -752,6 +784,9 @@ pub fn render_home(
                         .child(shell.home_composer.clone())
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .justify_between()

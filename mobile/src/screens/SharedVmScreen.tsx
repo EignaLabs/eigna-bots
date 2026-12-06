@@ -1,7 +1,7 @@
 import React from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { Avatar } from "../components/Avatar";
-import { AppState } from "../lib/appState";
+import { AppState, isTestVmEnabled } from "../lib/appState";
 import { FONTS, RADII } from "../theme/tokens";
 import { useTheme } from "../theme/ThemeContext";
 
@@ -30,6 +30,7 @@ export const SharedVmScreen: React.FC<SharedVmScreenProps> = ({
   const { theme } = useTheme();
   const vm = state.sharedVm;
   const isRunning = vm.powerState === "running";
+  const testVmEnabled = isTestVmEnabled(state);
 
   const body = (
     <>
@@ -162,14 +163,25 @@ export const SharedVmScreen: React.FC<SharedVmScreenProps> = ({
           </Pressable>
 
           <Pressable
-            onPress={onRunCheck}
+            disabled={!testVmEnabled}
+            onPress={testVmEnabled ? onRunCheck : undefined}
+            accessibilityState={{ disabled: !testVmEnabled }}
             style={[
               styles.actionBtn,
-              { backgroundColor: theme.surface, borderColor: theme.lineStrong },
+              {
+                backgroundColor: testVmEnabled ? theme.surface : theme.surface2,
+                borderColor: testVmEnabled ? theme.lineStrong : theme.line,
+                opacity: testVmEnabled ? 1 : 0.55,
+              },
             ]}
           >
-            <Text style={[styles.actionBtnText, { color: theme.ink }]}>
-              Run check
+            <Text
+              style={[
+                styles.actionBtnText,
+                { color: testVmEnabled ? theme.ink : theme.muted },
+              ]}
+            >
+              {testVmEnabled ? "Test VM" : "🔒 Test VM"}
             </Text>
           </Pressable>
 

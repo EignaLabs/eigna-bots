@@ -380,6 +380,7 @@ pub fn forge_coworker_with_binding(
                 .map(|a| a.id.clone());
             let effective_model = model_id
                 .or_else(|| state.selected_model_id.clone())
+                .or_else(|| state.models.first().map(|m| m.id.clone()))
                 .or_else(|| Some(DEFAULT_EIGNA_MODEL_ID.into()));
             state.set_coworker_engine(&new_id, eigna_acc_id, effective_model);
         }

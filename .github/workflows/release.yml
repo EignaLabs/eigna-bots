@@ -508,9 +508,10 @@ jobs:
 
           published_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           release_notes = (
-              f"Eigna Bots v{version}: consented Motion Transfer and Character Swap video modes across Desktop and Mobile, "
-              "driving reference video upload with optional character photo or trained company character resolution, "
-              "fail-closed performer consent gate, original audio preservation, "
+              f"Eigna Bots v{version}: inline visual image and video preview cards with click-to-play chat playback, "
+              "asset-type animated shimmer skeletons for video, image, and audio, "
+              "overflow-free composer toolbar with crisp vector icons, immediate media readiness for newly created Bots, "
+              "race-free progress pill clearing, locked Test VM gating without an active Eigna Cloud plan with Unlimited tier support, "
               "and official Apple Developer ID signed and notarized macOS release."
           )
 
@@ -582,9 +583,10 @@ jobs:
           Native GPU-accelerated Eigna Bots v${VERSION} feature release.
 
           - Official Apple Developer ID signed, notarized, and stapled macOS Apple Silicon (.dmg)
-          - Consented Motion Transfer (Motion) and Character Swap (Swap) video modes across Desktop and Mobile
-          - Driving reference video upload with optional character photo or automatic trained company character resolution
-          - Fail-closed performer consent confirmation gate and original driving video audio preservation
+          - Inline visual image and video preview cards with click-to-play playback directly inside chat
+          - Asset-type animated shimmer skeleton cards for video (9:16, 16:9, 1:1), image, and audio waveform generation
+          - Overflow-free composer toolbar with crisp vector icons and immediate media readiness on brand-new Bots
+          - Race-free clearing of video generation progress pills and padlock-locked Test VM gating without an active Eigna Cloud plan (including Unlimited tier support)
           - Verified SHA-256 checksums in \`SHA256SUMS.txt\` and auto-updater \`manifest.json\`
           EOF
 

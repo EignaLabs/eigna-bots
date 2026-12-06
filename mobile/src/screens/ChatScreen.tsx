@@ -1,6 +1,9 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
+  Animated,
+  Image,
   KeyboardAvoidingView,
+  Linking,
   Platform,
   Pressable,
   ScrollView,
@@ -14,6 +17,7 @@ import { HarnessBrandIcon } from "../components/HarnessBrandIcon";
 import { ModelPickerSheet } from "../components/ModelPickerSheet";
 import { avatarMetaFor } from "../data/avatars";
 import {
+  ActiveMediaGeneration,
   AppState,
   botDevicePlacement,
   BotHandoffEvent,
@@ -21,9 +25,15 @@ import {
   CoWorkerModelChoice,
   effectiveBindingForConversation,
   effectiveModelLabelForConversation,
+  GeneratedMediaAttachment,
+  generatedMediaBadgeLabel,
+  inlineVideoDimensions,
+  mediaSkeletonDimensions,
   observationForMessage,
+  parseProgressPercent,
   pendingApprovalsForConversation,
   pendingSpawnProposalsForConversation,
+  skeletonStatusLabel,
 } from "../lib/appState";
 import { resolveActiveModelId, resolveEffortEngineKind } from "../lib/effortBar";
 import { deviceTransportShortLabel } from "../lib/devices";
@@ -114,6 +124,30 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const [expandedThinking, setExpandedThinking] = useState<
     Record<string, boolean>
   >({});
+  const shimmerPulse = useRef(new Animated.Value(0.45)).current;
+
+  useEffect(() => {
+    if (!state.thinking) {
+      shimmerPulse.setValue(0.45);
+      return;
+    }
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(shimmerPulse, {
+          toValue: 1,
+          duration: 750,
+          useNativeDriver: true,
+        }),
+        Animated.timing(shimmerPulse, {
+          toValue: 0.45,
+          duration: 750,
+          useNativeDriver: true,
+        }),
+      ])
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [state.thinking, shimmerPulse]);
 
   const toggleThinking = (msgId: string) => {
     setExpandedThinking((prev) => ({
@@ -333,6 +367,244 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
             </View>
           );
         })}
+      </View>
+    );
+  };
+
+  const renderGeneratedMedia = (asset?: GeneratedMediaAttachment | null) => {
+    if (!asset) return null;
+    const badge = generatedMediaBadgeLabel(asset);
+    if (asset.kind === "image") {
+      return (
+        <View style={styles.inlineMediaWrap}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => {
+              void Linking.openURL(asset.uri).catch(() => {});
+            }}
+            style={[
+              styles.inlineImageCard,
+              { backgroundColor: theme.sunk, borderColor: theme.line },
+            ]}
+          >
+            <Image
+              source={{ uri: asset.uri }}
+              style={styles.inlineImageEl}
+              resizeMode="contain"
+            />
+            <View style={styles.mediaOverlayTopRow}>
+              <View style={styles.mediaOverlayBadge}>
+                <Text style={styles.mediaOverlayBadgeText}>{badge}</Text>
+              </View>
+              <View style={styles.mediaOverlayBadge}>
+                <Text style={styles.mediaOverlayModelText}>{asset.modelId}</Text>
+              </View>
+            </View>
+          </Pressable>
+          <View style={styles.inlineMediaActions}>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                void Linking.openURL(asset.uri).catch(() => {});
+              }}
+              style={[
+                styles.inlineMediaActionBtn,
+                { backgroundColor: theme.surface2, borderColor: theme.line },
+              ]}
+            >
+              <Text style={[styles.inlineMediaActionText, { color: theme.ink }]}>
+                Open
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      );
+    }
+
+    const dims = inlineVideoDimensions(asset.size);
+    return (
+      <View style={styles.inlineMediaWrap}>
+        <Pressable
+          accessibilityRole="button"
+          onPress={() => {
+            void Linking.openURL(asset.uri).catch(() => {});
+          }}
+          style={[
+            styles.inlineVideoCard,
+            {
+              width: dims.width,
+              height: dims.height,
+              borderColor: theme.line,
+            },
+          ]}
+        >
+          {asset.posterUri ? (
+            <Image
+              source={{ uri: asset.posterUri }}
+              style={styles.inlineVideoPoster}
+              resizeMode="cover"
+            />
+          ) : null}
+          <View style={styles.mediaOverlayTopRow}>
+            <View style={styles.mediaOverlayBadge}>
+              <Text style={styles.mediaOverlayBadgeText}>{badge}</Text>
+            </View>
+            <View style={styles.mediaOverlayBadge}>
+              <Text style={styles.mediaOverlayModelText}>{asset.modelId}</Text>
+            </View>
+          </View>
+          <View style={styles.inlineVideoPlayCenter}>
+            <View style={styles.inlineVideoPlayCircle}>
+              <Text style={styles.inlineVideoPlayTriangle}>▶</Text>
+            </View>
+          </View>
+        </Pressable>
+        <View style={styles.inlineMediaActions}>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => {
+              void Linking.openURL(asset.uri).catch(() => {});
+            }}
+            style={[
+              styles.inlineMediaActionBtn,
+              { backgroundColor: theme.accent, borderColor: theme.accent },
+            ]}
+          >
+            <Text style={[styles.inlineMediaActionText, { color: theme.accentInk }]}>
+              Play with Audio
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+    );
+  };
+
+  const renderAssetSkeleton = (active: ActiveMediaGeneration) => {
+    const label = skeletonStatusLabel(active);
+    const pct = parseProgressPercent(state.mediaGenProgress);
+    const modelTag = active.modelId || active.modelLabel;
+
+    if (active.skeletonKind === "audio") {
+      const bars = [14, 24, 18, 28, 12, 26, 20, 30, 16, 24, 14, 22];
+      return (
+        <View
+          style={[
+            styles.audioSkeletonCard,
+            { backgroundColor: theme.surface2, borderColor: theme.line },
+          ]}
+        >
+          <View style={styles.skeletonTopRow}>
+            <Text style={[styles.skeletonStatusText, { color: theme.ink }]}>
+              {label}
+            </Text>
+            <View style={[styles.skeletonModelPill, { backgroundColor: theme.sunk }]}>
+              <Text style={[styles.skeletonModelText, { color: theme.soft }]}>
+                {modelTag}
+              </Text>
+            </View>
+          </View>
+          <Animated.View
+            style={[
+              styles.audioWaveRow,
+              { backgroundColor: theme.sunk, opacity: shimmerPulse },
+            ]}
+          >
+            {bars.map((height, idx) => (
+              <View
+                key={`wave-${idx}`}
+                style={[
+                  styles.audioWaveBar,
+                  { height, backgroundColor: theme.infoInk },
+                ]}
+              />
+            ))}
+          </Animated.View>
+        </View>
+      );
+    }
+
+    const dims = mediaSkeletonDimensions(active.skeletonKind, active.size);
+    const badge =
+      active.skeletonKind === "image"
+        ? `IMAGE · ${active.size}`
+        : active.mode === "motion"
+          ? `MOTION · ${active.size}`
+          : active.mode === "swap"
+            ? `SWAP · ${active.size}`
+            : `VIDEO · ${active.seconds ?? 3}s`;
+
+    return (
+      <View
+        style={[
+          styles.mediaSkeletonCard,
+          {
+            width: dims.width,
+            height: dims.height,
+            backgroundColor: theme.surface2,
+            borderColor: theme.line,
+          },
+        ]}
+      >
+        <View style={styles.skeletonTopRow}>
+          <View style={[styles.skeletonKindPill, { backgroundColor: theme.infoBg }]}>
+            <Text style={[styles.skeletonKindText, { color: theme.infoInk }]}>
+              {badge}
+            </Text>
+          </View>
+          <View style={[styles.skeletonModelPill, { backgroundColor: theme.sunk }]}>
+            <Text style={[styles.skeletonModelText, { color: theme.soft }]}>
+              {modelTag}
+            </Text>
+          </View>
+        </View>
+
+        <Animated.View
+          style={[
+            styles.skeletonEmblemCircle,
+            {
+              backgroundColor: theme.surface3,
+              borderColor: theme.lineStrong,
+              opacity: shimmerPulse,
+            },
+          ]}
+        >
+          <Text style={[styles.skeletonEmblemGlyph, { color: theme.ink }]}>
+            {active.skeletonKind === "video" ? "▶" : "◻"}
+          </Text>
+        </Animated.View>
+
+        <View
+          style={[
+            styles.skeletonBottomBox,
+            { backgroundColor: theme.surface1, borderColor: theme.hairlineSubtle },
+          ]}
+        >
+          <View style={styles.skeletonStatusRow}>
+            <Text
+              numberOfLines={1}
+              style={[styles.skeletonStatusText, { color: theme.ink, flex: 1 }]}
+            >
+              {label}
+            </Text>
+            {pct !== null ? (
+              <Text style={[styles.skeletonPercentText, { color: theme.infoInk }]}>
+                {pct}%
+              </Text>
+            ) : null}
+          </View>
+          <View style={[styles.skeletonTrack, { backgroundColor: theme.sunk }]}>
+            <Animated.View
+              style={[
+                styles.skeletonFill,
+                {
+                  backgroundColor: theme.infoInk,
+                  width: pct !== null ? `${Math.max(8, pct)}%` : "42%",
+                  opacity: pct !== null ? 1 : shimmerPulse,
+                },
+              ]}
+            />
+          </View>
+        </View>
       </View>
     );
   };
@@ -601,9 +873,16 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
                 {renderHandoffs(msg.handoffs)}
 
-                <Text style={[styles.assistantText, { color: theme.ink }]}>
-                  {msg.content}
-                </Text>
+                {!msg.generatedMedia ||
+                (msg.content.trim().length > 0 &&
+                  !msg.content.includes("/Users/") &&
+                  !msg.content.includes(".config/eigna")) ? (
+                  <Text style={[styles.assistantText, { color: theme.ink }]}>
+                    {msg.content}
+                  </Text>
+                ) : null}
+
+                {renderGeneratedMedia(msg.generatedMedia)}
 
                 <View style={styles.msgActions}>
                   <Pressable
@@ -694,19 +973,33 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           })}
 
           {state.thinking ? (
-            <View
-              style={[
-                styles.thinkingCard,
-                { backgroundColor: theme.sunk, borderColor: theme.line },
-              ]}
-            >
-              <Text style={[styles.thinkingLabel, { color: theme.soft }]}>
-                Thinking...
-              </Text>
-              <Text style={[styles.thinkingEngine, { color: theme.muted }]}>
-                {modelLabel}
-              </Text>
-            </View>
+            state.activeMediaGen &&
+            state.activeMediaGen.conversationId === activeConvId ? (
+              renderAssetSkeleton(state.activeMediaGen)
+            ) : liveDuplexActive ? (
+              renderAssetSkeleton({
+                conversationId: activeConvId,
+                skeletonKind: "audio",
+                mode: null,
+                size: "audio",
+                modelId: activeModelId,
+                modelLabel,
+              })
+            ) : (
+              <View
+                style={[
+                  styles.thinkingCard,
+                  { backgroundColor: theme.sunk, borderColor: theme.line },
+                ]}
+              >
+                <Text style={[styles.thinkingLabel, { color: theme.soft }]}>
+                  Thinking...
+                </Text>
+                <Text style={[styles.thinkingEngine, { color: theme.muted }]}>
+                  {modelLabel}
+                </Text>
+              </View>
+            )
           ) : null}
 
           {/* Inline Bot-Spawns-Bot proposals directly inside the conversation */}
@@ -1479,5 +1772,193 @@ const styles = StyleSheet.create({
   handoffOpenText: {
     fontFamily: FONTS.medium,
     fontSize: 11.5,
+  },
+  inlineMediaWrap: {
+    gap: 8,
+    alignItems: "flex-start",
+  },
+  inlineImageCard: {
+    width: 300,
+    maxWidth: "100%",
+    height: 300,
+    borderRadius: 14,
+    borderWidth: 1,
+    overflow: "hidden",
+    position: "relative",
+  },
+  inlineImageEl: {
+    width: "100%",
+    height: "100%",
+  },
+  inlineVideoCard: {
+    maxWidth: "100%",
+    borderRadius: 14,
+    borderWidth: 1,
+    overflow: "hidden",
+    backgroundColor: "#14161a",
+    position: "relative",
+  },
+  inlineVideoPoster: {
+    width: "100%",
+    height: "100%",
+  },
+  mediaOverlayTopRow: {
+    position: "absolute",
+    top: 8,
+    left: 8,
+    right: 8,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 6,
+    flexWrap: "wrap",
+  },
+  mediaOverlayBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+    backgroundColor: "rgba(13,14,16,0.75)",
+  },
+  mediaOverlayBadgeText: {
+    fontFamily: FONTS.semibold,
+    fontSize: 10,
+    color: "#ffffff",
+  },
+  mediaOverlayModelText: {
+    fontFamily: FONTS.medium,
+    fontSize: 10,
+    color: "#e5e7eb",
+  },
+  inlineVideoPlayCenter: {
+    ...StyleSheet.absoluteFillObject,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  inlineVideoPlayCircle: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: "rgba(13,14,16,0.72)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.35)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  inlineVideoPlayTriangle: {
+    color: "#ffffff",
+    fontSize: 18,
+    marginLeft: 2,
+  },
+  inlineMediaActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    flexWrap: "wrap",
+  },
+  inlineMediaActionBtn: {
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  inlineMediaActionText: {
+    fontFamily: FONTS.medium,
+    fontSize: 11.5,
+  },
+  mediaSkeletonCard: {
+    maxWidth: "100%",
+    borderRadius: 16,
+    borderWidth: 1,
+    padding: 12,
+    justifyContent: "space-between",
+    overflow: "hidden",
+  },
+  audioSkeletonCard: {
+    width: 320,
+    maxWidth: "100%",
+    borderRadius: 16,
+    borderWidth: 1,
+    padding: 12,
+    gap: 10,
+  },
+  audioWaveRow: {
+    height: 36,
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 4,
+  },
+  audioWaveBar: {
+    width: 4,
+    borderRadius: 999,
+  },
+  skeletonTopRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 6,
+    flexWrap: "wrap",
+  },
+  skeletonKindPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  skeletonKindText: {
+    fontFamily: FONTS.semibold,
+    fontSize: 10,
+  },
+  skeletonModelPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  skeletonModelText: {
+    fontFamily: FONTS.medium,
+    fontSize: 10,
+  },
+  skeletonEmblemCircle: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    borderWidth: 1,
+    alignSelf: "center",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  skeletonEmblemGlyph: {
+    fontSize: 18,
+  },
+  skeletonBottomBox: {
+    padding: 9,
+    borderRadius: 12,
+    borderWidth: 1,
+    gap: 6,
+  },
+  skeletonStatusRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  skeletonStatusText: {
+    fontFamily: FONTS.medium,
+    fontSize: 11.5,
+  },
+  skeletonPercentText: {
+    fontFamily: FONTS.semibold,
+    fontSize: 11,
+  },
+  skeletonTrack: {
+    height: 5,
+    borderRadius: 999,
+    overflow: "hidden",
+    width: "100%",
+  },
+  skeletonFill: {
+    height: "100%",
+    borderRadius: 999,
   },
 });

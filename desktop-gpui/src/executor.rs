@@ -3283,6 +3283,219 @@ fn save_generated_mp4(
     Ok(path)
 }
 
+/// Deterministic sibling JPEG poster path (`video-<id>.mp4` -> `video-<id>-poster.jpg`).
+pub fn video_poster_path_for_mp4(mp4_path: &std::path::Path) -> PathBuf {
+    let stem = mp4_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("video");
+    let filename = format!("{stem}-poster.jpg");
+    match mp4_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(filename),
+        _ => PathBuf::from(filename),
+    }
+}
+
+/// Deterministic sibling frame-strip directory (`video-<id>.mp4` -> `video-<id>-frames`).
+pub fn video_frames_dir_for_mp4(mp4_path: &std::path::Path) -> PathBuf {
+    let stem = mp4_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("video");
+    let dirname = format!("{stem}-frames");
+    match mp4_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(dirname),
+        _ => PathBuf::from(dirname),
+    }
+}
+
+/// Collects sorted existing JPEG/PNG frame paths from a video preview strip directory.
+pub fn collect_extracted_video_frames(frames_dir: &std::path::Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(frames_dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path.metadata().map(|m| m.len() > 0).unwrap_or(false)
+                && matches!(
+                    path.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_lowercase())
+                        .as_deref(),
+                    Some("jpg" | "jpeg" | "png" | "webp")
+                )
+        })
+        .collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect()
+}
+
+#[cfg(not(test))]
+fn run_media_helper_bounded(bin: &std::path::Path, args: &[&str], timeout_secs: u64) -> bool {
+    let Ok(mut child) = std::process::Command::new(bin)
+        .args(args)
+        .env("PATH", crate::local_detect::enriched_path_env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Best-effort, strictly non-fatal extraction of a high-res JPEG poster thumbnail and
+/// lightweight 12-16 frame preview strip for inline playback inside GPUI chat cards.
+pub fn extract_video_preview_assets(mp4_path: &std::path::Path) -> (Option<String>, Vec<String>) {
+    let poster_path = video_poster_path_for_mp4(mp4_path);
+    let frames_dir = video_frames_dir_for_mp4(mp4_path);
+
+    #[cfg(not(test))]
+    {
+        let mp4_str = mp4_path.to_string_lossy().to_string();
+        let poster_str = poster_path.to_string_lossy().to_string();
+
+        if let Some(ffmpeg) = crate::local_detect::resolve_command_path("ffmpeg") {
+            let ok_seek = run_media_helper_bounded(
+                &ffmpeg,
+                &[
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    "0.1",
+                    "-i",
+                    &mp4_str,
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "3",
+                    &poster_str,
+                ],
+                10,
+            );
+            let poster_ready =
+                ok_seek && poster_path.metadata().map(|m| m.len() > 0).unwrap_or(false);
+            if !poster_ready {
+                let _ = run_media_helper_bounded(
+                    &ffmpeg,
+                    &[
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        &mp4_str,
+                        "-frames:v",
+                        "1",
+                        "-q:v",
+                        "3",
+                        &poster_str,
+                    ],
+                    10,
+                );
+            }
+            if std::fs::create_dir_all(&frames_dir).is_ok() {
+                let frame_pattern = frames_dir.join("f%02d.jpg").to_string_lossy().to_string();
+                let _ = run_media_helper_bounded(
+                    &ffmpeg,
+                    &[
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-i",
+                        &mp4_str,
+                        "-vf",
+                        "fps=5,scale='min(480,iw)':-2",
+                        "-frames:v",
+                        "16",
+                        "-q:v",
+                        "5",
+                        &frame_pattern,
+                    ],
+                    15,
+                );
+            }
+        } else {
+            #[cfg(target_os = "macos")]
+            if let Some(qlmanage) = crate::local_detect::resolve_command_path("qlmanage") {
+                if let Some(parent_dir) = mp4_path.parent() {
+                    let parent_str = parent_dir.to_string_lossy().to_string();
+                    let _ = run_media_helper_bounded(
+                        &qlmanage,
+                        &["-t", "-s", "720", "-o", &parent_str, &mp4_str],
+                        10,
+                    );
+                    if let Some(fname) = mp4_path.file_name().and_then(|s| s.to_str()) {
+                        let ql_png = parent_dir.join(format!("{fname}.png"));
+                        if ql_png.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                            let ql_png_str = ql_png.to_string_lossy().to_string();
+                            let converted = crate::local_detect::resolve_command_path("sips")
+                                .is_some_and(|sips| {
+                                    run_media_helper_bounded(
+                                        &sips,
+                                        &[
+                                            "-s",
+                                            "format",
+                                            "jpeg",
+                                            &ql_png_str,
+                                            "--out",
+                                            &poster_str,
+                                        ],
+                                        8,
+                                    )
+                                })
+                                && poster_path.metadata().map(|m| m.len() > 0).unwrap_or(false);
+                            if converted {
+                                let _ = std::fs::remove_file(&ql_png);
+                            } else {
+                                let _ = std::fs::rename(&ql_png, &poster_path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let frames = collect_extracted_video_frames(&frames_dir);
+    let poster = if poster_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        Some(poster_path.to_string_lossy().to_string())
+    } else {
+        frames.first().cloned()
+    };
+    (poster, frames)
+}
+
 fn save_generated_png(workspace_dir: &std::path::Path, b64_json: &str) -> Result<PathBuf, String> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(b64_json.trim())
@@ -3507,6 +3720,7 @@ where
             .and_then(|v| v.as_str())
             .ok_or_else(|| "Completed video response missed b64_json.".to_string())?;
         let path = save_generated_mp4(&workspace_dir, job_id, b64)?;
+        let (poster_path, preview_frames) = extract_video_preview_assets(&path);
         let out_size = val
             .get("size")
             .and_then(|v| v.as_str())
@@ -3524,6 +3738,8 @@ where
             seconds: Some(out_seconds),
             prompt: prompt.to_string(),
             model_id: req.model_id.clone(),
+            poster_path,
+            preview_frames,
         });
     }
 
@@ -3577,6 +3793,7 @@ where
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "Completed video poll missed b64_json.".to_string())?;
                 let path = save_generated_mp4(&workspace_dir, &job_id, b64)?;
+                let (poster_path, preview_frames) = extract_video_preview_assets(&path);
                 let out_size = poll_val
                     .get("size")
                     .and_then(|v| v.as_str())
@@ -3594,6 +3811,8 @@ where
                     seconds: Some(out_seconds),
                     prompt: prompt.to_string(),
                     model_id: req.model_id.clone(),
+                    poster_path,
+                    preview_frames,
                 });
             }
             "failed" | "error" | "cancelled" => {
@@ -3705,6 +3924,8 @@ pub fn generate_eigna_image_with_transport<T: MediaHttpTransport>(
         seconds: None,
         prompt: prompt.to_string(),
         model_id: req.model_id.clone(),
+        poster_path: None,
+        preview_frames: Vec::new(),
     })
 }
 
@@ -5609,6 +5830,52 @@ mod tests {
         }"#;
         let models = parse_eigna_models_response(models_json).unwrap();
         assert!(models[0].effective_capabilities().video_edit);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn derives_video_poster_and_preview_frame_paths_and_collects_sorted_frames() {
+        let tmp = std::env::temp_dir().join(format!(
+            "eigna-video-preview-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mp4 = tmp.join("video-vid_99.mp4");
+        std::fs::write(&mp4, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00").unwrap();
+
+        let poster = video_poster_path_for_mp4(&mp4);
+        assert_eq!(poster, tmp.join("video-vid_99-poster.jpg"));
+        let frames_dir = video_frames_dir_for_mp4(&mp4);
+        assert_eq!(frames_dir, tmp.join("video-vid_99-frames"));
+
+        // When no poster or frames exist on disk yet, returns (None, []).
+        let (none_poster, empty_frames) = extract_video_preview_assets(&mp4);
+        assert!(none_poster.is_none());
+        assert!(empty_frames.is_empty());
+
+        // When frames and poster exist, collects frames in deterministic sorted order.
+        std::fs::create_dir_all(&frames_dir).unwrap();
+        std::fs::write(frames_dir.join("f02.jpg"), b"frame2").unwrap();
+        std::fs::write(frames_dir.join("f01.jpg"), b"frame1").unwrap();
+        std::fs::write(frames_dir.join("f03.jpg"), b"frame3").unwrap();
+        std::fs::write(frames_dir.join("empty.jpg"), b"").unwrap();
+        std::fs::write(&poster, b"poster-bytes").unwrap();
+
+        let (found_poster, found_frames) = extract_video_preview_assets(&mp4);
+        assert_eq!(found_poster, Some(poster.to_string_lossy().to_string()));
+        assert_eq!(found_frames.len(), 3);
+        assert!(found_frames[0].ends_with("f01.jpg"));
+        assert!(found_frames[1].ends_with("f02.jpg"));
+        assert!(found_frames[2].ends_with("f03.jpg"));
+
+        // Without explicit poster file, falls back to the first extracted frame.
+        std::fs::remove_file(&poster).unwrap();
+        let (fallback_poster, _) = extract_video_preview_assets(&mp4);
+        assert_eq!(fallback_poster, Some(found_frames[0].clone()));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -80,6 +80,8 @@ pub enum CloudPlanTier {
     /// `$499+/mo`: dedicated private pool, unlimited CoW bots within NVMe quota, configurable
     /// active concurrency and always-on slots.
     EnterpriseSwiss,
+    /// Team member and time-limited investor catch-up demo tier with full Cloud VM access.
+    Unlimited,
 }
 
 impl CloudPlanTier {
@@ -90,6 +92,7 @@ impl CloudPlanTier {
             Self::ProCloud => "Pro Cloud",
             Self::TeamPower => "Team",
             Self::EnterpriseSwiss => "Enterprise",
+            Self::Unlimited => "Unlimited",
         }
     }
 
@@ -99,6 +102,7 @@ impl CloudPlanTier {
             Self::ProCloud => "$29/mo",
             Self::TeamPower => "$99/seat/mo",
             Self::EnterpriseSwiss => "$499+/mo",
+            Self::Unlimited => "Unlimited",
         }
     }
 
@@ -187,6 +191,15 @@ impl CloudPlanTier {
                     nvme_quota_mib: Some(cfg.nvme_quota_mib.max(1024)),
                 }
             }
+            Self::Unlimited => PlanLimits {
+                max_saved_cloud_bots: None,
+                max_active_cloud_vms: 25,
+                included_vm_hours_per_month: None,
+                idle_auto_pause_secs: DEFAULT_IDLE_AUTO_PAUSE_SECS,
+                included_credits_cents: 100_000,
+                max_always_on_vms: 10,
+                nvme_quota_mib: None,
+            },
         }
     }
 }
@@ -700,5 +713,16 @@ mod tests {
                 "QuotaError copy must use Bot/Bots wording: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn unlimited_plan_unlocks_full_cloud_access() {
+        assert_eq!(CloudPlanTier::Unlimited.display_name(), "Unlimited");
+        assert!(CloudPlanTier::Unlimited.allows_cloud());
+        let q = QuotaState::for_plan(CloudPlanTier::Unlimited);
+        assert_eq!(
+            q.admit_create_bot(SandboxRuntimeMode::EignaCloud, true, 0),
+            QuotaDecision::Allow
+        );
     }
 }

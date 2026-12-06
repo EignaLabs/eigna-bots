@@ -815,7 +815,7 @@ export async function exchangeEignaHandoff(
 
 export function parseCloudPlanFromSession(
   rawText: string
-): "free_local" | "pro_cloud" | "team_power" | "enterprise_swiss" | null {
+): "free_local" | "pro_cloud" | "team_power" | "enterprise_swiss" | "unlimited" | null {
   try {
     const parsed = JSON.parse(rawText) as Record<string, unknown>;
     const rawPlan =
@@ -838,6 +838,8 @@ export function parseCloudPlanFromSession(
       case "enterprise":
       case "enterprise_swiss":
         return "enterprise_swiss";
+      case "unlimited":
+        return "unlimited";
       default:
         return null;
     }
@@ -852,7 +854,13 @@ export async function fetchEignaSessionWithPlan(
   fetchImpl: FetchLike = fetch
 ): Promise<{
   account: EignaAccount;
-  cloudPlan: "free_local" | "pro_cloud" | "team_power" | "enterprise_swiss" | null;
+  cloudPlan:
+    | "free_local"
+    | "pro_cloud"
+    | "team_power"
+    | "enterprise_swiss"
+    | "unlimited"
+    | null;
 }> {
   const base = normalizeGatewayUrl(gatewayUrl);
   const resp = await fetchImpl(`${base}/auth/session`, {

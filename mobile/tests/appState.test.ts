@@ -3,6 +3,9 @@ import {
   appendMessageToConversation,
   applyCoworkerPreferences,
   applySyncedCloudPlan,
+  assetSkeletonKindFor,
+  clearMediaGenState,
+  cloudPlanMeta,
   cloudSubscribeUrl,
   compactReceiptLabel,
   coworkerCloudStatusChip,
@@ -18,13 +21,18 @@ import {
   effectiveBindingForConversation,
   effectiveModelLabelForConversation,
   effectiveModelLabelForCoworker,
+  generatedMediaBadgeLabel,
+  inlineVideoDimensions,
   isOrchestratorBot,
+  isTestVmEnabled,
   loadCoworkerPreferences,
   loadMorePlugins,
   loadUiFontPreference,
   markConversationUnread,
+  mediaSkeletonDimensions,
   openBotGroup,
   openBotWorkspace,
+  parseProgressPercent,
   pendingApprovalsForConversation,
   profileLabelForState,
   reasoningEffortForCoworker,
@@ -39,6 +47,7 @@ import {
   SETTINGS_TABS,
   setCoworkerReasoningEffort,
   setCoworkerRuntimeMode,
+  skeletonStatusLabel,
   startNewConversation,
   toggleBotPin,
   toggleGroupPin,
@@ -560,8 +569,11 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
     expect(parseCloudPlanFromSession('{"org_id":"o1"}')).toBeNull();
     expect(parseCloudPlanFromSession('{"cloud_plan":"pro_cloud"}')).toBe("pro_cloud");
     expect(parseCloudPlanFromSession('{"cloudQuota":{"plan":"team"}}')).toBe("team_power");
+    expect(parseCloudPlanFromSession('{"cloud_plan":"unlimited"}')).toBe("unlimited");
+    expect(cloudPlanMeta("unlimited").displayName).toBe("Unlimited");
 
     let state = createInitialAppState();
+    expect(isTestVmEnabled(state)).toBe(false);
     const blocked = setCoworkerRuntimeMode(state, "cw-general", "eigna_cloud");
     expect(blocked.error).toContain("Pro Cloud");
     state = blocked.nextState;
@@ -569,11 +581,90 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
 
     const stillFree = applySyncedCloudPlan(state, "free_local");
     expect(stillFree.unlocked).toBe(false);
+    expect(isTestVmEnabled(stillFree.nextState)).toBe(false);
     expect(stillFree.nextState.cloudUpgradeNotice).not.toBeNull();
 
     const upgraded = applySyncedCloudPlan(state, "pro_cloud");
     expect(upgraded.unlocked).toBe(true);
+    expect(isTestVmEnabled(upgraded.nextState)).toBe(true);
     expect(upgraded.nextState.cloudQuota.plan).toBe("pro_cloud");
     expect(upgraded.nextState.cloudUpgradeNotice).toBeNull();
+
+    const unlimited = applySyncedCloudPlan(state, "unlimited");
+    expect(unlimited.unlocked).toBe(true);
+    expect(isTestVmEnabled(unlimited.nextState)).toBe(true);
+    expect(unlimited.nextState.cloudQuota.plan).toBe("unlimited");
+  });
+
+  it("derives asset-type skeletons, inline media badges, and clears media progress cleanly", () => {
+    expect(assetSkeletonKindFor("video", false)).toBe("video");
+    expect(assetSkeletonKindFor("motion", false)).toBe("video");
+    expect(assetSkeletonKindFor("swap", false)).toBe("video");
+    expect(assetSkeletonKindFor("image", false)).toBe("image");
+    expect(assetSkeletonKindFor(null, true)).toBe("audio");
+    expect(assetSkeletonKindFor(null, false)).toBeNull();
+
+    expect(mediaSkeletonDimensions("video", "480x832")).toEqual({ width: 200, height: 355 });
+    expect(mediaSkeletonDimensions("video", "1280x720")).toEqual({ width: 320, height: 180 });
+    expect(mediaSkeletonDimensions("image", "1024x1024")).toEqual({ width: 260, height: 260 });
+    expect(inlineVideoDimensions("480x832")).toEqual({ width: 220, height: 390 });
+
+    expect(parseProgressPercent("Generating video... 40%")).toBe(40);
+    expect(parseProgressPercent("Generating video... 96%")).toBe(96);
+    expect(parseProgressPercent("Generating video... queued")).toBeNull();
+
+    expect(
+      skeletonStatusLabel({
+        conversationId: "conv-1",
+        skeletonKind: "video",
+        mode: "video",
+        size: "480x832",
+        seconds: 3,
+        modelId: "wl-31-video-v2",
+        modelLabel: "wl-31-video-v2",
+      })
+    ).toBe("Generating 9:16 · 3s video...");
+
+    const badge = generatedMediaBadgeLabel({
+      kind: "video",
+      uri: "file:///tmp/video-1.mp4",
+      posterUri: "file:///tmp/video-1-poster.jpg",
+      size: "480x832",
+      seconds: 3,
+      modelId: "wl-31-video-v2",
+    });
+    expect(badge).toBe("VIDEO · 9:16 · 3s");
+    expect(badge).not.toContain("/tmp/");
+
+    let state = createInitialAppState();
+    state = {
+      ...state,
+      thinking: true,
+      mediaGenProgress: "Generating video... 96%",
+      activeMediaGen: {
+        conversationId: state.selectedConversationId,
+        skeletonKind: "video",
+        mode: "video",
+        size: "480x832",
+        seconds: 3,
+        modelId: "wl-31-video-v2",
+        modelLabel: "wl-31-video-v2",
+      },
+    };
+    const cleared = clearMediaGenState(state);
+    expect(cleared.thinking).toBe(false);
+    expect(cleared.mediaGenProgress).toBeNull();
+    expect(cleared.activeMediaGen).toBeNull();
+
+    const withSecond = startNewConversation(state);
+    expect(withSecond.mediaGenProgress).toBeNull();
+    expect(withSecond.activeMediaGen).toBeNull();
+
+    const switched = selectConversation(
+      { ...withSecond, mediaGenProgress: "Generating image..." },
+      state.selectedConversationId
+    );
+    expect(switched.mediaGenProgress).toBeNull();
+    expect(switched.activeMediaGen).toBeNull();
   });
 });

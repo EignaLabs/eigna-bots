@@ -401,6 +401,45 @@ fn truncate_utf8_output(stdout: String, max_bytes: usize) -> String {
     format!("{}\n... (truncated)", &stdout[..cut])
 }
 
+/// Translates raw container runtime / Unix socket errors into concise, human-readable guidance
+/// so users never see raw `dial unix /Users/.../.orbstack/run/docker.sock` stack traces.
+pub fn humanize_vm_runtime_error(raw: &str) -> String {
+    let clean = raw.trim();
+    let lower = clean.to_ascii_lowercase();
+    if lower.contains("dial unix")
+        || lower.contains("docker.sock")
+        || lower.contains("podman.sock")
+        || lower.contains("orbstack")
+        || lower.contains("colima")
+        || lower.contains("cannot connect to the docker daemon")
+        || lower.contains("is the docker daemon running")
+        || (lower.contains("connect:") && lower.contains("no such file or directory"))
+        || (lower.contains("connection refused") && lower.contains("docker"))
+    {
+        return "Local VM runtime is not running. Start Docker Desktop or OrbStack on this computer, or switch this Bot to Eigna Cloud."
+            .to_string();
+    }
+    if lower.contains("no local docker or podman runtime") {
+        return "No local VM runtime found. Install Docker Desktop or OrbStack, or switch this Bot to Eigna Cloud."
+            .to_string();
+    }
+    if lower.contains("permission denied")
+        && (lower.contains("docker") || lower.contains("podman") || lower.contains("sock"))
+    {
+        return "Permission denied reaching the local VM runtime. Check that Docker Desktop or OrbStack is running."
+            .to_string();
+    }
+    if clean.is_empty() {
+        return "Local VM runtime is unavailable right now.".to_string();
+    }
+    clean
+        .strip_prefix("Runtime unreachable:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(clean)
+        .to_string()
+}
+
 fn active_backend_for(config: &SharedVmConfig) -> VmBackendKind {
     if config
         .remote_ssh_host
@@ -478,7 +517,7 @@ pub fn inspect_shared_vm(config: &SharedVmConfig) -> SharedVmStatus {
         }
         Err(err) => {
             status.power_state = VmPowerState::Unavailable;
-            status.detail = format!("Runtime unreachable: {err}");
+            status.detail = humanize_vm_runtime_error(&err);
         }
     }
     status
@@ -701,5 +740,15 @@ mod tests {
         let utf8_heavy = format!("{}🚀", "á".repeat(5));
         let truncated = truncate_utf8_output(utf8_heavy, 7);
         assert!(truncated.starts_with("ááá\n... (truncated)"));
+    }
+
+    #[test]
+    fn humanizes_raw_docker_and_orbstack_socket_errors() {
+        let raw = "Cannot connect to the Docker daemon at unix:///Users/alice/.orbstack/run/docker.sock. dial unix /Users/alice/.orbstack/run/docker.sock: connect: no such file or directory";
+        let clean = humanize_vm_runtime_error(raw);
+        assert!(!clean.contains("dial unix"));
+        assert!(!clean.contains("docker.sock"));
+        assert!(!clean.contains("/Users/"));
+        assert!(clean.contains("Local VM runtime is not running"));
     }
 }

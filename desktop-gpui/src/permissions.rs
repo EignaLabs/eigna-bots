@@ -252,6 +252,26 @@ pub fn reveal_path_in_file_manager(path: &str) -> Result<(), String> {
         .map_err(|err| format!("Could not reveal {path} via {program}: {err}"))
 }
 
+/// Returns the platform-specific command to preview `path` via Quick Look (macOS) or default opener.
+pub fn quick_look_command_spec(path: &str, os: &str) -> (&'static str, Vec<String>) {
+    match os {
+        "macos" => ("qlmanage", vec!["-p".to_string(), path.to_string()]),
+        other => open_command_spec(path, other),
+    }
+}
+
+/// Previews a local media file using macOS Quick Look (or the default opener on other platforms).
+pub fn quick_look_target(path: &str) -> Result<(), String> {
+    let (program, args) = quick_look_command_spec(path, std::env::consts::OS);
+    std::process::Command::new(program)
+        .args(&args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("Could not preview file via {program}: {err}"))
+}
+
 /// Ensures `dir` exists and opens it in the OS file manager. Not called during unit tests.
 pub fn open_config_directory(dir: &Path) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir)

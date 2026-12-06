@@ -535,6 +535,7 @@ pub fn parse_cloud_plan_from_session(raw: &str) -> Option<CloudPlanTier> {
         "pro" | "pro_cloud" => Some(CloudPlanTier::ProCloud),
         "team" | "team_power" => Some(CloudPlanTier::TeamPower),
         "enterprise" | "enterprise_swiss" => Some(CloudPlanTier::EnterpriseSwiss),
+        "unlimited" => Some(CloudPlanTier::Unlimited),
         _ => None,
     }
 }
@@ -831,6 +832,10 @@ pub struct GeneratedMediaAsset {
     pub seconds: Option<u32>,
     pub prompt: String,
     pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poster_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preview_frames: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1843,6 +1848,10 @@ mod tests {
         assert_eq!(
             parse_cloud_plan_from_session(r#"{"plan":"free_local"}"#),
             Some(CloudPlanTier::FreeLocal)
+        );
+        assert_eq!(
+            parse_cloud_plan_from_session(r#"{"cloud_plan":"unlimited"}"#),
+            Some(CloudPlanTier::Unlimited)
         );
     }
 }

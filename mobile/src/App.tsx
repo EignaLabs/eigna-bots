@@ -1146,6 +1146,8 @@ const AppShell: React.FC<{
           ...appendMessageToConversation(prev, convId, assistantMsg),
           learningObservations: nextObs,
           thinking: false,
+          mediaGenProgress: null,
+          activeMediaGen: null,
           warmingModelId: result.modelWarming ? result.modelId : null,
         };
       });
@@ -1170,6 +1172,8 @@ const AppShell: React.FC<{
       setState((prev) => ({
         ...appendMessageToConversation(prev, convId, fallbackReply),
         thinking: false,
+        mediaGenProgress: null,
+        activeMediaGen: null,
       }));
     }
   };
