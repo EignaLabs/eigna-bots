@@ -252,9 +252,21 @@ export interface HandoffStartResponse {
   expiresAt: string;
 }
 
+export type SessionCloudPlanTier =
+  | "free_local"
+  | "pro_cloud"
+  | "team_power"
+  | "enterprise_swiss"
+  | "unlimited";
+
 export type HandoffExchangeOutcome =
   | { kind: "pending"; status: string; expiresAt: string }
-  | { kind: "complete"; account: EignaAccount; sessionCookie: string | null }
+  | {
+      kind: "complete";
+      account: EignaAccount;
+      sessionCookie: string | null;
+      cloudPlan?: SessionCloudPlanTier | null;
+    }
   | { kind: "refused"; code: string; message: string };
 
 export interface ChatCompletionResult {
@@ -521,10 +533,12 @@ export function parseHandoffExchangeResponse(
 
     const account = parseSessionIdentity(session, companyId, true);
     const sessionCookie = extractSessionCookie(setCookies);
+    const cloudPlan = parseCloudPlanFromSession(rawText);
     return {
       kind: "complete",
       account,
       sessionCookie,
+      cloudPlan,
     };
   }
 
@@ -813,36 +827,48 @@ export async function exchangeEignaHandoff(
   return parseHandoffExchangeResponse(resp.status, body, readSetCookieList(resp.headers));
 }
 
+function extractCloudPlanFromRecord(
+  obj: Record<string, unknown> | undefined
+): SessionCloudPlanTier | null {
+  if (!obj || typeof obj !== "object") return null;
+  const rawPlan =
+    obj.cloud_plan ??
+    obj.cloudPlan ??
+    (obj.cloud_quota as Record<string, unknown> | undefined)?.plan ??
+    (obj.cloudQuota as Record<string, unknown> | undefined)?.plan ??
+    obj.plan;
+  if (typeof rawPlan !== "string") return null;
+  switch (rawPlan.trim().toLowerCase()) {
+    case "free":
+    case "free_local":
+      return "free_local";
+    case "pro":
+    case "pro_cloud":
+      return "pro_cloud";
+    case "team":
+    case "team_power":
+      return "team_power";
+    case "enterprise":
+    case "enterprise_swiss":
+      return "enterprise_swiss";
+    case "unlimited":
+      return "unlimited";
+    default:
+      return null;
+  }
+}
+
 export function parseCloudPlanFromSession(
   rawText: string
-): "free_local" | "pro_cloud" | "team_power" | "enterprise_swiss" | "unlimited" | null {
+): SessionCloudPlanTier | null {
   try {
     const parsed = JSON.parse(rawText) as Record<string, unknown>;
-    const rawPlan =
-      parsed.cloud_plan ??
-      parsed.cloudPlan ??
-      (parsed.cloud_quota as Record<string, unknown> | undefined)?.plan ??
-      (parsed.cloudQuota as Record<string, unknown> | undefined)?.plan ??
-      parsed.plan;
-    if (typeof rawPlan !== "string") return null;
-    switch (rawPlan.trim().toLowerCase()) {
-      case "free":
-      case "free_local":
-        return "free_local";
-      case "pro":
-      case "pro_cloud":
-        return "pro_cloud";
-      case "team":
-      case "team_power":
-        return "team_power";
-      case "enterprise":
-      case "enterprise_swiss":
-        return "enterprise_swiss";
-      case "unlimited":
-        return "unlimited";
-      default:
-        return null;
-    }
+    return (
+      extractCloudPlanFromRecord(parsed) ??
+      extractCloudPlanFromRecord(
+        parsed.session as Record<string, unknown> | undefined
+      )
+    );
   } catch {
     return null;
   }
@@ -854,13 +880,7 @@ export async function fetchEignaSessionWithPlan(
   fetchImpl: FetchLike = fetch
 ): Promise<{
   account: EignaAccount;
-  cloudPlan:
-    | "free_local"
-    | "pro_cloud"
-    | "team_power"
-    | "enterprise_swiss"
-    | "unlimited"
-    | null;
+  cloudPlan: SessionCloudPlanTier | null;
 }> {
   const base = normalizeGatewayUrl(gatewayUrl);
   const resp = await fetchImpl(`${base}/auth/session`, {
@@ -900,7 +920,11 @@ export async function switchEignaOrg(
   sessionCookie: string,
   orgSlug: string,
   fetchImpl: FetchLike = fetch
-): Promise<{ account: EignaAccount; rotatedSessionCookie: string | null }> {
+): Promise<{
+  account: EignaAccount;
+  rotatedSessionCookie: string | null;
+  cloudPlan: SessionCloudPlanTier | null;
+}> {
   const slug = orgSlug.trim();
   if (!slug) {
     throw new Error("Organization slug cannot be empty.");
@@ -923,7 +947,8 @@ export async function switchEignaOrg(
   }
   const account = parseSessionResponse(body);
   const rotatedSessionCookie = extractSessionCookie(readSetCookieList(resp.headers));
-  return { account, rotatedSessionCookie };
+  const cloudPlan = parseCloudPlanFromSession(body);
+  return { account, rotatedSessionCookie, cloudPlan };
 }
 
 export async function fetchEignaModels(

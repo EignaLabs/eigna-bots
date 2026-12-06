@@ -238,6 +238,16 @@ export function applySyncedCloudPlan(
   };
 }
 
+export function syncCloudPlanFromSession(
+  state: AppState,
+  maybePlan: CloudPlanTier | null | undefined
+): { nextState: AppState; unlocked: boolean; changed: boolean } {
+  const effectivePlan: CloudPlanTier = maybePlan ?? "free_local";
+  const changed = state.cloudQuota.plan !== effectivePlan;
+  const applied = applySyncedCloudPlan(state, effectivePlan);
+  return { ...applied, changed };
+}
+
 export type HandoffKind =
   | "botToBot"
   | "harnessSubAgent"

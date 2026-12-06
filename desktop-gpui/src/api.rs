@@ -271,8 +271,9 @@ pub enum HandoffExchangeOutcome {
         expires_at: String,
     },
     Complete {
-        account: EignaAccount,
+        account: Box<EignaAccount>,
         session_cookie: Option<String>,
+        cloud_plan: Option<CloudPlanTier>,
     },
     Refused {
         code: String,
@@ -393,9 +394,11 @@ pub fn parse_handoff_exchange_response(
             }
             let account = env.session.into_account(company_id, true);
             let session_cookie = extract_session_cookie(set_cookies);
+            let cloud_plan = parse_cloud_plan_from_session(raw);
             Ok(HandoffExchangeOutcome::Complete {
-                account,
+                account: Box::new(account),
                 session_cookie,
+                cloud_plan,
             })
         }
         403 => {
@@ -440,6 +443,16 @@ pub fn parse_session_response(raw: &str) -> Result<EignaAccount, String> {
         return Err("Session payload missed org_id or user email.".into());
     }
     Ok(session.into_account(None, true))
+}
+
+/// Parses a `200 OK` JSON body from `GET /auth/session` or `POST /auth/switch-org`,
+/// returning both the `EignaAccount` and optional `cloud_plan` tier.
+pub fn parse_session_response_with_plan(
+    raw: &str,
+) -> Result<(EignaAccount, Option<CloudPlanTier>), String> {
+    let account = parse_session_response(raw)?;
+    let plan = parse_cloud_plan_from_session(raw);
+    Ok((account, plan))
 }
 
 /// Starts a PKCE `S256` browser sign-in handoff via `POST <gateway>/auth/handoffs/start`.
@@ -518,9 +531,7 @@ pub fn exchange_eigna_handoff(
     parse_handoff_exchange_response(status, &body, &cookie_refs)
 }
 
-/// Extracts an optional Eigna Cloud subscription tier from a `GET /auth/session` JSON payload.
-pub fn parse_cloud_plan_from_session(raw: &str) -> Option<CloudPlanTier> {
-    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+fn extract_cloud_plan_from_value(val: &serde_json::Value) -> Option<CloudPlanTier> {
     let plan_str = val
         .get("cloud_plan")
         .or_else(|| val.get("cloudPlan"))
@@ -538,6 +549,14 @@ pub fn parse_cloud_plan_from_session(raw: &str) -> Option<CloudPlanTier> {
         "unlimited" => Some(CloudPlanTier::Unlimited),
         _ => None,
     }
+}
+
+/// Extracts an optional Eigna Cloud subscription tier from a `/auth/session`,
+/// `/auth/switch-org`, or `/auth/handoffs/exchange` JSON payload.
+pub fn parse_cloud_plan_from_session(raw: &str) -> Option<CloudPlanTier> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    extract_cloud_plan_from_value(&val)
+        .or_else(|| val.get("session").and_then(extract_cloud_plan_from_value))
 }
 
 /// Fetches the current session profile, `memberships`, and optional cloud plan tier
@@ -568,9 +587,7 @@ pub fn fetch_eigna_session_with_plan(
     if status != 200 {
         return Err(format!("Eigna session returned HTTP {status}."));
     }
-    let account = parse_session_response(&body)?;
-    let plan = parse_cloud_plan_from_session(&body);
-    Ok((account, plan))
+    parse_session_response_with_plan(&body)
 }
 
 /// Fetches the current session profile and `memberships` via `GET <gateway>/auth/session`.
@@ -582,12 +599,12 @@ pub fn fetch_eigna_session(
 }
 
 /// Switches the active company workspace via `POST <gateway>/auth/switch-org`, returning
-/// the updated `EignaAccount` and rotated `Set-Cookie` pair.
+/// the updated `EignaAccount`, rotated `Set-Cookie` pair, and optional cloud plan tier.
 pub fn switch_eigna_org(
     gateway_url: &str,
     session_cookie: &str,
     org_slug: &str,
-) -> Result<(EignaAccount, Option<String>), String> {
+) -> Result<(EignaAccount, Option<String>, Option<CloudPlanTier>), String> {
     crate::pq_vault::install_pq_tls_provider();
     let slug = org_slug.trim();
     if slug.is_empty() {
@@ -625,9 +642,9 @@ pub fn switch_eigna_org(
             "Could not switch company workspace (HTTP {status})."
         ));
     }
-    let account = parse_session_response(&body)?;
+    let (account, plan) = parse_session_response_with_plan(&body)?;
     let rotated_cookie = extract_session_cookie(&cookie_refs);
-    Ok((account, rotated_cookie))
+    Ok((account, rotated_cookie, plan))
 }
 
 /// Requests a short-lived gateway delegation bearer token using the member session cookie.
@@ -1682,6 +1699,7 @@ mod tests {
             HandoffExchangeOutcome::Complete {
                 account,
                 session_cookie,
+                cloud_plan,
             } => {
                 assert!(account.approved);
                 assert_eq!(account.email, "founder@eigna.ai");
@@ -1698,6 +1716,7 @@ mod tests {
                     session_cookie.as_deref(),
                     Some("__Host-eigna=abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
                 );
+                assert_eq!(cloud_plan, None);
             }
             other => panic!("expected Complete, got {other:?}"),
         }
@@ -1822,6 +1841,7 @@ mod tests {
             HandoffExchangeOutcome::Complete {
                 account,
                 session_cookie,
+                cloud_plan,
             } => {
                 assert!(account.approved);
                 assert_eq!(account.email, "founder@eigna.ai");
@@ -1829,6 +1849,7 @@ mod tests {
                     session_cookie.as_deref(),
                     Some("__Host-eigna=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
                 );
+                assert_eq!(cloud_plan, None);
             }
             other => panic!("200 OK handoff must complete immediately, got {other:?}"),
         }
@@ -1853,5 +1874,87 @@ mod tests {
             parse_cloud_plan_from_session(r#"{"cloud_plan":"unlimited"}"#),
             Some(CloudPlanTier::Unlimited)
         );
+        assert_eq!(
+            parse_cloud_plan_from_session(
+                r#"{"object":"auth.handoff.session","session":{"org_id":"o1","cloud_plan":"unlimited"}}"#
+            ),
+            Some(CloudPlanTier::Unlimited)
+        );
+    }
+
+    #[test]
+    fn handoff_exchange_and_switch_org_extract_unlimited_cloud_plan_from_recorded_payloads() {
+        // Recorded shape from POST /auth/handoffs/exchange with nested session.cloud_plan.
+        let handoff_unlimited = r#"{
+            "object": "auth.handoff.session",
+            "session": {
+                "org_id": "org_eigna_labs",
+                "org_slug": "eigna-labs",
+                "org_display_name": "Eigna Labs",
+                "org_sector": "technology",
+                "cloud_plan": "unlimited",
+                "user": {
+                    "id": "usr_owner_1",
+                    "email": "owner@example.com",
+                    "name": "Alex",
+                    "role": "admin"
+                },
+                "memberships": []
+            }
+        }"#;
+        let cookies = ["__Host-eigna=tok_unlimited; Path=/; HttpOnly; Secure"];
+        let outcome = parse_handoff_exchange_response(200, handoff_unlimited, &cookies).unwrap();
+        match outcome {
+            HandoffExchangeOutcome::Complete {
+                account,
+                session_cookie,
+                cloud_plan,
+            } => {
+                assert_eq!(account.email, "owner@example.com");
+                assert_eq!(
+                    session_cookie.as_deref(),
+                    Some("__Host-eigna=tok_unlimited")
+                );
+                assert_eq!(cloud_plan, Some(CloudPlanTier::Unlimited));
+            }
+            other => panic!("expected Complete with Unlimited plan, got {other:?}"),
+        }
+
+        // Recorded shape from GET /auth/session and POST /auth/switch-org with top-level cloud_plan.
+        let switch_unlimited = r#"{
+            "org_id": "org_eigna_labs",
+            "org_slug": "eigna-labs",
+            "org_display_name": "Eigna Labs",
+            "org_sector": "technology",
+            "cloud_plan": "unlimited",
+            "user": {
+                "id": "usr_owner_1",
+                "email": "owner@example.com",
+                "name": "Alex",
+                "role": "admin"
+            },
+            "memberships": []
+        }"#;
+        let (acc, plan) = parse_session_response_with_plan(switch_unlimited).unwrap();
+        assert_eq!(acc.org_slug, "eigna-labs");
+        assert_eq!(plan, Some(CloudPlanTier::Unlimited));
+
+        // Recorded shape when grant expired or org is free (cloud_plan omitted).
+        let switch_free = r#"{
+            "org_id": "org_free",
+            "org_slug": "free-org",
+            "org_display_name": "Free Org",
+            "org_sector": "technology",
+            "user": {
+                "id": "usr_member_1",
+                "email": "member@example.com",
+                "name": "Member",
+                "role": "member"
+            },
+            "memberships": []
+        }"#;
+        let (free_acc, free_plan) = parse_session_response_with_plan(switch_free).unwrap();
+        assert_eq!(free_acc.org_slug, "free-org");
+        assert_eq!(free_plan, None);
     }
 }

@@ -43,6 +43,7 @@ import {
   saveUiFontPreference,
   selectConversation,
   setConversationEngine,
+  syncCloudPlanFromSession,
   setConversationModelChoice,
   SETTINGS_TABS,
   setCoworkerReasoningEffort,
@@ -570,6 +571,11 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
     expect(parseCloudPlanFromSession('{"cloud_plan":"pro_cloud"}')).toBe("pro_cloud");
     expect(parseCloudPlanFromSession('{"cloudQuota":{"plan":"team"}}')).toBe("team_power");
     expect(parseCloudPlanFromSession('{"cloud_plan":"unlimited"}')).toBe("unlimited");
+    expect(
+      parseCloudPlanFromSession(
+        '{"object":"auth.handoff.session","session":{"org_id":"o1","cloud_plan":"unlimited"}}'
+      )
+    ).toBe("unlimited");
     expect(cloudPlanMeta("unlimited").displayName).toBe("Unlimited");
 
     let state = createInitialAppState();
@@ -594,6 +600,23 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
     expect(unlimited.unlocked).toBe(true);
     expect(isTestVmEnabled(unlimited.nextState)).toBe(true);
     expect(unlimited.nextState.cloudQuota.plan).toBe("unlimited");
+
+    // syncCloudPlanFromSession upgrades FreeLocal -> Unlimited, preserves Unlimited,
+    // and downgrades expired/revoked grants (null) cleanly back to FreeLocal.
+    const autoUp = syncCloudPlanFromSession(state, "unlimited");
+    expect(autoUp.changed).toBe(true);
+    expect(autoUp.unlocked).toBe(true);
+    expect(autoUp.nextState.cloudQuota.plan).toBe("unlimited");
+
+    const autoSame = syncCloudPlanFromSession(autoUp.nextState, "unlimited");
+    expect(autoSame.changed).toBe(false);
+    expect(autoSame.unlocked).toBe(true);
+
+    const autoRevoked = syncCloudPlanFromSession(autoSame.nextState, null);
+    expect(autoRevoked.changed).toBe(true);
+    expect(autoRevoked.unlocked).toBe(false);
+    expect(autoRevoked.nextState.cloudQuota.plan).toBe("free_local");
+    expect(isTestVmEnabled(autoRevoked.nextState)).toBe(false);
   });
 
   it("derives asset-type skeletons, inline media badges, and clears media progress cleanly", () => {

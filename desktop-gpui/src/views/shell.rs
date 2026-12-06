@@ -1,8 +1,8 @@
 use crate::acp::plugin_mcp_servers_from_enabled;
 use crate::api::{
-    exchange_eigna_handoff, fetch_eigna_models_with_session, fetch_eigna_session,
-    fetch_eigna_session_with_plan, generate_pkce_s256, resolve_eigna_gateway_url,
-    start_eigna_handoff, switch_eigna_org, ChatMessage, GeneratedMediaKind, HandoffExchangeOutcome,
+    exchange_eigna_handoff, fetch_eigna_models_with_session, fetch_eigna_session_with_plan,
+    generate_pkce_s256, resolve_eigna_gateway_url, start_eigna_handoff, switch_eigna_org,
+    ChatMessage, GeneratedMediaKind, HandoffExchangeOutcome,
 };
 use crate::avatar::derive_coworker_bot_dna;
 use crate::bot_spawner::{
@@ -480,6 +480,7 @@ impl EignaBotsShell {
         shell.trigger_server_health_check(cx);
         shell.trigger_check_for_updates(false, cx);
         if shell.state.is_hq_approved() {
+            shell.trigger_sync_eigna_session_on_startup(cx);
             shell.trigger_inspect_shared_vm(cx);
             shell.trigger_register_zk_public_key(cx);
             shell.trigger_sync_devices(false, cx);
@@ -932,17 +933,19 @@ impl EignaBotsShell {
                         return;
                     }
                     Ok(HandoffExchangeOutcome::Complete {
-                        mut account,
+                        account,
                         session_cookie,
+                        mut cloud_plan,
                     }) => {
+                        let mut account = *account;
                         let (models, delegation_token) = if let Some(ref cookie) = session_cookie {
                             let gw_session = gateway_url.clone();
                             let cookie_session = cookie.clone();
-                            if account.memberships.len() <= 1 {
-                                if let Ok(full_sess) = cx
+                            if account.memberships.len() <= 1 || cloud_plan.is_none() {
+                                if let Ok((full_sess, sess_plan)) = cx
                                     .background_executor()
                                     .spawn(async move {
-                                        fetch_eigna_session(&gw_session, &cookie_session)
+                                        fetch_eigna_session_with_plan(&gw_session, &cookie_session)
                                     })
                                     .await
                                 {
@@ -951,6 +954,9 @@ impl EignaBotsShell {
                                     }
                                     if account.org_slug.is_empty() {
                                         account.org_slug = full_sess.org_slug;
+                                    }
+                                    if sess_plan.is_some() {
+                                        cloud_plan = sess_plan;
                                     }
                                 }
                             }
@@ -982,6 +988,7 @@ impl EignaBotsShell {
                             let email = account.email.clone();
                             let org = account.org_name.clone();
                             shell.state.apply_eigna_sign_in(account, models);
+                            shell.state.sync_cloud_plan_from_session(cloud_plan);
                             let user_display = shell.state.user_name.clone();
                             let org_display = shell.state.company.clone();
                             shell
@@ -1093,7 +1100,7 @@ impl EignaBotsShell {
                 .await;
 
             match switched {
-                Ok((account, rotated_cookie)) => {
+                Ok((account, rotated_cookie, cloud_plan)) => {
                     let models = if let Some(ref c) = rotated_cookie {
                         let gw2 = gateway_url.clone();
                         let c2 = c.clone();
@@ -1119,6 +1126,7 @@ impl EignaBotsShell {
                         let model_count = models.len();
                         shell.state.selected_model_id = None;
                         shell.state.apply_eigna_sign_in(account, models);
+                        shell.state.sync_cloud_plan_from_session(cloud_plan);
                         let company_display = shell.state.company.clone();
                         shell
                             .settings_company_input
@@ -1362,6 +1370,51 @@ impl EignaBotsShell {
         cx.notify();
     }
 
+    /// Silently refreshes the signed-in Eigna session and cloud plan tier on app startup so
+    /// paid/unlimited tiers unlock Cloud VMs automatically and expired grants downgrade cleanly.
+    pub fn trigger_sync_eigna_session_on_startup(&mut self, cx: &mut Context<Self>) {
+        let Some(cookie) = self.secrets.eigna_session_cookie().map(str::to_string) else {
+            return;
+        };
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { fetch_eigna_session_with_plan(&gateway_url, &cookie) })
+                .await;
+
+            if let Ok((mut account, maybe_plan)) = res {
+                let _ = this.update(cx, |shell, cx| {
+                    if account.company_id.is_none() {
+                        account.company_id = shell
+                            .state
+                            .eigna_account
+                            .as_ref()
+                            .and_then(|prev| prev.company_id.clone());
+                    }
+                    let email = account.email.clone();
+                    let org = account.org_name.clone();
+                    let account_changed = shell.state.eigna_account.as_ref() != Some(&account);
+                    shell.state.eigna_account = Some(account);
+                    let plan_changed = shell.state.sync_cloud_plan_from_session(maybe_plan);
+                    if plan_changed || account_changed {
+                        shell.persist_state();
+                        if plan_changed {
+                            let active_plan = shell.state.cloud_quota.plan;
+                            shell.state.record_event(format!(
+                                "Synced {} cloud plan for {email} ({org})",
+                                active_plan.display_name()
+                            ));
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Refreshes the signed-in Eigna workspace session and cloud plan tier after checkout on `app.eigna.ai`.
     pub fn trigger_refresh_cloud_plan(&mut self, cx: &mut Context<Self>) {
         if self.state.refreshing_cloud_plan {
@@ -1409,20 +1462,20 @@ impl EignaBotsShell {
                         shell.trigger_sync_eigna_models(cx);
                         shell.trigger_sync_devices(false, cx);
 
-                        if let Some(plan) = maybe_plan {
-                            if shell.state.apply_synced_cloud_plan(plan) {
-                                shell.persist_state();
-                                shell.state.record_event(format!(
-                                    "Activated {} cloud plan for {email} ({org})",
-                                    plan.display_name()
-                                ));
-                                shell.state.status_banner = Some(format!(
-                                    "{} plan active. Isolated Cloud VMs unlocked.",
-                                    plan.display_name()
-                                ));
-                                cx.notify();
-                                return;
-                            }
+                        shell.state.sync_cloud_plan_from_session(maybe_plan);
+                        if shell.state.has_active_cloud_subscription() {
+                            let plan = shell.state.cloud_quota.plan;
+                            shell.persist_state();
+                            shell.state.record_event(format!(
+                                "Activated {} cloud plan for {email} ({org})",
+                                plan.display_name()
+                            ));
+                            shell.state.status_banner = Some(format!(
+                                "{} plan active. Isolated Cloud VMs unlocked.",
+                                plan.display_name()
+                            ));
+                            cx.notify();
+                            return;
                         }
 
                         shell.persist_state();

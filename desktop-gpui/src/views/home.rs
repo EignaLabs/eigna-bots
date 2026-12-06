@@ -7,6 +7,7 @@ use crate::views::chat::{
     render_capability_chips, render_compact_active_mode_chip, render_composer_plus_button,
     render_composer_plus_menu_overlay, render_dictate_mic_button, render_duplex_eigna_talk_button,
     render_model_capabilities_caption, render_video_edit_strip, ComposerPlusAnchor,
+    HOME_COLUMN_MAX_WIDTH,
 };
 use crate::views::shell::EignaBotsShell;
 use gpui::{
@@ -504,7 +505,7 @@ pub fn render_home(
         .child(
             div()
                 .w_full()
-                .max_w(px(624.0))
+                .max_w(px(HOME_COLUMN_MAX_WIDTH))
                 .flex()
                 .flex_col()
                 .gap_5()
@@ -637,8 +638,11 @@ pub fn render_home(
                     let duplex_talk_btn = active_caps.audio_duplex_live.then(|| {
                         render_duplex_eigna_talk_button("home", state.live_duplex_active, theme, cx)
                     });
-                    let capabilities_caption =
-                        render_model_capabilities_caption(active_caps, theme, 624.0);
+                    let capabilities_caption = render_model_capabilities_caption(
+                        active_caps,
+                        theme,
+                        HOME_COLUMN_MAX_WIDTH,
+                    );
                     let attach_badge: Option<&'static str> =
                         state.attached_file_meta.as_ref().and_then(|meta| {
                             if meta.is_video && meta.route == AttachmentRoute::ViaTools {

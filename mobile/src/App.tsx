@@ -33,7 +33,6 @@ import {
   applyBucketSyncIds,
   applyCoworkerPreferences,
   applyCurrentDevice,
-  applySyncedCloudPlan,
   applySyncedDevices,
   AppRoute,
   AppState,
@@ -44,6 +43,7 @@ import {
   CoWorkerModelChoice,
   createBotFromSpawnProposal,
   createBotGroup,
+  createDefaultCloudQuota,
   createForgedCoworker,
   createInitialAppState,
   decideInlineApproval,
@@ -71,6 +71,7 @@ import {
   setCoworkerSpeedTier,
   SettingsTab,
   startNewConversation,
+  syncCloudPlanFromSession,
   toggleBotPin,
   toggleGroupPin,
   toggleSpawnProposalChoice,
@@ -100,6 +101,7 @@ import {
 } from "./lib/crossHarnessLearning";
 import { tryParseEignaUri } from "./lib/eignaProtocol";
 import {
+  DEFAULT_EIGNA_GATEWAY_URL,
   DEFAULT_EIGNA_MODEL_ID,
   exchangeEignaHandoff,
   fetchEignaModels,
@@ -412,8 +414,7 @@ const AppShell: React.FC<{
       let unlocked = false;
       setState((prev) => {
         const withAcc = { ...prev, account };
-        if (!cloudPlan) return withAcc;
-        const applied = applySyncedCloudPlan(withAcc, cloudPlan);
+        const applied = syncCloudPlanFromSession(withAcc, cloudPlan);
         unlocked = applied.unlocked;
         return unlocked
           ? {
@@ -546,6 +547,30 @@ const AppShell: React.FC<{
         }
         return storedKey ? { ...withPrefs, apiKey: storedKey } : withPrefs;
       });
+
+      // Silently refresh session + cloud_plan on launch so paid/unlimited plans unlock
+      // automatically and expired grants downgrade cleanly (offline-safe).
+      if (gate.state === "approved" && gate.sessionCookie) {
+        try {
+          const { account, cloudPlan } = await fetchEignaSessionWithPlan(
+            DEFAULT_EIGNA_GATEWAY_URL,
+            gate.sessionCookie
+          );
+          if (!mounted) return;
+          setState((prev) => {
+            const mergedAccount =
+              account.companyId == null && prev.account?.companyId
+                ? { ...account, companyId: prev.account.companyId }
+                : account;
+            return syncCloudPlanFromSession(
+              { ...prev, account: mergedAccount },
+              cloudPlan
+            ).nextState;
+          });
+        } catch {
+          // Offline startup stays quiet and keeps cached entitlement.
+        }
+      }
     })();
     return () => {
       mounted = false;
@@ -856,16 +881,44 @@ const AppShell: React.FC<{
 
           if (gate.state === "approved") {
             stopPolling();
-            setState((prev) => ({
-              ...prev,
-              hqApproved: true,
-              offlineCachedEntitlement: false,
-              account: gate.account,
-              sessionCookie: gate.sessionCookie,
-              signInState: { kind: "idle" },
-              route: "home",
-              statusBanner: `Signed in as ${gate.account.email}.`,
-            }));
+            let syncedPlan = outcome.kind === "complete" ? outcome.cloudPlan ?? null : null;
+            let syncedAccount = gate.account;
+            if (gate.sessionCookie && (syncedAccount.memberships.length <= 1 || syncedPlan == null)) {
+              try {
+                const sessionRes = await fetchEignaSessionWithPlan(
+                  state.gatewayUrl,
+                  gate.sessionCookie
+                );
+                if (sessionRes.account.memberships.length > 0) {
+                  syncedAccount = {
+                    ...syncedAccount,
+                    memberships: sessionRes.account.memberships,
+                    orgSlug: syncedAccount.orgSlug || sessionRes.account.orgSlug,
+                  };
+                }
+                if (sessionRes.cloudPlan != null) {
+                  syncedPlan = sessionRes.cloudPlan;
+                }
+              } catch {
+                // Keep handoff result if session follow-up fails.
+              }
+            }
+            if (pollRunRef.current !== runId) return;
+            setState((prev) =>
+              syncCloudPlanFromSession(
+                {
+                  ...prev,
+                  hqApproved: true,
+                  offlineCachedEntitlement: false,
+                  account: syncedAccount,
+                  sessionCookie: gate.sessionCookie,
+                  signInState: { kind: "idle" },
+                  route: "home",
+                  statusBanner: `Signed in as ${syncedAccount.email}.`,
+                },
+                syncedPlan
+              ).nextState
+            );
             handleSyncModels(state.gatewayUrl, gate.sessionCookie, state.apiKey);
           } else if (gate.state === "denied") {
             stopPolling();
@@ -916,6 +969,7 @@ const AppShell: React.FC<{
       offlineCachedEntitlement: false,
       account: null,
       sessionCookie: null,
+      cloudQuota: createDefaultCloudQuota("free_local"),
       models: [],
       drawerOpen: false,
       companySwitcherOpen: false,
@@ -958,13 +1012,18 @@ const AppShell: React.FC<{
       );
       const nextCookie = res.rotatedSessionCookie ?? state.sessionCookie;
       await sealApprovedEntitlement(store, res.account, nextCookie);
-      setState((prev) => ({
-        ...prev,
-        account: res.account,
-        sessionCookie: nextCookie,
-        companySwitcherOpen: false,
-        statusBanner: `Switched workspace to ${res.account.orgName}.`,
-      }));
+      setState((prev) =>
+        syncCloudPlanFromSession(
+          {
+            ...prev,
+            account: res.account,
+            sessionCookie: nextCookie,
+            companySwitcherOpen: false,
+            statusBanner: `Switched workspace to ${res.account.orgName}.`,
+          },
+          res.cloudPlan
+        ).nextState
+      );
       handleSyncModels(state.gatewayUrl, nextCookie, state.apiKey);
     } catch (err) {
       setState((prev) => ({

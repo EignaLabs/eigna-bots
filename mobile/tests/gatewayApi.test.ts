@@ -134,6 +134,7 @@ describe("Eigna Gateway API client (recorded mocks only)", () => {
               org_slug: "eigna-labs",
               org_display_name: "Eigna Labs",
               org_sector: "software",
+              cloud_plan: "unlimited",
               user: {
                 id: "usr-1",
                 email: "alex@eigna.ai",
@@ -172,6 +173,7 @@ describe("Eigna Gateway API client (recorded mocks only)", () => {
       expect(complete.account.approved).toBe(true);
       expect(complete.account.memberships).toHaveLength(2);
       expect(complete.sessionCookie).toBe("__Host-eigna=sess_tok_abc");
+      expect(complete.cloudPlan).toBe("unlimited");
     }
   });
 
@@ -202,6 +204,7 @@ describe("Eigna Gateway API client (recorded mocks only)", () => {
             org_id: "org-atlas",
             org_slug: "atlas-capital",
             org_display_name: "Atlas Capital",
+            cloud_plan: "unlimited",
             user: { id: "u1", email: "alex@eigna.ai", name: "Alex", role: "member" },
           },
           { "set-cookie": "__Host-eigna=tok_rotated_2; Path=/; HttpOnly; Secure" }
@@ -213,6 +216,7 @@ describe("Eigna Gateway API client (recorded mocks only)", () => {
     expect(switchHeaders[EIGNA_PROTOCOL_HEADER]).toBe(EIGNA_PROTOCOL_VERSION);
     expect(switched.account.orgName).toBe("Atlas Capital");
     expect(switched.rotatedSessionCookie).toBe("__Host-eigna=tok_rotated_2");
+    expect(switched.cloudPlan).toBe("unlimited");
   });
 
   it("classifies Base, Company, and Custom models with true readiness and canonical URIs", async () => {

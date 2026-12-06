@@ -718,6 +718,17 @@ impl AppState {
         }
     }
 
+    /// Synchronizes `cloud_quota.plan` from an authoritative gateway session response
+    /// (`/auth/session`, `/auth/handoffs/exchange`, or `/auth/switch-org`).
+    /// When the server omits `cloud_plan` (`None`), downgrades cleanly back to `FreeLocal`
+    /// so expired or revoked grants never remain cached. Returns `true` when the tier changed.
+    pub fn sync_cloud_plan_from_session(&mut self, maybe_plan: Option<CloudPlanTier>) -> bool {
+        let effective = maybe_plan.unwrap_or(CloudPlanTier::FreeLocal);
+        let changed = self.cloud_quota.plan != effective;
+        self.apply_synced_cloud_plan(effective);
+        changed
+    }
+
     /// Returns `true` when the workspace holds an active Eigna Cloud subscription
     /// (`Pro Cloud`, `Team`, or `Enterprise`).
     pub fn has_active_cloud_subscription(&self) -> bool {
@@ -2646,6 +2657,7 @@ impl AppState {
         self.user_menu_open = false;
         self.update_modal_open = false;
         self.route = Route::Onboarding;
+        self.sync_cloud_plan_from_session(None);
         self.remove_engine_account(EIGNA_ACCOUNT_ENGINE_ID);
         if !keep_manual_api_models {
             self.models.clear();
@@ -6112,6 +6124,36 @@ mod tests {
         state.open_cloud_subscribe_modal();
         state.close_cloud_subscribe_modal();
         assert!(!state.cloud_subscribe_modal_open);
+    }
+
+    #[test]
+    fn sync_cloud_plan_from_session_upgrades_preserves_and_downgrades_cleanly() {
+        let mut state = AppState::bootstrap();
+        assert_eq!(state.cloud_quota.plan, CloudPlanTier::FreeLocal);
+        assert!(!state.has_active_cloud_subscription());
+
+        // Upgrade FreeLocal -> Unlimited unlocks Cloud VMs and clears modal/upgrade notice.
+        state.cloud_upgrade_notice = Some("Upgrade required".into());
+        state.open_cloud_subscribe_modal();
+        assert!(state.sync_cloud_plan_from_session(Some(CloudPlanTier::Unlimited)));
+        assert_eq!(state.cloud_quota.plan, CloudPlanTier::Unlimited);
+        assert!(state.has_active_cloud_subscription());
+        assert!(!state.cloud_subscribe_modal_open);
+        assert!(state.cloud_upgrade_notice.is_none());
+
+        // Re-syncing Unlimited preserves it without marking a redundant tier change.
+        assert!(!state.sync_cloud_plan_from_session(Some(CloudPlanTier::Unlimited)));
+        assert_eq!(state.cloud_quota.plan, CloudPlanTier::Unlimited);
+        assert!(state.has_active_cloud_subscription());
+
+        // Server omitting cloud_plan (expired or revoked grant) downgrades back to FreeLocal.
+        assert!(state.sync_cloud_plan_from_session(None));
+        assert_eq!(state.cloud_quota.plan, CloudPlanTier::FreeLocal);
+        assert!(!state.has_active_cloud_subscription());
+
+        // Subsequent None stays FreeLocal without redundant state churn.
+        assert!(!state.sync_cloud_plan_from_session(None));
+        assert_eq!(state.cloud_quota.plan, CloudPlanTier::FreeLocal);
     }
 
     #[test]

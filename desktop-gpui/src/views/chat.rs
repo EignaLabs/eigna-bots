@@ -36,6 +36,10 @@ use gpui::{
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub const CHAT_COLUMN_MAX_WIDTH: f32 = 960.0;
+pub const HOME_COLUMN_MAX_WIDTH: f32 = 760.0;
+pub const CHAT_USER_BUBBLE_MAX_WIDTH: f32 = 680.0;
+
 const EFFORT_RAIL_WIDTH: f32 = 310.0; // 336px popover - 24px padding - 2px border
 const EFFORT_RAIL_HEIGHT: f32 = 28.0;
 const EFFORT_TRACK_HEIGHT: f32 = 6.0;
@@ -1337,7 +1341,7 @@ pub(crate) fn render_composer_plus_menu_overlay(
             .child(
                 div()
                     .w_full()
-                    .max_w(px(640.0))
+                    .max_w(px(CHAT_COLUMN_MAX_WIDTH))
                     .flex()
                     .justify_start()
                     .child(menu_card),
@@ -1350,7 +1354,7 @@ pub(crate) fn render_composer_plus_menu_overlay(
             .child(
                 div()
                     .w_full()
-                    .max_w(px(624.0))
+                    .max_w(px(HOME_COLUMN_MAX_WIDTH))
                     .flex()
                     .justify_start()
                     .child(menu_card),
@@ -1844,10 +1848,10 @@ pub fn parse_size_dimensions(size: &str) -> Option<(u32, u32)> {
 pub fn skeleton_dimensions_px(kind: AssetSkeletonKind, size: &str) -> (f32, f32) {
     match kind {
         AssetSkeletonKind::Video => match parse_size_dimensions(size) {
-            Some((w, h)) if h > w => (200.0, 355.0),
+            Some((w, h)) if h > w => (228.0, 405.0),
             Some((w, h)) if w > h => (360.0, 202.0),
             Some(_) => (260.0, 260.0),
-            None => (200.0, 355.0),
+            None => (228.0, 405.0),
         },
         AssetSkeletonKind::Image => match parse_size_dimensions(size) {
             Some((w, h)) if h > w => (220.0, 294.0),
@@ -1861,7 +1865,7 @@ pub fn skeleton_dimensions_px(kind: AssetSkeletonKind, size: &str) -> (f32, f32)
 /// Computes aspect-matched `(width_px, height_px)` for completed inline video preview cards in chat.
 pub fn inline_video_card_dimensions_px(size: &str) -> (f32, f32) {
     match parse_size_dimensions(size) {
-        Some((w, h)) if h > w => (220.0, 390.0),
+        Some((w, h)) if h > w => (248.0, 440.0),
         Some((w, h)) if w > h => (380.0, 214.0),
         _ => (280.0, 280.0),
     }
@@ -1898,17 +1902,17 @@ pub fn parse_progress_percent(progress: Option<&str>) -> Option<u8> {
 /// Human-readable status headline displayed inside an active Asset-Type Skeleton Card.
 pub fn skeleton_status_label(active: &ActiveMediaGeneration) -> String {
     match (active.skeleton_kind, active.mode) {
-        (AssetSkeletonKind::Video, Some(MediaGenMode::Motion)) => "Transferring motion...".into(),
-        (AssetSkeletonKind::Video, Some(MediaGenMode::Swap)) => "Swapping character...".into(),
+        (AssetSkeletonKind::Video, Some(MediaGenMode::Motion)) => "Motion transfer".into(),
+        (AssetSkeletonKind::Video, Some(MediaGenMode::Swap)) => "Character swap".into(),
         (AssetSkeletonKind::Video, _) => {
             let aspect = VideoAspectPreset::badge_for_size(&active.size);
             match active.seconds {
-                Some(secs) => format!("Generating {aspect} · {secs}s video..."),
-                None => format!("Generating {aspect} video..."),
+                Some(secs) => format!("Generating {aspect} · {secs}s"),
+                None => format!("Generating {aspect}"),
             }
         }
-        (AssetSkeletonKind::Image, _) => "Generating image...".into(),
-        (AssetSkeletonKind::Audio, _) => "Generating audio...".into(),
+        (AssetSkeletonKind::Image, _) => "Generating image".into(),
+        (AssetSkeletonKind::Audio, _) => "Generating audio".into(),
     }
 }
 
@@ -2318,8 +2322,12 @@ fn render_asset_generation_skeleton(
                                     row.child(
                                         div()
                                             .flex_shrink_0()
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded_full()
+                                            .bg(theme.info_bg)
                                             .font_family(ui_mono_font_family())
-                                            .text_size(px(11.0))
+                                            .text_size(px(10.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.info_ink)
                                             .child(pct_str),
@@ -3007,7 +3015,7 @@ pub fn render_chat(
                     .child(
                         div().w_full().flex().justify_end().child(
                             div()
-                                .max_w(px(480.0))
+                                .max_w(px(CHAT_USER_BUBBLE_MAX_WIDTH))
                                 .px_4()
                                 .py_3()
                                 .rounded(px(16.0))
@@ -4911,7 +4919,7 @@ pub fn render_chat(
                     ),
             )
         })
-        // Centered thread column (max 640px)
+        // Centered thread column (max 960px)
         .child(
             div()
                 .id("chat-thread-scroll")
@@ -4927,7 +4935,7 @@ pub fn render_chat(
                 .child(
                     div()
                         .w_full()
-                        .max_w(px(640.0))
+                        .max_w(px(CHAT_COLUMN_MAX_WIDTH))
                         .flex()
                         .flex_col()
                         .gap_6()
@@ -5587,7 +5595,7 @@ pub fn render_chat(
                     el.child(
                         div()
                             .w_full()
-                            .max_w(px(640.0))
+                            .max_w(px(CHAT_COLUMN_MAX_WIDTH))
                             .flex_shrink_0()
                             .mb_2()
                             .px_4()
@@ -5688,8 +5696,11 @@ pub fn render_chat(
                             cx,
                         )
                     });
-                    let capabilities_caption =
-                        render_model_capabilities_caption(&active_caps, theme, 640.0);
+                    let capabilities_caption = render_model_capabilities_caption(
+                        &active_caps,
+                        theme,
+                        CHAT_COLUMN_MAX_WIDTH,
+                    );
                     let attach_badge: Option<&'static str> =
                         state.attached_file_meta.as_ref().and_then(|meta| {
                             if meta.is_video && meta.route == AttachmentRoute::ViaTools {
@@ -5752,7 +5763,7 @@ pub fn render_chat(
 
                     div()
                         .w_full()
-                        .max_w(px(640.0))
+                        .max_w(px(CHAT_COLUMN_MAX_WIDTH))
                         .min_w_0()
                         .flex_shrink_0()
                         .flex()
@@ -6319,7 +6330,7 @@ mod tests {
         // Aspect-matched video skeleton sizes
         assert_eq!(
             skeleton_dimensions_px(AssetSkeletonKind::Video, "480x832"),
-            (200.0, 355.0)
+            (228.0, 405.0)
         );
         assert_eq!(
             skeleton_dimensions_px(AssetSkeletonKind::Video, "1280x720"),
@@ -6361,22 +6372,49 @@ mod tests {
             model_id: "wl-31-video-v2".into(),
             model_label: "wl-31-video-v2".into(),
         };
-        assert_eq!(
-            skeleton_status_label(&video_gen),
-            "Generating 9:16 · 3s video..."
-        );
+        assert_eq!(skeleton_status_label(&video_gen), "Generating 9:16 · 3s");
 
         let motion_gen = ActiveMediaGeneration {
             mode: Some(MediaGenMode::Motion),
             ..video_gen.clone()
         };
-        assert_eq!(skeleton_status_label(&motion_gen), "Transferring motion...");
+        assert_eq!(skeleton_status_label(&motion_gen), "Motion transfer");
 
         let swap_gen = ActiveMediaGeneration {
             mode: Some(MediaGenMode::Swap),
             ..video_gen
         };
-        assert_eq!(skeleton_status_label(&swap_gen), "Swapping character...");
+        assert_eq!(skeleton_status_label(&swap_gen), "Character swap");
+    }
+
+    #[test]
+    fn conversation_column_and_portrait_video_skeleton_have_non_cramped_widths() {
+        const {
+            assert!(CHAT_COLUMN_MAX_WIDTH >= 900.0);
+            assert!(CHAT_COLUMN_MAX_WIDTH == 960.0);
+            assert!(HOME_COLUMN_MAX_WIDTH == 760.0);
+            assert!(CHAT_USER_BUBBLE_MAX_WIDTH >= 640.0);
+            assert!(CHAT_USER_BUBBLE_MAX_WIDTH < CHAT_COLUMN_MAX_WIDTH);
+        }
+
+        let (portrait_w, portrait_h) = skeleton_dimensions_px(AssetSkeletonKind::Video, "480x832");
+        assert!(portrait_w >= 220.0);
+        assert!(portrait_h > portrait_w);
+        assert_eq!((portrait_w, portrait_h), (228.0, 405.0));
+
+        let label = skeleton_status_label(&ActiveMediaGeneration {
+            conversation_id: "conv-1".into(),
+            skeleton_kind: AssetSkeletonKind::Video,
+            mode: Some(MediaGenMode::Video),
+            size: "480x832".into(),
+            seconds: Some(3),
+            model_id: "wl-31-video-v2".into(),
+            model_label: "Video Studio".into(),
+        });
+        assert!(
+            label.chars().count() <= 22,
+            "portrait 9:16 skeleton status label should stay concise to avoid clipping: {label}"
+        );
     }
 
     #[test]
@@ -6410,7 +6448,7 @@ mod tests {
         assert_eq!(badge, "VIDEO · 9:16 · 3s");
         assert!(!badge.contains("/Users/"));
         assert!(!badge.contains(".config/eigna"));
-        assert_eq!(inline_video_card_dimensions_px("480x832"), (220.0, 390.0));
+        assert_eq!(inline_video_card_dimensions_px("480x832"), (248.0, 440.0));
         assert_eq!(inline_video_card_dimensions_px("1280x720"), (380.0, 214.0));
         assert_eq!(inline_video_card_dimensions_px("1024x1024"), (280.0, 280.0));
 
