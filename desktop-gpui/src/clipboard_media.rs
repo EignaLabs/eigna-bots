@@ -153,6 +153,12 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+fn is_windows_absolute_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
+        || s.starts_with(r"\\")
+}
+
 /// Parses a single pasted local image file path or `file://` URL and verifies the file exists.
 pub fn parse_local_image_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim();
@@ -174,14 +180,25 @@ pub fn parse_local_image_path(raw: &str) -> Option<PathBuf> {
         let stripped_host = after_scheme
             .strip_prefix("localhost")
             .unwrap_or(after_scheme);
-        percent_decode_file_url_path(stripped_host)
+        let decoded = percent_decode_file_url_path(stripped_host);
+        let b = decoded.as_bytes();
+        if b.len() >= 4
+            && b[0] == b'/'
+            && b[1].is_ascii_alphabetic()
+            && b[2] == b':'
+            && (b[3] == b'/' || b[3] == b'\\')
+        {
+            decoded[1..].to_string()
+        } else {
+            decoded
+        }
     } else if let Some(rest) = unquoted.strip_prefix("~/") {
-        let home = std::env::var_os("HOME")?;
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
         PathBuf::from(home)
             .join(rest)
             .to_string_lossy()
             .into_owned()
-    } else if unquoted.starts_with('/') {
+    } else if unquoted.starts_with('/') || is_windows_absolute_path(unquoted) {
         unquoted.to_string()
     } else {
         return None;
@@ -855,6 +872,10 @@ mod tests {
         );
         let file_url = format!("file://{}", img_path.to_string_lossy().replace(' ', "%20"));
         assert_eq!(parse_local_image_path(&file_url), Some(img_path.clone()));
+        assert!(is_windows_absolute_path(r"C:\Users\demo\studio photo.png"));
+        assert!(is_windows_absolute_path("C:/Users/demo/studio photo.png"));
+        assert!(is_windows_absolute_path(r"\\server\share\studio.png"));
+        assert!(!is_windows_absolute_path("relative/studio.png"));
         assert!(parse_local_image_path("/nonexistent/portrait.png").is_none());
         assert!(looks_like_image_filename_or_url("portrait.jpg"));
         assert!(!looks_like_image_filename_or_url(
