@@ -1,8 +1,10 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { Avatar } from "../components/Avatar";
 import { Composer } from "../components/Composer";
 import { ModelPickerSheet } from "../components/ModelPickerSheet";
+import { SendMessageOptions } from "./ChatScreen";
+import { stripBase64DataUriPrefix } from "../videoApi";
 import {
   AppState,
   CoWorkerModelChoice,
@@ -30,7 +32,7 @@ import { useTheme } from "../theme/ThemeContext";
 
 interface HomeScreenProps {
   state: AppState;
-  onSubmitPrompt: (text: string) => void;
+  onSubmitPrompt: (text: string, options?: SendMessageOptions) => void;
   onOpenCoworker: (coworkerId: string) => void;
   onSelectModelChoice: (coworkerId: string, choice: CoWorkerModelChoice) => void;
   onSelectReasoningEffort: (coworkerId: string, effort: ReasoningEffort) => void;
@@ -53,6 +55,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const [mediaMode, setMediaMode] = useState<MediaGenMode>("video");
   const [videoSize, setVideoSize] = useState("480x832");
   const [videoSeconds, setVideoSeconds] = useState<VideoDurationSeconds>(3);
+  const [refImageName, setRefImageName] = useState<string | null>(null);
+  const [refImageUri, setRefImageUri] = useState<string | null>(null);
+  const [refImageB64, setRefImageB64] = useState<string | null>(null);
   const [refVideoName, setRefVideoName] = useState<string | null>(null);
   const [refVideoB64, setRefVideoB64] = useState<string | null>(null);
   const [performerConsentConfirmed, setPerformerConsentConfirmed] = useState(false);
@@ -85,8 +90,88 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
   const activeMediaMode = effectiveMediaMode(activeCapabilities, mediaMode);
 
+  const stageReferenceImageDataUrl = (dataUrl: string, filename: string) => {
+    const cleanB64 = stripBase64DataUriPrefix(dataUrl);
+    if (!cleanB64) return;
+    setRefImageName(filename || "pasted.png");
+    setRefImageUri(dataUrl);
+    setRefImageB64(cleanB64);
+    setComposerNotice(null);
+  };
+
+  const clearReferenceImage = () => {
+    setRefImageName(null);
+    setRefImageUri(null);
+    setRefImageB64(null);
+  };
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof FileReader === "undefined") {
+      return;
+    }
+    const onPaste = (event: Event) => {
+      const clipEvent = event as ClipboardEvent;
+      const items = clipEvent.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (item.type.startsWith("image/")) {
+          const file = item.getAsFile();
+          if (!file) continue;
+          const reader = new FileReader();
+          reader.onload = () => {
+            if (typeof reader.result === "string") {
+              stageReferenceImageDataUrl(
+                reader.result,
+                file.name || `pasted-${Date.now()}.png`
+              );
+            }
+          };
+          reader.readAsDataURL(file);
+          clipEvent.preventDefault();
+          break;
+        }
+      }
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, []);
+
+  const handlePickReferenceImage = () => {
+    if (typeof document === "undefined" || typeof FileReader === "undefined") {
+      setComposerNotice("Attach a photo from your device library to use as a reference image.");
+      return;
+    }
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = "image/*";
+    input.onchange = () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string") {
+          stageReferenceImageDataUrl(reader.result, file.name);
+        }
+      };
+      reader.readAsDataURL(file);
+    };
+    input.click();
+  };
+
   const handleSubmit = () => {
     const clean = draft.trim();
+    const sendOptions: SendMessageOptions = {
+      mediaMode: activeMediaMode,
+      videoSize,
+      videoSeconds,
+      referenceImageB64: refImageB64,
+      referenceImageUri: refImageUri,
+      referenceImageName: refImageName,
+      referenceVideoB64: refVideoB64,
+      consentConfirmed: performerConsentConfirmed,
+      keepSourceAudio,
+    };
     if (activeMediaMode && isVideoEditMode(activeMediaMode)) {
       const check = validateVideoEditSubmission({
         mode: activeMediaMode,
@@ -99,16 +184,22 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       }
       setComposerNotice(null);
       setDraft("");
+      clearReferenceImage();
       setRefVideoName(null);
       setRefVideoB64(null);
       setPerformerConsentConfirmed(false);
-      onSubmitPrompt(clean || `${activeMediaMode === "motion" ? "Motion transfer" : "Character swap"} · [Ref video: ${refVideoName ?? "clip.mp4"}]`);
+      onSubmitPrompt(
+        clean ||
+          `${activeMediaMode === "motion" ? "Motion transfer" : "Character swap"} · [Ref video: ${refVideoName ?? "clip.mp4"}]`,
+        sendOptions
+      );
       return;
     }
-    if (!clean) return;
+    if (!clean && !refImageB64) return;
     setComposerNotice(null);
     setDraft("");
-    onSubmitPrompt(clean);
+    clearReferenceImage();
+    onSubmitPrompt(clean || "Reference image", sendOptions);
   };
 
   return (
@@ -143,6 +234,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         onChangeVideoSize={setVideoSize}
         videoSeconds={videoSeconds}
         onChangeVideoSeconds={setVideoSeconds}
+        onPickFile={handlePickReferenceImage}
+        characterImageName={refImageName}
+        characterImageUri={refImageUri}
+        onPickCharacterImage={handlePickReferenceImage}
+        onClearCharacterImage={clearReferenceImage}
         refVideoName={refVideoName}
         onClearRefVideo={() => {
           setRefVideoName(null);

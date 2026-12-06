@@ -2,7 +2,7 @@
   "expo": {
     "name": "Eigna Bots",
     "slug": "eigna-bots",
-    "version": "0.8.2",
+    "version": "0.9.0",
     "scheme": "eigna",
     "orientation": "portrait",
     "userInterfaceStyle": "automatic",
@@ -14,7 +14,7 @@
     },
     "ios": {
       "bundleIdentifier": "ai.eigna.bots.mobile",
-      "buildNumber": "6",
+      "buildNumber": "7",
       "supportsTablet": true,
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,

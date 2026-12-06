@@ -57,15 +57,28 @@ import {
   validateVideoEditSubmission,
   VideoDurationSeconds,
 } from "../modelCapabilities";
+import { stripBase64DataUriPrefix } from "../videoApi";
 import { FONTS, RADII } from "../theme/tokens";
 import { useTheme } from "../theme/ThemeContext";
+
+export interface SendMessageOptions {
+  mediaMode?: MediaGenMode | null;
+  videoSize?: string;
+  videoSeconds?: VideoDurationSeconds;
+  referenceImageB64?: string | null;
+  referenceImageUri?: string | null;
+  referenceImageName?: string | null;
+  referenceVideoB64?: string | null;
+  consentConfirmed?: boolean;
+  keepSourceAudio?: boolean;
+}
 
 interface ChatScreenProps {
   state: AppState;
   pickerOpen: boolean;
   onClosePicker: () => void;
   defaultExpandThinking?: boolean;
-  onSendMessage: (text: string) => void;
+  onSendMessage: (text: string, options?: SendMessageOptions) => void;
   onDecideApproval: (approvalId: string, approve: boolean) => void;
   onToggleHelpful: (messageId: string) => void;
   onSelectModelChoice: (conversationId: string, choice: CoWorkerModelChoice) => void;
@@ -114,6 +127,9 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const [mediaMode, setMediaMode] = useState<MediaGenMode>("video");
   const [videoSize, setVideoSize] = useState("480x832");
   const [videoSeconds, setVideoSeconds] = useState<VideoDurationSeconds>(3);
+  const [refImageName, setRefImageName] = useState<string | null>(null);
+  const [refImageUri, setRefImageUri] = useState<string | null>(null);
+  const [refImageB64, setRefImageB64] = useState<string | null>(null);
   const [refVideoName, setRefVideoName] = useState<string | null>(null);
   const [refVideoB64, setRefVideoB64] = useState<string | null>(null);
   const [performerConsentConfirmed, setPerformerConsentConfirmed] = useState(false);
@@ -207,9 +223,89 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
 
   const activeMediaMode = effectiveMediaMode(activeCapabilities, mediaMode);
 
+  const stageReferenceImageDataUrl = (dataUrl: string, filename: string) => {
+    const cleanB64 = stripBase64DataUriPrefix(dataUrl);
+    if (!cleanB64) return;
+    setRefImageName(filename || "pasted.png");
+    setRefImageUri(dataUrl);
+    setRefImageB64(cleanB64);
+    setComposerNotice(null);
+  };
+
+  const clearReferenceImage = () => {
+    setRefImageName(null);
+    setRefImageUri(null);
+    setRefImageB64(null);
+  };
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof FileReader === "undefined") {
+      return;
+    }
+    const onPaste = (event: Event) => {
+      const clipEvent = event as ClipboardEvent;
+      const items = clipEvent.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (item.type.startsWith("image/")) {
+          const file = item.getAsFile();
+          if (!file) continue;
+          const reader = new FileReader();
+          reader.onload = () => {
+            if (typeof reader.result === "string") {
+              stageReferenceImageDataUrl(
+                reader.result,
+                file.name || `pasted-${Date.now()}.png`
+              );
+            }
+          };
+          reader.readAsDataURL(file);
+          clipEvent.preventDefault();
+          break;
+        }
+      }
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, []);
+
+  const handlePickReferenceImage = () => {
+    if (typeof document === "undefined" || typeof FileReader === "undefined") {
+      setComposerNotice("Attach a photo from your device library to use as a reference image.");
+      return;
+    }
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = "image/*";
+    input.onchange = () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string") {
+          stageReferenceImageDataUrl(reader.result, file.name);
+        }
+      };
+      reader.readAsDataURL(file);
+    };
+    input.click();
+  };
+
   const handleSend = () => {
     const clean = draft.trim();
     if (state.thinking) return;
+    const sendOptions: SendMessageOptions = {
+      mediaMode: activeMediaMode,
+      videoSize,
+      videoSeconds,
+      referenceImageB64: refImageB64,
+      referenceImageUri: refImageUri,
+      referenceImageName: refImageName,
+      referenceVideoB64: refVideoB64,
+      consentConfirmed: performerConsentConfirmed,
+      keepSourceAudio,
+    };
     if (activeMediaMode && isVideoEditMode(activeMediaMode)) {
       const check = validateVideoEditSubmission({
         mode: activeMediaMode,
@@ -222,19 +318,22 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       }
       setComposerNotice(null);
       setDraft("");
+      clearReferenceImage();
       setRefVideoName(null);
       setRefVideoB64(null);
       setPerformerConsentConfirmed(false);
       onSendMessage(
         clean ||
-          `${activeMediaMode === "motion" ? "Motion transfer" : "Character swap"} · [Ref video: ${refVideoName ?? "clip.mp4"}]`
+          `${activeMediaMode === "motion" ? "Motion transfer" : "Character swap"} · [Ref video: ${refVideoName ?? "clip.mp4"}]`,
+        sendOptions
       );
       return;
     }
-    if (!clean) return;
+    if (!clean && !refImageB64) return;
     setComposerNotice(null);
     setDraft("");
-    onSendMessage(clean);
+    clearReferenceImage();
+    onSendMessage(clean || "Reference image", sendOptions);
   };
 
   const renderHandoffs = (handoffs?: BotHandoffEvent[]) => {
@@ -740,6 +839,21 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                         { backgroundColor: theme.sunk },
                       ]}
                     >
+                      {msg.attachedImageUris && msg.attachedImageUris.length > 0 ? (
+                        <View style={styles.userAttachedImagesRow}>
+                          {msg.attachedImageUris.map((uri, imgIdx) => (
+                            <Image
+                              key={`${msg.id}-img-${imgIdx}`}
+                              source={{ uri }}
+                              style={[
+                                styles.userAttachedImage,
+                                { borderColor: theme.lineStrong },
+                              ]}
+                              resizeMode="cover"
+                            />
+                          ))}
+                        </View>
+                      ) : null}
                       <Text style={[styles.messageText, { color: theme.ink }]}>
                         {msg.content}
                       </Text>
@@ -1238,6 +1352,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           onChangeVideoSize={setVideoSize}
           videoSeconds={videoSeconds}
           onChangeVideoSeconds={setVideoSeconds}
+          onPickFile={handlePickReferenceImage}
+          characterImageName={refImageName}
+          characterImageUri={refImageUri}
+          onPickCharacterImage={handlePickReferenceImage}
+          onClearCharacterImage={clearReferenceImage}
           refVideoName={refVideoName}
           onClearRefVideo={() => {
             setRefVideoName(null);
@@ -1372,6 +1491,18 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 11,
     borderRadius: RADII.lg,
+    gap: 8,
+  },
+  userAttachedImagesRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  userAttachedImage: {
+    width: 132,
+    height: 132,
+    borderRadius: 12,
+    borderWidth: 1,
   },
   messageText: {
     fontFamily: FONTS.regular,

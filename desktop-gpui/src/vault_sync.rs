@@ -898,6 +898,7 @@ mod tests {
             handoffs: Vec::new(),
             sender_bot_id: None,
             generated_media: None,
+            attached_image_paths: Vec::new(),
         };
         let chat_sum = client
             .seal_and_put_chat_message(&owner, "org-eigna-1", "conv-42", &chat_msg)

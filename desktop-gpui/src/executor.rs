@@ -3051,6 +3051,7 @@ pub struct EignaImageGenerationRequest {
     pub model_id: String,
     pub prompt: String,
     pub size: String,
+    pub reference_image_b64: Option<String>,
     pub bot_id: String,
     pub workspace_dir: Option<PathBuf>,
     pub api_key: Option<String>,
@@ -3371,6 +3372,70 @@ fn run_media_helper_bounded(bin: &std::path::Path, args: &[&str], timeout_secs: 
     }
 }
 
+/// Built-in macOS JXA `AVFoundation` extractor that writes `poster.jpg` (<=720px) and 16 evenly
+/// spaced JPEG preview frames (`f01.jpg`..`f16.jpg`, <=480px wide) without `ffmpeg` or `qlmanage`.
+#[cfg(all(target_os = "macos", not(test)))]
+const MACOS_AVFOUNDATION_EXTRACT_JXA: &str = r#"
+ObjC.import("Foundation");
+ObjC.import("AVFoundation");
+ObjC.import("CoreMedia");
+ObjC.import("CoreGraphics");
+ObjC.import("AppKit");
+
+function writeJpeg(cgImg, outPath, quality) {
+  var rep = $.NSBitmapImageRep.alloc.initWithCGImage(cgImg);
+  var props = $.NSDictionary.dictionaryWithObjectForKey($(quality), $.NSImageCompressionFactor);
+  var data = rep.representationUsingTypeProperties($.NSBitmapImageFileTypeJPEG, props);
+  if (!data || data.isNil()) return false;
+  return data.writeToFileAtomically($(outPath), true);
+}
+
+function run(argv) {
+  var mp4Path = argv[0];
+  var posterPath = argv[1];
+  var framesDir = argv[2];
+  var AVURLAsset = $.NSClassFromString("AVURLAsset");
+  var AVAssetImageGenerator = $.NSClassFromString("AVAssetImageGenerator");
+  if (!AVURLAsset || !AVAssetImageGenerator) return "missing_classes";
+
+  var url = $.NSURL.fileURLWithPath($(mp4Path));
+  var asset = AVURLAsset.URLAssetWithURLOptions(url, $());
+  if (!asset || asset.isNil()) return "nil_asset";
+
+  var totalSecs = $.CMTimeGetSeconds(asset.duration);
+  if (!isFinite(totalSecs) || totalSecs <= 0) totalSecs = 3.0;
+
+  var gen = AVAssetImageGenerator.assetImageGeneratorWithAsset(asset);
+  gen.appliesPreferredTrackTransform = true;
+  gen.requestedTimeToleranceBefore = $.CMTimeMakeWithSeconds(0.15, 600);
+  gen.requestedTimeToleranceAfter = $.CMTimeMakeWithSeconds(0.15, 600);
+
+  gen.maximumSize = $.CGSizeMake(720, 1280);
+  var posterSec = Math.min(0.2, totalSecs * 0.2);
+  var errRef = Ref();
+  var cgPoster = gen.copyCGImageAtTimeActualTimeError($.CMTimeMakeWithSeconds(posterSec, 600), null, errRef);
+  if (!cgPoster || (cgPoster.isNil && cgPoster.isNil())) {
+    cgPoster = gen.copyCGImageAtTimeActualTimeError($.CMTimeMakeWithSeconds(0.0, 600), null, errRef);
+  }
+  if (cgPoster && !(cgPoster.isNil && cgPoster.isNil())) {
+    writeJpeg(cgPoster, posterPath, 0.85);
+  }
+
+  gen.maximumSize = $.CGSizeMake(480, 854);
+  var count = 16;
+  var span = Math.max(totalSecs - 0.05, 0.01);
+  for (var i = 0; i < count; i++) {
+    var sec = (count > 1) ? (span * i / (count - 1)) : 0.0;
+    var cgFrame = gen.copyCGImageAtTimeActualTimeError($.CMTimeMakeWithSeconds(sec, 600), null, errRef);
+    if (cgFrame && !(cgFrame.isNil && cgFrame.isNil())) {
+      var num = (i + 1 < 10 ? "0" : "") + (i + 1);
+      writeJpeg(cgFrame, framesDir + "/f" + num + ".jpg", 0.72);
+    }
+  }
+  return "ok";
+}
+"#;
+
 /// Best-effort, strictly non-fatal extraction of a high-res JPEG poster thumbnail and
 /// lightweight 12-16 frame preview strip for inline playback inside GPUI chat cards.
 pub fn extract_video_preview_assets(mp4_path: &std::path::Path) -> (Option<String>, Vec<String>) {
@@ -3447,41 +3512,22 @@ pub fn extract_video_preview_assets(mp4_path: &std::path::Path) -> (Option<Strin
             }
         } else {
             #[cfg(target_os = "macos")]
-            if let Some(qlmanage) = crate::local_detect::resolve_command_path("qlmanage") {
-                if let Some(parent_dir) = mp4_path.parent() {
-                    let parent_str = parent_dir.to_string_lossy().to_string();
+            {
+                if std::fs::create_dir_all(&frames_dir).is_ok() {
+                    let frames_dir_str = frames_dir.to_string_lossy().to_string();
                     let _ = run_media_helper_bounded(
-                        &qlmanage,
-                        &["-t", "-s", "720", "-o", &parent_str, &mp4_str],
-                        10,
+                        std::path::Path::new("/usr/bin/osascript"),
+                        &[
+                            "-l",
+                            "JavaScript",
+                            "-e",
+                            MACOS_AVFOUNDATION_EXTRACT_JXA,
+                            &mp4_str,
+                            &poster_str,
+                            &frames_dir_str,
+                        ],
+                        20,
                     );
-                    if let Some(fname) = mp4_path.file_name().and_then(|s| s.to_str()) {
-                        let ql_png = parent_dir.join(format!("{fname}.png"));
-                        if ql_png.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-                            let ql_png_str = ql_png.to_string_lossy().to_string();
-                            let converted = crate::local_detect::resolve_command_path("sips")
-                                .is_some_and(|sips| {
-                                    run_media_helper_bounded(
-                                        &sips,
-                                        &[
-                                            "-s",
-                                            "format",
-                                            "jpeg",
-                                            &ql_png_str,
-                                            "--out",
-                                            &poster_str,
-                                        ],
-                                        8,
-                                    )
-                                })
-                                && poster_path.metadata().map(|m| m.len() > 0).unwrap_or(false);
-                            if converted {
-                                let _ = std::fs::remove_file(&ql_png);
-                            } else {
-                                let _ = std::fs::rename(&ql_png, &poster_path);
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -3661,7 +3707,7 @@ where
     if let Some(ref_b64) = req
         .reference_image_b64
         .as_deref()
-        .map(str::trim)
+        .map(crate::clipboard_media::strip_base64_data_uri_prefix)
         .filter(|s| !s.is_empty())
     {
         payload["reference_image_b64"] = json!(ref_b64);
@@ -3881,13 +3927,21 @@ pub fn generate_eigna_image_with_transport<T: MediaHttpTransport>(
     } else {
         req.size.trim()
     };
-    let payload = json!({
+    let mut payload = json!({
         "model": req.model_id,
         "prompt": prompt,
         "n": 1,
         "size": size,
         "response_format": "b64_json",
     });
+    if let Some(ref_b64) = req
+        .reference_image_b64
+        .as_deref()
+        .map(crate::clipboard_media::strip_base64_data_uri_prefix)
+        .filter(|s| !s.is_empty())
+    {
+        payload["reference_image_b64"] = json!(ref_b64);
+    }
     let url = eigna_images_url(&req.gateway_url);
     let body_bytes = serde_json::to_vec(&payload)
         .map_err(|e| format!("Failed serializing image request: {e}"))?;
@@ -3954,6 +4008,7 @@ mod tests {
                 handoffs: Vec::new(),
                 sender_bot_id: None,
                 generated_media: None,
+                attached_image_paths: Vec::new(),
             },
             ChatMessage {
                 id: "m2".into(),
@@ -3966,6 +4021,7 @@ mod tests {
                 handoffs: Vec::new(),
                 sender_bot_id: None,
                 generated_media: None,
+                attached_image_paths: Vec::new(),
             },
             ChatMessage {
                 id: "m3".into(),
@@ -3978,6 +4034,7 @@ mod tests {
                 handoffs: Vec::new(),
                 sender_bot_id: None,
                 generated_media: None,
+                attached_image_paths: Vec::new(),
             },
         ]
     }
@@ -4521,6 +4578,7 @@ mod tests {
                 handoffs: Vec::new(),
                 sender_bot_id: None,
                 generated_media: None,
+                attached_image_paths: Vec::new(),
             },
             ChatMessage {
                 id: "m-2".into(),
@@ -4533,6 +4591,7 @@ mod tests {
                 handoffs: Vec::new(),
                 sender_bot_id: None,
                 generated_media: None,
+                attached_image_paths: Vec::new(),
             },
         ];
 
@@ -4577,6 +4636,7 @@ mod tests {
             handoffs: Vec::new(),
             sender_bot_id: None,
             generated_media: None,
+            attached_image_paths: Vec::new(),
         }];
         let blocked_phi = execute_chat(ChatExecutionRequest {
             target: codex.clone(),
@@ -4613,6 +4673,7 @@ mod tests {
             handoffs: Vec::new(),
             sender_bot_id: None,
             generated_media: None,
+            attached_image_paths: Vec::new(),
         }];
         let blocked_wipe = execute_chat(ChatExecutionRequest {
             target: ExecutionTarget::Anthropic {
@@ -4830,6 +4891,7 @@ mod tests {
                 handoffs: Vec::new(),
                 sender_bot_id: None,
                 generated_media: None,
+                attached_image_paths: Vec::new(),
             }],
             cancel: Arc::new(AtomicBool::new(false)),
             eigna_only_mode: false,
@@ -5474,6 +5536,7 @@ mod tests {
             model_id: "media".into(),
             prompt: "Minimalist graphite monolith studio render".into(),
             size: "1024x1024".into(),
+            reference_image_b64: None,
             bot_id: "cw-media".into(),
             workspace_dir: Some(tmp.clone()),
             api_key: None,
@@ -5663,8 +5726,8 @@ mod tests {
         let zero_transport = MockMediaTransport::new(vec![], vec![]);
         let missing_video_req = EignaVideoGenerationRequest {
             gateway_url: "https://api.eigna.ai".into(),
-            model_id: "roman-studio-v2".into(),
-            prompt: "Roman walking on stage".into(),
+            model_id: "studio-media-v2".into(),
+            prompt: "Maya walking on stage".into(),
             size: "1280x720".into(),
             seconds: 5,
             mode: Some("animate".into()),
@@ -5784,7 +5847,7 @@ mod tests {
             vec![],
         );
         let swap_req = EignaVideoGenerationRequest {
-            prompt: "Roman in studio daylight".into(),
+            prompt: "Maya in studio daylight".into(),
             size: "720x1280".into(),
             mode: Some("replace".into()),
             reference_image_b64: Some("iVBORw0KGgo=".into()),
@@ -5815,8 +5878,8 @@ mod tests {
             "object": "list",
             "data": [
                 {
-                    "id": "roman-studio-v2",
-                    "name": "Roman Studio",
+                    "id": "studio-media-v2",
+                    "name": "Media Studio",
                     "business": "media",
                     "readiness": "ready",
                     "techniques": ["video_character_edit"],
@@ -5876,6 +5939,128 @@ mod tests {
         std::fs::remove_file(&poster).unwrap();
         let (fallback_poster, _) = extract_video_preview_assets(&mp4);
         assert_eq!(fallback_poster, Some(found_frames[0].clone()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pasted_clipboard_image_forwards_clean_reference_image_b64_to_video_and_image_endpoints() {
+        let tmp = std::env::temp_dir().join(format!(
+            "eigna-pasted-media-dispatch-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let img = image::RgbaImage::from_pixel(32, 32, image::Rgba([200, 120, 40, 255]));
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let prepared = crate::clipboard_media::prepare_and_save_pasted_image(
+            &png_bytes,
+            Some("image/png"),
+            Some("portrait.png"),
+            &tmp,
+        )
+        .unwrap();
+
+        // 1. Video prompt with pasted photo sends exact raw base64 `reference_image_b64` (no data URI prefix).
+        let mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+        let mp4_b64 = base64::engine::general_purpose::STANDARD.encode(mp4_bytes);
+        let video_transport = MockMediaTransport::new(
+            vec![MediaHttpResponse {
+                status: 200,
+                body: json!({
+                    "id": "vid_studio_i2v",
+                    "status": "completed",
+                    "size": "480x832",
+                    "seconds": 3,
+                    "b64_json": mp4_b64,
+                })
+                .to_string(),
+            }],
+            vec![],
+        );
+        let video_req = EignaVideoGenerationRequest {
+            gateway_url: "https://api.eigna.ai".into(),
+            model_id: "studio-video-v1".into(),
+            prompt: "Maya presenting a studio product demo in Zurich".into(),
+            size: "480x832".into(),
+            seconds: 3,
+            mode: None,
+            // Pass with data-URI prefix defensively to confirm wire payload strips it cleanly.
+            reference_image_b64: Some(format!(
+                "data:image/png;base64,{}",
+                prepared.reference_image_b64
+            )),
+            reference_video_b64: None,
+            consent_confirmed: false,
+            keep_audio: true,
+            bot_id: "cw-video".into(),
+            workspace_dir: Some(tmp.clone()),
+            api_key: Some("eigna_sk_test".into()),
+            session_cookie: None,
+            delegation_token: None,
+            eigna_uri: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let video_asset = generate_eigna_video_with_transport(
+            &video_req,
+            &video_transport,
+            Duration::from_millis(0),
+            1,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(video_asset.kind, GeneratedMediaKind::Video);
+        let video_posts = video_transport.recorded_posts.lock().unwrap();
+        let sent_video: Value = serde_json::from_str(&video_posts[0].body).unwrap();
+        assert_eq!(
+            sent_video["reference_image_b64"].as_str(),
+            Some(prepared.reference_image_b64.as_str())
+        );
+        assert!(!sent_video["reference_image_b64"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:"));
+
+        // 2. Image generation endpoint also forwards `reference_image_b64` cleanly when staged.
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        let img_transport = MockMediaTransport::new(
+            vec![MediaHttpResponse {
+                status: 200,
+                body: json!({"created": 1, "data": [{"b64_json": png_b64}]}).to_string(),
+            }],
+            vec![],
+        );
+        let img_req = EignaImageGenerationRequest {
+            gateway_url: "https://api.eigna.ai".into(),
+            model_id: "media".into(),
+            prompt: "Studio portrait keeping Maya's likeness".into(),
+            size: "1024x1024".into(),
+            reference_image_b64: Some(prepared.reference_image_b64.clone()),
+            bot_id: "cw-video".into(),
+            workspace_dir: Some(tmp.clone()),
+            api_key: Some("eigna_sk_test".into()),
+            session_cookie: None,
+            delegation_token: None,
+            eigna_uri: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let img_asset = generate_eigna_image_with_transport(&img_req, &img_transport).unwrap();
+        assert_eq!(img_asset.kind, GeneratedMediaKind::Image);
+        let img_posts = img_transport.recorded_posts.lock().unwrap();
+        let sent_img: Value = serde_json::from_str(&img_posts[0].body).unwrap();
+        assert_eq!(
+            sent_img["reference_image_b64"].as_str(),
+            Some(prepared.reference_image_b64.as_str())
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

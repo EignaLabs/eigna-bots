@@ -55,10 +55,26 @@ export interface GenerateEignaImageOptions {
   modelId: string;
   prompt: string;
   size?: string;
+  referenceImageB64?: string;
   sessionCookie?: string | null;
   apiKey?: string | null;
   eignaUri?: string | null;
   signal?: AbortSignal;
+}
+
+/**
+ * Strips an optional `data:<mime>;base64,` prefix so outgoing payloads always carry raw base64.
+ */
+export function stripBase64DataUriPrefix(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("data:")) {
+    const marker = ";base64,";
+    const idx = trimmed.indexOf(marker);
+    if (idx >= 0) {
+      return trimmed.slice(idx + marker.length).trim();
+    }
+  }
+  return trimmed;
 }
 
 export function eignaVideosUrl(gatewayUrl: string): string {
@@ -306,8 +322,11 @@ export async function generateEignaVideo(
   if (normalizedMode) {
     payload.mode = normalizedMode;
   }
-  if (options.referenceImageB64?.trim()) {
-    payload.reference_image_b64 = options.referenceImageB64.trim();
+  const cleanRefImageB64 = options.referenceImageB64
+    ? stripBase64DataUriPrefix(options.referenceImageB64)
+    : "";
+  if (cleanRefImageB64) {
+    payload.reference_image_b64 = cleanRefImageB64;
   }
   if (refVideoB64) {
     payload.reference_video_b64 = refVideoB64;
@@ -437,16 +456,24 @@ export async function generateEignaImage(
     eignaUri: options.eignaUri,
   });
 
+  const payload: Record<string, unknown> = {
+    model: options.modelId,
+    prompt,
+    n: 1,
+    size,
+    response_format: "b64_json",
+  };
+  const cleanRefImageB64 = options.referenceImageB64
+    ? stripBase64DataUriPrefix(options.referenceImageB64)
+    : "";
+  if (cleanRefImageB64) {
+    payload.reference_image_b64 = cleanRefImageB64;
+  }
+
   const resp = await fetchImpl(eignaImagesUrl(options.gatewayUrl), {
     method: "POST",
     headers,
-    body: JSON.stringify({
-      model: options.modelId,
-      prompt,
-      n: 1,
-      size,
-      response_format: "b64_json",
-    }),
+    body: JSON.stringify(payload),
     signal: options.signal,
   });
   const body = await resp.text();

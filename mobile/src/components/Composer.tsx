@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import {
+  Image,
   Modal,
   Pressable,
   ScrollView,
@@ -59,6 +60,7 @@ interface ComposerProps {
   onPickRefVideo?: () => void;
   onClearRefVideo?: () => void;
   characterImageName?: string | null;
+  characterImageUri?: string | null;
   onPickCharacterImage?: () => void;
   onClearCharacterImage?: () => void;
   performerConsentConfirmed?: boolean;
@@ -96,6 +98,7 @@ export const Composer: React.FC<ComposerProps> = ({
   onPickRefVideo,
   onClearRefVideo,
   characterImageName = null,
+  characterImageUri = null,
   onPickCharacterImage,
   onClearCharacterImage,
   performerConsentConfirmed = false,
@@ -121,9 +124,18 @@ export const Composer: React.FC<ComposerProps> = ({
     : null;
   const inVideoEditMode = activeMediaMode ? isVideoEditMode(activeMediaMode) : false;
   const editReady = Boolean(refVideoName) && performerConsentConfirmed;
-  const hasDraft = value.trim().length > 0;
+  const hasAttachedImage = Boolean(characterImageUri || characterImageName);
+  const hasDraft = value.trim().length > 0 || hasAttachedImage;
   const canSubmit = !disabled && (inVideoEditMode || hasDraft);
   const sendActive = !disabled && (inVideoEditMode ? editReady : hasDraft);
+  const imageRolePill =
+    activeMediaMode === "video" ||
+    activeMediaMode === "motion" ||
+    activeMediaMode === "swap"
+      ? "Used as video reference"
+      : activeMediaMode === "image"
+        ? "Ref image"
+        : null;
   const resolvedPlaceholder = capabilities
     ? composerPlaceholderForCapabilities(capabilities, mediaMode, placeholder)
     : placeholder;
@@ -244,31 +256,60 @@ export const Composer: React.FC<ComposerProps> = ({
           </View>
         ) : null}
 
-        {characterImageName ? (
-          <View
-            style={[
-              styles.attachedRow,
-              { backgroundColor: theme.sunk, borderColor: theme.line },
-            ]}
-          >
-            <View style={styles.attachedRowLeft}>
-              <ImageIcon size={13} color={theme.soft} />
+        {hasAttachedImage ? (
+          <View style={styles.imagePreviewStrip}>
+            <View
+              style={[
+                styles.imageThumbWrap,
+                { backgroundColor: theme.sunk, borderColor: theme.lineStrong },
+              ]}
+            >
+              {characterImageUri ? (
+                <Image
+                  source={{ uri: characterImageUri }}
+                  style={styles.imageThumb}
+                  resizeMode="cover"
+                />
+              ) : (
+                <View style={styles.imageThumbFallback}>
+                  <ImageIcon size={22} color={theme.soft} />
+                </View>
+              )}
+              {onClearCharacterImage ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Remove reference image"
+                  onPress={onClearCharacterImage}
+                  style={styles.imageThumbRemoveBtn}
+                >
+                  <Text style={styles.imageThumbRemoveText}>×</Text>
+                </Pressable>
+              ) : null}
+            </View>
+            <View style={styles.imageMetaCol}>
               <Text
                 numberOfLines={1}
-                style={[styles.presetChipText, { color: theme.ink, flexShrink: 1 }]}
+                style={[styles.imageMetaTitle, { color: theme.ink }]}
               >
-                {characterImageName}
+                {characterImageName && !characterImageName.startsWith("pasted-")
+                  ? characterImageName
+                  : "Clipboard image"}
               </Text>
+              {imageRolePill ? (
+                <View
+                  style={[
+                    styles.imageRolePill,
+                    { backgroundColor: theme.infoBg },
+                  ]}
+                >
+                  <Text
+                    style={[styles.imageRolePillText, { color: theme.infoInk }]}
+                  >
+                    {imageRolePill}
+                  </Text>
+                </View>
+              ) : null}
             </View>
-            {onClearCharacterImage ? (
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Remove reference image"
-                onPress={onClearCharacterImage}
-              >
-                <Text style={[styles.presetChipText, { color: theme.muted }]}>×</Text>
-              </Pressable>
-            ) : null}
           </View>
         ) : null}
 
@@ -732,21 +773,64 @@ const styles = StyleSheet.create({
   noticeDismiss: {
     paddingHorizontal: 4,
   },
-  attachedRow: {
+  imagePreviewStrip: {
     flexDirection: "row",
     alignItems: "center",
-    justifyContent: "space-between",
-    gap: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 999,
-    borderWidth: 1,
+    gap: 12,
   },
-  attachedRowLeft: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 6,
+  imageThumbWrap: {
+    width: 64,
+    height: 64,
+    borderRadius: 12,
+    borderWidth: 1,
+    overflow: "hidden",
+    position: "relative",
+  },
+  imageThumb: {
+    width: "100%",
+    height: "100%",
+  },
+  imageThumbFallback: {
     flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  imageThumbRemoveBtn: {
+    position: "absolute",
+    top: 4,
+    right: 4,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    backgroundColor: "rgba(13,14,16,0.8)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.22)",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  imageThumbRemoveText: {
+    color: "#ffffff",
+    fontFamily: FONTS.semibold,
+    fontSize: 12,
+    lineHeight: 14,
+  },
+  imageMetaCol: {
+    flex: 1,
+    alignItems: "flex-start",
+    gap: 4,
+  },
+  imageMetaTitle: {
+    fontFamily: FONTS.medium,
+    fontSize: 12,
+  },
+  imageRolePill: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  imageRolePillText: {
+    fontFamily: FONTS.medium,
+    fontSize: 10,
   },
   editStrip: {
     flexDirection: "row",

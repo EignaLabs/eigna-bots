@@ -319,6 +319,9 @@ pub struct AppState {
     pub composer_draft: String,
     pub attached_file: Option<(String, String)>, // (filename, content snippet)
     pub attached_file_meta: Option<AttachedFileMeta>,
+    pub ref_image_path: Option<std::path::PathBuf>,
+    pub ref_image_name: Option<String>,
+    pub ref_image_b64: Option<String>,
     pub ref_video_path: Option<String>,
     pub ref_video_name: Option<String>,
     pub ref_video_b64: Option<String>,
@@ -338,6 +341,7 @@ pub struct AppState {
     pub playing_video_msg_id: Option<String>,
     pub playing_video_frame_idx: usize,
     pub playing_video_seq: u64,
+    pub extracting_video_msg_id: Option<String>,
     pub sidebar_search_query: String,
     pub approvals: Vec<ApprovalItem>,
     pub plugins: Vec<PluginItem>,
@@ -503,6 +507,9 @@ impl AppState {
             composer_draft: String::new(),
             attached_file: None,
             attached_file_meta: None,
+            ref_image_path: None,
+            ref_image_name: None,
+            ref_image_b64: None,
             ref_video_path: None,
             ref_video_name: None,
             ref_video_b64: None,
@@ -521,6 +528,7 @@ impl AppState {
             playing_video_msg_id: None,
             playing_video_frame_idx: 0,
             playing_video_seq: 0,
+            extracting_video_msg_id: None,
             sidebar_search_query: String::new(),
             approvals: Vec::new(),
             plugins: Vec::new(),
@@ -1636,10 +1644,10 @@ impl AppState {
         match self.effective_media_mode(&caps) {
             Some(MediaGenMode::Video) => "Describe the video you want to generate...".into(),
             Some(MediaGenMode::Motion) => {
-                "Optional: describe scene or name a trained character (e.g. Roman)...".into()
+                "Optional: describe scene or name a trained character (e.g. Maya)...".into()
             }
             Some(MediaGenMode::Swap) => {
-                "Optional: describe lighting or name a trained character (e.g. Roman)...".into()
+                "Optional: describe lighting or name a trained character (e.g. Maya)...".into()
             }
             Some(MediaGenMode::Image) => "Describe the image you want to generate...".into(),
             None => {
@@ -1667,20 +1675,84 @@ impl AppState {
         match self.effective_media_mode(&caps) {
             Some(MediaGenMode::Video) => "Describe the video you want to generate...".into(),
             Some(MediaGenMode::Motion) => {
-                "Optional: describe scene or name a trained character (e.g. Roman)...".into()
+                "Optional: describe scene or name a trained character (e.g. Maya)...".into()
             }
             Some(MediaGenMode::Swap) => {
-                "Optional: describe lighting or name a trained character (e.g. Roman)...".into()
+                "Optional: describe lighting or name a trained character (e.g. Maya)...".into()
             }
             Some(MediaGenMode::Image) => "Describe the image you want to generate...".into(),
             None => "Message...".into(),
         }
     }
 
-    /// Clears the staged attachment and its capability/reference metadata.
+    /// Clears the staged attachment, image preview, and capability/reference metadata.
     pub fn clear_attachment(&mut self) {
         self.attached_file = None;
         self.attached_file_meta = None;
+        self.ref_image_path = None;
+        self.ref_image_name = None;
+        self.ref_image_b64 = None;
+    }
+
+    /// Returns true when any file or clipboard/reference image is staged in the composer.
+    pub fn has_composer_attachment(&self) -> bool {
+        self.attached_file.is_some()
+            || self.ref_image_path.is_some()
+            || self.ref_image_b64.is_some()
+    }
+
+    /// Stages a clipboard-pasted image into both preview (`ref_image_*`) and composer attachment
+    /// state so the visual thumbnail card appears immediately across every model type (media,
+    /// vision, and general chat), and automatically forwards as `reference_image_b64` on video,
+    /// motion, swap, or image turns.
+    pub fn stage_pasted_image(
+        &mut self,
+        prepared: crate::clipboard_media::PreparedPastedImage,
+        caps: &ModelCapabilities,
+    ) {
+        let path_str = prepared.path.to_string_lossy().to_string();
+        self.ref_image_path = Some(prepared.path);
+        self.ref_image_name = Some(prepared.filename.clone());
+        self.ref_image_b64 = Some(prepared.reference_image_b64.clone());
+        self.attached_file = Some((prepared.filename, prepared.snippet));
+        self.attached_file_meta = Some(AttachedFileMeta {
+            path: Some(path_str),
+            route: AttachmentRoute::Direct,
+            reference_image_b64: Some(prepared.reference_image_b64),
+            is_image: true,
+            is_video: false,
+        });
+        if caps.accepts_images() {
+            self.composer_notice = None;
+        } else {
+            self.composer_notice = Some(
+                "Image preview staged. Switch to a vision or media model to use it as visual input."
+                    .into(),
+            );
+        }
+    }
+
+    /// Updates cached `poster_path` and `preview_frames` on a stored video message after lazy extraction.
+    pub fn update_generated_video_preview(
+        &mut self,
+        msg_id: &str,
+        poster_path: Option<String>,
+        preview_frames: Vec<String>,
+    ) -> bool {
+        for messages in self.messages_by_conversation.values_mut() {
+            if let Some(msg) = messages.iter_mut().find(|m| m.id == msg_id) {
+                if let Some(asset) = msg.generated_media.as_mut() {
+                    if poster_path.is_some() {
+                        asset.poster_path = poster_path;
+                    }
+                    if !preview_frames.is_empty() {
+                        asset.preview_frames = preview_frames;
+                    }
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Clears the staged driving reference video and resets performer consent (fail-closed).
@@ -1742,11 +1814,21 @@ impl AppState {
             Ok(route) => {
                 let is_img = is_image_attachment(&name);
                 let is_vid = is_video_attachment(&name);
+                let ref_b64 = if is_img { reference_image_b64 } else { None };
+                if is_img {
+                    self.ref_image_path = path.as_deref().map(std::path::PathBuf::from);
+                    self.ref_image_name = Some(name.clone());
+                    self.ref_image_b64 = ref_b64.clone();
+                } else {
+                    self.ref_image_path = None;
+                    self.ref_image_name = None;
+                    self.ref_image_b64 = None;
+                }
                 self.attached_file = Some((name, snippet));
                 self.attached_file_meta = Some(AttachedFileMeta {
                     path,
                     route,
-                    reference_image_b64: if is_img { reference_image_b64 } else { None },
+                    reference_image_b64: ref_b64,
                     is_image: is_img,
                     is_video: is_vid,
                 });
@@ -1779,6 +1861,14 @@ impl AppState {
                 Ok(route) => {
                     if let Some(meta) = self.attached_file_meta.as_mut() {
                         meta.route = route;
+                    }
+                    if is_image_attachment(&fname)
+                        && self
+                            .composer_notice
+                            .as_deref()
+                            .is_some_and(|n| n.contains("Image preview staged"))
+                    {
+                        self.composer_notice = None;
                     }
                 }
                 Err(reason) => {
@@ -3196,6 +3286,7 @@ impl AppState {
             handoffs: vec![event.clone()],
             sender_bot_id: Some(event.from_bot_id),
             generated_media: None,
+            attached_image_paths: Vec::new(),
         });
     }
 
@@ -5011,6 +5102,7 @@ mod tests {
                 handoffs: Vec::new(),
                 sender_bot_id: None,
                 generated_media: None,
+                attached_image_paths: Vec::new(),
             }],
         );
         let mut migrated = AppState::bootstrap();
@@ -5635,6 +5727,7 @@ mod tests {
                 handoffs: Vec::new(),
                 sender_bot_id: Some("cw-coding".into()),
                 generated_media: None,
+                attached_image_paths: Vec::new(),
             }],
         );
         // Real user message MUST preserve `cw-research`.
@@ -5651,6 +5744,7 @@ mod tests {
                 handoffs: Vec::new(),
                 sender_bot_id: None,
                 generated_media: None,
+                attached_image_paths: Vec::new(),
             }],
         );
 
@@ -6330,8 +6424,8 @@ mod tests {
 
         state.models = vec![
             ModelItem {
-                id: "roman-studio-v2".into(),
-                name: "Roman Studio Video".into(),
+                id: "studio-media-v2".into(),
+                name: "Studio Media Video".into(),
                 kind: "media".into(),
                 status: "ready".into(),
                 version: "v2".into(),
@@ -6346,7 +6440,7 @@ mod tests {
                 serving_state: None,
                 protocol_uri: None,
                 capabilities: Some(parse_eigna_model_capabilities(
-                    "roman-studio-v2",
+                    "studio-media-v2",
                     Some("media"),
                     Some(&serde_json::json!({
                         "video_generation": true,
@@ -6376,7 +6470,7 @@ mod tests {
             },
         ];
 
-        state.set_conversation_engine(&conv_id, None, Some("roman-studio-v2".into()));
+        state.set_conversation_engine(&conv_id, None, Some("studio-media-v2".into()));
         let caps = state.active_capabilities_for_conversation(&conv_id);
         assert!(caps.video_edit);
 
@@ -6388,7 +6482,7 @@ mod tests {
         );
         assert!(state
             .composer_placeholder_for_conversation(&conv_id)
-            .contains("Roman"));
+            .contains("Maya"));
         let err_missing_video = state.validate_video_edit_submission(&caps).unwrap_err();
         assert!(err_missing_video.contains("driving reference video"));
 
@@ -6425,5 +6519,168 @@ mod tests {
         assert!(state.ref_video_name.is_none());
         assert!(state.ref_video_path.is_none());
         assert!(!state.performer_consent_confirmed);
+    }
+
+    #[test]
+    fn clipboard_image_staging_clearing_user_message_compat_and_lazy_video_preview_update() {
+        let mut state = AppState::bootstrap();
+        let conv_id = state.selected_conversation_id.clone();
+        state.models = vec![
+            ModelItem {
+                id: "eigna-base".into(),
+                name: "Eigna Base".into(),
+                kind: "general".into(),
+                status: "ready".into(),
+                version: "v1".into(),
+                auto_learning_units: 0,
+                auto_learning_target: 50,
+                tier: crate::api::EignaModelTier::Base,
+                business: None,
+                variant: None,
+                pack_kind: None,
+                readiness: Some("ready".into()),
+                missing: Vec::new(),
+                serving_state: None,
+                protocol_uri: None,
+                capabilities: None,
+            },
+            ModelItem {
+                id: "studio-video-v1".into(),
+                name: "Studio Video".into(),
+                kind: "media".into(),
+                status: "ready".into(),
+                version: "v1".into(),
+                auto_learning_units: 0,
+                auto_learning_target: 50,
+                tier: crate::api::EignaModelTier::Company,
+                business: Some("media".into()),
+                variant: None,
+                pack_kind: None,
+                readiness: Some("ready".into()),
+                missing: Vec::new(),
+                serving_state: None,
+                protocol_uri: None,
+                capabilities: Some(crate::engines::parse_eigna_model_capabilities(
+                    "studio-video-v1",
+                    Some("media"),
+                    None,
+                )),
+            },
+        ];
+
+        let tmp =
+            std::env::temp_dir().join(format!("eigna-state-paste-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let img = image::RgbaImage::from_pixel(24, 24, image::Rgba([60, 140, 220, 255]));
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let prepared = crate::clipboard_media::prepare_and_save_pasted_image(
+            &png_bytes,
+            Some("image/png"),
+            Some("portrait.png"),
+            &tmp,
+        )
+        .unwrap();
+
+        // 1. Pasting on a text-only model STILL populates visual preview immediately.
+        let base_caps = state.active_capabilities_for_conversation(&conv_id);
+        state.stage_pasted_image(prepared.clone(), &base_caps);
+        assert!(state.has_composer_attachment());
+        assert_eq!(state.ref_image_path.as_ref(), Some(&prepared.path));
+        assert_eq!(state.ref_image_name.as_deref(), Some("portrait.png"));
+        assert_eq!(
+            state.ref_image_b64.as_deref(),
+            Some(prepared.reference_image_b64.as_str())
+        );
+        assert!(state.composer_notice.is_some());
+
+        // 2. Switching to Studio Video preserves the pasted photo and clears the text-only notice.
+        state.set_conversation_engine(&conv_id, None, Some("studio-video-v1".into()));
+        assert_eq!(state.ref_image_path.as_ref(), Some(&prepared.path));
+        assert_eq!(
+            state.ref_image_b64.as_deref(),
+            Some(prepared.reference_image_b64.as_str())
+        );
+        assert!(state.composer_notice.is_none());
+
+        // 3. Clearing the preview removes both `ref_image_*` and `attached_file*`.
+        state.clear_attachment();
+        assert!(!state.has_composer_attachment());
+        assert!(state.ref_image_path.is_none());
+        assert!(state.ref_image_name.is_none());
+        assert!(state.ref_image_b64.is_none());
+        assert!(state.attached_file.is_none());
+        assert!(state.attached_file_meta.is_none());
+
+        // 4. Re-stage and append a user message preserving `attached_image_paths`.
+        let video_caps = state.active_capabilities_for_conversation(&conv_id);
+        state.stage_pasted_image(prepared.clone(), &video_caps);
+        let msg = crate::views::chat::append_user_message_with_images(
+            &mut state,
+            "Generate a 3s video of Maya",
+            vec![prepared.path.to_string_lossy().to_string()],
+        )
+        .expect("user message appended");
+        assert_eq!(
+            msg.attached_image_paths,
+            vec![prepared.path.to_string_lossy().to_string()]
+        );
+
+        // 5. Existing serialized ChatMessage JSON without `attached_image_paths` deserializes cleanly.
+        let legacy_json = r#"{
+            "id": "m-legacy",
+            "role": "user",
+            "content": "Hello from v0.8.1",
+            "timestamp": "Yesterday"
+        }"#;
+        let legacy_msg: ChatMessage = serde_json::from_str(legacy_json).expect("legacy chat msg");
+        assert!(legacy_msg.attached_image_paths.is_empty());
+
+        // 6. Lazy video preview update populates poster and frames on an existing generated video message.
+        state.push_message(
+            &conv_id,
+            ChatMessage {
+                id: "m-vid-legacy".into(),
+                role: "assistant".into(),
+                content: "Generated 9:16 · 3s video.".into(),
+                timestamp: "Now".into(),
+                engine_label: Some("Studio Video".into()),
+                routing_receipt: Some("Studio Video · Video".into()),
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: Some(crate::api::GeneratedMediaAsset {
+                    kind: crate::api::GeneratedMediaKind::Video,
+                    path: "/tmp/studio.mp4".into(),
+                    size: "480x832".into(),
+                    seconds: Some(3),
+                    prompt: "Maya".into(),
+                    model_id: "studio-video-v1".into(),
+                    poster_path: None,
+                    preview_frames: Vec::new(),
+                }),
+                attached_image_paths: Vec::new(),
+            },
+        );
+        assert!(state.update_generated_video_preview(
+            "m-vid-legacy",
+            Some("/tmp/studio-poster.jpg".into()),
+            vec!["/tmp/f01.jpg".into(), "/tmp/f02.jpg".into()],
+        ));
+        let updated = state
+            .messages_for(&conv_id)
+            .iter()
+            .find(|m| m.id == "m-vid-legacy")
+            .unwrap();
+        let asset = updated.generated_media.as_ref().unwrap();
+        assert_eq!(asset.poster_path.as_deref(), Some("/tmp/studio-poster.jpg"));
+        assert_eq!(asset.preview_frames.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

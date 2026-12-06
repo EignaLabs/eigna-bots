@@ -1,0 +1,874 @@
+use base64::Engine as _;
+use gpui::{ClipboardEntry, ClipboardItem};
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Hard ceiling on raw clipboard image bytes read from the OS or local file (16 MiB).
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum width or height for persisted preview & upload images (preserving aspect ratio).
+pub const MAX_PREVIEW_IMAGE_DIMENSION: u32 = 2048;
+/// Maximum persisted PNG/JPEG byte length so base64 upload stays fast and under gateway caps.
+pub const MAX_PREVIEW_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+static PASTE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Raw image payload captured from the clipboard (GPUI `ClipboardEntry::Image`, Finder file copy,
+/// local image path paste, or macOS `NSPasteboard` fallback).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardImagePayload {
+    pub bytes: Vec<u8>,
+    pub mime: String,
+    pub filename: Option<String>,
+}
+
+/// Validated, normalized, and optionally downscaled image ready for preview and base64 upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedClipboardImage {
+    pub bytes: Vec<u8>,
+    pub mime: String,
+    pub extension: &'static str,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Persisted clipboard image ready to stage in `AppState` and forward as `reference_image_b64`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedPastedImage {
+    pub filename: String,
+    pub path: PathBuf,
+    pub mime: String,
+    pub reference_image_b64: String,
+    pub snippet: String,
+    pub width: u32,
+    pub height: u32,
+    pub byte_len: usize,
+}
+
+/// Strips an optional `data:<mime>;base64,` prefix so outgoing payloads always carry raw base64.
+pub fn strip_base64_data_uri_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        if let Some((_, payload)) = rest.split_once(";base64,") {
+            return payload.trim();
+        }
+    }
+    trimmed
+}
+
+/// Detects common raster image MIME types from magic bytes.
+pub fn detect_image_mime_from_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes[..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 2 && &bytes[..2] == b"BM" {
+        return Some("image/bmp");
+    }
+    if bytes.len() >= 4
+        && ((bytes[0] == b'I' && bytes[1] == b'I' && bytes[2] == 42 && bytes[3] == 0)
+            || (bytes[0] == b'M' && bytes[1] == b'M' && bytes[2] == 0 && bytes[3] == 42))
+    {
+        return Some("image/tiff");
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        let brand = &bytes[8..12];
+        if matches!(
+            brand,
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
+        ) {
+            return Some("image/heic");
+        }
+    }
+    None
+}
+
+/// Returns true when `name_or_path` ends with a pasteable raster image extension.
+pub fn is_pasteable_image_extension(name_or_path: &str) -> bool {
+    let trimmed = name_or_path
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    matches!(
+        crate::engines::normalized_file_extension(trimmed).as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "heic" | "tif" | "tiff"
+    )
+}
+
+/// Returns true when `raw` is a single-line image filename or URL (for example Finder `Cmd+C`
+/// putting `"portrait.jpg"` in `public.utf8-plain-text` alongside `public.file-url`).
+pub fn looks_like_image_filename_or_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.contains(['\n', '\r']) {
+        return false;
+    }
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed)
+        .trim();
+    is_pasteable_image_extension(unquoted)
+}
+
+fn percent_decode_file_url_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parses a single pasted local image file path or `file://` URL and verifies the file exists.
+pub fn parse_local_image_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.contains(['\n', '\r']) {
+        return None;
+    }
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed)
+        .trim();
+
+    let candidate_str = if let Some(after_scheme) = unquoted.strip_prefix("file://") {
+        let stripped_host = after_scheme
+            .strip_prefix("localhost")
+            .unwrap_or(after_scheme);
+        percent_decode_file_url_path(stripped_host)
+    } else if let Some(rest) = unquoted.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")?;
+        PathBuf::from(home)
+            .join(rest)
+            .to_string_lossy()
+            .into_owned()
+    } else if unquoted.starts_with('/') {
+        unquoted.to_string()
+    } else {
+        return None;
+    };
+
+    if !is_pasteable_image_extension(&candidate_str) {
+        return None;
+    }
+    let path = PathBuf::from(candidate_str);
+    if path.is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// Extracts raw image bytes & MIME type from a GPUI [`ClipboardItem`], if it carries an image entry.
+pub fn extract_clipboard_image_from_gpui(item: &ClipboardItem) -> Option<ClipboardImagePayload> {
+    for entry in item.entries() {
+        if let ClipboardEntry::Image(img) = entry {
+            if !img.bytes.is_empty() && img.bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES {
+                let mime = detect_image_mime_from_bytes(&img.bytes)
+                    .unwrap_or_else(|| img.format.mime_type())
+                    .to_string();
+                return Some(ClipboardImagePayload {
+                    bytes: img.bytes.clone(),
+                    mime,
+                    filename: None,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Reads an image from a GPUI [`ClipboardItem`], local image path string, or (on macOS) the
+/// native `NSPasteboard` fallback for Finder file copies, screenshots, TIFF, and HEIC images.
+pub fn read_clipboard_image_bytes(
+    clipboard_item: Option<&ClipboardItem>,
+) -> Option<ClipboardImagePayload> {
+    if let Some(item) = clipboard_item {
+        if let Some(img) = extract_clipboard_image_from_gpui(item) {
+            return Some(img);
+        }
+        if let Some(text) = item.text() {
+            if let Some(path) = parse_local_image_path(&text) {
+                return read_local_image_payload(&path);
+            }
+            #[cfg(all(target_os = "macos", not(test)))]
+            if text.trim().is_empty() || looks_like_image_filename_or_url(&text) {
+                if let Some(img) = read_macos_pasteboard_image() {
+                    return Some(img);
+                }
+            }
+            return None;
+        }
+    }
+
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        read_macos_pasteboard_image()
+    }
+    #[cfg(not(all(target_os = "macos", not(test))))]
+    {
+        None
+    }
+}
+
+fn read_local_image_payload(path: &Path) -> Option<ClipboardImagePayload> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() == 0 || meta.len() > MAX_CLIPBOARD_IMAGE_BYTES as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_string);
+    let mime = detect_image_mime_from_bytes(&bytes)
+        .unwrap_or_else(|| mime_for_extension(filename.as_deref().unwrap_or("")))
+        .to_string();
+    Some(ClipboardImagePayload {
+        bytes,
+        mime,
+        filename,
+    })
+}
+
+fn mime_for_extension(name: &str) -> &'static str {
+    match crate::engines::normalized_file_extension(name).as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "heic" => "image/heic",
+        "tif" | "tiff" => "image/tiff",
+        _ => "image/png",
+    }
+}
+
+/// Resolves `~/.config/eigna/workspaces/<scope-or-home>/attachments` cleanly.
+pub fn workspace_attachments_dir(scope_id: &str) -> Result<PathBuf, String> {
+    let base = crate::storage::bot_workspace_dir(scope_id)
+        .or_else(|_| crate::storage::bot_workspace_dir("home"))?;
+    Ok(base.join("attachments"))
+}
+
+/// Validates, decodes, downscales (`<= 2048px` preserving aspect ratio), and encodes clipboard
+/// image bytes cleanly to PNG or JPEG (`<= 4 MiB`).
+pub fn normalize_clipboard_image(
+    raw_bytes: &[u8],
+    mime_hint: Option<&str>,
+) -> Result<NormalizedClipboardImage, String> {
+    if raw_bytes.is_empty() {
+        return Err("Clipboard image is empty.".into());
+    }
+    if raw_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err(format!(
+            "Clipboard image ({:.1} MiB) exceeds the 16 MiB paste limit.",
+            raw_bytes.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+
+    let detected_mime = detect_image_mime_from_bytes(raw_bytes)
+        .or(mime_hint)
+        .unwrap_or("image/png");
+
+    let owned_converted: Vec<u8>;
+    let decodable_bytes: &[u8] = if matches!(detected_mime, "image/tiff" | "image/heic") {
+        #[cfg(all(target_os = "macos", not(test)))]
+        {
+            owned_converted = convert_macos_image_to_png(raw_bytes)?;
+            &owned_converted
+        }
+        #[cfg(not(all(target_os = "macos", not(test))))]
+        {
+            owned_converted = Vec::new();
+            let _ = &owned_converted;
+            return Err(format!(
+                "Unsupported clipboard image format ({detected_mime}). Copy a PNG, JPEG, or WebP image."
+            ));
+        }
+    } else {
+        raw_bytes
+    };
+
+    let effective_mime = detect_image_mime_from_bytes(decodable_bytes).unwrap_or(detected_mime);
+    let img = image::load_from_memory(decodable_bytes)
+        .map_err(|err| format!("Could not decode clipboard image: {err}"))?;
+    let orig_w = img.width();
+    let orig_h = img.height();
+    if orig_w == 0 || orig_h == 0 {
+        return Err("Clipboard image has zero dimensions.".into());
+    }
+
+    let needs_resize = orig_w > MAX_PREVIEW_IMAGE_DIMENSION || orig_h > MAX_PREVIEW_IMAGE_DIMENSION;
+
+    // Fast path: already valid PNG/JPEG within dimension and byte caps.
+    if !needs_resize && decodable_bytes.len() <= MAX_PREVIEW_IMAGE_BYTES {
+        if effective_mime == "image/png" {
+            return Ok(NormalizedClipboardImage {
+                bytes: decodable_bytes.to_vec(),
+                mime: "image/png".into(),
+                extension: "png",
+                width: orig_w,
+                height: orig_h,
+            });
+        }
+        if effective_mime == "image/jpeg" {
+            return Ok(NormalizedClipboardImage {
+                bytes: decodable_bytes.to_vec(),
+                mime: "image/jpeg".into(),
+                extension: "jpg",
+                width: orig_w,
+                height: orig_h,
+            });
+        }
+    }
+
+    let resized = if needs_resize {
+        img.resize(
+            MAX_PREVIEW_IMAGE_DIMENSION,
+            MAX_PREVIEW_IMAGE_DIMENSION,
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else {
+        img
+    };
+    let out_w = resized.width();
+    let out_h = resized.height();
+
+    // Prefer PNG for non-JPEG inputs when it fits cleanly inside 4 MiB; otherwise encode JPEG.
+    if effective_mime != "image/jpeg" {
+        let mut png_buf = Vec::new();
+        if resized
+            .write_to(&mut Cursor::new(&mut png_buf), image::ImageFormat::Png)
+            .is_ok()
+            && !png_buf.is_empty()
+            && png_buf.len() <= MAX_PREVIEW_IMAGE_BYTES
+        {
+            return Ok(NormalizedClipboardImage {
+                bytes: png_buf,
+                mime: "image/png".into(),
+                extension: "png",
+                width: out_w,
+                height: out_h,
+            });
+        }
+    }
+
+    for quality in [88u8, 78u8] {
+        let jpg = encode_jpeg_rgb8(&resized, quality)?;
+        if jpg.len() <= MAX_PREVIEW_IMAGE_BYTES {
+            return Ok(NormalizedClipboardImage {
+                bytes: jpg,
+                mime: "image/jpeg".into(),
+                extension: "jpg",
+                width: out_w,
+                height: out_h,
+            });
+        }
+    }
+
+    // Final safety downscale to 1280px JPEG quality 80 for extremely noisy 2048px images.
+    let compact = resized.resize(1280, 1280, image::imageops::FilterType::Lanczos3);
+    let compact_w = compact.width();
+    let compact_h = compact.height();
+    let jpg = encode_jpeg_rgb8(&compact, 80)?;
+    if jpg.len() > MAX_PREVIEW_IMAGE_BYTES {
+        return Err(format!(
+            "Clipboard image still exceeds the 4 MiB limit after resizing ({:.1} MiB).",
+            jpg.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    Ok(NormalizedClipboardImage {
+        bytes: jpg,
+        mime: "image/jpeg".into(),
+        extension: "jpg",
+        width: compact_w,
+        height: compact_h,
+    })
+}
+
+fn encode_jpeg_rgb8(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
+    let rgb = img.to_rgb8();
+    let mut buf = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
+    encoder
+        .encode(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(|err| format!("Failed encoding clipboard image as JPEG: {err}"))?;
+    Ok(buf)
+}
+
+/// Normalizes raw clipboard image bytes, saves a preview file into `attachments_dir`
+/// (`pasted-<ts>.png` or `.jpg`), and returns clean base64 ready for `reference_image_b64`.
+pub fn prepare_and_save_pasted_image(
+    raw_bytes: &[u8],
+    mime_hint: Option<&str>,
+    suggested_filename: Option<&str>,
+    attachments_dir: &Path,
+) -> Result<PreparedPastedImage, String> {
+    let normalized = normalize_clipboard_image(raw_bytes, mime_hint)?;
+    std::fs::create_dir_all(attachments_dir).map_err(|err| {
+        format!(
+            "Could not create attachments directory {}: {err}",
+            attachments_dir.display()
+        )
+    })?;
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = PASTE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let disk_name = format!("pasted-{ts}-{seq}.{}", normalized.extension);
+    let path = attachments_dir.join(&disk_name);
+    std::fs::write(&path, &normalized.bytes).map_err(|err| {
+        format!(
+            "Could not save clipboard image to {}: {err}",
+            path.display()
+        )
+    })?;
+
+    let display_filename = suggested_filename
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(['/', '\\', '\0']))
+        .map(|raw| {
+            if crate::engines::is_image_attachment(raw) {
+                raw.to_string()
+            } else {
+                format!("{raw}.{}", normalized.extension)
+            }
+        })
+        .unwrap_or_else(|| disk_name.clone());
+
+    let reference_image_b64 = base64::engine::general_purpose::STANDARD.encode(&normalized.bytes);
+    let byte_len = normalized.bytes.len();
+    let snippet = format!(
+        "(Image {}x{}, {} bytes)",
+        normalized.width, normalized.height, byte_len
+    );
+
+    Ok(PreparedPastedImage {
+        filename: display_filename,
+        path,
+        mime: normalized.mime,
+        reference_image_b64,
+        snippet,
+        width: normalized.width,
+        height: normalized.height,
+        byte_len,
+    })
+}
+
+/// Human-friendly label shown next to the composer thumbnail preview card.
+pub fn composer_image_display_label(filename: &str) -> String {
+    let trimmed = filename.trim();
+    if trimmed.is_empty() || trimmed.starts_with("pasted-") {
+        "Clipboard image".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+const MACOS_PASTEBOARD_READ_JXA: &str = r#"
+ObjC.import("Foundation");
+ObjC.import("AppKit");
+
+function isImagePath(p) {
+  return /\.(png|jpe?g|webp|gif|bmp|heic|tiff?)$/i.test(p);
+}
+
+function writePngFromImage(nsImg, outPath) {
+  if (!nsImg || nsImg.isNil()) return false;
+  var tiff = nsImg.TIFFRepresentation;
+  if (!tiff || tiff.isNil()) return false;
+  var rep = $.NSBitmapImageRep.imageRepWithData(tiff);
+  if (!rep || rep.isNil()) return false;
+  var png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
+  if (!png || png.isNil() || png.length === 0 || png.length > 16777216) return false;
+  return png.writeToFileAtomically($(outPath), true);
+}
+
+function run(argv) {
+  var outPath = argv[0];
+  var pb = $.NSPasteboard.generalPasteboard;
+
+  var fileUrlStr = pb.stringForType($.NSPasteboardTypeFileURL);
+  if (fileUrlStr && !fileUrlStr.isNil()) {
+    var url = $.NSURL.URLWithString(fileUrlStr);
+    if (url && !url.isNil()) {
+      var filePath = ObjC.unwrap(url.path);
+      if (filePath && isImagePath(filePath)) {
+        if (/\.(heic|tiff?)$/i.test(filePath)) {
+          var loaded = $.NSImage.alloc.initWithContentsOfFile($(filePath));
+          if (writePngFromImage(loaded, outPath)) {
+            var base = ObjC.unwrap($(filePath).lastPathComponent);
+            return "PNG:" + base.replace(/\.(heic|tiff?)$/i, ".png");
+          }
+        }
+        return "FILE:" + filePath;
+      }
+    }
+  }
+
+  var pngData = pb.dataForType($("public.png"));
+  if (pngData && !pngData.isNil() && pngData.length > 0 && pngData.length <= 16777216) {
+    if (pngData.writeToFileAtomically($(outPath), true)) {
+      return "PNG:";
+    }
+  }
+
+  var jpgData = pb.dataForType($("public.jpeg"));
+  if (jpgData && !jpgData.isNil() && jpgData.length > 0 && jpgData.length <= 16777216) {
+    if (jpgData.writeToFileAtomically($(outPath), true)) {
+      return "JPG:";
+    }
+  }
+
+  var types = pb.types;
+  var count = types ? types.count : 0;
+  var hasImageType = false;
+  for (var i = 0; i < count; i++) {
+    var t = ObjC.unwrap(types.objectAtIndex(i));
+    if (t === "public.tiff" || t === "public.webp" || t === "com.compuserve.gif" || t === "com.microsoft.bmp" || t === "public.heic") {
+      hasImageType = true;
+      break;
+    }
+  }
+  if (hasImageType) {
+    var nsImg = $.NSImage.alloc.initWithPasteboard(pb);
+    if (writePngFromImage(nsImg, outPath)) {
+      return "PNG:";
+    }
+  }
+
+  return "NONE";
+}
+"#;
+
+#[cfg(all(target_os = "macos", not(test)))]
+const MACOS_CONVERT_TO_PNG_JXA: &str = r#"
+ObjC.import("Foundation");
+ObjC.import("AppKit");
+
+function run(argv) {
+  var inPath = argv[0];
+  var outPath = argv[1];
+  var img = $.NSImage.alloc.initWithContentsOfFile($(inPath));
+  if (!img || img.isNil()) return "ERR";
+  var tiff = img.TIFFRepresentation;
+  if (!tiff || tiff.isNil()) return "ERR";
+  var rep = $.NSBitmapImageRep.imageRepWithData(tiff);
+  if (!rep || rep.isNil()) return "ERR";
+  var png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $.NSDictionary.dictionary);
+  if (!png || png.isNil() || png.length === 0 || png.length > 16777216) return "ERR";
+  return png.writeToFileAtomically($(outPath), true) ? "OK" : "ERR";
+}
+"#;
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn run_osascript_jxa_bounded(script: &str, args: &[&str], timeout_secs: u64) -> Option<String> {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let mut cmd = Command::new("/usr/bin/osascript");
+    cmd.arg("-l")
+        .arg("JavaScript")
+        .arg("-e")
+        .arg(script)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let out = child.wait_with_output().ok()?;
+                return Some(String::from_utf8_lossy(&out.stdout).trim().to_string());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn read_macos_pasteboard_image() -> Option<ClipboardImagePayload> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = PASTE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_out = std::env::temp_dir().join(format!(
+        "eigna-pasteboard-{}-{ts}-{seq}.img",
+        std::process::id()
+    ));
+    let tmp_str = tmp_out.to_string_lossy().to_string();
+
+    let result = run_osascript_jxa_bounded(MACOS_PASTEBOARD_READ_JXA, &[&tmp_str], 4);
+    let payload = match result.as_deref() {
+        Some(line) if line.starts_with("FILE:") => {
+            let file_path = PathBuf::from(&line["FILE:".len()..]);
+            read_local_image_payload(&file_path)
+        }
+        Some(line) if line.starts_with("PNG:") => {
+            let fname_raw = line["PNG:".len()..].trim();
+            let filename = (!fname_raw.is_empty()).then(|| fname_raw.to_string());
+            std::fs::read(&tmp_out)
+                .ok()
+                .filter(|b| !b.is_empty() && b.len() <= MAX_CLIPBOARD_IMAGE_BYTES)
+                .map(|bytes| ClipboardImagePayload {
+                    bytes,
+                    mime: "image/png".into(),
+                    filename,
+                })
+        }
+        Some(line) if line.starts_with("JPG:") => {
+            let fname_raw = line["JPG:".len()..].trim();
+            let filename = (!fname_raw.is_empty()).then(|| fname_raw.to_string());
+            std::fs::read(&tmp_out)
+                .ok()
+                .filter(|b| !b.is_empty() && b.len() <= MAX_CLIPBOARD_IMAGE_BYTES)
+                .map(|bytes| ClipboardImagePayload {
+                    bytes,
+                    mime: "image/jpeg".into(),
+                    filename,
+                })
+        }
+        _ => None,
+    };
+
+    let _ = std::fs::remove_file(&tmp_out);
+    payload
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn convert_macos_image_to_png(raw_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = PASTE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_in = std::env::temp_dir().join(format!(
+        "eigna-img-in-{}-{ts}-{seq}.bin",
+        std::process::id()
+    ));
+    let tmp_out = std::env::temp_dir().join(format!(
+        "eigna-img-out-{}-{ts}-{seq}.png",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_in, raw_bytes)
+        .map_err(|err| format!("Could not stage clipboard image for conversion: {err}"))?;
+    let in_str = tmp_in.to_string_lossy().to_string();
+    let out_str = tmp_out.to_string_lossy().to_string();
+    let status = run_osascript_jxa_bounded(MACOS_CONVERT_TO_PNG_JXA, &[&in_str, &out_str], 6);
+    let res = if status.as_deref() == Some("OK") {
+        std::fs::read(&tmp_out)
+            .map_err(|err| format!("Could not read converted clipboard PNG: {err}"))
+    } else {
+        Err("Could not convert clipboard image to PNG.".into())
+    };
+    let _ = std::fs::remove_file(&tmp_in);
+    let _ = std::fs::remove_file(&tmp_out);
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{Image as GpuiImage, ImageFormat as GpuiImageFormat};
+
+    fn make_mock_png(width: u32, height: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_fn(width, height, |x, y| {
+            image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, 255])
+        });
+        let mut out = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+            .expect("encode mock png");
+        out
+    }
+
+    fn make_mock_jpeg(width: u32, height: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_fn(width, height, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 96])
+        });
+        let mut out = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85);
+        enc.encode(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .expect("encode mock jpeg");
+        out
+    }
+
+    #[test]
+    fn extracts_clipboard_image_from_gpui_item_and_ignores_plain_text() {
+        let png = make_mock_png(32, 24);
+        let gpui_img = GpuiImage::from_bytes(GpuiImageFormat::Png, png.clone());
+        let item = ClipboardItem::new_image(&gpui_img);
+
+        let extracted = extract_clipboard_image_from_gpui(&item).expect("image payload");
+        assert_eq!(extracted.bytes, png);
+        assert_eq!(extracted.mime, "image/png");
+        assert_eq!(extracted.filename, None);
+
+        let text_item =
+            ClipboardItem::new_string("Generate a video of Maya walking through Zurich".into());
+        assert!(extract_clipboard_image_from_gpui(&text_item).is_none());
+        assert!(read_clipboard_image_bytes(Some(&text_item)).is_none());
+    }
+
+    #[test]
+    fn prepares_and_saves_png_and_jpeg_pasted_images_with_clean_base64() {
+        let dir =
+            std::env::temp_dir().join(format!("eigna-clipboard-media-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let png = make_mock_png(64, 48);
+        let prepared =
+            prepare_and_save_pasted_image(&png, Some("image/png"), None, &dir).expect("save png");
+        assert!(prepared.path.exists());
+        assert_eq!(prepared.mime, "image/png");
+        assert_eq!(prepared.width, 64);
+        assert_eq!(prepared.height, 48);
+        assert!(prepared.filename.starts_with("pasted-"));
+        assert!(prepared.filename.ends_with(".png"));
+        assert!(!prepared.reference_image_b64.starts_with("data:"));
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&prepared.reference_image_b64)
+                .expect("valid b64"),
+            png
+        );
+        assert_eq!(
+            composer_image_display_label(&prepared.filename),
+            "Clipboard image"
+        );
+
+        let jpg = make_mock_jpeg(80, 60);
+        let prepared_jpg =
+            prepare_and_save_pasted_image(&jpg, Some("image/jpeg"), Some("portrait.jpg"), &dir)
+                .expect("save jpg");
+        assert!(prepared_jpg.path.exists());
+        assert_eq!(prepared_jpg.mime, "image/jpeg");
+        assert_eq!(prepared_jpg.filename, "portrait.jpg");
+        assert_eq!(composer_image_display_label("portrait.jpg"), "portrait.jpg");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn downscales_images_larger_than_2048px_preserving_aspect_ratio() {
+        let wide_png = make_mock_png(2400, 1200);
+        let normalized =
+            normalize_clipboard_image(&wide_png, Some("image/png")).expect("downscale wide image");
+        assert_eq!(normalized.width, 2048);
+        assert_eq!(normalized.height, 1024);
+        assert!(normalized.bytes.len() <= MAX_PREVIEW_IMAGE_BYTES);
+    }
+
+    #[test]
+    fn rejects_empty_corrupt_and_oversized_clipboard_payloads() {
+        assert!(normalize_clipboard_image(&[], Some("image/png")).is_err());
+        assert!(normalize_clipboard_image(b"not-an-image", Some("image/png")).is_err());
+        let oversized = vec![0u8; MAX_CLIPBOARD_IMAGE_BYTES + 1];
+        let err = normalize_clipboard_image(&oversized, Some("image/png")).unwrap_err();
+        assert!(err.contains("16 MiB"));
+    }
+
+    #[test]
+    fn detects_local_image_paths_file_urls_and_strips_data_uri_prefix() {
+        let dir =
+            std::env::temp_dir().join(format!("eigna-clipboard-path-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img_path = dir.join("studio photo.png");
+        std::fs::write(&img_path, make_mock_png(16, 16)).unwrap();
+
+        assert_eq!(
+            parse_local_image_path(&img_path.to_string_lossy()),
+            Some(img_path.clone())
+        );
+        let file_url = format!("file://{}", img_path.to_string_lossy().replace(' ', "%20"));
+        assert_eq!(parse_local_image_path(&file_url), Some(img_path.clone()));
+        assert!(parse_local_image_path("/nonexistent/portrait.png").is_none());
+        assert!(looks_like_image_filename_or_url("portrait.jpg"));
+        assert!(!looks_like_image_filename_or_url(
+            "Generate a video of Maya walking through Zurich"
+        ));
+        assert_eq!(
+            strip_base64_data_uri_prefix("data:image/png;base64,iVBORw0KGgo="),
+            "iVBORw0KGgo="
+        );
+        assert_eq!(
+            strip_base64_data_uri_prefix("  iVBORw0KGgo=  "),
+            "iVBORw0KGgo="
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -7,6 +7,7 @@ import {
   generateEignaVideo,
   isSupportedReferenceVideoExtension,
   MAX_REFERENCE_VIDEO_BYTES,
+  stripBase64DataUriPrefix,
   validateMp4Header,
   validatePngHeader,
   validateReferenceVideoBytes,
@@ -240,7 +241,7 @@ describe("Eigna video and image generation API client (recorded mocks)", () => {
       generateEignaVideo(
         {
           gatewayUrl: "https://api.eigna.ai",
-          modelId: "roman-studio-v2",
+          modelId: "studio-media-v2",
           prompt: "",
           size: "1280x720",
           seconds: 5,
@@ -259,7 +260,7 @@ describe("Eigna video and image generation API client (recorded mocks)", () => {
       generateEignaVideo(
         {
           gatewayUrl: "https://api.eigna.ai",
-          modelId: "roman-studio-v2",
+          modelId: "studio-media-v2",
           prompt: "",
           size: "1280x720",
           seconds: 5,
@@ -292,7 +293,7 @@ describe("Eigna video and image generation API client (recorded mocks)", () => {
     const motionAsset = await generateEignaVideo(
       {
         gatewayUrl: "https://api.eigna.ai",
-        modelId: "roman-studio-v2",
+        modelId: "studio-media-v2",
         prompt: "",
         size: "1280x720",
         seconds: 5,
@@ -327,8 +328,8 @@ describe("Eigna video and image generation API client (recorded mocks)", () => {
     await generateEignaVideo(
       {
         gatewayUrl: "https://api.eigna.ai",
-        modelId: "roman-studio-v2",
-        prompt: "Roman in studio daylight",
+        modelId: "studio-media-v2",
+        prompt: "Maya in studio daylight",
         size: "720x1280",
         seconds: 5,
         mode: "replace",
@@ -357,5 +358,60 @@ describe("Eigna video and image generation API client (recorded mocks)", () => {
     expect(swapBody.reference_video_b64).toBe(VALID_MP4_B64);
     expect(swapBody.consent_confirmed).toBe(true);
     expect(swapBody.keep_audio).toBe(false);
+  });
+
+  it("strips data URI prefixes and auto-forwards reference_image_b64 in Video and Image prompts", async () => {
+    expect(stripBase64DataUriPrefix(`data:image/png;base64,${VALID_PNG_B64}`)).toBe(
+      VALID_PNG_B64
+    );
+    expect(stripBase64DataUriPrefix(`  ${VALID_PNG_B64}  `)).toBe(VALID_PNG_B64);
+
+    let videoBody: Record<string, unknown> = {};
+    await generateEignaVideo(
+      {
+        gatewayUrl: "https://api.eigna.ai",
+        modelId: "studio-video-v1",
+        prompt: "Maya presenting a studio product demo in Zurich",
+        size: "480x832",
+        seconds: 3,
+        referenceImageB64: `data:image/png;base64,${VALID_PNG_B64}`,
+        apiKey: "eigna_test_key",
+      },
+      async (_url, init) => {
+        if (typeof init?.body === "string") {
+          videoBody = JSON.parse(init.body) as Record<string, unknown>;
+        }
+        return mockResponse(200, {
+          id: "vid_ref_5",
+          status: "completed",
+          size: "480x832",
+          seconds: 3,
+          b64_json: VALID_MP4_B64,
+        });
+      }
+    );
+    expect(videoBody.reference_image_b64).toBe(VALID_PNG_B64);
+
+    let imageBody: Record<string, unknown> = {};
+    await generateEignaImage(
+      {
+        gatewayUrl: "https://api.eigna.ai",
+        modelId: "media",
+        prompt: "Editorial portrait of Maya",
+        size: "1024x1024",
+        referenceImageB64: `data:image/png;base64,${VALID_PNG_B64}`,
+        apiKey: "eigna_test_key",
+      },
+      async (_url, init) => {
+        if (typeof init?.body === "string") {
+          imageBody = JSON.parse(init.body) as Record<string, unknown>;
+        }
+        return mockResponse(200, {
+          created: 123,
+          data: [{ b64_json: VALID_PNG_B64 }],
+        });
+      }
+    );
+    expect(imageBody.reference_image_b64).toBe(VALID_PNG_B64);
   });
 });

@@ -1,3 +1,4 @@
+use crate::clipboard_media::{read_clipboard_image_bytes, ClipboardImagePayload};
 use crate::theme::{EignaBotsTheme, ThemeMode};
 use gpui::{
     div, fill, point, prelude::*, px, relative, rgba, size, App, AvailableSpace, Bounds,
@@ -13,6 +14,7 @@ use std::rc::Rc;
 pub enum TextInputEvent {
     Changed(String),
     Submit(String),
+    ImagePasted(ClipboardImagePayload),
     Blur,
 }
 
@@ -740,6 +742,7 @@ pub struct TextInput {
     borderless: bool,
     compact: bool,
     min_height_px: f32,
+    accepts_image_paste: bool,
 }
 
 impl TextInput {
@@ -757,6 +760,7 @@ impl TextInput {
             borderless: false,
             compact: false,
             min_height_px: 34.0,
+            accepts_image_paste: false,
         }
     }
 
@@ -787,6 +791,11 @@ impl TextInput {
 
     pub fn min_height(mut self, px_val: f32) -> Self {
         self.min_height_px = px_val;
+        self
+    }
+
+    pub fn accepts_image_paste(mut self, accepts: bool) -> Self {
+        self.accepts_image_paste = accepts;
         self
     }
 
@@ -868,7 +877,15 @@ impl TextInput {
             }
             TextKeyOutcome::RequestPaste => {
                 cx.stop_propagation();
-                if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let clip = cx.read_from_clipboard();
+                if self.accepts_image_paste {
+                    if let Some(payload) = read_clipboard_image_bytes(clip.as_ref()) {
+                        cx.emit(TextInputEvent::ImagePasted(payload));
+                        cx.notify();
+                        return;
+                    }
+                }
+                if let Some(pasted) = clip.and_then(|item| item.text()) {
                     self.state.insert_str(&pasted);
                     if self.state.multiline && self.state.cursor == self.state.text.len() {
                         self.scroll_handle.scroll_to_bottom();
@@ -1069,7 +1086,7 @@ mod tests {
     #[test]
     fn maps_display_cursor_offsets_for_multiline_utf8_and_masked_inputs() {
         let mut prompt = TextInputState::new("Message...").multiline(true);
-        let spanish = "genera un video de 10 segundos de Roman, founder de eigna comiendo arepas con la bandera de suiza y de venezuela";
+        let spanish = "genera un video de 10 segundos de una presentacion creativa en el estudio con iluminacion calida y diseno moderno";
         prompt.insert_str(spanish);
         assert_eq!(
             prompt.display_text_and_cursor(),

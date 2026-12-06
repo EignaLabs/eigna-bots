@@ -873,6 +873,8 @@ pub struct ChatMessage {
     pub sender_bot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generated_media: Option<GeneratedMediaAsset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached_image_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

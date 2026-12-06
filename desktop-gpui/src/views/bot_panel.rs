@@ -169,6 +169,20 @@ pub fn extract_panel_files_with_workspace_dir(
                 });
             }
         }
+        for img_path in &msg.attached_image_paths {
+            let fname = std::path::Path::new(img_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(img_path)
+                .to_string();
+            if seen.insert(fname.to_ascii_lowercase()) {
+                files.push(PanelWorkspaceFile {
+                    name: fname,
+                    note: format!("Attached image · {}", msg.timestamp),
+                    target: Some(img_path.clone()),
+                });
+            }
+        }
         for sent in extract_sent_files(&msg.content) {
             if seen.insert(sent.name.to_ascii_lowercase()) {
                 files.push(PanelWorkspaceFile {
@@ -1980,6 +1994,7 @@ mod tests {
                 handoffs: Vec::new(),
                 sender_bot_id: None,
                 generated_media: None,
+                attached_image_paths: Vec::new(),
             },
         );
         state.push_message(
@@ -2006,6 +2021,7 @@ mod tests {
                 }],
                 sender_bot_id: Some("cw-general".into()),
                 generated_media: None,
+                attached_image_paths: Vec::new(),
             },
         );
 
@@ -2064,6 +2080,7 @@ mod tests {
                     poster_path: None,
                     preview_frames: Vec::new(),
                 }),
+                attached_image_paths: Vec::new(),
             },
         );
         std::fs::write(tmp.join("video-vid_7-poster.jpg"), b"poster").unwrap();

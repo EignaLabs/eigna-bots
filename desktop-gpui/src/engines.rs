@@ -1237,6 +1237,11 @@ impl ModelCapabilities {
         self.video_gen || self.video_edit || self.image_gen
     }
 
+    /// Returns true when the model accepts images directly (vision input or media reference frames).
+    pub fn accepts_images(&self) -> bool {
+        self.image_in || self.video_gen || self.video_edit || self.image_gen
+    }
+
     /// Ordered composer media modes supported by this model (`Motion` and `Swap` appear only
     /// when `video_edit` is enabled).
     pub fn available_media_modes(&self) -> Vec<MediaGenMode> {
@@ -1289,7 +1294,7 @@ impl ModelCapabilities {
     /// Validates whether `path_or_ext` can be attached to the active model/harness.
     pub fn validate_attachment(&self, path_or_ext: &str) -> Result<AttachmentRoute, String> {
         if is_image_attachment(path_or_ext) {
-            if self.image_in {
+            if self.accepts_images() {
                 Ok(AttachmentRoute::Direct)
             } else {
                 Err("This model doesn't accept images. Switch to a vision or media model.".into())
@@ -3619,7 +3624,7 @@ model = "ignored-section-model"
     fn parses_video_edit_capabilities_and_gates_motion_and_swap_modes() {
         // Explicit `video_edit: true` exposes Video, Motion, Swap, and Image.
         let explicit = parse_eigna_model_capabilities(
-            "roman-studio-v2",
+            "studio-media-v2",
             Some("media"),
             Some(&serde_json::json!({
                 "video_generation": true,
@@ -3681,7 +3686,7 @@ model = "ignored-section-model"
 
         // Explicit `video_edit: false` overrides `video_gen && video_input` and `techniques`.
         let disabled = parse_eigna_model_capabilities(
-            "roman-video-only",
+            "studio-video-only",
             Some("media"),
             Some(&serde_json::json!({
                 "video_generation": true,

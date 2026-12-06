@@ -252,15 +252,14 @@ pub fn reveal_path_in_file_manager(path: &str) -> Result<(), String> {
         .map_err(|err| format!("Could not reveal {path} via {program}: {err}"))
 }
 
-/// Returns the platform-specific command to preview `path` via Quick Look (macOS) or default opener.
+/// Returns the platform-specific command to preview/open `path` cleanly.
+/// Never invokes `qlmanage -p` on macOS (which crashes on macOS 26); uses native `open`
+/// so videos open directly in QuickTime Player with full audio.
 pub fn quick_look_command_spec(path: &str, os: &str) -> (&'static str, Vec<String>) {
-    match os {
-        "macos" => ("qlmanage", vec!["-p".to_string(), path.to_string()]),
-        other => open_command_spec(path, other),
-    }
+    open_command_spec(path, os)
 }
 
-/// Previews a local media file using macOS Quick Look (or the default opener on other platforms).
+/// Previews/opens a local media file using the OS default handler (never `qlmanage -p`).
 pub fn quick_look_target(path: &str) -> Result<(), String> {
     let (program, args) = quick_look_command_spec(path, std::env::consts::OS);
     std::process::Command::new(program)
@@ -269,7 +268,7 @@ pub fn quick_look_target(path: &str) -> Result<(), String> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .map(|_| ())
-        .map_err(|err| format!("Could not preview file via {program}: {err}"))
+        .map_err(|err| format!("Could not open file via {program}: {err}"))
 }
 
 /// Ensures `dir` exists and opens it in the OS file manager. Not called during unit tests.
@@ -560,5 +559,13 @@ mod tests {
                 ]
             )
         );
+    }
+
+    #[test]
+    fn quick_look_command_spec_never_invokes_qlmanage_on_macos() {
+        let (program, args) = quick_look_command_spec("/tmp/studio-clip.mp4", "macos");
+        assert_ne!(program, "qlmanage");
+        assert_eq!(program, "open");
+        assert_eq!(args, vec!["/tmp/studio-clip.mp4".to_string()]);
     }
 }

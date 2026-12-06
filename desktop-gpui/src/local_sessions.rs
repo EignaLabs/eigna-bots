@@ -486,6 +486,7 @@ fn parse_jsonl_session(source: &str, raw: &str, fallback_title: &str) -> ParsedS
             handoffs: Vec::new(),
             sender_bot_id: None,
             generated_media: None,
+            attached_image_paths: Vec::new(),
         });
     }
 
@@ -544,6 +545,7 @@ fn parse_json_or_markdown_session(source: &str, raw: &str, fallback_title: &str)
                             handoffs: Vec::new(),
                             sender_bot_id: None,
                             generated_media: None,
+                            attached_image_paths: Vec::new(),
                         });
                     }
                 }
@@ -589,6 +591,7 @@ fn parse_json_or_markdown_session(source: &str, raw: &str, fallback_title: &str)
                             handoffs: Vec::new(),
                             sender_bot_id: None,
                             generated_media: None,
+                            attached_image_paths: Vec::new(),
                         });
                     }
                 }
@@ -615,6 +618,7 @@ fn parse_json_or_markdown_session(source: &str, raw: &str, fallback_title: &str)
                     handoffs: Vec::new(),
                     sender_bot_id: None,
                     generated_media: None,
+                    attached_image_paths: Vec::new(),
                 });
             }
         }

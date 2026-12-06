@@ -341,6 +341,7 @@ export interface ChatMessage {
   handoffs?: BotHandoffEvent[];
   senderBotId?: string;
   generatedMedia?: GeneratedMediaAttachment | null;
+  attachedImageUris?: string[];
 }
 
 export interface ApprovalItem {

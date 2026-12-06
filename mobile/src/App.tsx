@@ -123,7 +123,7 @@ import {
   ProviderId,
 } from "./lib/providerCatalog";
 import { createSecureStorage } from "./lib/storage";
-import { ChatScreen } from "./screens/ChatScreen";
+import { ChatScreen, SendMessageOptions } from "./screens/ChatScreen";
 import { CoWorkersScreen } from "./screens/CoWorkersScreen";
 import { ForgeScreen } from "./screens/ForgeScreen";
 import { HomeScreen } from "./screens/HomeScreen";
@@ -133,6 +133,13 @@ import { PluginsScreen } from "./screens/PluginsScreen";
 import { RoutinesScreen } from "./screens/RoutinesScreen";
 import { SettingsScreen } from "./screens/SettingsScreen";
 import { SharedVmScreen } from "./screens/SharedVmScreen";
+import {
+  capabilitiesForModel,
+  effectiveMediaMode,
+  videoAspectBadgeForSize,
+  videoWireModeForMediaMode,
+} from "./modelCapabilities";
+import { generateEignaImage, generateEignaVideo } from "./videoApi";
 import { ThemeProvider, useTheme } from "./theme/ThemeContext";
 import { FONTS, ThemeMode, UiFontFamily } from "./theme/tokens";
 
@@ -1092,7 +1099,11 @@ const AppShell: React.FC<{
     });
   };
 
-  const handleSendMessage = async (text: string, targetConvId?: string) => {
+  const handleSendMessage = async (
+    text: string,
+    targetConvId?: string,
+    options?: SendMessageOptions
+  ) => {
     const convId = targetConvId ?? state.selectedConversationId;
     const conv = state.conversations.find((c) => c.id === convId);
     const activeGroupId = state.activeGroupId ?? conv?.groupId ?? null;
@@ -1104,11 +1115,16 @@ const AppShell: React.FC<{
       state.selectedCoworkerId;
     const cw = state.coworkers.find((c) => c.id === cwId) ?? state.coworkers[0];
 
+    const attachedImageUris = options?.referenceImageUri
+      ? [options.referenceImageUri]
+      : undefined;
+
     const userMsg = {
       id: `m-u-${Date.now()}`,
       role: "user" as const,
       content: text,
       timestamp: "Now",
+      ...(attachedImageUris ? { attachedImageUris } : {}),
     };
 
     const existingMsgs = state.messagesByConversation[convId] ?? [];
@@ -1127,18 +1143,6 @@ const AppShell: React.FC<{
         )
       : null;
 
-    setState((prev) => {
-      const withMsg = appendMessageToConversation(prev, convId, userMsg);
-      const withProposal = spawnProposal
-        ? recordSpawnProposal(withMsg, spawnProposal)
-        : withMsg;
-      return {
-        ...withProposal,
-        thinking: true,
-        warmingModelId: null,
-      };
-    });
-
     const effectiveChoice = effectiveBindingForConversation(state, convId).choice;
     const isExternalHarness = effectiveChoice.kind === "harness";
     const sourceHarnessLabel =
@@ -1152,6 +1156,124 @@ const AppShell: React.FC<{
         ? effectiveChoice.modelId
         : state.selectedModelId || DEFAULT_EIGNA_MODEL_ID;
     const modelMeta = state.models.find((m) => m.id === modelId);
+    const activeCaps =
+      modelMeta?.capabilities ??
+      capabilitiesForModel(isExternalHarness ? "openrouter" : "eigna", modelId, {
+        eignaBusiness: modelMeta?.business ?? modelMeta?.kind ?? null,
+      });
+    const resolvedMediaMode = !isExternalHarness
+      ? effectiveMediaMode(activeCaps, options?.mediaMode ?? "video")
+      : null;
+
+    setState((prev) => {
+      const withMsg = appendMessageToConversation(prev, convId, userMsg);
+      const withProposal = spawnProposal
+        ? recordSpawnProposal(withMsg, spawnProposal)
+        : withMsg;
+      return {
+        ...withProposal,
+        thinking: true,
+        warmingModelId: null,
+        activeMediaGen: resolvedMediaMode
+          ? {
+              conversationId: convId,
+              skeletonKind: resolvedMediaMode === "image" ? "image" : "video",
+              mode: resolvedMediaMode,
+              size:
+                resolvedMediaMode === "image"
+                  ? "1024x1024"
+                  : (options?.videoSize ?? "480x832"),
+              seconds:
+                resolvedMediaMode === "image"
+                  ? undefined
+                  : (options?.videoSeconds ?? 3),
+              modelId,
+              modelLabel: modelMeta?.name ?? modelId,
+            }
+          : null,
+      };
+    });
+
+    if (resolvedMediaMode) {
+      try {
+        const asset =
+          resolvedMediaMode === "image"
+            ? await generateEignaImage({
+                gatewayUrl: state.gatewayUrl,
+                modelId,
+                prompt: text,
+                size: "1024x1024",
+                referenceImageB64: options?.referenceImageB64 ?? undefined,
+                sessionCookie: state.sessionCookie,
+                apiKey: state.apiKey,
+                eignaUri: modelMeta?.protocolUri,
+              })
+            : await generateEignaVideo({
+                gatewayUrl: state.gatewayUrl,
+                modelId,
+                prompt: text,
+                size: options?.videoSize ?? "480x832",
+                seconds: options?.videoSeconds ?? 3,
+                mode: videoWireModeForMediaMode(resolvedMediaMode),
+                referenceImageB64: options?.referenceImageB64 ?? undefined,
+                referenceVideoB64: options?.referenceVideoB64 ?? undefined,
+                consentConfirmed: options?.consentConfirmed,
+                keepAudio: options?.keepSourceAudio,
+                sessionCookie: state.sessionCookie,
+                apiKey: state.apiKey,
+                eignaUri: modelMeta?.protocolUri,
+                onProgress: (statusLine) => {
+                  setState((prev) => ({ ...prev, mediaGenProgress: statusLine }));
+                },
+              });
+
+        const dataUri = `data:${asset.mimeType};base64,${asset.b64Json}`;
+        const summary =
+          asset.kind === "image"
+            ? `Generated ${asset.size} image.`
+            : `Generated ${videoAspectBadgeForSize(asset.size)} · ${asset.seconds ?? 3}s video.`;
+        const assistantMsg = {
+          id: `m-a-${Date.now()}`,
+          role: "assistant" as const,
+          content: summary,
+          timestamp: "Now",
+          engineLabel: modelMeta?.name ?? asset.modelId,
+          routingReceipt: `${modelMeta?.name ?? asset.modelId} · ${asset.kind === "image" ? "Image" : "Video"}`,
+          senderBotId: cw.id,
+          generatedMedia: {
+            kind: asset.kind,
+            uri: dataUri,
+            size: asset.size,
+            seconds: asset.seconds,
+            prompt: asset.prompt,
+            modelId: asset.modelId,
+          },
+        };
+        setState((prev) => ({
+          ...appendMessageToConversation(prev, convId, assistantMsg),
+          thinking: false,
+          mediaGenProgress: null,
+          activeMediaGen: null,
+        }));
+      } catch (err) {
+        const errMsg =
+          err instanceof Error ? err.message : "Could not generate media.";
+        const fallbackReply = {
+          id: `m-e-${Date.now()}`,
+          role: "assistant" as const,
+          content: errMsg,
+          timestamp: "Now",
+          engineLabel: "Eigna Gateway",
+        };
+        setState((prev) => ({
+          ...appendMessageToConversation(prev, convId, fallbackReply),
+          thinking: false,
+          mediaGenProgress: null,
+          activeMediaGen: null,
+        }));
+      }
+      return;
+    }
 
     try {
       const result = await sendEignaChatCompletion({
@@ -1237,12 +1359,12 @@ const AppShell: React.FC<{
     }
   };
 
-  const handleHomePrompt = (text: string) => {
+  const handleHomePrompt = (text: string, options?: SendMessageOptions) => {
     const next = startNewConversation(state, state.selectedCoworkerId);
     const newConvId = next.selectedConversationId;
     setState(next);
     setTimeout(() => {
-      handleSendMessage(text, newConvId);
+      handleSendMessage(text, newConvId, options);
     }, 0);
   };
 
@@ -1581,7 +1703,9 @@ const AppShell: React.FC<{
             pickerOpen={chatPickerOpen}
             onClosePicker={() => setChatPickerOpen(false)}
             defaultExpandThinking={qaScene === "chat-thinking"}
-            onSendMessage={(text) => handleSendMessage(text)}
+            onSendMessage={(text, options) =>
+              handleSendMessage(text, undefined, options)
+            }
             onDecideApproval={(id, approve) =>
               setState((prev) => decideInlineApproval(prev, id, approve))
             }

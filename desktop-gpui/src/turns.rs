@@ -412,6 +412,7 @@ mod tests {
                 handoffs: Vec::new(),
                 sender_bot_id: None,
                 generated_media: None,
+                attached_image_paths: Vec::new(),
             },
             ChatMessage {
                 id: "2".into(),
@@ -424,6 +425,7 @@ mod tests {
                 handoffs: Vec::new(),
                 sender_bot_id: None,
                 generated_media: None,
+                attached_image_paths: Vec::new(),
             },
         ];
         assert!(ends_on_step(&pending_tool));
@@ -441,6 +443,7 @@ mod tests {
             handoffs: Vec::new(),
             sender_bot_id: None,
             generated_media: None,
+            attached_image_paths: Vec::new(),
         });
         assert!(!ends_on_step(&answered));
         assert!(turn_answered(&answered));

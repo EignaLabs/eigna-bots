@@ -279,6 +279,7 @@ impl EignaBotsShell {
             .multiline(true)
             .borderless(true)
             .min_height(32.0)
+            .accepts_image_paste(true)
         });
 
         let home_composer = cx.new(|cx| {
@@ -286,6 +287,7 @@ impl EignaBotsShell {
                 .multiline(true)
                 .borderless(true)
                 .min_height(40.0)
+                .accepts_image_paste(true)
         });
 
         let default_kind = state.engine_form_kind;
@@ -397,6 +399,9 @@ impl EignaBotsShell {
                 TextInputEvent::Submit(text) => {
                     this.send_chat_message(text.clone(), cx);
                 }
+                TextInputEvent::ImagePasted(payload) => {
+                    this.handle_composer_image_pasted(payload.clone(), cx);
+                }
                 TextInputEvent::Blur => {}
             }),
         );
@@ -409,6 +414,9 @@ impl EignaBotsShell {
                 }
                 TextInputEvent::Submit(text) => {
                     this.submit_from_home(text.clone(), cx);
+                }
+                TextInputEvent::ImagePasted(payload) => {
+                    this.handle_composer_image_pasted(payload.clone(), cx);
                 }
                 TextInputEvent::Blur => {}
             }),
@@ -425,7 +433,7 @@ impl EignaBotsShell {
                     routines::evaluate_routine_input(&mut this.state);
                     cx.notify();
                 }
-                TextInputEvent::Blur => {}
+                TextInputEvent::Blur | TextInputEvent::ImagePasted(_) => {}
             }),
         );
 
@@ -1889,7 +1897,7 @@ impl EignaBotsShell {
                 cx.notify();
                 return;
             }
-        } else if trimmed.is_empty() && self.state.attached_file.is_none() {
+        } else if trimmed.is_empty() && !self.state.has_composer_attachment() {
             return;
         }
         let cw_id = self.state.selected_coworker_id.clone();
@@ -1915,6 +1923,29 @@ impl EignaBotsShell {
         }
 
         let attached_meta = self.state.attached_file_meta.take();
+        let staged_ref_image_path = self.state.ref_image_path.take();
+        let staged_ref_image_name = self.state.ref_image_name.take();
+        let staged_ref_image_b64 = self.state.ref_image_b64.take();
+        let effective_ref_image_b64 = staged_ref_image_b64.or_else(|| {
+            attached_meta
+                .as_ref()
+                .and_then(|m| m.reference_image_b64.clone())
+        });
+        let mut attached_image_paths = Vec::new();
+        if let Some(p) = staged_ref_image_path
+            .as_ref()
+            .map(|pb| pb.to_string_lossy().to_string())
+            .or_else(|| {
+                attached_meta
+                    .as_ref()
+                    .filter(|m| m.is_image)
+                    .and_then(|m| m.path.clone())
+            })
+        {
+            if !p.trim().is_empty() {
+                attached_image_paths.push(p);
+            }
+        }
         let ref_video_name = if is_video_edit {
             self.state.ref_video_name.take()
         } else {
@@ -1937,13 +1968,47 @@ impl EignaBotsShell {
         };
         let keep_audio = self.state.keep_source_audio;
 
+        let attached_is_image =
+            attached_meta.as_ref().is_some_and(|m| m.is_image) || !attached_image_paths.is_empty();
         let mut combined = raw_prompt.clone();
+        let mut bubble_content = raw_prompt.clone();
         if let Some((filename, snippet)) = self.state.attached_file.take() {
-            let attachment_block = format!("[Attached file: {filename}]\n{snippet}");
-            if combined.is_empty() {
-                combined = attachment_block;
+            if attached_is_image {
+                let path_note = attached_image_paths
+                    .first()
+                    .map(|p| format!("[Attached image: {filename} ({p})]"))
+                    .unwrap_or_else(|| format!("[Attached image: {filename}]"));
+                if combined.is_empty() {
+                    combined = path_note;
+                } else {
+                    combined = format!("{combined}\n\n{path_note}");
+                }
+                if bubble_content.is_empty() {
+                    bubble_content = if pre_media_mode.is_some() {
+                        "Reference image".to_string()
+                    } else {
+                        crate::clipboard_media::composer_image_display_label(&filename)
+                    };
+                }
             } else {
-                combined = format!("{combined}\n\n{attachment_block}");
+                let attachment_block = format!("[Attached file: {filename}]\n{snippet}");
+                if combined.is_empty() {
+                    combined = attachment_block.clone();
+                } else {
+                    combined = format!("{combined}\n\n{attachment_block}");
+                }
+                bubble_content = combined.clone();
+            }
+        } else if !attached_image_paths.is_empty() {
+            let img_label = staged_ref_image_name
+                .as_deref()
+                .map(crate::clipboard_media::composer_image_display_label)
+                .unwrap_or_else(|| "Reference image".to_string());
+            if combined.is_empty() {
+                combined = format!("[Attached image: {img_label}]");
+            }
+            if bubble_content.is_empty() {
+                bubble_content = img_label;
             }
         }
         if let Some(ref vname) = ref_video_name {
@@ -1958,8 +2023,13 @@ impl EignaBotsShell {
             } else {
                 combined = format!("{combined}\n\n{video_tag}");
             }
+            if bubble_content.is_empty() {
+                bubble_content = format!("{mode_prefix} · {video_tag}");
+            } else {
+                bubble_content = format!("{bubble_content}\n\n{video_tag}");
+            }
         }
-        if combined.is_empty() {
+        if combined.is_empty() && bubble_content.is_empty() {
             return;
         }
         self.state.composer_notice = None;
@@ -1994,7 +2064,13 @@ impl EignaBotsShell {
             self.state.selected_coworker_id.clone()
         };
 
-        if chat::append_user_message(&mut self.state, &combined).is_none() {
+        if chat::append_user_message_with_images(
+            &mut self.state,
+            &bubble_content,
+            attached_image_paths,
+        )
+        .is_none()
+        {
             return;
         }
         // Conversational Bot-Spawns-Bot (strictly orchestrator-only!) and autonomous Group creation (ANY Bot).
@@ -2168,7 +2244,7 @@ impl EignaBotsShell {
             let delegation_bg = delegation_token.clone();
             let uri_bg = eigna_uri.clone();
             let bot_id_bg = effective_cw_id.clone();
-            let ref_image_b64 = attached_meta.and_then(|m| m.reference_image_b64);
+            let ref_image_b64 = effective_ref_image_b64;
 
             let worker_progress = Arc::clone(&shared_progress);
             let worker_done = Arc::clone(&finished);
@@ -2207,6 +2283,7 @@ impl EignaBotsShell {
                             model_id: model_id_bg,
                             prompt: media_prompt,
                             size: "1024x1024".into(),
+                            reference_image_b64: ref_image_b64,
                             bot_id: bot_id_bg,
                             workspace_dir: None,
                             api_key: api_key_bg,
@@ -2327,6 +2404,7 @@ impl EignaBotsShell {
                                 handoffs: Vec::new(),
                                 sender_bot_id: Some(sender_bot_bg),
                                 generated_media: Some(asset),
+                                attached_image_paths: Vec::new(),
                             }
                         }
                         Err(err) => {
@@ -2342,6 +2420,7 @@ impl EignaBotsShell {
                                 handoffs: Vec::new(),
                                 sender_bot_id: Some(sender_bot_bg),
                                 generated_media: None,
+                                attached_image_paths: Vec::new(),
                             }
                         }
                     };
@@ -2476,6 +2555,7 @@ impl EignaBotsShell {
                                 handoffs: Vec::new(),
                                 sender_bot_id: Some(remote_sender_id),
                                 generated_media: None,
+                                attached_image_paths: Vec::new(),
                             },
                         );
                         shell.persist_state();
@@ -2562,6 +2642,7 @@ impl EignaBotsShell {
                         handoffs: Vec::new(),
                         sender_bot_id: Some(effective_cw_id.clone()),
                         generated_media: None,
+                        attached_image_paths: Vec::new(),
                     },
                 );
                 self.persist_state();
@@ -2692,6 +2773,7 @@ impl EignaBotsShell {
                     handoffs: turn_handoffs,
                     sender_bot_id: Some(active_bot_id_for_handoffs.clone()),
                     generated_media: None,
+                    attached_image_paths: Vec::new(),
                 };
                 if succeeded
                     && target_is_external_harness
@@ -3358,6 +3440,115 @@ impl EignaBotsShell {
                     }
                 }
                 cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn handle_composer_image_pasted(
+        &mut self,
+        payload: crate::clipboard_media::ClipboardImagePayload,
+        cx: &mut Context<Self>,
+    ) {
+        let scope_id = if self.state.route == Route::Home
+            || self.state.selected_conversation_id.trim().is_empty()
+        {
+            "home".to_string()
+        } else {
+            self.state.selected_conversation_id.clone()
+        };
+        cx.spawn(async move |this, cx| {
+            let prepared = cx
+                .background_executor()
+                .spawn(async move {
+                    let attachments_dir =
+                        crate::clipboard_media::workspace_attachments_dir(&scope_id)?;
+                    crate::clipboard_media::prepare_and_save_pasted_image(
+                        &payload.bytes,
+                        Some(&payload.mime),
+                        payload.filename.as_deref(),
+                        &attachments_dir,
+                    )
+                })
+                .await;
+            this.update(cx, |shell, cx| {
+                match prepared {
+                    Ok(img) => {
+                        let caps = shell.state.active_composer_capabilities();
+                        let mode = shell.state.effective_media_mode(&caps);
+                        shell.state.stage_pasted_image(img, &caps);
+                        shell.state.status_banner = Some(
+                            if mode == Some(MediaGenMode::Video)
+                                || mode.is_some_and(MediaGenMode::is_video_edit)
+                            {
+                                "Pasted image ready as video reference.".into()
+                            } else if mode == Some(MediaGenMode::Image) {
+                                "Pasted image ready as reference image.".into()
+                            } else {
+                                "Pasted image preview ready.".into()
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        shell.state.composer_notice = Some(err.clone());
+                        shell.state.status_banner = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn play_or_extract_inline_video(
+        &mut self,
+        msg_id: String,
+        mp4_path: String,
+        existing_frame_count: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if existing_frame_count > 0 {
+            self.toggle_inline_video_playback(msg_id, existing_frame_count, cx);
+            return;
+        }
+        if self.state.extracting_video_msg_id.as_deref() == Some(msg_id.as_str()) {
+            return;
+        }
+        self.state.extracting_video_msg_id = Some(msg_id.clone());
+        self.state.status_banner = Some("Preparing inline video preview...".into());
+        cx.notify();
+
+        let mp4_path_bg = mp4_path.clone();
+        cx.spawn(async move |this, cx| {
+            let (poster, frames) = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::executor::extract_video_preview_assets(std::path::Path::new(
+                        &mp4_path_bg,
+                    ))
+                })
+                .await;
+            this.update(cx, |shell, cx| {
+                if shell.state.extracting_video_msg_id.as_deref() == Some(msg_id.as_str()) {
+                    shell.state.extracting_video_msg_id = None;
+                }
+                if !frames.is_empty() {
+                    let count = frames.len();
+                    shell
+                        .state
+                        .update_generated_video_preview(&msg_id, poster, frames);
+                    shell.state.status_banner = None;
+                    shell.persist_state();
+                    shell.toggle_inline_video_playback(msg_id, count, cx);
+                } else {
+                    shell.state.status_banner = None;
+                    if let Err(err) = crate::permissions::open_target(&mp4_path) {
+                        shell.state.status_banner = Some(err);
+                    }
+                    cx.notify();
+                }
             })
             .ok();
         })

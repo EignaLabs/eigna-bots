@@ -241,7 +241,7 @@ describe("Dynamic ModelCapabilities engine (mobile parity)", () => {
   });
 
   it("parses video_edit capabilities, gates Motion and Swap modes, and fails closed without video or consent", () => {
-    const explicit = parseEignaModelCapabilities("roman-studio-v2", "media", {
+    const explicit = parseEignaModelCapabilities("studio-media-v2", "media", {
       video_generation: true,
       image_generation: true,
       image_input: true,
@@ -259,10 +259,10 @@ describe("Dynamic ModelCapabilities engine (mobile parity)", () => {
     expect(effectiveMediaMode(explicit, "swap")).toBe("swap");
     expect(
       composerPlaceholderForCapabilities(explicit, "motion", "Message...")
-    ).toContain("Roman");
+    ).toContain("Maya");
     expect(
       composerPlaceholderForCapabilities(explicit, "swap", "Message...")
-    ).toContain("Roman");
+    ).toContain("Maya");
 
     // Inferred from `video_gen && video_in`
     const inferredVideoIn = parseEignaModelCapabilities("org-studio-edit", null, {
@@ -295,8 +295,8 @@ describe("Dynamic ModelCapabilities engine (mobile parity)", () => {
         object: "list",
         data: [
           {
-            id: "roman-studio-v2",
-            name: "Roman Studio",
+            id: "studio-media-v2",
+            name: "Media Studio",
             business: "media",
             readiness: "ready",
             techniques: ["video_character_edit"],

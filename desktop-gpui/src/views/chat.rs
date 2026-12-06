@@ -15,7 +15,7 @@ use crate::executor::{
     collect_extracted_video_frames, video_frames_dir_for_mp4, video_poster_path_for_mp4,
 };
 use crate::harness_icons::{render_harness_avatar_badge, render_harness_inline_icon};
-use crate::permissions::{open_target, quick_look_target, reveal_path_in_file_manager};
+use crate::permissions::{open_target, reveal_path_in_file_manager};
 use crate::plugin_icons::plugin_icon_for;
 use crate::state::{
     ActiveMediaGeneration, AppState, AssetSkeletonKind, BotPanelTab, SettingsTab,
@@ -591,15 +591,25 @@ pub fn select_conversation(state: &mut AppState, conversation_id: &str) -> bool 
 /// Append a trimmed user message to the active conversation, update title/preview,
 /// and enter thinking state.
 pub fn append_user_message(state: &mut AppState, raw_content: &str) -> Option<ChatMessage> {
+    append_user_message_with_images(state, raw_content, Vec::new())
+}
+
+/// Append a user message with optional attached/pasted local image preview paths.
+pub fn append_user_message_with_images(
+    state: &mut AppState,
+    raw_content: &str,
+    attached_image_paths: Vec<String>,
+) -> Option<ChatMessage> {
     let content = raw_content.trim();
-    if content.is_empty() {
+    if content.is_empty() && attached_image_paths.is_empty() {
         return None;
     }
 
     let channel_id = state.selected_conversation_id.clone();
     let agent_id = state.selected_coworker_id.clone();
     let is_first = state.messages_for(&channel_id).is_empty();
-    state.begin_user_turn(&channel_id, content, current_epoch_ms());
+    let display_text = if content.is_empty() { "Image" } else { content };
+    state.begin_user_turn(&channel_id, display_text, current_epoch_ms());
 
     let next_num = state.messages_for(&channel_id).len() + 1;
     let message = ChatMessage {
@@ -613,6 +623,7 @@ pub fn append_user_message(state: &mut AppState, raw_content: &str) -> Option<Ch
         handoffs: Vec::new(),
         sender_bot_id: None,
         generated_media: None,
+        attached_image_paths,
     };
 
     state.push_message(&channel_id, message.clone());
@@ -626,14 +637,239 @@ pub fn append_user_message(state: &mut AppState, raw_content: &str) -> Option<Ch
 
     if let Some(conv) = state.conversations.iter_mut().find(|c| c.id == channel_id) {
         if is_first || conv.title == "New conversation" {
-            let one_line: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
+            let one_line: String = display_text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             conv.title = one_line.chars().take(64).collect();
         }
-        conv.preview = content.chars().take(110).collect();
+        conv.preview = display_text.chars().take(110).collect();
         conv.updated_at = "Now".into();
     }
 
     Some(message)
+}
+
+/// Shared composer attachment / clipboard image thumbnail preview rendered at the top of both
+/// the Chat and Home composer cards.
+pub fn render_composer_attachment_preview(
+    scope: &str,
+    state: &AppState,
+    active_media_mode: Option<MediaGenMode>,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> Option<AnyElement> {
+    let attach_is_image = state.ref_image_path.is_some()
+        || state
+            .attached_file_meta
+            .as_ref()
+            .is_some_and(|meta| meta.is_image);
+
+    if attach_is_image {
+        let preview_path = state.ref_image_path.clone().or_else(|| {
+            state
+                .attached_file_meta
+                .as_ref()
+                .and_then(|meta| meta.path.as_deref())
+                .map(std::path::PathBuf::from)
+        });
+        let raw_name = state
+            .ref_image_name
+            .as_deref()
+            .or_else(|| state.attached_file.as_ref().map(|(n, _)| n.as_str()))
+            .unwrap_or("pasted.png");
+        let display_label = crate::clipboard_media::composer_image_display_label(raw_name);
+        let role_pill: Option<&'static str> = match active_media_mode {
+            Some(MediaGenMode::Video | MediaGenMode::Motion | MediaGenMode::Swap) => {
+                Some("Used as video reference")
+            }
+            Some(MediaGenMode::Image) => Some("Ref image"),
+            None => None,
+        };
+        let has_preview_file = preview_path
+            .as_ref()
+            .is_some_and(|p| p.metadata().map(|m| m.len() > 0).unwrap_or(false));
+
+        return Some(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .relative()
+                        .size(px(64.0))
+                        .flex_shrink_0()
+                        .rounded(px(12.0))
+                        .overflow_hidden()
+                        .bg(theme.sunk)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .child(if has_preview_file {
+                            img(preview_path.unwrap_or_default())
+                                .size_full()
+                                .object_fit(ObjectFit::Cover)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    svg()
+                                        .path("icons/image.svg")
+                                        .size(px(22.0))
+                                        .text_color(theme.soft),
+                                )
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{scope}-clear-attachment")))
+                                .absolute()
+                                .top(px(4.0))
+                                .right(px(4.0))
+                                .size(px(20.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(gpui::rgba(0x0d0e10cc))
+                                .border_1()
+                                .border_color(gpui::rgba(0xffffff38))
+                                .hover(|s| s.bg(gpui::rgba(0x0d0e10f0)))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(gpui::rgb(0xffffff))
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.state.clear_attachment();
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .child(display_label),
+                        )
+                        .when_some(role_pill, |col, pill| {
+                            col.child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(theme.info_bg)
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.info_ink)
+                                    .child(pill),
+                            )
+                        }),
+                )
+                .into_any_element(),
+        );
+    }
+
+    let (fname, _) = state.attached_file.as_ref()?;
+    let attach_is_video = state
+        .attached_file_meta
+        .as_ref()
+        .is_some_and(|meta| meta.is_video);
+    let attach_badge: Option<&'static str> = state.attached_file_meta.as_ref().and_then(|meta| {
+        if meta.is_video && meta.route == AttachmentRoute::ViaTools {
+            Some("Video · tools")
+        } else {
+            None
+        }
+    });
+
+    Some(
+        div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .rounded_full()
+            .bg(theme.sunk)
+            .border_1()
+            .border_color(theme.line)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when(attach_is_video, |row| {
+                        row.child(
+                            svg()
+                                .path("icons/film.svg")
+                                .size(px(12.5))
+                                .flex_shrink_0()
+                                .text_color(theme.soft),
+                        )
+                    })
+                    .child(div().truncate().text_xs().text_color(theme.ink).child(
+                        if attach_is_video {
+                            fname.clone()
+                        } else {
+                            format!("📎 {fname}")
+                        },
+                    ))
+                    .when_some(attach_badge, |row, badge| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded_full()
+                                .bg(theme.info_bg)
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.info_ink)
+                                .child(badge),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("{scope}-clear-attachment")))
+                    .px_1p5()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(theme.muted)
+                    .hover(|s| s.text_color(theme.ink))
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.state.clear_attachment();
+                        cx.notify();
+                    }))
+                    .child("×"),
+            )
+            .into_any_element(),
+    )
 }
 
 /// Stops the currently running turn and clears thinking state.
@@ -2529,10 +2765,11 @@ fn render_generated_media_card(
             .into_any_element();
     }
 
-    // Video inline preview card with poster frame + click-to-play frame strip + Quick Look / Audio actions.
+    // Video inline preview card with poster frame + click-to-play frame strip + native Audio/Save/Finder actions.
     let (vid_w, vid_h) = inline_video_card_dimensions_px(&asset.size);
     let has_frames = !preview_frames.is_empty();
     let frame_count = preview_frames.len();
+    let is_extracting = state.extracting_video_msg_id.as_deref() == Some(msg_id);
     let is_playing = has_frames && state.playing_video_msg_id.as_deref() == Some(msg_id);
     let active_frame_idx = if is_playing && frame_count > 0 {
         state.playing_video_frame_idx % frame_count
@@ -2549,8 +2786,9 @@ fn render_generated_media_card(
     };
     let msg_id_card = msg_id.to_string();
     let msg_id_btn = msg_id.to_string();
-    let path_card_fallback = asset.path.clone();
-    let path_quicklook = asset.path.clone();
+    let path_card_play = asset.path.clone();
+    let path_btn_play = asset.path.clone();
+    let path_save = asset.path.clone();
     let play_progress_w = if is_playing && frame_count > 0 {
         let ratio = (active_frame_idx + 1) as f32 / frame_count as f32;
         ((vid_w - 24.0).max(60.0) * ratio).clamp(8.0, (vid_w - 24.0).max(60.0))
@@ -2572,14 +2810,12 @@ fn render_generated_media_card(
         .border_color(if is_playing { theme.accent } else { theme.line })
         .hover(|s| s.border_color(theme.line_strong))
         .on_click(cx.listener(move |this, _ev, _window, cx| {
-            if has_frames {
-                this.toggle_inline_video_playback(msg_id_card.clone(), frame_count, cx);
-            } else if let Err(err) =
-                quick_look_target(&path_card_fallback).or_else(|_| open_target(&path_card_fallback))
-            {
-                this.state.status_banner = Some(err);
-                cx.notify();
-            }
+            this.play_or_extract_inline_video(
+                msg_id_card.clone(),
+                path_card_play.clone(),
+                frame_count,
+                cx,
+            );
         }))
         // Poster thumbnail or active animated frame
         .child(if let Some(frame_path) = display_image_path {
@@ -2740,42 +2976,47 @@ fn render_generated_media_card(
                 .items_center()
                 .flex_wrap()
                 .gap_2()
-                .when(has_frames, |row| {
-                    row.child(
-                        div()
-                            .id(SharedString::from(format!("media-inline-play-{msg_id}")))
-                            .px_2p5()
-                            .py_1()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .bg(theme.accent)
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.accent_ink)
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                this.toggle_inline_video_playback(
-                                    msg_id_btn.clone(),
-                                    frame_count,
-                                    cx,
-                                );
-                            }))
-                            .child(
-                                svg()
-                                    .path(if is_playing {
-                                        "icons/pause.svg"
-                                    } else {
-                                        "icons/play.svg"
-                                    })
-                                    .size(px(11.0))
-                                    .flex_shrink_0()
-                                    .text_color(theme.accent_ink),
-                            )
-                            .child(if is_playing { "Pause" } else { "Play" }),
-                    )
-                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("media-inline-play-{msg_id}")))
+                        .px_2p5()
+                        .py_1()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(theme.accent)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.accent_ink)
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.play_or_extract_inline_video(
+                                msg_id_btn.clone(),
+                                path_btn_play.clone(),
+                                frame_count,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            svg()
+                                .path(if is_playing {
+                                    "icons/pause.svg"
+                                } else {
+                                    "icons/play.svg"
+                                })
+                                .size(px(11.0))
+                                .flex_shrink_0()
+                                .text_color(theme.accent_ink),
+                        )
+                        .child(if is_extracting {
+                            "Loading…"
+                        } else if is_playing {
+                            "Pause"
+                        } else {
+                            "Play"
+                        }),
+                )
                 .child(
                     div()
                         .id(SharedString::from(format!("media-open-{msg_id}")))
@@ -2783,27 +3024,13 @@ fn render_generated_media_card(
                         .py_1()
                         .rounded_full()
                         .cursor_pointer()
-                        .bg(if has_frames {
-                            theme.surface_2
-                        } else {
-                            theme.accent
-                        })
+                        .bg(theme.surface_2)
                         .border_1()
-                        .border_color(if has_frames { theme.line } else { theme.accent })
-                        .hover(|s| {
-                            if has_frames {
-                                s.bg(theme.surface_3).border_color(theme.line_strong)
-                            } else {
-                                s
-                            }
-                        })
+                        .border_color(theme.line)
+                        .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if has_frames {
-                            theme.ink
-                        } else {
-                            theme.accent_ink
-                        })
+                        .text_color(theme.ink)
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                             if let Err(err) = open_target(&path_open) {
                                 this.state.status_banner = Some(err);
@@ -2814,7 +3041,7 @@ fn render_generated_media_card(
                 )
                 .child(
                     div()
-                        .id(SharedString::from(format!("media-quicklook-{msg_id}")))
+                        .id(SharedString::from(format!("media-save-{msg_id}")))
                         .px_2p5()
                         .py_1()
                         .rounded_full()
@@ -2827,12 +3054,9 @@ fn render_generated_media_card(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.ink)
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
-                            if let Err(err) = quick_look_target(&path_quicklook) {
-                                this.state.status_banner = Some(err);
-                                cx.notify();
-                            }
+                            this.trigger_save_media_copy(path_save.clone(), cx);
                         }))
-                        .child("Quick Look"),
+                        .child("Save Copy"),
                 )
                 .child(
                     div()
@@ -2955,7 +3179,7 @@ pub fn render_chat(
 
     let messages = state.active_messages();
     let has_draft_or_file =
-        !state.composer_draft.trim().is_empty() || state.attached_file.is_some();
+        !state.composer_draft.trim().is_empty() || state.has_composer_attachment();
 
     let message_rows: Vec<_> = messages
         .iter()
@@ -3007,6 +3231,46 @@ pub fn render_chat(
             );
 
             if is_user {
+                let user_image_thumbs: Vec<AnyElement> = msg
+                    .attached_image_paths
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        std::path::Path::new(p)
+                            .metadata()
+                            .map(|m| m.len() > 0)
+                            .unwrap_or(false)
+                    })
+                    .map(|(img_idx, img_path)| {
+                        let open_path = img_path.clone();
+                        div()
+                            .id(SharedString::from(format!(
+                                "user-attached-img-{}-{}",
+                                msg.id, img_idx
+                            )))
+                            .size(px(140.0))
+                            .rounded(px(12.0))
+                            .overflow_hidden()
+                            .cursor_pointer()
+                            .bg(theme.sunk)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .hover(|s| s.border_color(theme.accent))
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                if let Err(err) = open_target(&open_path) {
+                                    this.state.status_banner = Some(err);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                img(std::path::PathBuf::from(img_path))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+
                 div()
                     .w_full()
                     .flex()
@@ -3023,14 +3287,28 @@ pub fn render_chat(
                                 .border_1()
                                 .border_color(theme.hairline_subtle)
                                 .text_color(theme.ink)
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .text_sm()
-                                        .line_height(px(21.0))
-                                        .child(safe_text),
-                                ),
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .when(!user_image_thumbs.is_empty(), |bubble| {
+                                    bubble.child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .children(user_image_thumbs),
+                                    )
+                                })
+                                .when(!safe_text.trim().is_empty(), |bubble| {
+                                    bubble.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .line_height(px(21.0))
+                                            .child(safe_text),
+                                    )
+                                }),
                         ),
                     )
                     .when(!handoff_cards.is_empty(), |el| {
@@ -5701,30 +5979,13 @@ pub fn render_chat(
                         theme,
                         CHAT_COLUMN_MAX_WIDTH,
                     );
-                    let attach_badge: Option<&'static str> =
-                        state.attached_file_meta.as_ref().and_then(|meta| {
-                            if meta.is_video && meta.route == AttachmentRoute::ViaTools {
-                                Some("Video · tools")
-                            } else if active_media_mode.is_some_and(MediaGenMode::is_video_edit)
-                                && meta.is_image
-                            {
-                                Some("Character photo")
-                            } else if active_media_mode == Some(MediaGenMode::Video)
-                                && meta.is_image
-                            {
-                                Some("Reference frame")
-                            } else {
-                                None
-                            }
-                        });
-                    let attach_is_image = state
-                        .attached_file_meta
-                        .as_ref()
-                        .is_some_and(|meta| meta.is_image);
-                    let attach_is_video = state
-                        .attached_file_meta
-                        .as_ref()
-                        .is_some_and(|meta| meta.is_video);
+                    let attachment_preview = render_composer_attachment_preview(
+                        "chat",
+                        state,
+                        active_media_mode,
+                        theme,
+                        cx,
+                    );
                     let progress_note = is_carrying_turn
                         .then(|| state.media_gen_progress.clone())
                         .flatten();
@@ -5824,90 +6085,7 @@ pub fn render_chat(
                                     )
                                 })
                                 .when_some(video_edit_strip, |el, strip| el.child(strip))
-                                .when_some(state.attached_file.as_ref(), |el, (fname, _)| {
-                                    el.child(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .px_3()
-                                            .py_1()
-                                            .rounded_full()
-                                            .bg(theme.sunk)
-                                            .border_1()
-                                            .border_color(theme.line)
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1p5()
-                                                    .when(attach_is_image || attach_is_video, |row| {
-                                                        row.child(
-                                                            svg()
-                                                                .path(if attach_is_video {
-                                                                    "icons/film.svg"
-                                                                } else {
-                                                                    "icons/image.svg"
-                                                                })
-                                                                .size(px(12.5))
-                                                                .flex_shrink_0()
-                                                                .text_color(theme.soft),
-                                                        )
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .truncate()
-                                                            .text_xs()
-                                                            .text_color(theme.ink)
-                                                            .child(
-                                                                if attach_is_image
-                                                                    || attach_is_video
-                                                                {
-                                                                    fname.clone()
-                                                                } else {
-                                                                    format!("📎 {fname}")
-                                                                },
-                                                            ),
-                                                    )
-                                                    .when_some(attach_badge, |row, badge| {
-                                                        row.child(
-                                                            div()
-                                                                .flex_shrink_0()
-                                                                .px_1p5()
-                                                                .py(px(1.0))
-                                                                .rounded_full()
-                                                                .bg(theme.info_bg)
-                                                                .text_size(px(10.0))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(theme.info_ink)
-                                                                .child(badge),
-                                                        )
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("chat-clear-attachment")
-                                                    .px_1p5()
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .text_color(theme.muted)
-                                                    .hover(|s| s.text_color(theme.ink))
-                                                    .on_click(cx.listener(
-                                                        |this, _ev, _window, cx| {
-                                                            this.state.clear_attachment();
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                    .child("×"),
-                                            ),
-                                    )
-                                })
+                                .when_some(attachment_preview, |el, preview| el.child(preview))
                                 .child(shell.chat_composer.clone())
                                 .child(
                                     div()

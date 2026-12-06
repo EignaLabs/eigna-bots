@@ -2571,6 +2571,7 @@ mod tests {
             handoffs: Vec::new(),
             sender_bot_id: None,
             generated_media: None,
+            attached_image_paths: Vec::new(),
         }
     }
 

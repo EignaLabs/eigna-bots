@@ -1,18 +1,16 @@
 use crate::avatar::derive_coworker_bot_dna;
-use crate::engines::{capabilities_for_model, AttachmentRoute, EngineKind, MediaGenMode};
+use crate::engines::{capabilities_for_model, EngineKind, MediaGenMode};
 use crate::harness_icons::render_harness_inline_icon;
 use crate::state::Route;
 use crate::theme::EignaBotsTheme;
 use crate::views::chat::{
-    render_capability_chips, render_compact_active_mode_chip, render_composer_plus_button,
-    render_composer_plus_menu_overlay, render_dictate_mic_button, render_duplex_eigna_talk_button,
-    render_model_capabilities_caption, render_video_edit_strip, ComposerPlusAnchor,
-    HOME_COLUMN_MAX_WIDTH,
+    render_capability_chips, render_compact_active_mode_chip, render_composer_attachment_preview,
+    render_composer_plus_button, render_composer_plus_menu_overlay, render_dictate_mic_button,
+    render_duplex_eigna_talk_button, render_model_capabilities_caption, render_video_edit_strip,
+    ComposerPlusAnchor, HOME_COLUMN_MAX_WIDTH,
 };
 use crate::views::shell::EignaBotsShell;
-use gpui::{
-    div, img, prelude::*, px, svg, AnyElement, Context, FontWeight, ObjectFit, SharedString,
-};
+use gpui::{div, img, prelude::*, px, AnyElement, Context, FontWeight, ObjectFit, SharedString};
 
 pub fn render_home(
     shell: &EignaBotsShell,
@@ -24,7 +22,7 @@ pub fn render_home(
     let engine_label = shell.effective_engine_label(&state.selected_coworker_id);
     let active_engine_kind = state.resolved_engine_kind_for(&state.selected_coworker_id);
     let has_draft_or_file =
-        !state.composer_draft.trim().is_empty() || state.attached_file.is_some();
+        !state.composer_draft.trim().is_empty() || state.has_composer_attachment();
 
     let home_engine_popover = if state.engine_picker_open {
         let mut items: Vec<AnyElement> = Vec::new();
@@ -643,30 +641,13 @@ pub fn render_home(
                         theme,
                         HOME_COLUMN_MAX_WIDTH,
                     );
-                    let attach_badge: Option<&'static str> =
-                        state.attached_file_meta.as_ref().and_then(|meta| {
-                            if meta.is_video && meta.route == AttachmentRoute::ViaTools {
-                                Some("Video · tools")
-                            } else if active_media_mode.is_some_and(MediaGenMode::is_video_edit)
-                                && meta.is_image
-                            {
-                                Some("Character photo")
-                            } else if active_media_mode == Some(MediaGenMode::Video)
-                                && meta.is_image
-                            {
-                                Some("Reference frame")
-                            } else {
-                                None
-                            }
-                        });
-                    let attach_is_image = state
-                        .attached_file_meta
-                        .as_ref()
-                        .is_some_and(|meta| meta.is_image);
-                    let attach_is_video = state
-                        .attached_file_meta
-                        .as_ref()
-                        .is_some_and(|meta| meta.is_video);
+                    let attachment_preview = render_composer_attachment_preview(
+                        "home",
+                        state,
+                        active_media_mode,
+                        theme,
+                        cx,
+                    );
                     let composer_notice = state.composer_notice.clone();
 
                     let send_circle = div()
@@ -757,92 +738,7 @@ pub fn render_home(
                                     )
                                 })
                                 .when_some(video_edit_strip, |el, strip| el.child(strip))
-                                .when_some(state.attached_file.as_ref(), |el, (fname, _)| {
-                                    el.child(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .px_3()
-                                            .py_1()
-                                            .rounded_full()
-                                            .bg(theme.sunk)
-                                            .border_1()
-                                            .border_color(theme.line)
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_1p5()
-                                                    .when(
-                                                        attach_is_image || attach_is_video,
-                                                        |row| {
-                                                            row.child(
-                                                                svg()
-                                                                    .path(if attach_is_video {
-                                                                        "icons/film.svg"
-                                                                    } else {
-                                                                        "icons/image.svg"
-                                                                    })
-                                                                    .size(px(12.5))
-                                                                    .flex_shrink_0()
-                                                                    .text_color(theme.soft),
-                                                            )
-                                                        },
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .truncate()
-                                                            .text_xs()
-                                                            .text_color(theme.ink)
-                                                            .child(
-                                                                if attach_is_image
-                                                                    || attach_is_video
-                                                                {
-                                                                    fname.clone()
-                                                                } else {
-                                                                    format!("📎 {fname}")
-                                                                },
-                                                            ),
-                                                    )
-                                                    .when_some(attach_badge, |row, badge| {
-                                                        row.child(
-                                                            div()
-                                                                .flex_shrink_0()
-                                                                .px_1p5()
-                                                                .py(px(1.0))
-                                                                .rounded_full()
-                                                                .bg(theme.info_bg)
-                                                                .text_size(px(10.0))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(theme.info_ink)
-                                                                .child(badge),
-                                                        )
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("home-clear-attachment")
-                                                    .px_1p5()
-                                                    .cursor_pointer()
-                                                    .text_xs()
-                                                    .text_color(theme.muted)
-                                                    .on_click(cx.listener(
-                                                        |this, _ev, _window, cx| {
-                                                            this.state.clear_attachment();
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                    .child("×"),
-                                            ),
-                                    )
-                                })
+                                .when_some(attachment_preview, |el, preview| el.child(preview))
                                 .child(shell.home_composer.clone())
                                 .child(
                                     div()

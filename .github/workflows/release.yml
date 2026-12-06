@@ -508,10 +508,10 @@ jobs:
 
           published_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           release_notes = (
-              f"Eigna Bots v{version}: wider fluid conversation column across chat threads, composer, floating + menu, "
-              "and Model Capabilities footer, wider 9:16 portrait video skeleton and inline video card with non-truncating status labels, "
-              "automatic cloud plan synchronization on startup, sign-in, and workspace switch across Desktop and Mobile, "
-              "and official Apple Developer ID signed and notarized macOS release."
+              f"Eigna Bots v{version}: clipboard image paste (Cmd+V) in Chat and Home composers with 64x64 thumbnail preview and sent-message previews, "
+              "automatic reference image forwarding into Video, Motion, Swap, and Image prompts, "
+              "native macOS AVFoundation 16-frame inline video preview extraction with zero external media dependencies and lazy extraction for older clips, "
+              "full Mobile parity, and official Apple Developer ID signed and notarized macOS release."
           )
 
           platforms = {}
@@ -579,12 +579,13 @@ jobs:
         run: |
           set -euo pipefail
           cat > release-assets/RELEASE_NOTES.md <<EOF
-          Native GPU-accelerated Eigna Bots v${VERSION} patch release.
+          Native GPU-accelerated Eigna Bots v${VERSION} feature release.
 
           - Official Apple Developer ID signed, notarized, and stapled macOS Apple Silicon (.dmg)
-          - Fluid conversation column layout (960 px max chat column width, 680 px message bubbles, aligned composer, floating \`+\` menu, and \`Model Capabilities\` footer; 760 px Home column)
-          - Wider 9:16 portrait video skeleton (228x405) and inline video card (248x440) with clean non-truncating status labels
-          - Automatic Eigna Cloud plan synchronization (Unlimited, Team, Pro Cloud, and clean downgrade on expiry or revocation) on startup, sign-in handoff, and workspace switch across Desktop and Mobile
+          - Clipboard image paste (\`Cmd+V\`) in both Chat and Home composers with \`64x64\` visual thumbnail preview, one-click remove, and sent-message image thumbnails
+          - Automatic reference image forwarding into Video, Motion, Swap, and Image prompts across Desktop and Mobile
+          - Native macOS AVFoundation 16-frame inline video preview extraction with zero external media binary dependency, plus lazy inline preview extraction for existing generated clips
+          - Full Mobile parity for reference image staging and automatic media prompt forwarding
           - Verified SHA-256 checksums in \`SHA256SUMS.txt\` and auto-updater \`manifest.json\`
           EOF
 
