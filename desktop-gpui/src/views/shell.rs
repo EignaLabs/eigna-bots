@@ -1378,22 +1378,44 @@ impl EignaBotsShell {
         cx.notify();
     }
 
-    /// Silently refreshes the signed-in Eigna session and cloud plan tier on app startup so
-    /// paid/unlimited tiers unlock Cloud VMs automatically and expired grants downgrade cleanly.
+    /// Silently refreshes the signed-in Eigna session, cloud plan tier, and active org models on
+    /// app startup so paid/unlimited tiers unlock Cloud VMs and upgraded company models migrate
+    /// stale Bot/conversation pins automatically before the user sends a turn.
     pub fn trigger_sync_eigna_session_on_startup(&mut self, cx: &mut Context<Self>) {
-        let Some(cookie) = self.secrets.eigna_session_cookie().map(str::to_string) else {
+        let cookie = self.secrets.eigna_session_cookie().map(str::to_string);
+        let api_key = self.secrets.eigna_key().map(str::to_string);
+        let delegation_token = self.secrets.eigna_delegation_token().map(str::to_string);
+        if cookie.is_none() && api_key.is_none() {
             return;
-        };
+        }
         let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
 
         cx.spawn(async move |this, cx| {
-            let res = cx
+            let (session_res, models_res) = cx
                 .background_executor()
-                .spawn(async move { fetch_eigna_session_with_plan(&gateway_url, &cookie) })
+                .spawn(async move {
+                    let session_res = cookie
+                        .as_deref()
+                        .map(|c| fetch_eigna_session_with_plan(&gateway_url, c));
+                    let models_res = if let Some(c) = cookie.as_deref() {
+                        fetch_eigna_models_with_session(
+                            &gateway_url,
+                            c,
+                            delegation_token.as_deref(),
+                        )
+                    } else if let Some(key) = api_key.as_deref() {
+                        sync_eigna_models(&gateway_url, key).map(|m| (m, None))
+                    } else {
+                        Ok((Vec::new(), None))
+                    };
+                    (session_res, models_res)
+                })
                 .await;
 
-            if let Ok((mut account, maybe_plan)) = res {
-                let _ = this.update(cx, |shell, cx| {
+            let _ = this.update(cx, |shell, cx| {
+                let mut changed = false;
+
+                if let Some(Ok((mut account, maybe_plan))) = session_res {
                     if account.company_id.is_none() {
                         account.company_id = shell
                             .state
@@ -1406,19 +1428,39 @@ impl EignaBotsShell {
                     let account_changed = shell.state.eigna_account.as_ref() != Some(&account);
                     shell.state.eigna_account = Some(account);
                     let plan_changed = shell.state.sync_cloud_plan_from_session(maybe_plan);
-                    if plan_changed || account_changed {
-                        shell.persist_state();
-                        if plan_changed {
-                            let active_plan = shell.state.cloud_quota.plan;
+                    if plan_changed {
+                        let active_plan = shell.state.cloud_quota.plan;
+                        shell.state.record_event(format!(
+                            "Synced {} cloud plan for {email} ({org})",
+                            active_plan.display_name()
+                        ));
+                    }
+                    changed = changed || plan_changed || account_changed;
+                }
+
+                if let Ok((synced, new_delegation)) = models_res {
+                    if let Some(tok) = new_delegation {
+                        shell.secrets.set_eigna_delegation_token(Some(tok));
+                        shell.persist_secrets();
+                    }
+                    if !synced.is_empty() {
+                        let models_changed = shell.state.models != synced;
+                        let migrated = shell.state.apply_synced_eigna_models(synced);
+                        if migrated > 0 {
                             shell.state.record_event(format!(
-                                "Synced {} cloud plan for {email} ({org})",
-                                active_plan.display_name()
+                                "Migrated {migrated} upgraded Eigna model pin{} after startup sync",
+                                if migrated == 1 { "" } else { "s" }
                             ));
                         }
-                        cx.notify();
+                        changed = changed || models_changed || migrated > 0;
                     }
-                });
-            }
+                }
+
+                if changed {
+                    shell.persist_state();
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -4220,13 +4262,16 @@ impl EignaBotsShell {
                             shell.secrets.set_eigna_delegation_token(Some(tok));
                             shell.persist_secrets();
                         }
-                        if shell.state.selected_model_id.is_none() {
-                            shell.state.selected_model_id = synced.first().map(|m| m.id.clone());
-                        }
-                        shell.state.models = synced;
+                        let migrated = shell.state.apply_synced_eigna_models(synced);
                         shell.persist_state();
-                        shell.state.status_banner =
-                            Some(format!("Connected to Eigna and synced {count} models."));
+                        shell.state.status_banner = Some(if migrated > 0 {
+                            format!(
+                                "Connected to Eigna, synced {count} models, and updated {migrated} upgraded model pin{}.",
+                                if migrated == 1 { "" } else { "s" }
+                            )
+                        } else {
+                            format!("Connected to Eigna and synced {count} models.")
+                        });
                     }
                     Err(err) => {
                         shell.state.status_banner = Some(err);

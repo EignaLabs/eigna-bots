@@ -46,6 +46,10 @@ import {
   type ThemeMode,
   type UiFontFamily,
 } from "../theme/tokens";
+import {
+  type ModelCapabilities,
+  parseEignaModelCapabilities,
+} from "../modelCapabilities";
 
 export type AppRoute =
   | "home"
@@ -1966,4 +1970,170 @@ export function resolveGroupTurnTarget(
 
   const orchestrator = members.find((m) => Boolean(m.isOrchestrator));
   return orchestrator ? orchestrator.id : members[0].id;
+}
+
+function commonPrefixLenAsciiCi(a: string, b: string): number {
+  const la = a.toLowerCase();
+  const lb = b.toLowerCase();
+  const limit = Math.min(la.length, lb.length);
+  let idx = 0;
+  while (idx < limit && la[idx] === lb[idx]) {
+    idx += 1;
+  }
+  return idx;
+}
+
+function effectiveMobileModelCaps(model: ModelItem): ModelCapabilities {
+  return (
+    model.capabilities ??
+    parseEignaModelCapabilities(model.id, model.business ?? model.kind)
+  );
+}
+
+/**
+ * Picks the best active replacement from `synced` for a retired or upgraded Eigna model ID:
+ * 1. Longest meaningful common prefix (for example `studio-video-v2` to `studio-video-v2.1`).
+ * 2. Matching media, video, image, or duplex capability (or non-generic kind).
+ * 3. First synced company/custom model, else `synced[0]`.
+ */
+export function pickReplacementEignaModel(
+  staleId: string,
+  staleCaps: ModelCapabilities,
+  staleKind: string | null | undefined,
+  synced: ReadonlyArray<ModelItem>
+): string | null {
+  if (synced.length === 0) return null;
+  const clean = staleId.trim();
+  const exact = synced.find((m) => m.id === clean);
+  if (exact) return exact.id;
+
+  const lowerStale = clean.toLowerCase();
+  const minPrefix = lowerStale.startsWith("eigna-") ? "eigna-".length + 1 : 4;
+  let best: { id: string; plen: number; sameMedia: boolean; isCompany: boolean } | null = null;
+  for (const m of synced) {
+    const plen = commonPrefixLenAsciiCi(clean, m.id);
+    if (plen < minPrefix) continue;
+    const candCaps = effectiveMobileModelCaps(m);
+    const sameMedia =
+      (staleCaps.videoGen && candCaps.videoGen) ||
+      (staleCaps.imageGen && candCaps.imageGen) ||
+      (staleCaps.audioDuplexLive && candCaps.audioDuplexLive);
+    const isCompany = m.tier !== "base";
+    if (
+      !best ||
+      plen > best.plen ||
+      (plen === best.plen && Number(sameMedia) > Number(best.sameMedia)) ||
+      (plen === best.plen &&
+        sameMedia === best.sameMedia &&
+        Number(isCompany) > Number(best.isCompany))
+    ) {
+      best = { id: m.id, plen, sameMedia, isCompany };
+    }
+  }
+  if (best) return best.id;
+
+  if (staleCaps.videoGen || staleCaps.videoEdit) {
+    const vid = synced.find((m) => {
+      const c = effectiveMobileModelCaps(m);
+      return c.videoGen || c.videoEdit;
+    });
+    if (vid) return vid.id;
+    const img = synced.find((m) => effectiveMobileModelCaps(m).imageGen);
+    if (img) return img.id;
+  } else if (staleCaps.imageGen) {
+    const img = synced.find((m) => effectiveMobileModelCaps(m).imageGen);
+    if (img) return img.id;
+    const vid = synced.find((m) => effectiveMobileModelCaps(m).videoGen);
+    if (vid) return vid.id;
+  } else if (staleCaps.audioDuplexLive) {
+    const duplex = synced.find((m) => effectiveMobileModelCaps(m).audioDuplexLive);
+    if (duplex) return duplex.id;
+  }
+
+  const normalizedKind = staleKind?.trim().toLowerCase();
+  if (normalizedKind && normalizedKind !== "base") {
+    const byKind = synced.find((m) => m.kind.toLowerCase() === normalizedKind);
+    if (byKind) return byKind.id;
+  }
+
+  const firstCompany = synced.find((m) => m.tier !== "base");
+  return (firstCompany ?? synced[0])?.id ?? null;
+}
+
+/**
+ * Applies freshly synced `/v1/models` from Eigna and automatically migrates stale pinned Eigna
+ * model IDs across `selectedModelId`, Eigna Bots, and Eigna conversations while leaving valid
+ * pins and external harness Bots/conversations untouched.
+ */
+export function applySyncedEignaModels(
+  state: AppState,
+  synced: ModelItem[]
+): { nextState: AppState; migratedCount: number } {
+  if (synced.length === 0) {
+    return {
+      nextState: { ...state, models: synced },
+      migratedCount: 0,
+    };
+  }
+
+  const activeIds = new Set(synced.map((m) => m.id));
+  const resolveStale = (staleId: string): string | null => {
+    const clean = staleId.trim();
+    if (!clean || activeIds.has(clean)) return null;
+    const prevMeta = state.models.find((m) => m.id === clean);
+    const staleCaps = prevMeta
+      ? effectiveMobileModelCaps(prevMeta)
+      : parseEignaModelCapabilities(clean);
+    return pickReplacementEignaModel(clean, staleCaps, prevMeta?.kind, synced);
+  };
+
+  let migratedCount = 0;
+
+  let nextSelectedModelId = state.selectedModelId;
+  if (!nextSelectedModelId) {
+    nextSelectedModelId = synced[0]?.id ?? DEFAULT_EIGNA_MODEL_ID;
+  } else {
+    const replacement = resolveStale(nextSelectedModelId);
+    if (replacement) {
+      nextSelectedModelId = replacement;
+      migratedCount += 1;
+    }
+  }
+
+  const nextCoworkers = state.coworkers.map((cw) => {
+    if (cw.modelChoice.kind !== "eigna") return cw;
+    const replacement = resolveStale(cw.modelChoice.modelId);
+    if (!replacement) return cw;
+    migratedCount += 1;
+    return {
+      ...cw,
+      modelChoice: { kind: "eigna" as const, modelId: replacement },
+    };
+  });
+
+  const nextConversations = state.conversations.map((conv) => {
+    const isEignaConv =
+      !conv.engineAccountId || conv.engineAccountId === "h-eigna-gateway";
+    if (!isEignaConv || !conv.modelOverride || conv.modelOverride === "auto") {
+      return conv;
+    }
+    const replacement = resolveStale(conv.modelOverride);
+    if (!replacement) return conv;
+    migratedCount += 1;
+    return {
+      ...conv,
+      modelOverride: replacement,
+    };
+  });
+
+  return {
+    migratedCount,
+    nextState: {
+      ...state,
+      models: synced,
+      selectedModelId: nextSelectedModelId,
+      coworkers: nextCoworkers,
+      conversations: nextConversations,
+    },
+  };
 }

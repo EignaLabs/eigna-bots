@@ -34,6 +34,7 @@ import {
   applyCoworkerPreferences,
   applyCurrentDevice,
   applySyncedDevices,
+  applySyncedEignaModels,
   AppRoute,
   AppState,
   BotHandoffEvent,
@@ -827,15 +828,19 @@ const AppShell: React.FC<{
         sessionCookie: cookie,
         apiKey: key,
       });
-      setState((prev) => ({
-        ...prev,
-        models,
-        selectedModelId:
-          models.find((m) => m.id === prev.selectedModelId)?.id ??
-          models[0]?.id ??
-          DEFAULT_EIGNA_MODEL_ID,
-        statusBanner: `Synced ${models.length} Eigna ${models.length === 1 ? "model" : "models"}.`,
-      }));
+      setState((prev) => {
+        const { nextState, migratedCount } = applySyncedEignaModels(prev, models);
+        if (migratedCount > 0) {
+          saveCoworkerPreferences(store, nextState.coworkers).catch(() => {});
+        }
+        return {
+          ...nextState,
+          statusBanner:
+            migratedCount > 0
+              ? `Synced ${models.length} Eigna ${models.length === 1 ? "model" : "models"} and updated ${migratedCount} upgraded model ${migratedCount === 1 ? "pin" : "pins"}.`
+              : `Synced ${models.length} Eigna ${models.length === 1 ? "model" : "models"}.`,
+        };
+      });
     } catch (err) {
       setState((prev) => ({
         ...prev,

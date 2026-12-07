@@ -60,6 +60,104 @@ pub fn cloud_subscribe_url(plan: CloudPlanTier) -> String {
     format!("{EIGNA_CLOUD_BILLING_URL}?plan={plan_slug}&source=eigna-bots")
 }
 
+fn common_prefix_len_ascii_ci(a: &str, b: &str) -> usize {
+    a.chars()
+        .zip(b.chars())
+        .take_while(|(ca, cb)| ca.eq_ignore_ascii_case(cb))
+        .count()
+}
+
+/// Picks the best active replacement from `synced` for a retired or upgraded Eigna model ID:
+/// 1. Longest meaningful common prefix (for example `studio-video-v2` to `studio-video-v2.1`).
+/// 2. Matching media, video, image, or duplex capability (or non-generic kind).
+/// 3. First synced company/custom model, else `synced.first()`.
+pub fn pick_replacement_eigna_model(
+    stale_id: &str,
+    stale_caps: &ModelCapabilities,
+    stale_kind: Option<&str>,
+    synced: &[ModelItem],
+) -> Option<String> {
+    if synced.is_empty() {
+        return None;
+    }
+    let clean = stale_id.trim();
+    if let Some(exact) = synced.iter().find(|m| m.id == clean) {
+        return Some(exact.id.clone());
+    }
+
+    let lower_stale = clean.to_ascii_lowercase();
+    let min_prefix = if lower_stale.starts_with("eigna-") {
+        "eigna-".len() + 1
+    } else {
+        4
+    };
+    let mut best_prefix: Option<(usize, bool, bool, &str)> = None;
+    for m in synced {
+        let plen = common_prefix_len_ascii_ci(clean, &m.id);
+        if plen < min_prefix {
+            continue;
+        }
+        let is_company = m.tier != crate::api::EignaModelTier::Base;
+        let cand_caps = m.effective_capabilities();
+        let same_media = (stale_caps.video_gen && cand_caps.video_gen)
+            || (stale_caps.image_gen && cand_caps.image_gen)
+            || (stale_caps.audio_duplex_live && cand_caps.audio_duplex_live);
+        let better = match best_prefix {
+            None => true,
+            Some((best_len, best_media, best_company, _)) => {
+                (plen, same_media, is_company) > (best_len, best_media, best_company)
+            }
+        };
+        if better {
+            best_prefix = Some((plen, same_media, is_company, m.id.as_str()));
+        }
+    }
+    if let Some((_, _, _, id)) = best_prefix {
+        return Some(id.to_string());
+    }
+
+    if stale_caps.video_gen || stale_caps.video_edit {
+        if let Some(m) = synced.iter().find(|m| {
+            let c = m.effective_capabilities();
+            c.video_gen || c.video_edit
+        }) {
+            return Some(m.id.clone());
+        }
+        if let Some(m) = synced.iter().find(|m| m.effective_capabilities().image_gen) {
+            return Some(m.id.clone());
+        }
+    } else if stale_caps.image_gen {
+        if let Some(m) = synced.iter().find(|m| m.effective_capabilities().image_gen) {
+            return Some(m.id.clone());
+        }
+        if let Some(m) = synced.iter().find(|m| m.effective_capabilities().video_gen) {
+            return Some(m.id.clone());
+        }
+    } else if stale_caps.audio_duplex_live {
+        if let Some(m) = synced
+            .iter()
+            .find(|m| m.effective_capabilities().audio_duplex_live)
+        {
+            return Some(m.id.clone());
+        }
+    }
+
+    if let Some(kind) = stale_kind
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && !k.eq_ignore_ascii_case("base"))
+    {
+        if let Some(m) = synced.iter().find(|m| m.kind.eq_ignore_ascii_case(kind)) {
+            return Some(m.id.clone());
+        }
+    }
+
+    synced
+        .iter()
+        .find(|m| m.tier != crate::api::EignaModelTier::Base)
+        .or_else(|| synced.first())
+        .map(|m| m.id.clone())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EignaSignInState {
     Idle,
@@ -2678,6 +2776,172 @@ impl AppState {
         self.plugin_directory.append_page(page);
     }
 
+    fn is_eigna_engine_account_id(&self, engine_account_id: Option<&str>) -> bool {
+        match engine_account_id.map(str::trim).filter(|s| !s.is_empty()) {
+            None => true,
+            Some(id) if id == EIGNA_ACCOUNT_ENGINE_ID => true,
+            Some(id) => self
+                .engine_accounts
+                .iter()
+                .find(|a| a.id == id)
+                .is_some_and(|a| a.kind == EngineKind::Eigna),
+        }
+    }
+
+    /// Applies freshly synced `/v1/models` from Eigna, automatically migrating any stale pinned
+    /// Eigna model IDs across `selected_model_id`, Eigna Bots/bindings, Eigna conversations, and
+    /// Eigna engine accounts to the best active replacement, then re-syncing composer capabilities.
+    /// External harness Bots and conversations (Claude, Codex, Antigravity, etc.) are untouched.
+    /// Returns the number of migrated pins.
+    pub fn apply_synced_eigna_models(&mut self, synced: Vec<ModelItem>) -> usize {
+        if synced.is_empty() {
+            self.models = synced;
+            return 0;
+        }
+
+        let prev_caps = self.active_composer_capabilities();
+        let active_ids: HashSet<&str> = synced.iter().map(|m| m.id.as_str()).collect();
+        let resolve_stale = |stale: &str, state: &AppState| -> Option<String> {
+            let clean = stale.trim();
+            if clean.is_empty() || active_ids.contains(clean) {
+                return None;
+            }
+            let stale_caps = state.capabilities_for_eigna_id(clean);
+            let stale_kind = state
+                .models
+                .iter()
+                .find(|m| m.id == clean)
+                .map(|m| m.kind.as_str());
+            pick_replacement_eigna_model(clean, &stale_caps, stale_kind, &synced)
+        };
+
+        // Precompute each Bot's effective engine so external harness Bots are never modified.
+        let mut bot_is_eigna: HashMap<String, bool> = HashMap::new();
+        for cw in &self.coworkers {
+            let eff_acc = self
+                .engine_binding_for(&cw.id)
+                .and_then(|b| b.engine_account_id.as_deref())
+                .or(cw.harness_id.as_deref());
+            bot_is_eigna.insert(cw.id.clone(), self.is_eigna_engine_account_id(eff_acc));
+        }
+        for binding in &self.coworker_engine_bindings {
+            bot_is_eigna
+                .entry(binding.agent_id.clone())
+                .or_insert_with(|| {
+                    self.is_eigna_engine_account_id(binding.engine_account_id.as_deref())
+                });
+        }
+
+        let mut migrated = 0usize;
+        let mut migrated_bots: HashSet<String> = HashSet::new();
+
+        // 1. Workspace selected_model_id
+        match self.selected_model_id.as_deref() {
+            None => {
+                self.selected_model_id = synced.first().map(|m| m.id.clone());
+            }
+            Some(curr) => {
+                if let Some(replacement) = resolve_stale(curr, self) {
+                    self.selected_model_id = Some(replacement);
+                    migrated += 1;
+                }
+            }
+        }
+
+        // 2. Eigna Bot engine bindings
+        let mut binding_updates: Vec<(usize, String, String)> = Vec::new();
+        for (idx, binding) in self.coworker_engine_bindings.iter().enumerate() {
+            let is_eigna = bot_is_eigna
+                .get(&binding.agent_id)
+                .copied()
+                .unwrap_or_else(|| {
+                    self.is_eigna_engine_account_id(binding.engine_account_id.as_deref())
+                });
+            if !is_eigna {
+                continue;
+            }
+            if let Some(curr) = binding.model_override.as_deref() {
+                if let Some(replacement) = resolve_stale(curr, self) {
+                    binding_updates.push((idx, binding.agent_id.clone(), replacement));
+                }
+            }
+        }
+        for (idx, agent_id, replacement) in binding_updates {
+            self.coworker_engine_bindings[idx].model_override = Some(replacement);
+            if migrated_bots.insert(agent_id) {
+                migrated += 1;
+            }
+        }
+
+        // 3. Eigna Bots (`coworkers[].model_id`)
+        let mut cw_updates: Vec<(usize, String, String)> = Vec::new();
+        for (idx, cw) in self.coworkers.iter().enumerate() {
+            let is_eigna = bot_is_eigna
+                .get(&cw.id)
+                .copied()
+                .unwrap_or_else(|| self.is_eigna_engine_account_id(cw.harness_id.as_deref()));
+            if !is_eigna {
+                continue;
+            }
+            if let Some(curr) = cw.model_id.as_deref() {
+                if let Some(replacement) = resolve_stale(curr, self) {
+                    cw_updates.push((idx, cw.id.clone(), replacement));
+                }
+            }
+        }
+        for (idx, cw_id, replacement) in cw_updates {
+            self.coworkers[idx].model_id = Some(replacement);
+            if migrated_bots.insert(cw_id) {
+                migrated += 1;
+            }
+        }
+
+        // 4. Eigna conversations (`conversations[].model_override`)
+        let mut conv_updates: Vec<(usize, String)> = Vec::new();
+        for (idx, conv) in self.conversations.iter().enumerate() {
+            if !self.is_eigna_engine_account_id(conv.engine_account_id.as_deref()) {
+                continue;
+            }
+            if let Some(curr) = conv.model_override.as_deref() {
+                if let Some(replacement) = resolve_stale(curr, self) {
+                    conv_updates.push((idx, replacement));
+                }
+            }
+        }
+        for (idx, replacement) in conv_updates {
+            self.conversations[idx].model_override = Some(replacement);
+            migrated += 1;
+        }
+
+        // 5. Eigna engine accounts
+        let discovered: Vec<String> = synced.iter().map(|m| m.id.clone()).collect();
+        let mut acc_updates: Vec<(usize, Option<String>)> = Vec::new();
+        for (idx, acc) in self.engine_accounts.iter().enumerate() {
+            if acc.id != EIGNA_ACCOUNT_ENGINE_ID && acc.kind != EngineKind::Eigna {
+                continue;
+            }
+            let next_model = match acc.model_id.as_deref() {
+                Some(curr) => resolve_stale(curr, self),
+                None => self.selected_model_id.clone(),
+            };
+            acc_updates.push((idx, next_model));
+        }
+        for (idx, next_model) in acc_updates {
+            self.engine_accounts[idx].discovered_models = discovered.clone();
+            if let Some(replacement) = next_model {
+                self.engine_accounts[idx].model_id = Some(replacement);
+            }
+        }
+
+        self.models = synced;
+        let next_caps = self.active_composer_capabilities();
+        if migrated > 0 || next_caps != prev_caps {
+            self.sync_composer_for_capabilities(&next_caps);
+        }
+
+        migrated
+    }
+
     /// Applies a completed workspace-approved Eigna browser sign-in handoff: stores user/org metadata,
     /// populates synced Eigna models, and connects the `Eigna` engine account automatically.
     pub fn apply_eigna_sign_in(&mut self, account: EignaAccount, models: Vec<ModelItem>) {
@@ -2692,14 +2956,10 @@ impl AppState {
             .map(|m| m.id.clone())
             .unwrap_or_else(|| DEFAULT_EIGNA_MODEL_ID.to_string());
         if !models.is_empty() {
-            let current_valid = self
-                .selected_model_id
-                .as_deref()
-                .is_some_and(|sel| models.iter().any(|m| m.id == sel));
-            if !current_valid {
+            if self.selected_model_id.is_none() {
                 self.selected_model_id = Some(default_model.clone());
             }
-            self.models = models;
+            self.apply_synced_eigna_models(models);
         } else if self.selected_model_id.is_none() {
             self.selected_model_id = Some(DEFAULT_EIGNA_MODEL_ID.to_string());
         }
@@ -6682,5 +6942,266 @@ mod tests {
         assert_eq!(asset.preview_frames.len(), 2);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn apply_synced_eigna_models_migrates_stale_pins_and_preserves_valid_and_external_harnesses() {
+        let make_model = |id: &str,
+                          name: &str,
+                          tier: crate::api::EignaModelTier,
+                          kind: &str,
+                          caps: Option<ModelCapabilities>| ModelItem {
+            id: id.into(),
+            name: name.into(),
+            version: "v2.1".into(),
+            status: "ready".into(),
+            auto_learning_units: 0,
+            auto_learning_target: 100,
+            tier,
+            kind: kind.into(),
+            variant: None,
+            business: Some(kind.into()),
+            pack_kind: Some(kind.into()),
+            readiness: Some("ready".into()),
+            missing: Vec::new(),
+            serving_state: None,
+            protocol_uri: None,
+            capabilities: caps,
+        };
+
+        let video_caps = ModelCapabilities {
+            text_in: true,
+            text_out: true,
+            image_in: true,
+            video_in_native: false,
+            video_via_tools: false,
+            audio_file_in: false,
+            audio_duplex_live: false,
+            image_gen: true,
+            video_gen: true,
+            video_edit: true,
+            tools: false,
+        };
+
+        let mut state = AppState::bootstrap();
+        state.models = vec![
+            make_model(
+                DEFAULT_EIGNA_MODEL_ID,
+                "Eigna Base",
+                crate::api::EignaModelTier::Base,
+                "base",
+                Some(ModelCapabilities::text_only()),
+            ),
+            make_model(
+                "studio-video-v2",
+                "Studio Video v2",
+                crate::api::EignaModelTier::Company,
+                "media",
+                Some(video_caps.clone()),
+            ),
+        ];
+        state.selected_model_id = Some("studio-video-v2".into());
+
+        // Add external harness accounts (Claude Code, Codex, Antigravity) plus Eigna account.
+        for (id, kind, model) in [
+            (
+                EIGNA_ACCOUNT_ENGINE_ID,
+                EngineKind::Eigna,
+                "studio-video-v2",
+            ),
+            ("acc-claude", EngineKind::ClaudeCode, "claude-opus-4-6"),
+            ("acc-codex", EngineKind::Codex, "gpt-5.4"),
+            ("acc-agy", EngineKind::Antigravity, "gemini-3-pro"),
+        ] {
+            state.upsert_engine_account(EngineAccount {
+                id: id.into(),
+                kind,
+                label: id.into(),
+                auth_mode: Some(AuthMode::ApiKey),
+                endpoint: None,
+                model_id: Some(model.into()),
+                discovered_models: vec![model.into()],
+                has_secret: true,
+                created_at: "Now".into(),
+                updated_at: "Now".into(),
+            });
+        }
+
+        let add_bot = |st: &mut AppState, id: &str, name: &str| {
+            let mut cw = st.coworkers[0].clone();
+            cw.id = id.into();
+            cw.name = name.into();
+            cw.model_id = None;
+            cw.harness_id = None;
+            st.coworkers.push(cw);
+            id.to_string()
+        };
+
+        // Bot 1: Eigna Bot pinned to retired `studio-video-v2` + conversation pinned to `studio-video-v2`.
+        let video_bot_id = add_bot(&mut state, "cw-video-maker", "Video Maker");
+        state.set_coworker_engine(&video_bot_id, None, Some("studio-video-v2".into()));
+        let video_conv = state.create_conversation(&video_bot_id, Some("Launch Reel".into()));
+        state.set_conversation_engine(&video_conv, None, Some("studio-video-v2".into()));
+
+        // Bot 2: Eigna Bot pinned to valid `eigna-base` (must NOT be altered).
+        let base_bot_id = add_bot(&mut state, "cw-writer", "Writer");
+        state.set_coworker_engine(&base_bot_id, None, Some(DEFAULT_EIGNA_MODEL_ID.into()));
+        let base_conv = state.create_conversation(&base_bot_id, Some("Spec".into()));
+        state.set_conversation_engine(&base_conv, None, Some(DEFAULT_EIGNA_MODEL_ID.into()));
+
+        // Bot 3: Eigna Bot pinned to renamed retired video model (no shared prefix -> capability fallback).
+        let renamed_video_bot_id = add_bot(&mut state, "cw-legacy-reel", "Legacy Reel");
+        state.set_coworker_engine(&renamed_video_bot_id, None, Some("legacy-video-v1".into()));
+
+        // Bots 4-6: External harnesses (Claude Code, Codex, Antigravity) must NEVER be altered.
+        let claude_bot_id = add_bot(&mut state, "cw-claude-dev", "Claude Dev");
+        state.set_coworker_engine(
+            &claude_bot_id,
+            Some("acc-claude".into()),
+            Some("claude-opus-4-6".into()),
+        );
+        let claude_conv = state.create_conversation(&claude_bot_id, Some("PR Review".into()));
+        state.set_conversation_engine(
+            &claude_conv,
+            Some("acc-claude".into()),
+            Some("claude-opus-4-6".into()),
+        );
+
+        let codex_bot_id = add_bot(&mut state, "cw-codex-dev", "Codex Dev");
+        state.set_coworker_engine(
+            &codex_bot_id,
+            Some("acc-codex".into()),
+            Some("gpt-5.4".into()),
+        );
+
+        let agy_bot_id = add_bot(&mut state, "cw-agy-dev", "AGY Dev");
+        state.set_coworker_engine(
+            &agy_bot_id,
+            Some("acc-agy".into()),
+            Some("gemini-3-pro".into()),
+        );
+
+        // Select the retired video conversation right before sync and force a stale composer state.
+        state.route = Route::Chat;
+        state.selected_coworker_id = video_bot_id.clone();
+        state.selected_conversation_id = video_conv.clone();
+        state.media_gen_mode = MediaGenMode::Image;
+        state.composer_media_mode_dismissed = true;
+
+        // Fresh `/v1/models` sync replaces `studio-video-v2` with `studio-video-v2.1`.
+        let synced = vec![
+            make_model(
+                DEFAULT_EIGNA_MODEL_ID,
+                "Eigna Base",
+                crate::api::EignaModelTier::Base,
+                "base",
+                Some(ModelCapabilities::text_only()),
+            ),
+            make_model(
+                "studio-video-v2.1",
+                "Studio Video v2.1",
+                crate::api::EignaModelTier::Company,
+                "media",
+                Some(video_caps.clone()),
+            ),
+        ];
+
+        let migrated = state.apply_synced_eigna_models(synced.clone());
+        assert!(
+            migrated >= 4,
+            "expected workspace, video bot, legacy video bot, and video conversation to migrate: {migrated}"
+        );
+
+        // 1. Stale `studio-video-v2` migrated to `studio-video-v2.1` everywhere.
+        assert_eq!(
+            state.selected_model_id.as_deref(),
+            Some("studio-video-v2.1")
+        );
+        assert_eq!(
+            state.coworker_selected_model_id(&video_bot_id),
+            Some("studio-video-v2.1")
+        );
+        assert_eq!(
+            state
+                .coworker_by_id(&video_bot_id)
+                .and_then(|c| c.model_id.as_deref()),
+            Some("studio-video-v2.1")
+        );
+        assert_eq!(
+            state
+                .conversation_by_id(&video_conv)
+                .and_then(|c| c.model_override.as_deref()),
+            Some("studio-video-v2.1")
+        );
+        assert_eq!(
+            state.resolved_model_id_for_conversation(&video_conv),
+            "studio-video-v2.1"
+        );
+        assert_eq!(
+            state
+                .engine_accounts
+                .iter()
+                .find(|a| a.id == EIGNA_ACCOUNT_ENGINE_ID)
+                .and_then(|a| a.model_id.as_deref()),
+            Some("studio-video-v2.1")
+        );
+
+        // 2. Composer capabilities re-synced immediately after migration.
+        assert_eq!(state.media_gen_mode, MediaGenMode::Video);
+        assert!(!state.composer_media_mode_dismissed);
+
+        // 3. Capability fallback migrated `legacy-video-v1` to video-capable `studio-video-v2.1`.
+        assert_eq!(
+            state.coworker_selected_model_id(&renamed_video_bot_id),
+            Some("studio-video-v2.1")
+        );
+
+        // 4. Valid pinned models (`eigna-base` and already-upgraded `studio-video-v2.1`) stay untouched.
+        assert_eq!(
+            state.coworker_selected_model_id(&base_bot_id),
+            Some(DEFAULT_EIGNA_MODEL_ID)
+        );
+        assert_eq!(
+            state
+                .conversation_by_id(&base_conv)
+                .and_then(|c| c.model_override.as_deref()),
+            Some(DEFAULT_EIGNA_MODEL_ID)
+        );
+        assert_eq!(
+            state.apply_synced_eigna_models(synced),
+            0,
+            "re-syncing identical active models must be a no-op"
+        );
+
+        // 5. External harness bots & conversations are never modified.
+        assert_eq!(
+            state.coworker_selected_model_id(&claude_bot_id),
+            Some("claude-opus-4-6")
+        );
+        assert_eq!(
+            state
+                .conversation_by_id(&claude_conv)
+                .and_then(|c| c.model_override.as_deref()),
+            Some("claude-opus-4-6")
+        );
+        assert_eq!(
+            state.coworker_selected_model_id(&codex_bot_id),
+            Some("gpt-5.4")
+        );
+        assert_eq!(
+            state.coworker_selected_model_id(&agy_bot_id),
+            Some("gemini-3-pro")
+        );
+
+        // 6. Empty synced model list never wipes existing pins.
+        assert_eq!(state.apply_synced_eigna_models(Vec::new()), 0);
+        assert_eq!(
+            state.selected_model_id.as_deref(),
+            Some("studio-video-v2.1")
+        );
+        assert_eq!(
+            state.coworker_selected_model_id(&video_bot_id),
+            Some("studio-video-v2.1")
+        );
     }
 }

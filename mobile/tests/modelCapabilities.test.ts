@@ -374,7 +374,7 @@ describe("Dynamic ModelCapabilities engine (mobile parity)", () => {
       "Model Capabilities · Text"
     );
 
-    const mediaCaps = parseEignaModelCapabilities("wl-31-video-v2", "media", {
+    const mediaCaps = parseEignaModelCapabilities("studio-video-v2", "media", {
       video_generation: true,
       image_generation: true,
       image_input: true,

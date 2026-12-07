@@ -3,6 +3,7 @@ import {
   appendMessageToConversation,
   applyCoworkerPreferences,
   applySyncedCloudPlan,
+  applySyncedEignaModels,
   assetSkeletonKindFor,
   clearMediaGenState,
   cloudPlanMeta,
@@ -643,8 +644,8 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
         mode: "video",
         size: "480x832",
         seconds: 3,
-        modelId: "wl-31-video-v2",
-        modelLabel: "wl-31-video-v2",
+        modelId: "studio-video-v2",
+        modelLabel: "studio-video-v2",
       })
     ).toBe("Generating 9:16 · 3s video...");
 
@@ -654,7 +655,7 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
       posterUri: "file:///tmp/video-1-poster.jpg",
       size: "480x832",
       seconds: 3,
-      modelId: "wl-31-video-v2",
+      modelId: "studio-video-v2",
     });
     expect(badge).toBe("VIDEO · 9:16 · 3s");
     expect(badge).not.toContain("/tmp/");
@@ -670,8 +671,8 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
         mode: "video",
         size: "480x832",
         seconds: 3,
-        modelId: "wl-31-video-v2",
-        modelLabel: "wl-31-video-v2",
+        modelId: "studio-video-v2",
+        modelLabel: "studio-video-v2",
       },
     };
     const cleared = clearMediaGenState(state);
@@ -689,5 +690,116 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
     );
     expect(switched.mediaGenProgress).toBeNull();
     expect(switched.activeMediaGen).toBeNull();
+  });
+
+  it("applySyncedEignaModels migrates retired company model pins while leaving valid and external harnesses untouched", () => {
+    const baseModel = {
+      id: "eigna-base",
+      name: "Eigna Base",
+      kind: "base",
+      status: "ready" as const,
+      version: "v1",
+      tier: "base" as const,
+      business: "base",
+      variant: null,
+      packKind: null,
+      readiness: "ready",
+      missing: [],
+      servingState: null,
+      protocolUri: null,
+      autoLearningUnits: 0,
+      autoLearningTarget: 100,
+    };
+    const videoV2 = {
+      ...baseModel,
+      id: "studio-video-v2",
+      name: "Studio Video v2",
+      kind: "media",
+      version: "v2",
+      tier: "company" as const,
+      business: "media",
+      packKind: "media",
+    };
+    const videoV21 = {
+      ...videoV2,
+      id: "studio-video-v2.1",
+      name: "Studio Video v2.1",
+      version: "v2.1",
+    };
+
+    const initial = createInitialAppState();
+    const state = {
+      ...initial,
+      models: [baseModel, videoV2],
+      selectedModelId: "studio-video-v2",
+      coworkers: [
+        {
+          ...initial.coworkers[0],
+          id: "cw-video",
+          name: "Video Maker",
+          modelChoice: { kind: "eigna" as const, modelId: "studio-video-v2" },
+        },
+        {
+          ...initial.coworkers[0],
+          id: "cw-base",
+          name: "Writer",
+          modelChoice: { kind: "eigna" as const, modelId: "eigna-base" },
+        },
+        {
+          ...initial.coworkers[0],
+          id: "cw-claude",
+          name: "Claude Dev",
+          modelChoice: {
+            kind: "harness" as const,
+            harnessId: "h-claude",
+            label: "Claude Code",
+            modelId: "claude-opus-4-6",
+          },
+        },
+      ],
+      conversations: [
+        {
+          ...initial.conversations[0],
+          id: "conv-video",
+          coworkerId: "cw-video",
+          engineAccountId: "h-eigna-gateway",
+          modelOverride: "studio-video-v2",
+        },
+        {
+          ...initial.conversations[0],
+          id: "conv-claude",
+          coworkerId: "cw-claude",
+          engineAccountId: "h-claude",
+          modelOverride: "claude-opus-4-6",
+        },
+      ],
+    };
+
+    const { nextState, migratedCount } = applySyncedEignaModels(state, [
+      baseModel,
+      videoV21,
+    ]);
+    expect(migratedCount).toBe(3);
+    expect(nextState.selectedModelId).toBe("studio-video-v2.1");
+    expect(
+      nextState.coworkers.find((c) => c.id === "cw-video")?.modelChoice
+    ).toEqual({ kind: "eigna", modelId: "studio-video-v2.1" });
+    expect(
+      nextState.coworkers.find((c) => c.id === "cw-base")?.modelChoice
+    ).toEqual({ kind: "eigna", modelId: "eigna-base" });
+    expect(
+      nextState.coworkers.find((c) => c.id === "cw-claude")?.modelChoice
+    ).toEqual({
+      kind: "harness",
+      harnessId: "h-claude",
+      label: "Claude Code",
+      modelId: "claude-opus-4-6",
+    });
+    expect(
+      nextState.conversations.find((c) => c.id === "conv-video")?.modelOverride
+    ).toBe("studio-video-v2.1");
+    expect(
+      nextState.conversations.find((c) => c.id === "conv-claude")?.modelOverride
+    ).toBe("claude-opus-4-6");
   });
 });

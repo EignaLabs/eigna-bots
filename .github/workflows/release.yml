@@ -508,10 +508,9 @@ jobs:
 
           published_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           release_notes = (
-              f"Eigna Bots v{version}: clipboard image paste (Cmd+V) in Chat and Home composers with 64x64 thumbnail preview and sent-message previews, "
-              "automatic reference image forwarding into Video, Motion, Swap, and Image prompts, "
-              "native macOS AVFoundation 16-frame inline video preview extraction with zero external media dependencies and lazy extraction for older clips, "
-              "full Mobile parity, and official Apple Developer ID signed and notarized macOS release."
+              f"Eigna Bots v{version}: patch fix preventing vertical 1-character chat bubble collapse for user messages with or without image previews, "
+              "automatic migration of upgraded company model pins on startup and model sync across Desktop and Mobile while preserving valid and external harness bindings, "
+              "and official Apple Developer ID signed and notarized macOS release."
           )
 
           platforms = {}
@@ -579,13 +578,12 @@ jobs:
         run: |
           set -euo pipefail
           cat > release-assets/RELEASE_NOTES.md <<EOF
-          Native GPU-accelerated Eigna Bots v${VERSION} feature release.
+          Native GPU-accelerated Eigna Bots v${VERSION} patch release.
 
           - Official Apple Developer ID signed, notarized, and stapled macOS Apple Silicon (.dmg)
-          - Clipboard image paste (\`Cmd+V\`) in both Chat and Home composers with \`64x64\` visual thumbnail preview, one-click remove, and sent-message image thumbnails
-          - Automatic reference image forwarding into Video, Motion, Swap, and Image prompts across Desktop and Mobile
-          - Native macOS AVFoundation 16-frame inline video preview extraction with zero external media binary dependency, plus lazy inline preview extraction for existing generated clips
-          - Full Mobile parity for reference image staging and automatic media prompt forwarding
+          - Fixed horizontal layout for sent user chat bubbles (with and without attached image thumbnails) up to full bubble max width
+          - Automatically migrate retired or upgraded company model pins on startup and model sync across workspace, Bots, and conversations (Desktop and Mobile) without touching valid or external harness bindings
+          - Immediately re-sync composer capabilities after model upgrades
           - Verified SHA-256 checksums in \`SHA256SUMS.txt\` and auto-updater \`manifest.json\`
           EOF
 

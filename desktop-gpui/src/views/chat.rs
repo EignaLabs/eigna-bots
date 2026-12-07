@@ -3301,12 +3301,7 @@ pub fn render_chat(
                                 })
                                 .when(!safe_text.trim().is_empty(), |bubble| {
                                     bubble.child(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .text_sm()
-                                            .line_height(px(21.0))
-                                            .child(safe_text),
+                                        div().text_sm().line_height(px(21.0)).child(safe_text),
                                     )
                                 }),
                         ),
@@ -6460,7 +6455,7 @@ mod tests {
             mode: Some(MediaGenMode::Video),
             size: "480x832".into(),
             seconds: Some(3),
-            model_id: "wl-31-video-v2".into(),
+            model_id: "studio-video-v2".into(),
             model_label: "Video Studio".into(),
         });
 
@@ -6547,8 +6542,8 @@ mod tests {
             mode: Some(MediaGenMode::Video),
             size: "480x832".into(),
             seconds: Some(3),
-            model_id: "wl-31-video-v2".into(),
-            model_label: "wl-31-video-v2".into(),
+            model_id: "studio-video-v2".into(),
+            model_label: "studio-video-v2".into(),
         };
         assert_eq!(skeleton_status_label(&video_gen), "Generating 9:16 · 3s");
 
@@ -6586,7 +6581,7 @@ mod tests {
             mode: Some(MediaGenMode::Video),
             size: "480x832".into(),
             seconds: Some(3),
-            model_id: "wl-31-video-v2".into(),
+            model_id: "studio-video-v2".into(),
             model_label: "Video Studio".into(),
         });
         assert!(
@@ -6617,7 +6612,7 @@ mod tests {
             size: "480x832".into(),
             seconds: Some(3),
             prompt: "Sunset".into(),
-            model_id: "wl-31-video-v2".into(),
+            model_id: "studio-video-v2".into(),
             poster_path: None,
             preview_frames: Vec::new(),
         };
@@ -6646,7 +6641,7 @@ mod tests {
 
         let mut state = AppState::bootstrap();
         state.models.push(ModelItem {
-            id: "wl-31-video-v2".into(),
+            id: "studio-video-v2".into(),
             name: "Studio Video".into(),
             version: "v2".into(),
             status: "ready".into(),
@@ -6681,7 +6676,7 @@ mod tests {
         let conv_id = state.create_conversation(&forged.id, None);
         assert_eq!(
             state.resolved_model_id_for_conversation(&conv_id),
-            "wl-31-video-v2"
+            "studio-video-v2"
         );
 
         let caps = state.active_capabilities_for_conversation(&conv_id);
@@ -6728,7 +6723,7 @@ mod tests {
             "Model Capabilities · Text"
         );
 
-        // 2. wl-31-video-v2 (Video + Motion + Swap + Image): exposes all 4 media capabilities + ref/driving media attach.
+        // 2. studio-video-v2 (Video + Motion + Swap + Image): exposes all 4 media capabilities + ref/driving media attach.
         let video_caps = ModelCapabilities {
             text_in: true,
             text_out: true,
@@ -6864,5 +6859,42 @@ mod tests {
         assert_eq!(state.toggle_live_duplex(&duplex_caps), Ok(true));
         assert!(state.live_duplex_active);
         assert!(!state.voice_dictation_active);
+    }
+
+    #[test]
+    fn user_bubble_text_child_omits_w_full_min_w_0_so_taffy_never_collapses_to_single_char_column()
+    {
+        // Regression guard for Taffy 0.9 / GPUI: placing `.w_full().min_w_0()` on a text child
+        // inside an auto-sized `flex_col()` user bubble causes Taffy's MinContent cross-size probe
+        // to measure text at `0px` and cache a 1-character-wide vertical strip.
+        let src = include_str!("chat.rs");
+        let bubble_start = src
+            .find(".max_w(px(CHAT_USER_BUBBLE_MAX_WIDTH))")
+            .expect("user bubble max_w anchor must exist in chat.rs");
+        let bubble_slice = &src[bubble_start..];
+        let text_branch_start = bubble_slice
+            .find(".when(!safe_text.trim().is_empty()")
+            .expect("user bubble text branch must exist");
+        let text_branch_end = bubble_slice[text_branch_start..]
+            .find("}),")
+            .expect("user bubble text branch terminator must exist");
+        let text_branch = &bubble_slice[text_branch_start..text_branch_start + text_branch_end];
+
+        assert!(
+            text_branch.contains(".text_sm()") && text_branch.contains(".line_height(px(21.0))"),
+            "user bubble text child must keep typography styling: {text_branch}"
+        );
+        assert!(
+            !text_branch.contains(".w_full()"),
+            "user bubble text child inside auto-sized flex_col must NOT set .w_full(): {text_branch}"
+        );
+        assert!(
+            !text_branch.contains(".min_w_0()"),
+            "user bubble text child inside auto-sized flex_col must NOT set .min_w_0(): {text_branch}"
+        );
+        assert!(
+            bubble_slice[..text_branch_start].contains("user_image_thumbs"),
+            "user bubble must keep thumbnail container alongside horizontal text"
+        );
     }
 }
