@@ -5,6 +5,7 @@ import {
   applySyncedCloudPlan,
   applySyncedEignaModels,
   assetSkeletonKindFor,
+  buildReplyQuote,
   clearMediaGenState,
   cloudPlanMeta,
   cloudSubscribeUrl,
@@ -22,6 +23,7 @@ import {
   effectiveBindingForConversation,
   effectiveModelLabelForConversation,
   effectiveModelLabelForCoworker,
+  formatPromptWithReply,
   generatedMediaBadgeLabel,
   inlineVideoDimensions,
   isOrchestratorBot,
@@ -30,6 +32,7 @@ import {
   loadMorePlugins,
   loadUiFontPreference,
   markConversationUnread,
+  MAX_REPLY_PREVIEW_CHARS,
   mediaSkeletonDimensions,
   openBotGroup,
   openBotWorkspace,
@@ -801,5 +804,51 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
     expect(
       nextState.conversations.find((c) => c.id === "conv-claude")?.modelOverride
     ).toBe("claude-opus-4-6");
+  });
+
+  it("builds reply quotes for both user and bot messages and prepends context to outbound prompts", () => {
+    const botMsg = {
+      id: "m-bot-1",
+      role: "assistant" as const,
+      content: `  Line one\n\nLine two ${"detail ".repeat(30)}`,
+      timestamp: "Now",
+    };
+    const botQuote = buildReplyQuote(botMsg, "Eigna");
+    expect(botQuote.messageId).toBe("m-bot-1");
+    expect(botQuote.senderLabel).toBe("Eigna");
+    expect(botQuote.preview.includes("\n")).toBe(false);
+    expect(botQuote.preview.length).toBeLessThanOrEqual(MAX_REPLY_PREVIEW_CHARS);
+    expect(botQuote.preview.endsWith("…")).toBe(true);
+
+    const userImageMsg = {
+      id: "m-user-1",
+      role: "user" as const,
+      content: "   ",
+      timestamp: "Now",
+      attachedImageUris: ["data:image/png;base64,abc"],
+    };
+    const userQuote = buildReplyQuote(userImageMsg, "Eigna");
+    expect(userQuote.senderLabel).toBe("You");
+    expect(userQuote.preview).toBe("Image");
+
+    const videoMsg = {
+      id: "m-bot-2",
+      role: "assistant" as const,
+      content: "",
+      timestamp: "Now",
+      generatedMedia: {
+        kind: "video" as const,
+        uri: "data:video/mp4;base64,abc",
+        size: "480x832",
+        seconds: 3,
+        modelId: "studio-video",
+      },
+    };
+    expect(buildReplyQuote(videoMsg, "Studio").preview).toBe("Video");
+
+    expect(formatPromptWithReply("Adjust lighting", userQuote)).toBe(
+      'Replying to You: "Image"\n\nAdjust lighting'
+    );
+    expect(formatPromptWithReply("Plain prompt", null)).toBe("Plain prompt");
   });
 });

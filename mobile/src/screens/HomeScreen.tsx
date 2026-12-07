@@ -109,6 +109,18 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     if (typeof window === "undefined" || typeof FileReader === "undefined") {
       return;
     }
+    const stageDroppedImageFile = (file: File) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string") {
+          stageReferenceImageDataUrl(
+            reader.result,
+            file.name || `dropped-${Date.now()}.png`
+          );
+        }
+      };
+      reader.readAsDataURL(file);
+    };
     const onPaste = (event: Event) => {
       const clipEvent = event as ClipboardEvent;
       const items = clipEvent.clipboardData?.items;
@@ -118,23 +130,39 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         if (item.type.startsWith("image/")) {
           const file = item.getAsFile();
           if (!file) continue;
-          const reader = new FileReader();
-          reader.onload = () => {
-            if (typeof reader.result === "string") {
-              stageReferenceImageDataUrl(
-                reader.result,
-                file.name || `pasted-${Date.now()}.png`
-              );
-            }
-          };
-          reader.readAsDataURL(file);
+          stageDroppedImageFile(file);
           clipEvent.preventDefault();
           break;
         }
       }
     };
+    const onDragOver = (event: Event) => {
+      const dragEvent = event as DragEvent;
+      if (dragEvent.dataTransfer?.types?.includes("Files")) {
+        dragEvent.preventDefault();
+      }
+    };
+    const onDrop = (event: Event) => {
+      const dragEvent = event as DragEvent;
+      const files = dragEvent.dataTransfer?.files;
+      if (!files || files.length === 0) return;
+      for (let i = 0; i < files.length; i += 1) {
+        const file = files[i];
+        if (file.type.startsWith("image/")) {
+          stageDroppedImageFile(file);
+          dragEvent.preventDefault();
+          break;
+        }
+      }
+    };
     window.addEventListener("paste", onPaste);
-    return () => window.removeEventListener("paste", onPaste);
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("paste", onPaste);
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("drop", onDrop);
+    };
   }, []);
 
   const handlePickReferenceImage = () => {

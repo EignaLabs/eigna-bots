@@ -1,7 +1,7 @@
 use crate::api::{
     resolve_eigna_gateway_url, ApprovalItem, BotGroup, BotHandoffEvent, ChatMessage, CoWorker,
     ComputerState, ConversationSummary, EignaAccount, EignaBotsClient, HandoffKind, HandoffStatus,
-    HealthStatus, ModelItem, PluginItem, DEFAULT_EIGNA_MODEL_ID,
+    HealthStatus, ModelItem, PluginItem, ReplyQuote, DEFAULT_EIGNA_MODEL_ID,
 };
 use crate::bot_spawner::{
     build_bot_to_bot_handoffs, build_queued_specialist_model_item, classify_bot_request,
@@ -415,6 +415,9 @@ pub struct AppState {
     pub selected_conversation_id: String,
     pub messages_by_conversation: HashMap<String, Vec<ChatMessage>>,
     pub composer_draft: String,
+    pub pending_reply: Option<ReplyQuote>,
+    pub copied_message_id: Option<String>,
+    pub copied_message_seq: u64,
     pub attached_file: Option<(String, String)>, // (filename, content snippet)
     pub attached_file_meta: Option<AttachedFileMeta>,
     pub ref_image_path: Option<std::path::PathBuf>,
@@ -603,6 +606,9 @@ impl AppState {
             selected_conversation_id: "conv-1".into(),
             messages_by_conversation,
             composer_draft: String::new(),
+            pending_reply: None,
+            copied_message_id: None,
+            copied_message_seq: 0,
             attached_file: None,
             attached_file_meta: None,
             ref_image_path: None,
@@ -1325,6 +1331,7 @@ impl AppState {
         self.clear_media_gen_progress();
         self.stop_inline_video_playback();
         self.composer_notice = None;
+        self.pending_reply = None;
         if let Some(cw) = self.coworker_by_id(coworker_id) {
             self.computer.active_coworker = cw.name.clone();
         }
@@ -1790,6 +1797,16 @@ impl AppState {
         self.ref_image_path = None;
         self.ref_image_name = None;
         self.ref_image_b64 = None;
+    }
+
+    /// Stages a message reply quote in the composer (transient, cleared on send/Esc/switch).
+    pub fn set_pending_reply(&mut self, quote: ReplyQuote) {
+        self.pending_reply = Some(quote);
+    }
+
+    /// Clears any pending reply quote from the composer, returning true if one was active.
+    pub fn clear_pending_reply(&mut self) -> bool {
+        self.pending_reply.take().is_some()
     }
 
     /// Returns true when any file or clipboard/reference image is staged in the composer.
@@ -3399,6 +3416,7 @@ impl AppState {
         self.clear_media_gen_progress();
         self.stop_inline_video_playback();
         self.composer_notice = None;
+        self.pending_reply = None;
         if let Some(cw) = self.coworker_by_id(bot_id) {
             self.computer.active_coworker = cw.name.clone();
         }
@@ -3444,6 +3462,7 @@ impl AppState {
         self.clear_media_gen_progress();
         self.stop_inline_video_playback();
         self.composer_notice = None;
+        self.pending_reply = None;
         let caps = self.active_capabilities_for_conversation(&new_id);
         self.sync_composer_for_capabilities(&caps);
         Some(new_id)
@@ -3547,6 +3566,7 @@ impl AppState {
             sender_bot_id: Some(event.from_bot_id),
             generated_media: None,
             attached_image_paths: Vec::new(),
+            reply_to: None,
         });
     }
 
@@ -3821,6 +3841,7 @@ impl AppState {
         self.clear_media_gen_progress();
         self.stop_inline_video_playback();
         self.composer_notice = None;
+        self.pending_reply = None;
         let caps = self.active_capabilities_for_conversation(&conv_id);
         self.sync_composer_for_capabilities(&caps);
         Some(conv_id)
@@ -5363,6 +5384,7 @@ mod tests {
                 sender_bot_id: None,
                 generated_media: None,
                 attached_image_paths: Vec::new(),
+                reply_to: None,
             }],
         );
         let mut migrated = AppState::bootstrap();
@@ -5988,6 +6010,7 @@ mod tests {
                 sender_bot_id: Some("cw-coding".into()),
                 generated_media: None,
                 attached_image_paths: Vec::new(),
+                reply_to: None,
             }],
         );
         // Real user message MUST preserve `cw-research`.
@@ -6005,6 +6028,7 @@ mod tests {
                 sender_bot_id: None,
                 generated_media: None,
                 attached_image_paths: Vec::new(),
+                reply_to: None,
             }],
         );
 
@@ -6925,6 +6949,7 @@ mod tests {
                     preview_frames: Vec::new(),
                 }),
                 attached_image_paths: Vec::new(),
+                reply_to: None,
             },
         );
         assert!(state.update_generated_video_preview(

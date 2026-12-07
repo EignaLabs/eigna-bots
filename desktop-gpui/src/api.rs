@@ -855,6 +855,15 @@ pub struct GeneratedMediaAsset {
     pub preview_frames: Vec<String>,
 }
 
+pub const MAX_REPLY_PREVIEW_CHARS: usize = 140;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReplyQuote {
+    pub message_id: String,
+    pub sender_label: String, // "You" or Bot name
+    pub preview: String,      // single-line trimmed preview <= 140 chars
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ChatMessage {
     pub id: String,
@@ -875,6 +884,62 @@ pub struct ChatMessage {
     pub generated_media: Option<GeneratedMediaAsset>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attached_image_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<ReplyQuote>,
+}
+
+/// Builds a compact single-line quote (`<= 140` chars) for replying to any Bot or User message.
+pub fn build_reply_quote(msg: &ChatMessage, bot_name: &str) -> ReplyQuote {
+    let sender_label = if msg.role == "user" {
+        "You".to_string()
+    } else {
+        let trimmed = bot_name.trim();
+        if trimmed.is_empty() {
+            "Bot".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    let collapsed = msg.content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let preview = if collapsed.is_empty() {
+        match msg.generated_media.as_ref().map(|m| m.kind) {
+            Some(GeneratedMediaKind::Video) => "Video".to_string(),
+            Some(GeneratedMediaKind::Image) => "Image".to_string(),
+            None if !msg.attached_image_paths.is_empty() => "Image".to_string(),
+            None => "Message".to_string(),
+        }
+    } else if collapsed.chars().count() > MAX_REPLY_PREVIEW_CHARS {
+        let cut: String = collapsed
+            .chars()
+            .take(MAX_REPLY_PREVIEW_CHARS - 1)
+            .collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        collapsed
+    };
+
+    ReplyQuote {
+        message_id: msg.id.clone(),
+        sender_label,
+        preview,
+    }
+}
+
+/// Prepends reply quote context to an outgoing model prompt while leaving stored message text clean.
+pub fn format_prompt_with_reply(prompt: &str, reply: Option<&ReplyQuote>) -> String {
+    let Some(quote) = reply else {
+        return prompt.to_string();
+    };
+    let clean = prompt.trim();
+    if clean.is_empty() {
+        format!("Replying to {}: \"{}\"", quote.sender_label, quote.preview)
+    } else {
+        format!(
+            "Replying to {}: \"{}\"\n\n{}",
+            quote.sender_label, quote.preview, clean
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1958,5 +2023,91 @@ mod tests {
         let (free_acc, free_plan) = parse_session_response_with_plan(switch_free).unwrap();
         assert_eq!(free_acc.org_slug, "free-org");
         assert_eq!(free_plan, None);
+    }
+
+    #[test]
+    fn builds_reply_quotes_for_user_and_bot_messages_and_formats_outbound_prompt() {
+        let long_text = format!("  First line\n\nSecond line {}  ", "word ".repeat(40));
+        let bot_msg = ChatMessage {
+            id: "m-10".into(),
+            role: "assistant".into(),
+            content: long_text,
+            timestamp: "Now".into(),
+            engine_label: None,
+            routing_receipt: None,
+            reasoning_content: None,
+            handoffs: Vec::new(),
+            sender_bot_id: None,
+            generated_media: None,
+            attached_image_paths: Vec::new(),
+            reply_to: None,
+        };
+        let bot_quote = build_reply_quote(&bot_msg, "Eigna");
+        assert_eq!(bot_quote.message_id, "m-10");
+        assert_eq!(bot_quote.sender_label, "Eigna");
+        assert!(!bot_quote.preview.contains('\n'));
+        assert!(bot_quote.preview.chars().count() <= MAX_REPLY_PREVIEW_CHARS);
+        assert!(bot_quote.preview.ends_with('…'));
+
+        let user_img_msg = ChatMessage {
+            id: "m-11".into(),
+            role: "user".into(),
+            content: "   ".into(),
+            timestamp: "Now".into(),
+            engine_label: None,
+            routing_receipt: None,
+            reasoning_content: None,
+            handoffs: Vec::new(),
+            sender_bot_id: None,
+            generated_media: None,
+            attached_image_paths: vec!["/tmp/photo.png".into()],
+            reply_to: None,
+        };
+        let user_quote = build_reply_quote(&user_img_msg, "Eigna");
+        assert_eq!(user_quote.sender_label, "You");
+        assert_eq!(user_quote.preview, "Image");
+
+        let video_msg = ChatMessage {
+            id: "m-12".into(),
+            role: "assistant".into(),
+            content: String::new(),
+            timestamp: "Now".into(),
+            engine_label: None,
+            routing_receipt: None,
+            reasoning_content: None,
+            handoffs: Vec::new(),
+            sender_bot_id: None,
+            generated_media: Some(GeneratedMediaAsset {
+                kind: GeneratedMediaKind::Video,
+                path: "/tmp/out.mp4".into(),
+                size: "480x832".into(),
+                seconds: Some(3),
+                prompt: "Ocean".into(),
+                model_id: "video-studio".into(),
+                poster_path: None,
+                preview_frames: Vec::new(),
+            }),
+            attached_image_paths: Vec::new(),
+            reply_to: None,
+        };
+        assert_eq!(build_reply_quote(&video_msg, "Studio").preview, "Video");
+
+        assert_eq!(
+            format_prompt_with_reply("Make it warmer", Some(&user_quote)),
+            "Replying to You: \"Image\"\n\nMake it warmer"
+        );
+        assert_eq!(format_prompt_with_reply("Plain", None), "Plain");
+
+        // Backward-compatible JSON deserialization when `reply_to` is omitted in older records.
+        let legacy_json = r#"{"id":"m-1","role":"user","content":"Hello","timestamp":"Now"}"#;
+        let parsed: ChatMessage = serde_json::from_str(legacy_json).expect("legacy parse");
+        assert_eq!(parsed.reply_to, None);
+
+        // Roundtrip with `reply_to` populated.
+        let mut with_reply = parsed;
+        with_reply.reply_to = Some(bot_quote.clone());
+        let encoded = serde_json::to_string(&with_reply).expect("encode with reply");
+        let decoded: ChatMessage = serde_json::from_str(&encoded).expect("decode with reply");
+        assert_eq!(decoded.reply_to, Some(bot_quote));
     }
 }

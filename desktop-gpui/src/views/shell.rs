@@ -2106,10 +2106,15 @@ impl EignaBotsShell {
             self.state.selected_coworker_id.clone()
         };
 
-        if chat::append_user_message_with_images(
+        let active_reply = self.state.pending_reply.take();
+        let dispatched_prompt =
+            crate::api::format_prompt_with_reply(&combined, active_reply.as_ref());
+
+        if chat::append_user_message_with_reply(
             &mut self.state,
             &bubble_content,
             attached_image_paths,
+            active_reply.clone(),
         )
         .is_none()
         {
@@ -2187,7 +2192,7 @@ impl EignaBotsShell {
             }
         });
         let decision = route_turn(&RouteRequest {
-            prompt: &combined,
+            prompt: &dispatched_prompt,
             active_coworker_id: &cw_id,
             auto_router_enabled: self.state.auto_router_enabled && !has_explicit_binding,
             eigna_only_mode: self.state.eigna_only_mode,
@@ -2228,13 +2233,15 @@ impl EignaBotsShell {
             &decision.target,
             self.state.effective_media_mode(&active_caps),
         ) {
-            let media_prompt = if media_mode.is_video_edit() {
+            let base_media_prompt = if media_mode.is_video_edit() {
                 raw_prompt.clone()
             } else if raw_prompt.is_empty() {
                 combined.clone()
             } else {
                 raw_prompt.clone()
             };
+            let media_prompt =
+                crate::api::format_prompt_with_reply(&base_media_prompt, active_reply.as_ref());
             let cancel = Arc::new(AtomicBool::new(false));
             self.active_run_cancel = Some(Arc::clone(&cancel));
             self.active_run_id = self.active_run_id.wrapping_add(1);
@@ -2447,6 +2454,7 @@ impl EignaBotsShell {
                                 sender_bot_id: Some(sender_bot_bg),
                                 generated_media: Some(asset),
                                 attached_image_paths: Vec::new(),
+                                reply_to: None,
                             }
                         }
                         Err(err) => {
@@ -2463,6 +2471,7 @@ impl EignaBotsShell {
                                 sender_bot_id: Some(sender_bot_bg),
                                 generated_media: None,
                                 attached_image_paths: Vec::new(),
+                                reply_to: None,
                             }
                         }
                     };
@@ -2520,7 +2529,7 @@ impl EignaBotsShell {
                     message_id: msg_id,
                     conversation_id: conv_id.clone(),
                     coworker_id: effective_cw_id.clone(),
-                    prompt: combined.clone(),
+                    prompt: dispatched_prompt.clone(),
                     sender_device_id: local_device.device_id.clone(),
                     target_device_id: target_device.device_id.clone(),
                     created_at: format!(
@@ -2598,6 +2607,7 @@ impl EignaBotsShell {
                                 sender_bot_id: Some(remote_sender_id),
                                 generated_media: None,
                                 attached_image_paths: Vec::new(),
+                                reply_to: None,
                             },
                         );
                         shell.persist_state();
@@ -2638,9 +2648,11 @@ impl EignaBotsShell {
         }
 
         let mut outbound_history = self.state.messages_for(&conv_id).to_vec();
-        if decision.sent_redacted {
-            if let Some(last_user) = outbound_history.iter_mut().rev().find(|m| m.role == "user") {
+        if let Some(last_user) = outbound_history.iter_mut().rev().find(|m| m.role == "user") {
+            if decision.sent_redacted {
                 last_user.content = decision.outbound_prompt.clone();
+            } else if active_reply.is_some() || combined != bubble_content {
+                last_user.content = dispatched_prompt.clone();
             }
         }
 
@@ -2685,6 +2697,7 @@ impl EignaBotsShell {
                         sender_bot_id: Some(effective_cw_id.clone()),
                         generated_media: None,
                         attached_image_paths: Vec::new(),
+                        reply_to: None,
                     },
                 );
                 self.persist_state();
@@ -2816,6 +2829,7 @@ impl EignaBotsShell {
                     sender_bot_id: Some(active_bot_id_for_handoffs.clone()),
                     generated_media: None,
                     attached_image_paths: Vec::new(),
+                    reply_to: None,
                 };
                 if succeeded
                     && target_is_external_harness
@@ -3422,18 +3436,39 @@ impl EignaBotsShell {
     }
 
     pub fn trigger_ref_image_attach(&mut self, cx: &mut Context<Self>) {
+        let scope_id = if self.state.route == Route::Home
+            || self.state.selected_conversation_id.trim().is_empty()
+        {
+            "home".to_string()
+        } else {
+            self.state.selected_conversation_id.clone()
+        };
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select reference image (.png, .jpg, .webp)".into()),
+            prompt: Some("Select reference image (.png, .jpg, .webp, .heic)".into()),
         });
         cx.spawn(async move |this, cx| {
             let picked = match receiver.await {
                 Ok(Ok(Some(paths))) => match paths.into_iter().next() {
                     Some(path) => cx
                         .background_executor()
-                        .spawn(async move { read_attached_file_for_composer(&path) })
+                        .spawn(async move {
+                            let name = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("image");
+                            if !is_image_attachment(name) {
+                                return Err(
+                                    "Select an image file (.png, .jpg, .webp, or .heic) as the reference frame."
+                                        .to_string(),
+                                );
+                            }
+                            let dir =
+                                crate::clipboard_media::workspace_attachments_dir(&scope_id)?;
+                            crate::clipboard_media::load_and_prepare_dropped_image(&path, &dir)
+                        })
                         .await
                         .map(Some),
                     None => Ok(None),
@@ -3443,37 +3478,18 @@ impl EignaBotsShell {
             };
             this.update(cx, |shell, cx| {
                 match picked {
-                    Ok(Some((name, snippet, path_str, ref_image_b64))) => {
-                        if !is_image_attachment(&name) {
-                            let err = "Select an image file (.png, .jpg, or .webp) as the reference frame."
-                                .to_string();
-                            shell.state.composer_notice = Some(err.clone());
-                            shell.state.status_banner = Some(err);
-                            cx.notify();
-                            return;
-                        }
+                    Ok(Some(img)) => {
                         let caps = shell.state.active_composer_capabilities();
-                        let has_ref_image = ref_image_b64.is_some();
-                        if shell
-                            .state
-                            .stage_attachment_with_capabilities(
-                                name.clone(),
-                                snippet,
-                                Some(path_str),
-                                ref_image_b64,
-                                &caps,
-                            )
-                            .is_ok()
-                        {
-                            let mode = shell.state.effective_media_mode(&caps);
-                            shell.state.status_banner = Some(
-                                if mode.is_some_and(MediaGenMode::is_video_edit) && has_ref_image {
-                                    format!("Attached {name} as target character photo.")
-                                } else {
-                                    format!("Attached {name} as reference image.")
-                                },
-                            );
-                        }
+                        let name = img.filename.clone();
+                        let mode = shell.state.effective_media_mode(&caps);
+                        shell.state.stage_pasted_image(img, &caps);
+                        shell.state.status_banner = Some(
+                            if mode.is_some_and(MediaGenMode::is_video_edit) {
+                                format!("Attached {name} as target character photo.")
+                            } else {
+                                format!("Attached {name} as reference image.")
+                            },
+                        );
                     }
                     Ok(None) => {}
                     Err(err) => {
@@ -3540,6 +3556,216 @@ impl EignaBotsShell {
                 cx.notify();
             })
             .ok();
+        })
+        .detach();
+    }
+
+    /// Handles native OS drag-and-drop (`gpui::ExternalPaths`) onto Home or Chat:
+    /// normalizes dropped Apple/raster images (including `.heic`/`.heif`/`.tiff` via macOS `sips`),
+    /// stages dropped driving videos for Motion/Swap, or attaches regular files cleanly.
+    pub fn handle_external_paths_drop(
+        &mut self,
+        paths: &gpui::ExternalPaths,
+        cx: &mut Context<Self>,
+    ) {
+        let dropped: Vec<std::path::PathBuf> = paths.paths().to_vec();
+        if dropped.is_empty() {
+            return;
+        }
+        let scope_id = if self.state.route == Route::Home
+            || self.state.selected_conversation_id.trim().is_empty()
+        {
+            "home".to_string()
+        } else {
+            self.state.selected_conversation_id.clone()
+        };
+        let supports_video_edit = self.state.active_composer_capabilities().video_edit;
+
+        enum DroppedOutcome {
+            Image(crate::clipboard_media::PreparedImage),
+            VideoRef(crate::clipboard_media::PreparedDroppedVideo),
+            File {
+                name: String,
+                snippet: String,
+                path_str: String,
+                ref_image_b64: Option<String>,
+            },
+        }
+
+        cx.spawn(async move |this, cx| {
+            let results: Vec<Result<DroppedOutcome, String>> = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut out = Vec::new();
+                    for path in dropped {
+                        match crate::clipboard_media::classify_dropped_path(&path) {
+                            crate::clipboard_media::DroppedFileKind::Image => {
+                                let res = crate::clipboard_media::workspace_attachments_dir(
+                                    &scope_id,
+                                )
+                                .and_then(|dir| {
+                                    crate::clipboard_media::load_and_prepare_dropped_image(
+                                        &path, &dir,
+                                    )
+                                })
+                                .map(DroppedOutcome::Image);
+                                out.push(res);
+                            }
+                            crate::clipboard_media::DroppedFileKind::Video => {
+                                if supports_video_edit {
+                                    out.push(
+                                        crate::clipboard_media::load_dropped_video(&path)
+                                            .map(DroppedOutcome::VideoRef),
+                                    );
+                                } else {
+                                    out.push(read_attached_file_for_composer(&path).map(
+                                        |(name, snippet, path_str, ref_image_b64)| {
+                                            DroppedOutcome::File {
+                                                name,
+                                                snippet,
+                                                path_str,
+                                                ref_image_b64,
+                                            }
+                                        },
+                                    ));
+                                }
+                            }
+                            crate::clipboard_media::DroppedFileKind::Other => {
+                                out.push(read_attached_file_for_composer(&path).map(
+                                    |(name, snippet, path_str, ref_image_b64)| {
+                                        DroppedOutcome::File {
+                                            name,
+                                            snippet,
+                                            path_str,
+                                            ref_image_b64,
+                                        }
+                                    },
+                                ));
+                            }
+                            crate::clipboard_media::DroppedFileKind::Unsupported => {
+                                out.push(Err(
+                                    "Folders cannot be attached. Drop an image, video, or file."
+                                        .into(),
+                                ));
+                            }
+                        }
+                    }
+                    out
+                })
+                .await;
+
+            this.update(cx, |shell, cx| {
+                let caps = shell.state.active_composer_capabilities();
+                let mut attached_any = false;
+                let mut last_err: Option<String> = None;
+                let mut last_status: Option<String> = None;
+
+                for item in results {
+                    match item {
+                        Ok(DroppedOutcome::Image(img)) => {
+                            let label =
+                                crate::clipboard_media::composer_image_display_label(&img.filename);
+                            let mode = shell.state.effective_media_mode(&caps);
+                            shell.state.stage_pasted_image(img, &caps);
+                            attached_any = true;
+                            last_status = Some(if mode.is_some_and(MediaGenMode::is_video_edit) {
+                                format!("Attached {label} as target character photo.")
+                            } else if mode == Some(MediaGenMode::Video) {
+                                format!("Attached {label} as video reference.")
+                            } else if mode == Some(MediaGenMode::Image) {
+                                format!("Attached {label} as reference image.")
+                            } else {
+                                format!("Attached {label}.")
+                            });
+                        }
+                        Ok(DroppedOutcome::VideoRef(vid)) => {
+                            let name = vid.filename.clone();
+                            shell.state.stage_reference_video(
+                                vid.filename,
+                                vid.path,
+                                vid.reference_video_b64,
+                            );
+                            if caps.video_edit
+                                && !shell
+                                    .state
+                                    .effective_media_mode(&caps)
+                                    .is_some_and(MediaGenMode::is_video_edit)
+                            {
+                                shell.state.media_gen_mode = MediaGenMode::Motion;
+                                shell.state.composer_media_mode_dismissed = false;
+                            }
+                            attached_any = true;
+                            last_status = Some(format!(
+                                "Attached {name} as driving reference video. Confirm performer consent to generate."
+                            ));
+                        }
+                        Ok(DroppedOutcome::File {
+                            name,
+                            snippet,
+                            path_str,
+                            ref_image_b64,
+                        }) => match shell.state.stage_attachment_with_capabilities(
+                            name.clone(),
+                            snippet,
+                            Some(path_str),
+                            ref_image_b64,
+                            &caps,
+                        ) {
+                            Ok(AttachmentRoute::ViaTools) => {
+                                attached_any = true;
+                                last_status = Some(format!("Attached {name} (Video · tools)."));
+                            }
+                            Ok(AttachmentRoute::Direct) => {
+                                attached_any = true;
+                                last_status = Some(format!("Attached {name} to draft."));
+                            }
+                            Err(err) => {
+                                last_err = Some(err);
+                            }
+                        },
+                        Err(err) => {
+                            last_err = Some(err);
+                        }
+                    }
+                }
+
+                if attached_any {
+                    if let Some(status) = last_status {
+                        shell.state.status_banner = Some(status.clone());
+                        shell.state.computer.recent_events.insert(0, status);
+                        shell.state.computer.recent_events.truncate(20);
+                    }
+                } else if let Some(err) = last_err {
+                    shell.state.composer_notice = Some(err.clone());
+                    shell.state.status_banner = Some(err);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Shows brief `"✓ Copied"` feedback on a message's Copy button before automatically clearing.
+    pub fn mark_message_copied(&mut self, msg_id: String, cx: &mut Context<Self>) {
+        self.state.copied_message_seq = self.state.copied_message_seq.wrapping_add(1);
+        let seq = self.state.copied_message_seq;
+        self.state.copied_message_id = Some(msg_id);
+        self.state.status_banner = Some("Copied.".into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .spawn(async move {
+                    std::thread::sleep(std::time::Duration::from_millis(1800));
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.state.copied_message_seq == seq {
+                    shell.state.copied_message_id = None;
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -4362,8 +4588,11 @@ impl EignaBotsShell {
         } else if ks.modifiers.secondary() && ks.key == "," {
             self.state.open_settings(SettingsTab::General);
             cx.notify();
-        } else if ks.key.eq_ignore_ascii_case("escape") && self.state.close_all_popovers() {
-            cx.notify();
+        } else if ks.key.eq_ignore_ascii_case("escape") {
+            let dismissed = self.state.close_all_popovers() || self.state.clear_pending_reply();
+            if dismissed {
+                cx.notify();
+            }
         }
     }
 }

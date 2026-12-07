@@ -7,12 +7,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Hard ceiling on raw clipboard image bytes read from the OS or local file (16 MiB).
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Hard ceiling on raw dropped image files read from disk (32 MiB).
+pub const MAX_DROPPED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+/// Intermediate ceiling for macOS `sips` PNG output decoded from a <= 32 MiB source before downscale.
+#[cfg(all(target_os = "macos", not(test)))]
+const MAX_CONVERTED_SIPS_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum width or height for persisted preview & upload images (preserving aspect ratio).
 pub const MAX_PREVIEW_IMAGE_DIMENSION: u32 = 2048;
 /// Maximum persisted PNG/JPEG byte length so base64 upload stays fast and under gateway caps.
 pub const MAX_PREVIEW_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
 static PASTE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Classification for local filesystem paths dropped onto the desktop window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DroppedFileKind {
+    Image,
+    Video,
+    Other,
+    Unsupported,
+}
 
 /// Raw image payload captured from the clipboard (GPUI `ClipboardEntry::Image`, Finder file copy,
 /// local image path paste, or macOS `NSPasteboard` fallback).
@@ -33,7 +47,7 @@ pub struct NormalizedClipboardImage {
     pub height: u32,
 }
 
-/// Persisted clipboard image ready to stage in `AppState` and forward as `reference_image_b64`.
+/// Persisted clipboard or dropped image ready to stage in `AppState` and forward as `reference_image_b64`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedPastedImage {
     pub filename: String,
@@ -44,6 +58,17 @@ pub struct PreparedPastedImage {
     pub width: u32,
     pub height: u32,
     pub byte_len: usize,
+}
+
+/// Alias matching drag-and-drop image preparation semantics.
+pub type PreparedImage = PreparedPastedImage;
+
+/// Validated dropped video ready to stage into `ref_video_*` for Motion Transfer / Character Swap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedDroppedVideo {
+    pub filename: String,
+    pub path: String,
+    pub reference_video_b64: String,
 }
 
 /// Strips an optional `data:<mime>;base64,` prefix so outgoing payloads always carry raw base64.
@@ -102,8 +127,24 @@ pub fn is_pasteable_image_extension(name_or_path: &str) -> bool {
         .trim();
     matches!(
         crate::engines::normalized_file_extension(trimmed).as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "heic" | "tif" | "tiff"
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "heic" | "heif" | "tif" | "tiff"
     )
+}
+
+/// Classifies a dropped filesystem path into `Image`, `Video`, `Other`, or `Unsupported`
+/// (directories, non-regular files, or missing paths).
+pub fn classify_dropped_path(path: &Path) -> DroppedFileKind {
+    if !path.is_file() {
+        return DroppedFileKind::Unsupported;
+    }
+    let ext = crate::engines::normalized_file_extension(&path.to_string_lossy());
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "heic" | "heif" | "tiff" | "tif" => {
+            DroppedFileKind::Image
+        }
+        "mp4" | "mov" | "m4v" | "webm" => DroppedFileKind::Video,
+        _ => DroppedFileKind::Other,
+    }
 }
 
 /// Returns true when `raw` is a single-line image filename or URL (for example Finder `Cmd+C`
@@ -294,7 +335,7 @@ fn mime_for_extension(name: &str) -> &'static str {
         "webp" => "image/webp",
         "gif" => "image/gif",
         "bmp" => "image/bmp",
-        "heic" => "image/heic",
+        "heic" | "heif" => "image/heic",
         "tif" | "tiff" => "image/tiff",
         _ => "image/png",
     }
@@ -313,12 +354,22 @@ pub fn normalize_clipboard_image(
     raw_bytes: &[u8],
     mime_hint: Option<&str>,
 ) -> Result<NormalizedClipboardImage, String> {
+    normalize_image_bytes_with_limit(raw_bytes, mime_hint, MAX_CLIPBOARD_IMAGE_BYTES, "paste")
+}
+
+fn normalize_image_bytes_with_limit(
+    raw_bytes: &[u8],
+    mime_hint: Option<&str>,
+    max_input_bytes: usize,
+    action_label: &str,
+) -> Result<NormalizedClipboardImage, String> {
     if raw_bytes.is_empty() {
-        return Err("Clipboard image is empty.".into());
+        return Err("Image is empty.".into());
     }
-    if raw_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+    if raw_bytes.len() > max_input_bytes {
+        let cap_mib = max_input_bytes / (1024 * 1024);
         return Err(format!(
-            "Clipboard image ({:.1} MiB) exceeds the 16 MiB paste limit.",
+            "Image ({:.1} MiB) exceeds the {cap_mib} MiB {action_label} limit.",
             raw_bytes.len() as f64 / (1024.0 * 1024.0)
         ));
     }
@@ -466,7 +517,26 @@ pub fn prepare_and_save_pasted_image(
     suggested_filename: Option<&str>,
     attachments_dir: &Path,
 ) -> Result<PreparedPastedImage, String> {
-    let normalized = normalize_clipboard_image(raw_bytes, mime_hint)?;
+    prepare_and_save_image_with_limit(
+        raw_bytes,
+        mime_hint,
+        suggested_filename,
+        attachments_dir,
+        MAX_CLIPBOARD_IMAGE_BYTES,
+        "paste",
+    )
+}
+
+fn prepare_and_save_image_with_limit(
+    raw_bytes: &[u8],
+    mime_hint: Option<&str>,
+    suggested_filename: Option<&str>,
+    attachments_dir: &Path,
+    max_input_bytes: usize,
+    action_label: &str,
+) -> Result<PreparedPastedImage, String> {
+    let normalized =
+        normalize_image_bytes_with_limit(raw_bytes, mime_hint, max_input_bytes, action_label)?;
     std::fs::create_dir_all(attachments_dir).map_err(|err| {
         format!(
             "Could not create attachments directory {}: {err}",
@@ -481,12 +551,8 @@ pub fn prepare_and_save_pasted_image(
     let seq = PASTE_SEQ.fetch_add(1, Ordering::Relaxed);
     let disk_name = format!("pasted-{ts}-{seq}.{}", normalized.extension);
     let path = attachments_dir.join(&disk_name);
-    std::fs::write(&path, &normalized.bytes).map_err(|err| {
-        format!(
-            "Could not save clipboard image to {}: {err}",
-            path.display()
-        )
-    })?;
+    std::fs::write(&path, &normalized.bytes)
+        .map_err(|err| format!("Could not save preview image to {}: {err}", path.display()))?;
 
     let display_filename = suggested_filename
         .map(str::trim)
@@ -519,6 +585,106 @@ pub fn prepare_and_save_pasted_image(
     })
 }
 
+/// Validates and loads a dropped local image file (`<= 32 MiB`), converting Apple formats
+/// (`.heic`, `.heif`, `.tiff`, `.tif`, `.bmp`) to PNG via `/usr/bin/sips` on macOS when needed,
+/// then normalizes (`<= 2048px`, `<= 4 MiB` PNG/JPEG) and saves a local preview file.
+pub fn load_and_prepare_dropped_image(
+    path: &Path,
+    attachments_dir: &Path,
+) -> Result<PreparedImage, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|err| format!("Could not read dropped image metadata: {err}"))?;
+    if !meta.is_file() {
+        return Err("Dropped item is not a regular image file.".into());
+    }
+    if meta.len() == 0 {
+        return Err("Dropped image file is empty.".into());
+    }
+    if meta.len() > MAX_DROPPED_IMAGE_BYTES as u64 {
+        return Err(format!(
+            "Dropped image ({:.1} MiB) exceeds the 32 MiB limit.",
+            meta.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+
+    let filename = path.file_name().and_then(|s| s.to_str());
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        let ext = crate::engines::normalized_file_extension(filename.unwrap_or(""));
+        if matches!(ext.as_str(), "heic" | "heif" | "tiff" | "tif") {
+            let png_bytes = convert_macos_file_to_png_via_sips(path)?;
+            return prepare_and_save_image_with_limit(
+                &png_bytes,
+                Some("image/png"),
+                filename,
+                attachments_dir,
+                MAX_CONVERTED_SIPS_BYTES,
+                "drop",
+            );
+        }
+    }
+
+    let raw_bytes =
+        std::fs::read(path).map_err(|err| format!("Could not read dropped image: {err}"))?;
+    let mime_hint = detect_image_mime_from_bytes(&raw_bytes)
+        .unwrap_or_else(|| mime_for_extension(filename.unwrap_or("")));
+
+    let direct_res = prepare_and_save_image_with_limit(
+        &raw_bytes,
+        Some(mime_hint),
+        filename,
+        attachments_dir,
+        MAX_DROPPED_IMAGE_BYTES,
+        "drop",
+    );
+    #[cfg(all(target_os = "macos", not(test)))]
+    if direct_res.is_err() {
+        if let Ok(png_bytes) = convert_macos_file_to_png_via_sips(path) {
+            return prepare_and_save_image_with_limit(
+                &png_bytes,
+                Some("image/png"),
+                filename,
+                attachments_dir,
+                MAX_CONVERTED_SIPS_BYTES,
+                "drop",
+            );
+        }
+    }
+    direct_res
+}
+
+/// Validates and base64-encodes a dropped video (`.mp4`, `.mov`, `.m4v`, `.webm`) reusing the
+/// same cap and container validation as `+ -> Add driving video`.
+pub fn load_dropped_video(path: &Path) -> Result<PreparedDroppedVideo, String> {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("video.mp4")
+        .to_string();
+    let meta = std::fs::metadata(path)
+        .map_err(|err| format!("Could not read metadata for {name}: {err}"))?;
+    if !meta.is_file() {
+        return Err("Dropped item is not a regular video file.".into());
+    }
+    if !crate::engines::is_supported_reference_video_extension(&name) {
+        return Err("Dropped video must be an .mp4, .mov, .m4v, or .webm file.".into());
+    }
+    if meta.len() > crate::executor::MAX_REFERENCE_VIDEO_BYTES as u64 {
+        return Err(format!(
+            "Dropped video ({:.1} MiB) exceeds the 28 MiB limit.",
+            meta.len() as f64 / (1024.0 * 1024.0)
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|err| format!("Could not read {name}: {err}"))?;
+    crate::executor::validate_reference_video_bytes(&bytes)?;
+    let reference_video_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(PreparedDroppedVideo {
+        filename: name,
+        path: path.to_string_lossy().to_string(),
+        reference_video_b64,
+    })
+}
+
 /// Human-friendly label shown next to the composer thumbnail preview card.
 pub fn composer_image_display_label(filename: &str) -> String {
     let trimmed = filename.trim();
@@ -535,7 +701,7 @@ ObjC.import("Foundation");
 ObjC.import("AppKit");
 
 function isImagePath(p) {
-  return /\.(png|jpe?g|webp|gif|bmp|heic|tiff?)$/i.test(p);
+  return /\.(png|jpe?g|webp|gif|bmp|heic|heif|tiff?)$/i.test(p);
 }
 
 function writePngFromImage(nsImg, outPath) {
@@ -559,11 +725,11 @@ function run(argv) {
     if (url && !url.isNil()) {
       var filePath = ObjC.unwrap(url.path);
       if (filePath && isImagePath(filePath)) {
-        if (/\.(heic|tiff?)$/i.test(filePath)) {
+        if (/\.(heic|heif|tiff?)$/i.test(filePath)) {
           var loaded = $.NSImage.alloc.initWithContentsOfFile($(filePath));
           if (writePngFromImage(loaded, outPath)) {
             var base = ObjC.unwrap($(filePath).lastPathComponent);
-            return "PNG:" + base.replace(/\.(heic|tiff?)$/i, ".png");
+            return "PNG:" + base.replace(/\.(heic|heif|tiff?)$/i, ".png");
           }
         }
         return "FILE:" + filePath;
@@ -627,17 +793,11 @@ function run(argv) {
 "#;
 
 #[cfg(all(target_os = "macos", not(test)))]
-fn run_osascript_jxa_bounded(script: &str, args: &[&str], timeout_secs: u64) -> Option<String> {
-    use std::process::{Command, Stdio};
+fn run_command_bounded(cmd: &mut std::process::Command, timeout_secs: u64) -> Option<Vec<u8>> {
+    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    let mut cmd = Command::new("/usr/bin/osascript");
-    cmd.arg("-l")
-        .arg("JavaScript")
-        .arg("-e")
-        .arg(script)
-        .args(args)
-        .stdin(Stdio::null())
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
@@ -650,7 +810,7 @@ fn run_osascript_jxa_bounded(script: &str, args: &[&str], timeout_secs: u64) -> 
                     return None;
                 }
                 let out = child.wait_with_output().ok()?;
-                return Some(String::from_utf8_lossy(&out.stdout).trim().to_string());
+                return Some(out.stdout);
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
@@ -667,6 +827,54 @@ fn run_osascript_jxa_bounded(script: &str, args: &[&str], timeout_secs: u64) -> 
             }
         }
     }
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn run_osascript_jxa_bounded(script: &str, args: &[&str], timeout_secs: u64) -> Option<String> {
+    let mut cmd = std::process::Command::new("/usr/bin/osascript");
+    cmd.arg("-l")
+        .arg("JavaScript")
+        .arg("-e")
+        .arg(script)
+        .args(args);
+    let stdout = run_command_bounded(&mut cmd, timeout_secs)?;
+    Some(String::from_utf8_lossy(&stdout).trim().to_string())
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn convert_macos_file_to_png_via_sips(src: &Path) -> Result<Vec<u8>, String> {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = PASTE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_out = std::env::temp_dir().join(format!(
+        "eigna-sips-out-{}-{ts}-{seq}.png",
+        std::process::id()
+    ));
+
+    let mut cmd = std::process::Command::new("/usr/bin/sips");
+    cmd.args(["-s", "format", "png"])
+        .arg(src)
+        .arg("--out")
+        .arg(&tmp_out);
+
+    let ok = run_command_bounded(&mut cmd, 8).is_some();
+    let res = if ok {
+        std::fs::read(&tmp_out)
+            .map_err(|err| format!("Could not read converted PNG from sips: {err}"))
+            .and_then(|bytes| {
+                if bytes.is_empty() {
+                    Err("sips produced an empty PNG.".into())
+                } else {
+                    Ok(bytes)
+                }
+            })
+    } else {
+        Err("Could not convert image to PNG with macOS sips.".into())
+    };
+    let _ = std::fs::remove_file(&tmp_out);
+    res
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
@@ -735,15 +943,21 @@ fn convert_macos_image_to_png(raw_bytes: &[u8]) -> Result<Vec<u8>, String> {
         std::process::id()
     ));
     std::fs::write(&tmp_in, raw_bytes)
-        .map_err(|err| format!("Could not stage clipboard image for conversion: {err}"))?;
-    let in_str = tmp_in.to_string_lossy().to_string();
-    let out_str = tmp_out.to_string_lossy().to_string();
-    let status = run_osascript_jxa_bounded(MACOS_CONVERT_TO_PNG_JXA, &[&in_str, &out_str], 6);
-    let res = if status.as_deref() == Some("OK") {
-        std::fs::read(&tmp_out)
-            .map_err(|err| format!("Could not read converted clipboard PNG: {err}"))
-    } else {
-        Err("Could not convert clipboard image to PNG.".into())
+        .map_err(|err| format!("Could not stage image for conversion: {err}"))?;
+    let res = match convert_macos_file_to_png_via_sips(&tmp_in) {
+        Ok(bytes) => Ok(bytes),
+        Err(_) => {
+            let in_str = tmp_in.to_string_lossy().to_string();
+            let out_str = tmp_out.to_string_lossy().to_string();
+            let status =
+                run_osascript_jxa_bounded(MACOS_CONVERT_TO_PNG_JXA, &[&in_str, &out_str], 6);
+            if status.as_deref() == Some("OK") {
+                std::fs::read(&tmp_out)
+                    .map_err(|err| format!("Could not read converted PNG: {err}"))
+            } else {
+                Err("Could not convert image to PNG.".into())
+            }
+        }
     };
     let _ = std::fs::remove_file(&tmp_in);
     let _ = std::fs::remove_file(&tmp_out);
@@ -891,5 +1105,114 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classifies_dropped_paths_for_apple_images_videos_files_and_directories() {
+        let dir =
+            std::env::temp_dir().join(format!("eigna-drop-classify-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let nested_dir = dir.join("folder.png");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+
+        let cases = [
+            ("photo.heic", DroppedFileKind::Image),
+            ("photo.heif", DroppedFileKind::Image),
+            ("shot.png", DroppedFileKind::Image),
+            ("portrait.jpg", DroppedFileKind::Image),
+            ("banner.webp", DroppedFileKind::Image),
+            ("scan.tiff", DroppedFileKind::Image),
+            ("scan2.tif", DroppedFileKind::Image),
+            ("IMG_001.HEIC", DroppedFileKind::Image),
+            ("SCREENSHOT.PNG", DroppedFileKind::Image),
+            ("clip.mp4", DroppedFileKind::Video),
+            ("capture.mov", DroppedFileKind::Video),
+            ("iphone.m4v", DroppedFileKind::Video),
+            ("web.webm", DroppedFileKind::Video),
+            ("brief.pdf", DroppedFileKind::Other),
+            ("notes.md", DroppedFileKind::Other),
+        ];
+
+        for (name, expected) in cases {
+            let file_path = dir.join(name);
+            std::fs::write(&file_path, b"mock").unwrap();
+            assert_eq!(
+                classify_dropped_path(&file_path),
+                expected,
+                "unexpected classification for {name}"
+            );
+        }
+
+        assert_eq!(
+            classify_dropped_path(&nested_dir),
+            DroppedFileKind::Unsupported
+        );
+        assert_eq!(
+            classify_dropped_path(&dir.join("missing.png")),
+            DroppedFileKind::Unsupported
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_and_prepares_dropped_image_and_stages_preview_state() {
+        let root =
+            std::env::temp_dir().join(format!("eigna-drop-image-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src_dir = root.join("src");
+        let attach_dir = root.join("attachments");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let png = make_mock_png(96, 64);
+        let dropped_file = src_dir.join("Screenshot 2026.PNG");
+        std::fs::write(&dropped_file, &png).unwrap();
+
+        let prepared =
+            load_and_prepare_dropped_image(&dropped_file, &attach_dir).expect("prepare drop");
+        assert!(prepared.path.exists());
+        assert_eq!(prepared.filename, "Screenshot 2026.PNG");
+        assert_eq!(prepared.mime, "image/png");
+        assert_eq!(prepared.width, 96);
+        assert_eq!(prepared.height, 64);
+        assert!(!prepared.reference_image_b64.starts_with("data:"));
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&prepared.reference_image_b64)
+                .expect("decode b64"),
+            png
+        );
+
+        let mut state = crate::state::AppState::bootstrap();
+        let caps = crate::engines::capabilities_for_model(
+            crate::engines::EngineKind::Eigna,
+            "video-studio",
+        );
+        let expected_path = prepared.path.clone();
+        let expected_b64 = prepared.reference_image_b64.clone();
+        state.stage_pasted_image(prepared, &caps);
+        assert_eq!(state.ref_image_path.as_ref(), Some(&expected_path));
+        assert_eq!(state.ref_image_name.as_deref(), Some("Screenshot 2026.PNG"));
+        assert_eq!(state.ref_image_b64.as_deref(), Some(expected_b64.as_str()));
+        assert!(state.composer_notice.is_none());
+
+        // Rejects directory as dropped image.
+        assert!(load_and_prepare_dropped_image(&src_dir, &attach_dir).is_err());
+
+        // Loads valid dropped MP4 video cleanly.
+        let vid_path = src_dir.join("drive.mov");
+        let mp4_bytes = b"\x00\x00\x00\x1cftypqt  \x00\x00\x02\x00qt  ";
+        std::fs::write(&vid_path, mp4_bytes).unwrap();
+        let vid = load_dropped_video(&vid_path).expect("load dropped video");
+        assert_eq!(vid.filename, "drive.mov");
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&vid.reference_video_b64)
+                .expect("decode video b64"),
+            mp4_bytes
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

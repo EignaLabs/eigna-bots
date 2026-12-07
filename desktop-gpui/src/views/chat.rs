@@ -1,6 +1,6 @@
 use crate::api::{
-    BotHandoffEvent, ChatMessage, EignaModelTier, GeneratedMediaAsset, GeneratedMediaKind,
-    HandoffKind, HandoffStatus, DEFAULT_EIGNA_MODEL_ID,
+    build_reply_quote, BotHandoffEvent, ChatMessage, EignaModelTier, GeneratedMediaAsset,
+    GeneratedMediaKind, HandoffKind, HandoffStatus, ReplyQuote, DEFAULT_EIGNA_MODEL_ID,
 };
 use crate::avatar::{derive_coworker_bot_dna, embedded_image_for};
 use crate::bot_spawner::SpawnDecision;
@@ -571,6 +571,7 @@ pub fn select_conversation(state: &mut AppState, conversation_id: &str) -> bool 
     state.clear_media_gen_progress();
     state.stop_inline_video_playback();
     state.composer_notice = None;
+    state.pending_reply = None;
     if let Some(cw) = state.coworker_by_id(&state.selected_coworker_id) {
         state.computer.active_coworker = cw.name.clone();
     }
@@ -600,6 +601,16 @@ pub fn append_user_message_with_images(
     raw_content: &str,
     attached_image_paths: Vec<String>,
 ) -> Option<ChatMessage> {
+    append_user_message_with_reply(state, raw_content, attached_image_paths, None)
+}
+
+/// Append a user message with optional attached/pasted image previews and reply quote metadata.
+pub fn append_user_message_with_reply(
+    state: &mut AppState,
+    raw_content: &str,
+    attached_image_paths: Vec<String>,
+    reply_to: Option<ReplyQuote>,
+) -> Option<ChatMessage> {
     let content = raw_content.trim();
     if content.is_empty() && attached_image_paths.is_empty() {
         return None;
@@ -624,6 +635,7 @@ pub fn append_user_message_with_images(
         sender_bot_id: None,
         generated_media: None,
         attached_image_paths,
+        reply_to,
     };
 
     state.push_message(&channel_id, message.clone());
@@ -648,6 +660,141 @@ pub fn append_user_message_with_images(
     }
 
     Some(message)
+}
+
+/// Compact reply quote block rendered inside both user and bot bubbles when `msg.reply_to` is set.
+pub fn render_reply_quote_chip(quote: &ReplyQuote, theme: &EignaBotsTheme) -> AnyElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .px_2p5()
+        .py_1p5()
+        .rounded(px(10.0))
+        .bg(theme.sunk)
+        .border_1()
+        .border_color(theme.hairline_subtle)
+        .flex()
+        .gap_2()
+        .child(
+            div()
+                .w(px(2.5))
+                .min_h(px(28.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(theme.accent),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.soft)
+                        .child(quote.sender_label.clone()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.muted)
+                        .child(quote.preview.clone()),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Composer reply preview bar rendered at the top of the Chat composer card when replying to a message.
+pub fn render_composer_reply_bar(
+    state: &AppState,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> Option<AnyElement> {
+    let quote = state.pending_reply.as_ref()?;
+    Some(
+        div()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .px_3()
+            .py_2()
+            .rounded(px(12.0))
+            .bg(theme.surface_1)
+            .border_1()
+            .border_color(theme.line)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2p5()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .w(px(2.5))
+                            .min_h(px(28.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(theme.accent),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.ink)
+                                    .child(format!("Replying to {}", quote.sender_label)),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.muted)
+                                    .child(quote.preview.clone()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("chat-clear-pending-reply")
+                    .flex_shrink_0()
+                    .size(px(22.0))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.sunk).text_color(theme.ink))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.muted)
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.state.clear_pending_reply();
+                        cx.notify();
+                    }))
+                    .child("×"),
+            )
+            .into_any_element(),
+    )
 }
 
 /// Shared composer attachment / clipboard image thumbnail preview rendered at the top of both
@@ -690,6 +837,7 @@ pub fn render_composer_attachment_preview(
             .as_ref()
             .is_some_and(|p| p.metadata().map(|m| m.len() > 0).unwrap_or(false));
 
+        let fallback_icon_color = theme.soft;
         return Some(
             div()
                 .w_full()
@@ -710,12 +858,27 @@ pub fn render_composer_attachment_preview(
                         .border_color(theme.line_strong)
                         .child(if has_preview_file {
                             img(preview_path.unwrap_or_default())
-                                .size_full()
+                                .size(px(64.0))
+                                .flex_shrink_0()
                                 .object_fit(ObjectFit::Cover)
+                                .with_fallback(move || {
+                                    div()
+                                        .size(px(64.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            svg()
+                                                .path("icons/image.svg")
+                                                .size(px(22.0))
+                                                .text_color(fallback_icon_color),
+                                        )
+                                        .into_any_element()
+                                })
                                 .into_any_element()
                         } else {
                             div()
-                                .size_full()
+                                .size(px(64.0))
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -3264,18 +3427,24 @@ pub fn render_chat(
                             }))
                             .child(
                                 img(std::path::PathBuf::from(img_path))
-                                    .size_full()
+                                    .size(px(140.0))
+                                    .flex_shrink_0()
                                     .object_fit(ObjectFit::Cover),
                             )
                             .into_any_element()
                     })
                     .collect();
+                let user_reply_quote = build_reply_quote(msg, cw_name);
+                let user_has_copyable_text = !safe_text.trim().is_empty();
+                let user_copy_text = msg.content.clone();
+                let user_msg_id_copy = msg.id.clone();
+                let user_is_copied = state.copied_message_id.as_deref() == Some(msg.id.as_str());
 
                 div()
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_1p5()
                     .child(
                         div().w_full().flex().justify_end().child(
                             div()
@@ -3290,6 +3459,9 @@ pub fn render_chat(
                                 .flex()
                                 .flex_col()
                                 .gap_2()
+                                .when_some(msg.reply_to.as_ref(), |bubble, quote| {
+                                    bubble.child(render_reply_quote_chip(quote, theme))
+                                })
                                 .when(!user_image_thumbs.is_empty(), |bubble| {
                                     bubble.child(
                                         div()
@@ -3306,14 +3478,83 @@ pub fn render_chat(
                                 }),
                         ),
                     )
+                    // Subtle right-aligned Reply & Copy actions below the user bubble
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_end()
+                            .items_center()
+                            .gap_2()
+                            .pr_1()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("msg-reply-{}", msg.id)))
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .text_color(theme.muted)
+                                    .hover(|s| s.bg(theme.sunk).text_color(theme.ink))
+                                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                                        this.state.set_pending_reply(user_reply_quote.clone());
+                                        let composer = this.chat_composer.clone();
+                                        composer.read(cx).focus(window);
+                                        cx.notify();
+                                    }))
+                                    .child("Reply"),
+                            )
+                            .when(user_has_copyable_text, |row| {
+                                row.child(
+                                    div()
+                                        .id(SharedString::from(format!("msg-copy-{}", msg.id)))
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(if user_is_copied {
+                                            theme.ok_bg
+                                        } else {
+                                            gpui::rgba(0x00000000)
+                                        })
+                                        .text_color(if user_is_copied {
+                                            theme.ok_ink
+                                        } else {
+                                            theme.muted
+                                        })
+                                        .hover(|s| s.bg(theme.sunk).text_color(theme.ink))
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                user_copy_text.clone(),
+                                            ));
+                                            this.mark_message_copied(user_msg_id_copy.clone(), cx);
+                                        }))
+                                        .child(if user_is_copied { "✓ Copied" } else { "Copy" }),
+                                )
+                            }),
+                    )
                     .when(!handoff_cards.is_empty(), |el| {
                         el.child(div().flex().flex_col().gap_2().children(handoff_cards))
                     })
                     .into_any_element()
             } else {
                 let copy_text = msg.content.clone();
+                let msg_id_copy = msg.id.clone();
+                let is_copied = state.copied_message_id.as_deref() == Some(msg.id.as_str());
                 let msg_id_helpful = msg.id.clone();
                 let is_helpful = state.helpful_message_ids.contains(&msg.id);
+                let reply_bot_name = msg
+                    .sender_bot_id
+                    .as_deref()
+                    .and_then(|sid| state.coworker_by_id(sid).map(|b| b.name.as_str()))
+                    .unwrap_or(cw_name);
+                let bot_reply_quote = build_reply_quote(msg, reply_bot_name);
+                let bot_shows_text = msg.generated_media.is_none()
+                    || (!safe_text.trim().is_empty()
+                        && !safe_text.contains("/Users/")
+                        && !safe_text.contains(".config/eigna"));
+                let bot_has_copyable_text = bot_shows_text && !safe_text.trim().is_empty();
                 let prev_prompt = messages[..idx]
                     .iter()
                     .rev()
@@ -3519,26 +3760,23 @@ pub fn render_chat(
                                 }),
                         )
                     })
+                    .when_some(msg.reply_to.as_ref(), |el, quote| {
+                        el.child(render_reply_quote_chip(quote, theme))
+                    })
                     .when(!handoff_cards.is_empty(), |el| {
                         el.child(div().flex().flex_col().gap_2().children(handoff_cards))
                     })
-                    .when(
-                        msg.generated_media.is_none()
-                            || (!safe_text.trim().is_empty()
-                                && !safe_text.contains("/Users/")
-                                && !safe_text.contains(".config/eigna")),
-                        |el| {
-                            el.child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .text_sm()
-                                    .line_height(px(22.0))
-                                    .text_color(theme.ink)
-                                    .child(safe_text),
-                            )
-                        },
-                    )
+                    .when(bot_shows_text, |el| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_sm()
+                                .line_height(px(22.0))
+                                .text_color(theme.ink)
+                                .child(safe_text),
+                        )
+                    })
                     .when_some(msg.generated_media.as_ref(), |el, asset| {
                         el.child(render_generated_media_card(
                             &msg.id, asset, state, theme, cx,
@@ -3554,7 +3792,7 @@ pub fn render_chat(
                                 .children(file_chips),
                         )
                     })
-                    // Live wired action buttons: Copy, Helpful, Add to auto-learning
+                    // Live wired action buttons: Reply, Copy (for text), Helpful, Save
                     .child(
                         div()
                             .flex()
@@ -3563,22 +3801,49 @@ pub fn render_chat(
                             .text_xs()
                             .child(
                                 div()
-                                    .id(SharedString::from(format!("msg-copy-{}", msg.id)))
+                                    .id(SharedString::from(format!("msg-reply-{}", msg.id)))
                                     .px_2()
                                     .py(px(2.0))
                                     .rounded_md()
                                     .cursor_pointer()
                                     .text_color(theme.muted)
                                     .hover(|s| s.bg(theme.sunk).text_color(theme.ink))
-                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_text.clone(),
-                                        ));
-                                        this.state.status_banner = Some("Copied.".into());
+                                    .on_click(cx.listener(move |this, _ev, window, cx| {
+                                        this.state.set_pending_reply(bot_reply_quote.clone());
+                                        let composer = this.chat_composer.clone();
+                                        composer.read(cx).focus(window);
                                         cx.notify();
                                     }))
-                                    .child("Copy"),
+                                    .child("Reply"),
                             )
+                            .when(bot_has_copyable_text, |row| {
+                                row.child(
+                                    div()
+                                        .id(SharedString::from(format!("msg-copy-{}", msg.id)))
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(if is_copied {
+                                            theme.ok_bg
+                                        } else {
+                                            gpui::rgba(0x00000000)
+                                        })
+                                        .text_color(if is_copied {
+                                            theme.ok_ink
+                                        } else {
+                                            theme.muted
+                                        })
+                                        .hover(|s| s.bg(theme.sunk).text_color(theme.ink))
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                copy_text.clone(),
+                                            ));
+                                            this.mark_message_copied(msg_id_copy.clone(), cx);
+                                        }))
+                                        .child(if is_copied { "✓ Copied" } else { "Copy" }),
+                                )
+                            })
                             .child(
                                 div()
                                     .id(SharedString::from(format!("msg-helpful-{}", msg.id)))
@@ -4991,14 +5256,20 @@ pub fn render_chat(
     };
 
     let right_panel_open = state.right_panel_open;
+    let pane_drop_bg = with_alpha(theme.accent, 0.04);
 
     let center_chat_col = div()
+        .id("chat-drop-zone")
         .relative()
         .flex_1()
         .min_w_0()
         .h_full()
         .flex()
         .flex_col()
+        .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(pane_drop_bg))
+        .on_drop(cx.listener(|this, paths: &gpui::ExternalPaths, _window, cx| {
+            this.handle_external_paths_drop(paths, cx);
+        }))
         // Top conversation header bar
         .child(
             div()
@@ -5981,10 +6252,13 @@ pub fn render_chat(
                         theme,
                         cx,
                     );
+                    let composer_reply_bar = render_composer_reply_bar(state, theme, cx);
                     let progress_note = is_carrying_turn
                         .then(|| state.media_gen_progress.clone())
                         .flatten();
                     let composer_notice = state.composer_notice.clone();
+                    let drop_accent = theme.accent;
+                    let drop_bg = theme.surface_3;
 
                     let send_circle = div()
                         .id("chat-send-circle")
@@ -6027,6 +6301,7 @@ pub fn render_chat(
                         .items_center()
                         .child(
                             div()
+                                .id("chat-composer-card")
                                 .w_full()
                                 .min_w_0()
                                 .flex_shrink_0()
@@ -6037,6 +6312,14 @@ pub fn render_chat(
                                 .border_1()
                                 .border_color(theme.line)
                                 .hover(|s| s.border_color(theme.line_strong))
+                                .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
+                                    style.border_color(drop_accent).bg(drop_bg)
+                                })
+                                .on_drop(cx.listener(
+                                    |this, paths: &gpui::ExternalPaths, _window, cx| {
+                                        this.handle_external_paths_drop(paths, cx);
+                                    },
+                                ))
                                 .flex()
                                 .flex_col()
                                 .gap_2p5()
@@ -6079,6 +6362,7 @@ pub fn render_chat(
                                             ),
                                     )
                                 })
+                                .when_some(composer_reply_bar, |el, bar| el.child(bar))
                                 .when_some(video_edit_strip, |el, strip| el.child(strip))
                                 .when_some(attachment_preview, |el, preview| el.child(preview))
                                 .child(shell.chat_composer.clone())
@@ -6896,5 +7180,91 @@ mod tests {
             bubble_slice[..text_branch_start].contains("user_image_thumbs"),
             "user bubble must keep thumbnail container alongside horizontal text"
         );
+    }
+
+    #[test]
+    fn chat_and_home_wire_external_paths_drop_and_explicit_64px_composer_preview() {
+        let chat_src = include_str!("chat.rs");
+        let home_src = include_str!("home.rs");
+
+        for (name, src) in [("chat.rs", chat_src), ("home.rs", home_src)] {
+            assert!(
+                src.contains("drag_over::<gpui::ExternalPaths>"),
+                "{name} must style ExternalPaths drag-over state"
+            );
+            assert!(
+                src.contains("handle_external_paths_drop"),
+                "{name} must wire ExternalPaths on_drop handler"
+            );
+        }
+
+        let preview_start = chat_src
+            .find("pub fn render_composer_attachment_preview(")
+            .expect("render_composer_attachment_preview must exist");
+        let preview_slice = &chat_src[preview_start..preview_start + 3200];
+        assert!(
+            preview_slice.contains("img(preview_path.unwrap_or_default())")
+                && preview_slice.contains(".size(px(64.0))"),
+            "composer attachment thumbnail must paint gpui::img with explicit concrete 64px bounds"
+        );
+    }
+
+    #[test]
+    fn reply_to_user_and_bot_messages_preserves_clean_content_and_clears_on_switch() {
+        let mut state = AppState::bootstrap();
+        let conv_id = state.selected_conversation_id.clone();
+
+        // 1. User message followed by Bot message.
+        let user_msg = append_user_message(&mut state, "Draft launch checklist").expect("user msg");
+        let bot_msg = ChatMessage {
+            id: "m-2".into(),
+            role: "assistant".into(),
+            content: "Here is the 3-step launch checklist.".into(),
+            timestamp: "Now".into(),
+            engine_label: Some("Eigna".into()),
+            routing_receipt: None,
+            reasoning_content: None,
+            handoffs: Vec::new(),
+            sender_bot_id: Some("cw-general".into()),
+            generated_media: None,
+            attached_image_paths: Vec::new(),
+            reply_to: None,
+        };
+        state.push_message(&conv_id, bot_msg.clone());
+
+        // 2. Replying to a Bot message sets pending_reply and embeds quote on sent user message.
+        let bot_quote = build_reply_quote(&bot_msg, "Eigna");
+        state.set_pending_reply(bot_quote.clone());
+        assert_eq!(state.pending_reply.as_ref(), Some(&bot_quote));
+
+        let taken = state.pending_reply.take();
+        let sent =
+            append_user_message_with_reply(&mut state, "Expand step 2", Vec::new(), taken.clone())
+                .expect("reply sent");
+        assert_eq!(sent.content, "Expand step 2");
+        assert_eq!(sent.reply_to.as_ref(), Some(&bot_quote));
+        assert_eq!(
+            crate::api::format_prompt_with_reply(&sent.content, sent.reply_to.as_ref()),
+            "Replying to Eigna: \"Here is the 3-step launch checklist.\"\n\nExpand step 2"
+        );
+
+        // 3. Replying to own User message labels sender as "You" and clears on conversation switch.
+        let self_quote = build_reply_quote(&user_msg, "Eigna");
+        assert_eq!(self_quote.sender_label, "You");
+        state.set_pending_reply(self_quote);
+        assert!(state.pending_reply.is_some());
+
+        let other_conv = state.create_conversation("cw-general", Some("Second".into()));
+        assert!(state.pending_reply.is_none());
+
+        state.set_pending_reply(bot_quote);
+        assert!(select_conversation(&mut state, &conv_id));
+        assert!(state.pending_reply.is_none());
+        assert!(select_conversation(&mut state, &other_conv));
+
+        // 4. Both User and Bot messages wire Reply + Copy controls in chat.rs.
+        let chat_src = include_str!("chat.rs");
+        assert!(chat_src.matches("\"msg-reply-{}\"").count() >= 2);
+        assert!(chat_src.matches("\"msg-copy-{}\"").count() >= 2);
     }
 }

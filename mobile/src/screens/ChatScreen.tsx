@@ -4,9 +4,11 @@ import {
   Image,
   KeyboardAvoidingView,
   Linking,
+  NativeModules,
   Platform,
   Pressable,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
   View,
@@ -21,6 +23,7 @@ import {
   AppState,
   botDevicePlacement,
   BotHandoffEvent,
+  buildReplyQuote,
   compactReceiptLabel,
   CoWorkerModelChoice,
   effectiveBindingForConversation,
@@ -33,6 +36,7 @@ import {
   parseProgressPercent,
   pendingApprovalsForConversation,
   pendingSpawnProposalsForConversation,
+  ReplyQuote,
   skeletonStatusLabel,
 } from "../lib/appState";
 import { resolveActiveModelId, resolveEffortEngineKind } from "../lib/effortBar";
@@ -71,6 +75,7 @@ export interface SendMessageOptions {
   referenceVideoB64?: string | null;
   consentConfirmed?: boolean;
   keepSourceAudio?: boolean;
+  replyTo?: ReplyQuote | null;
 }
 
 interface ChatScreenProps {
@@ -137,6 +142,9 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   const [liveDuplexActive, setLiveDuplexActive] = useState(false);
   const [voiceDictationActive, setVoiceDictationActive] = useState(false);
   const [composerNotice, setComposerNotice] = useState<string | null>(null);
+  const [pendingReply, setPendingReply] = useState<ReplyQuote | null>(null);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [expandedThinking, setExpandedThinking] = useState<
     Record<string, boolean>
   >({});
@@ -239,9 +247,79 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   };
 
   useEffect(() => {
+    setPendingReply(null);
+  }, [activeConvId]);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current) {
+        clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyMessageText = (msgId: string, text: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    const markCopied = () => {
+      setCopiedMsgId(msgId);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = setTimeout(() => setCopiedMsgId(null), 1800);
+    };
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function"
+    ) {
+      void navigator.clipboard.writeText(text).then(markCopied, markCopied);
+      return;
+    }
+    if (
+      typeof document !== "undefined" &&
+      typeof document.execCommand === "function"
+    ) {
+      const el = document.createElement("textarea");
+      el.value = text;
+      el.style.position = "fixed";
+      el.style.opacity = "0";
+      document.body.appendChild(el);
+      el.select();
+      try {
+        document.execCommand("copy");
+      } catch {
+        // ignore fallback copy errors
+      }
+      document.body.removeChild(el);
+      markCopied();
+      return;
+    }
+    if (
+      NativeModules?.Clipboard &&
+      typeof NativeModules.Clipboard.setString === "function"
+    ) {
+      NativeModules.Clipboard.setString(text);
+      markCopied();
+      return;
+    }
+    void Share.share({ message: text }).then(markCopied, () => {});
+  };
+
+  useEffect(() => {
     if (typeof window === "undefined" || typeof FileReader === "undefined") {
       return;
     }
+    const stageImageFile = (file: File) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string") {
+          stageReferenceImageDataUrl(
+            reader.result,
+            file.name || `pasted-${Date.now()}.png`
+          );
+        }
+      };
+      reader.readAsDataURL(file);
+    };
     const onPaste = (event: Event) => {
       const clipEvent = event as ClipboardEvent;
       const items = clipEvent.clipboardData?.items;
@@ -251,23 +329,39 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         if (item.type.startsWith("image/")) {
           const file = item.getAsFile();
           if (!file) continue;
-          const reader = new FileReader();
-          reader.onload = () => {
-            if (typeof reader.result === "string") {
-              stageReferenceImageDataUrl(
-                reader.result,
-                file.name || `pasted-${Date.now()}.png`
-              );
-            }
-          };
-          reader.readAsDataURL(file);
+          stageImageFile(file);
           clipEvent.preventDefault();
           break;
         }
       }
     };
+    const onDragOver = (event: Event) => {
+      const dragEvent = event as DragEvent;
+      if (dragEvent.dataTransfer?.types?.includes("Files")) {
+        dragEvent.preventDefault();
+      }
+    };
+    const onDrop = (event: Event) => {
+      const dragEvent = event as DragEvent;
+      const files = dragEvent.dataTransfer?.files;
+      if (!files || files.length === 0) return;
+      for (let i = 0; i < files.length; i += 1) {
+        const file = files[i];
+        if (file.type.startsWith("image/")) {
+          stageImageFile(file);
+          dragEvent.preventDefault();
+          break;
+        }
+      }
+    };
     window.addEventListener("paste", onPaste);
-    return () => window.removeEventListener("paste", onPaste);
+    window.addEventListener("dragover", onDragOver);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("paste", onPaste);
+      window.removeEventListener("dragover", onDragOver);
+      window.removeEventListener("drop", onDrop);
+    };
   }, []);
 
   const handlePickReferenceImage = () => {
@@ -305,6 +399,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       referenceVideoB64: refVideoB64,
       consentConfirmed: performerConsentConfirmed,
       keepSourceAudio,
+      replyTo: pendingReply,
     };
     if (activeMediaMode && isVideoEditMode(activeMediaMode)) {
       const check = validateVideoEditSubmission({
@@ -318,6 +413,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       }
       setComposerNotice(null);
       setDraft("");
+      setPendingReply(null);
       clearReferenceImage();
       setRefVideoName(null);
       setRefVideoB64(null);
@@ -332,6 +428,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     if (!clean && !refImageB64) return;
     setComposerNotice(null);
     setDraft("");
+    setPendingReply(null);
     clearReferenceImage();
     onSendMessage(clean || "Reference image", sendOptions);
   };
@@ -829,7 +926,45 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         {/* Messages */}
         <View style={styles.messagesWrap}>
           {messages.map((msg) => {
+            const renderReplyQuote = (quote?: ReplyQuote) => {
+              if (!quote) return null;
+              return (
+                <View
+                  style={[
+                    styles.replyQuoteBox,
+                    {
+                      backgroundColor: theme.surface1,
+                      borderColor: theme.hairlineSubtle,
+                    },
+                  ]}
+                >
+                  <View
+                    style={[
+                      styles.replyQuoteStripe,
+                      { backgroundColor: theme.accent },
+                    ]}
+                  />
+                  <View style={styles.replyQuoteBody}>
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.replyQuoteSender, { color: theme.soft }]}
+                    >
+                      {quote.senderLabel}
+                    </Text>
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.replyQuotePreview, { color: theme.muted }]}
+                    >
+                      {quote.preview}
+                    </Text>
+                  </View>
+                </View>
+              );
+            };
+
             if (msg.role === "user") {
+              const userHasText = msg.content.trim().length > 0;
+              const isUserCopied = copiedMsgId === msg.id;
               return (
                 <View key={msg.id} style={styles.userBlock}>
                   <View style={styles.userRow}>
@@ -839,6 +974,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                         { backgroundColor: theme.sunk },
                       ]}
                     >
+                      {renderReplyQuote(msg.replyTo)}
                       {msg.attachedImageUris && msg.attachedImageUris.length > 0 ? (
                         <View style={styles.userAttachedImagesRow}>
                           {msg.attachedImageUris.map((uri, imgIdx) => (
@@ -854,10 +990,46 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                           ))}
                         </View>
                       ) : null}
-                      <Text style={[styles.messageText, { color: theme.ink }]}>
-                        {msg.content}
-                      </Text>
+                      {userHasText ? (
+                        <Text style={[styles.messageText, { color: theme.ink }]}>
+                          {msg.content}
+                        </Text>
+                      ) : null}
                     </View>
+                  </View>
+                  <View style={styles.userActionsRow}>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() =>
+                        setPendingReply(buildReplyQuote(msg, activeCw.name))
+                      }
+                      style={styles.msgActionBtn}
+                    >
+                      <Text
+                        style={[styles.msgActionText, { color: theme.muted }]}
+                      >
+                        Reply
+                      </Text>
+                    </Pressable>
+                    {userHasText ? (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => handleCopyMessageText(msg.id, msg.content)}
+                        style={[
+                          styles.msgActionBtn,
+                          isUserCopied ? { backgroundColor: theme.okBg } : null,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.msgActionText,
+                            { color: isUserCopied ? theme.okInk : theme.muted },
+                          ]}
+                        >
+                          {isUserCopied ? "✓ Copied" : "Copy"}
+                        </Text>
+                      </Pressable>
+                    ) : null}
                   </View>
                   {renderHandoffs(msg.handoffs)}
                 </View>
@@ -985,6 +1157,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                   </View>
                 ) : null}
 
+                {renderReplyQuote(msg.replyTo)}
                 {renderHandoffs(msg.handoffs)}
 
                 {!msg.generatedMedia ||
@@ -999,6 +1172,50 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 {renderGeneratedMedia(msg.generatedMedia)}
 
                 <View style={styles.msgActions}>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() =>
+                      setPendingReply(
+                        buildReplyQuote(msg, senderBot?.name ?? activeCw.name)
+                      )
+                    }
+                    style={styles.msgActionBtn}
+                  >
+                    <Text
+                      style={[styles.msgActionText, { color: theme.muted }]}
+                    >
+                      Reply
+                    </Text>
+                  </Pressable>
+                  {msg.content.trim().length > 0 &&
+                  (!msg.generatedMedia ||
+                    (!msg.content.includes("/Users/") &&
+                      !msg.content.includes(".config/eigna"))) ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => handleCopyMessageText(msg.id, msg.content)}
+                      style={[
+                        styles.msgActionBtn,
+                        copiedMsgId === msg.id
+                          ? { backgroundColor: theme.okBg }
+                          : null,
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.msgActionText,
+                          {
+                            color:
+                              copiedMsgId === msg.id
+                                ? theme.okInk
+                                : theme.muted,
+                          },
+                        ]}
+                      >
+                        {copiedMsgId === msg.id ? "✓ Copied" : "Copy"}
+                      </Text>
+                    </Pressable>
+                  ) : null}
                   <Pressable
                     onPress={() => onToggleHelpful(msg.id)}
                     style={[
@@ -1336,6 +1553,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           value={draft}
           onChangeText={setDraft}
           onSubmit={handleSend}
+          replyTo={pendingReply}
+          onClearReply={() => setPendingReply(null)}
           placeholder={
             activeGroup
               ? `Message ${activeGroup.name} (use @Bot)...`
@@ -2054,5 +2273,38 @@ const styles = StyleSheet.create({
   skeletonFill: {
     height: "100%",
     borderRadius: 999,
+  },
+  userActionsRow: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    alignItems: "center",
+    gap: 8,
+    paddingRight: 4,
+  },
+  replyQuoteBox: {
+    flexDirection: "row",
+    alignItems: "stretch",
+    gap: 8,
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    borderRadius: 10,
+    borderWidth: 1,
+  },
+  replyQuoteStripe: {
+    width: 2.5,
+    borderRadius: 999,
+  },
+  replyQuoteBody: {
+    flex: 1,
+    minWidth: 0,
+    gap: 1,
+  },
+  replyQuoteSender: {
+    fontFamily: FONTS.semibold,
+    fontSize: 11,
+  },
+  replyQuotePreview: {
+    fontFamily: FONTS.regular,
+    fontSize: 12,
   },
 });

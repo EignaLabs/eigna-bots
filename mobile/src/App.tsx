@@ -51,6 +51,7 @@ import {
   dismissSpawnProposal,
   effectiveBindingForConversation,
   effectiveModelLabelForConversation,
+  formatPromptWithReply,
   loadCoworkerPreferences,
   loadMorePlugins,
   loadUiFontPreference,
@@ -1124,19 +1125,29 @@ const AppShell: React.FC<{
       ? [options.referenceImageUri]
       : undefined;
 
+    const activeReply = options?.replyTo ?? null;
+    const outboundPrompt = formatPromptWithReply(text, activeReply);
+
     const userMsg = {
       id: `m-u-${Date.now()}`,
       role: "user" as const,
       content: text,
       timestamp: "Now",
       ...(attachedImageUris ? { attachedImageUris } : {}),
+      ...(activeReply ? { replyTo: activeReply } : {}),
     };
 
     const existingMsgs = state.messagesByConversation[convId] ?? [];
-    const nextHistory = [...existingMsgs, userMsg].map((m) => ({
-      role: m.role,
-      content: m.content,
-    }));
+    const nextHistory = [
+      ...existingMsgs.map((m) => ({
+        role: m.role,
+        content: m.content,
+      })),
+      {
+        role: userMsg.role,
+        content: outboundPrompt,
+      },
+    ];
 
     const spawnProposal = cw.isOrchestrator
       ? buildSpawnProposal(
@@ -1206,7 +1217,7 @@ const AppShell: React.FC<{
             ? await generateEignaImage({
                 gatewayUrl: state.gatewayUrl,
                 modelId,
-                prompt: text,
+                prompt: outboundPrompt,
                 size: "1024x1024",
                 referenceImageB64: options?.referenceImageB64 ?? undefined,
                 sessionCookie: state.sessionCookie,
@@ -1216,7 +1227,7 @@ const AppShell: React.FC<{
             : await generateEignaVideo({
                 gatewayUrl: state.gatewayUrl,
                 modelId,
-                prompt: text,
+                prompt: outboundPrompt,
                 size: options?.videoSize ?? "480x832",
                 seconds: options?.videoSeconds ?? 3,
                 mode: videoWireModeForMediaMode(resolvedMediaMode),

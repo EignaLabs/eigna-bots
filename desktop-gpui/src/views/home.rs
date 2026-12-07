@@ -490,8 +490,13 @@ pub fn render_home(
 
     let home_active_caps = state.active_capabilities_for_coworker(&state.selected_coworker_id);
     let home_active_media_mode = state.effective_media_mode(&home_active_caps);
+    let home_pane_drop_bg = gpui::Rgba {
+        a: 0.04,
+        ..theme.accent
+    };
 
     div()
+        .id("home-drop-zone")
         .relative()
         .size_full()
         .flex()
@@ -500,6 +505,12 @@ pub fn render_home(
         .justify_center()
         .px_8()
         .py_6()
+        .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| style.bg(home_pane_drop_bg))
+        .on_drop(
+            cx.listener(|this, paths: &gpui::ExternalPaths, _window, cx| {
+                this.handle_external_paths_drop(paths, cx);
+            }),
+        )
         .child(
             div()
                 .w_full()
@@ -677,6 +688,8 @@ pub fn render_home(
                         }))
                         .child("↑");
 
+                    let drop_accent = theme.accent;
+                    let drop_bg = theme.surface_3;
                     div()
                         .w_full()
                         .min_w_0()
@@ -686,6 +699,7 @@ pub fn render_home(
                         .items_center()
                         .child(
                             div()
+                                .id("home-composer-card")
                                 .w_full()
                                 .min_w_0()
                                 .flex_shrink_0()
@@ -695,6 +709,14 @@ pub fn render_home(
                                 .border_1()
                                 .border_color(theme.line)
                                 .hover(|s| s.border_color(theme.line_strong))
+                                .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
+                                    style.border_color(drop_accent).bg(drop_bg)
+                                })
+                                .on_drop(cx.listener(
+                                    |this, paths: &gpui::ExternalPaths, _window, cx| {
+                                        this.handle_external_paths_drop(paths, cx);
+                                    },
+                                ))
                                 .flex()
                                 .flex_col()
                                 .gap_3()

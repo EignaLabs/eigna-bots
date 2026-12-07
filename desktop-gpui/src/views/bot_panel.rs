@@ -1995,6 +1995,7 @@ mod tests {
                 sender_bot_id: None,
                 generated_media: None,
                 attached_image_paths: Vec::new(),
+                reply_to: None,
             },
         );
         state.push_message(
@@ -2022,6 +2023,7 @@ mod tests {
                 sender_bot_id: Some("cw-general".into()),
                 generated_media: None,
                 attached_image_paths: Vec::new(),
+                reply_to: None,
             },
         );
 
@@ -2081,6 +2083,7 @@ mod tests {
                     preview_frames: Vec::new(),
                 }),
                 attached_image_paths: Vec::new(),
+                reply_to: None,
             },
         );
         std::fs::write(tmp.join("video-vid_7-poster.jpg"), b"poster").unwrap();

@@ -334,6 +334,14 @@ export interface ActiveMediaGeneration {
   modelLabel: string;
 }
 
+export const MAX_REPLY_PREVIEW_CHARS = 140;
+
+export interface ReplyQuote {
+  messageId: string;
+  senderLabel: string;
+  preview: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -346,6 +354,7 @@ export interface ChatMessage {
   senderBotId?: string;
   generatedMedia?: GeneratedMediaAttachment | null;
   attachedImageUris?: string[];
+  replyTo?: ReplyQuote;
 }
 
 export interface ApprovalItem {
@@ -2136,4 +2145,50 @@ export function applySyncedEignaModels(
       conversations: nextConversations,
     },
   };
+}
+
+/**
+ * Builds a single-line compact quote (<= 140 chars) for replying to any user or Bot message.
+ */
+export function buildReplyQuote(msg: ChatMessage, botName: string): ReplyQuote {
+  const senderLabel =
+    msg.role === "user" ? "You" : botName.trim() || "Bot";
+  const collapsed = msg.content.replace(/\s+/g, " ").trim();
+  let preview: string;
+  if (!collapsed) {
+    if (msg.generatedMedia?.kind === "video") {
+      preview = "Video";
+    } else if (
+      msg.generatedMedia?.kind === "image" ||
+      (msg.attachedImageUris && msg.attachedImageUris.length > 0)
+    ) {
+      preview = "Image";
+    } else {
+      preview = "Message";
+    }
+  } else if (collapsed.length > MAX_REPLY_PREVIEW_CHARS) {
+    preview = `${collapsed.slice(0, MAX_REPLY_PREVIEW_CHARS - 1).trimEnd()}…`;
+  } else {
+    preview = collapsed;
+  }
+  return {
+    messageId: msg.id,
+    senderLabel,
+    preview,
+  };
+}
+
+/**
+ * Prepends reply quote context to an outgoing model prompt while keeping stored message text clean.
+ */
+export function formatPromptWithReply(
+  prompt: string,
+  reply?: ReplyQuote | null
+): string {
+  if (!reply) return prompt;
+  const clean = prompt.trim();
+  if (!clean) {
+    return `Replying to ${reply.senderLabel}: "${reply.preview}"`;
+  }
+  return `Replying to ${reply.senderLabel}: "${reply.preview}"\n\n${clean}`;
 }

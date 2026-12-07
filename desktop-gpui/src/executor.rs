@@ -4009,6 +4009,7 @@ mod tests {
                 sender_bot_id: None,
                 generated_media: None,
                 attached_image_paths: Vec::new(),
+                reply_to: None,
             },
             ChatMessage {
                 id: "m2".into(),
@@ -4022,6 +4023,7 @@ mod tests {
                 sender_bot_id: None,
                 generated_media: None,
                 attached_image_paths: Vec::new(),
+                reply_to: None,
             },
             ChatMessage {
                 id: "m3".into(),
@@ -4035,6 +4037,7 @@ mod tests {
                 sender_bot_id: None,
                 generated_media: None,
                 attached_image_paths: Vec::new(),
+                reply_to: None,
             },
         ]
     }
@@ -4579,6 +4582,7 @@ mod tests {
                 sender_bot_id: None,
                 generated_media: None,
                 attached_image_paths: Vec::new(),
+                reply_to: None,
             },
             ChatMessage {
                 id: "m-2".into(),
@@ -4592,6 +4596,7 @@ mod tests {
                 sender_bot_id: None,
                 generated_media: None,
                 attached_image_paths: Vec::new(),
+                reply_to: None,
             },
         ];
 
@@ -4637,6 +4642,7 @@ mod tests {
             sender_bot_id: None,
             generated_media: None,
             attached_image_paths: Vec::new(),
+            reply_to: None,
         }];
         let blocked_phi = execute_chat(ChatExecutionRequest {
             target: codex.clone(),
@@ -4674,6 +4680,7 @@ mod tests {
             sender_bot_id: None,
             generated_media: None,
             attached_image_paths: Vec::new(),
+            reply_to: None,
         }];
         let blocked_wipe = execute_chat(ChatExecutionRequest {
             target: ExecutionTarget::Anthropic {
@@ -4892,6 +4899,7 @@ mod tests {
                 sender_bot_id: None,
                 generated_media: None,
                 attached_image_paths: Vec::new(),
+                reply_to: None,
             }],
             cancel: Arc::new(AtomicBool::new(false)),
             eigna_only_mode: false,

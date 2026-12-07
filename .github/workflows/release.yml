@@ -508,8 +508,9 @@ jobs:
 
           published_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           release_notes = (
-              f"Eigna Bots v{version}: patch fix preventing vertical 1-character chat bubble collapse for user messages with or without image previews, "
-              "automatic migration of upgraded company model pins on startup and model sync across Desktop and Mobile while preserving valid and external harness bindings, "
+              f"Eigna Bots v{version}: native macOS drag and drop for images, videos, and files with automatic Apple HEIC/HEIF/TIFF preview conversion and crisp 64x64 composer thumbnails, "
+              "reply to any Bot or user message with inline quote chips and prompt context forwarding, "
+              "one-click Copy buttons with visual confirmation on both Bot and user text messages across Desktop and Mobile, "
               "and official Apple Developer ID signed and notarized macOS release."
           )
 
@@ -578,12 +579,12 @@ jobs:
         run: |
           set -euo pipefail
           cat > release-assets/RELEASE_NOTES.md <<EOF
-          Native GPU-accelerated Eigna Bots v${VERSION} patch release.
+          Native GPU-accelerated Eigna Bots v${VERSION} feature release.
 
           - Official Apple Developer ID signed, notarized, and stapled macOS Apple Silicon (.dmg)
-          - Fixed horizontal layout for sent user chat bubbles (with and without attached image thumbnails) up to full bubble max width
-          - Automatically migrate retired or upgraded company model pins on startup and model sync across workspace, Bots, and conversations (Desktop and Mobile) without touching valid or external harness bindings
-          - Immediately re-sync composer capabilities after model upgrades
+          - Native macOS drag and drop onto the Home and Chat composer or conversation pane for images, videos, and files, with automatic Apple HEIC, HEIF, and TIFF preview conversion and crisp 64x64 composer thumbnails
+          - Reply to any Bot or user message with composer reply preview bar, inline quote chips inside bubbles, and reply context passed cleanly to models (Desktop and Mobile)
+          - One-click Copy buttons with brief copied feedback on both Bot and user text messages (Desktop and Mobile)
           - Verified SHA-256 checksums in \`SHA256SUMS.txt\` and auto-updater \`manifest.json\`
           EOF
 

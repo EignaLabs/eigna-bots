@@ -1165,7 +1165,18 @@ pub fn normalized_file_extension(path_or_ext: &str) -> String {
 pub fn is_image_attachment(path_or_ext: &str) -> bool {
     matches!(
         normalized_file_extension(path_or_ext).as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "heic" | "dcm" | "dicom"
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "bmp"
+            | "heic"
+            | "heif"
+            | "tif"
+            | "tiff"
+            | "dcm"
+            | "dicom"
     )
 }
 
@@ -1180,7 +1191,7 @@ pub fn is_video_attachment(path_or_ext: &str) -> bool {
 pub fn is_supported_reference_video_extension(path_or_ext: &str) -> bool {
     matches!(
         normalized_file_extension(path_or_ext).as_str(),
-        "mp4" | "mov" | "webm"
+        "mp4" | "mov" | "m4v" | "webm"
     )
 }
 

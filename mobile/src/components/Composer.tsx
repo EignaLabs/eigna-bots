@@ -26,6 +26,7 @@ import {
 } from "../modelCapabilities";
 import { FONTS } from "../theme/tokens";
 import { useTheme } from "../theme/ThemeContext";
+import type { ReplyQuote } from "../lib/appState";
 import {
   AnimatedEignaVoiceMark,
   BotIcon,
@@ -76,6 +77,8 @@ interface ComposerProps {
   onTriggerSpawnBot?: () => void;
   notice?: string | null;
   onDismissNotice?: () => void;
+  replyTo?: ReplyQuote | null;
+  onClearReply?: () => void;
 }
 
 export const Composer: React.FC<ComposerProps> = ({
@@ -114,6 +117,8 @@ export const Composer: React.FC<ComposerProps> = ({
   onTriggerSpawnBot,
   notice,
   onDismissNotice,
+  replyTo = null,
+  onClearReply,
 }) => {
   const { theme } = useTheme();
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
@@ -251,6 +256,43 @@ export const Composer: React.FC<ComposerProps> = ({
                 style={styles.noticeDismiss}
               >
                 <Text style={[styles.noticeText, { color: theme.warnInk }]}>×</Text>
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+
+        {replyTo ? (
+          <View
+            style={[
+              styles.replyBanner,
+              { backgroundColor: theme.surface1, borderColor: theme.line },
+            ]}
+          >
+            <View
+              style={[styles.replyStripe, { backgroundColor: theme.accent }]}
+            />
+            <View style={styles.replyBody}>
+              <Text
+                numberOfLines={1}
+                style={[styles.replySender, { color: theme.ink }]}
+              >
+                Replying to {replyTo.senderLabel}
+              </Text>
+              <Text
+                numberOfLines={1}
+                style={[styles.replyPreview, { color: theme.muted }]}
+              >
+                {replyTo.preview}
+              </Text>
+            </View>
+            {onClearReply ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Cancel reply"
+                onPress={onClearReply}
+                style={styles.noticeDismiss}
+              >
+                <Text style={[styles.noticeText, { color: theme.muted }]}>×</Text>
               </Pressable>
             ) : null}
           </View>
@@ -1049,5 +1091,32 @@ const styles = StyleSheet.create({
   menuActiveText: {
     fontFamily: FONTS.semibold,
     fontSize: 11,
+  },
+  replyBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 12,
+    borderWidth: 1,
+  },
+  replyStripe: {
+    width: 2.5,
+    alignSelf: "stretch",
+    borderRadius: 999,
+  },
+  replyBody: {
+    flex: 1,
+    minWidth: 0,
+    gap: 1,
+  },
+  replySender: {
+    fontFamily: FONTS.semibold,
+    fontSize: 11,
+  },
+  replyPreview: {
+    fontFamily: FONTS.regular,
+    fontSize: 12,
   },
 });
