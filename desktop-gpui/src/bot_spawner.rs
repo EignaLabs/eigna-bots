@@ -583,6 +583,7 @@ pub fn build_bot_to_bot_handoffs(
             } else {
                 directive.message.chars().take(120).collect()
             };
+            let uri = crate::api::canonical_bot_uri(&target.id).canonical();
             events.push(BotHandoffEvent {
                 id: format!("{id_prefix}-b2b-{}", idx + 1),
                 from_bot_id: caller.id.clone(),
@@ -594,6 +595,8 @@ pub fn build_bot_to_bot_handoffs(
                 summary,
                 target_conversation_id: None,
                 target_group_id: None,
+                transport_label: Some(format!("ACP · {uri}")),
+                elapsed_ms: None,
             });
         }
     }

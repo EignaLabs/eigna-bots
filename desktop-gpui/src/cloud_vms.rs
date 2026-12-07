@@ -679,6 +679,158 @@ pub fn delete_cloud_vm(
     delete_cloud_vm_with_transport(gateway_url, auth, bot_id, &transport)
 }
 
+/// Result of waking (if needed) and executing one command inside a Bot's isolated Cloud microVM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudVmAcpExecOutcome {
+    pub vm: CloudVmView,
+    pub exec: ExecCloudVmResult,
+    pub woke_vm: bool,
+}
+
+/// Ensures the Bot's isolated Cloud microVM is provisioned and awake (calling `POST /v1/cloud-vms`
+/// and `POST /v1/cloud-vms/:bot_id/wake` when sleeping), then executes `command` via
+/// `POST /v1/cloud-vms/:bot_id/exec`. Fails closed on forbidden `cybersecurity` models before any
+/// network request leaves the device.
+pub fn ensure_awake_and_exec_cloud_vm_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    payload: &CreateCloudVmPayload,
+    command: &[&str],
+    timeout_secs: Option<u32>,
+    transport: &dyn CloudHttpTransport,
+) -> Result<CloudVmAcpExecOutcome, CloudVmError> {
+    if !valid_cloud_bot_id(&payload.bot_id) {
+        return Err(CloudVmError::InvalidRequest(format!(
+            "Invalid Bot ID for Cloud microVM: {}",
+            payload.bot_id
+        )));
+    }
+    if is_forbidden_cloud_vm_model(payload.model_kind.as_deref(), payload.model_id.as_deref()) {
+        return Err(CloudVmError::ForbiddenModelKind(
+            CYBERSECURITY_CLOUD_BLOCKED_MSG.to_string(),
+        ));
+    }
+    if command.is_empty() || command.iter().all(|s| s.trim().is_empty()) {
+        return Err(CloudVmError::InvalidRequest(
+            "Cloud microVM exec command must not be empty.".to_string(),
+        ));
+    }
+
+    let mut vm = provision_cloud_vm_with_transport(gateway_url, auth, payload, transport)?;
+    let mut woke_vm = false;
+    if vm.power_state != CloudVmRemotePowerState::Awake {
+        vm = wake_cloud_vm_with_transport(gateway_url, auth, &payload.bot_id, transport)?;
+        woke_vm = true;
+    }
+    let exec = exec_cloud_vm_with_transport(
+        gateway_url,
+        auth,
+        &payload.bot_id,
+        command,
+        timeout_secs,
+        transport,
+    )?;
+    Ok(CloudVmAcpExecOutcome { vm, exec, woke_vm })
+}
+
+pub fn ensure_awake_and_exec_cloud_vm(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    payload: &CreateCloudVmPayload,
+    command: &[&str],
+    timeout_secs: Option<u32>,
+) -> Result<CloudVmAcpExecOutcome, CloudVmError> {
+    let transport = ReqwestCloudTransport::new().map_err(CloudVmError::Other)?;
+    ensure_awake_and_exec_cloud_vm_with_transport(
+        gateway_url,
+        auth,
+        payload,
+        command,
+        timeout_secs,
+        &transport,
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct CloudExecDirectivePayload {
+    command: String,
+}
+
+/// Extracts structured `[CLOUD_EXEC: {"command": "..."}]` tool directives emitted by a Cloud
+/// microVM Bot so the ACP bridge can map them to `/v1/cloud-vms/:bot_id/exec` tool calls.
+pub fn parse_cloud_vm_exec_directives(text: &str) -> Vec<String> {
+    let marker = "[CLOUD_EXEC:";
+    let mut commands = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find(marker) {
+        let start = cursor + rel + marker.len();
+        let rest = &text[start..];
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut json_start = None;
+        let mut end_offset = None;
+        for (idx, ch) in rest.char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '{' => {
+                    if json_start.is_none() {
+                        json_start = Some(idx);
+                    }
+                    depth += 1;
+                }
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 && json_start.is_some() {
+                        end_offset = Some(idx + 1);
+                        break;
+                    }
+                }
+                ']' if depth == 0 => break,
+                _ => {}
+            }
+        }
+        if let (Some(js), Some(je)) = (json_start, end_offset) {
+            let slice = &rest[js..je];
+            if let Ok(parsed) = serde_json::from_str::<CloudExecDirectivePayload>(slice) {
+                let clean = parsed.command.trim();
+                if !clean.is_empty() {
+                    commands.push(clean.to_string());
+                }
+            }
+            cursor = start + je;
+        } else {
+            cursor = start;
+        }
+    }
+    commands
+}
+
+/// Parses an explicit `/vm <command>` or `/exec <command>` user prompt targeting the Bot's
+/// isolated Cloud microVM.
+pub fn parse_explicit_cloud_vm_slash_command(prompt: &str) -> Option<String> {
+    let trimmed = prompt.trim();
+    let cmd = trimmed
+        .strip_prefix("/vm ")
+        .or_else(|| trimmed.strip_prefix("/exec "))?;
+    let clean = cmd.trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -953,5 +1105,91 @@ mod tests {
         );
         assert!(matches!(res, Err(CloudVmError::ForbiddenModelKind(_))));
         assert!(transport.recorded_requests().is_empty());
+    }
+
+    #[test]
+    fn ensure_awake_and_exec_wakes_sleeping_vm_and_blocks_cybersecurity_fail_closed() {
+        let transport = RecordedMockTransport::new(vec![
+            CloudHttpResponse {
+                status: 200,
+                body: RECORDED_VM_SLEEPING_JSON.into(),
+            },
+            CloudHttpResponse {
+                status: 200,
+                body: RECORDED_VM_AWAKE_JSON.into(),
+            },
+            CloudHttpResponse {
+                status: 200,
+                body: RECORDED_EXEC_JSON.into(),
+            },
+        ]);
+
+        let out = ensure_awake_and_exec_cloud_vm_with_transport(
+            "https://api.eigna.ai",
+            &cookie_auth(),
+            &CreateCloudVmPayload {
+                bot_id: "cw-forged-1".into(),
+                bot_name: Some("Cloud Coder".into()),
+                idle_auto_pause_secs: None,
+                model_kind: Some("coding".into()),
+                model_id: Some("eigna-coding-v1".into()),
+            },
+            &["sh", "-c", "ls -la /workspace"],
+            Some(15),
+            &transport,
+        )
+        .unwrap();
+        assert!(out.woke_vm);
+        assert_eq!(out.vm.power_state, CloudVmRemotePowerState::Awake);
+        assert_eq!(out.exec.exit_code, 0);
+        let reqs = transport.recorded_requests();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].url, "https://api.eigna.ai/v1/cloud-vms");
+        assert_eq!(
+            reqs[1].url,
+            "https://api.eigna.ai/v1/cloud-vms/cw-forged-1/wake"
+        );
+        assert_eq!(
+            reqs[2].url,
+            "https://api.eigna.ai/v1/cloud-vms/cw-forged-1/exec"
+        );
+
+        // Cybersecurity fails closed with zero HTTP calls.
+        let blocked_transport = RecordedMockTransport::new(vec![]);
+        let blocked = ensure_awake_and_exec_cloud_vm_with_transport(
+            "https://api.eigna.ai",
+            &cookie_auth(),
+            &CreateCloudVmPayload {
+                bot_id: "cw-red-1".into(),
+                bot_name: Some("Red Team".into()),
+                idle_auto_pause_secs: None,
+                model_kind: Some("cybersecurity".into()),
+                model_id: Some("eigna-cybersecurity-v1".into()),
+            },
+            &["sh", "-c", "id"],
+            Some(15),
+            &blocked_transport,
+        );
+        assert_eq!(
+            blocked,
+            Err(CloudVmError::ForbiddenModelKind(
+                CYBERSECURITY_CLOUD_BLOCKED_MSG.to_string()
+            ))
+        );
+        assert!(blocked_transport.recorded_requests().is_empty());
+
+        let parsed = parse_cloud_vm_exec_directives(
+            r#"Checking workspace now. [CLOUD_EXEC: {"command": "cargo test --quiet"}] Done."#,
+        );
+        assert_eq!(parsed, vec!["cargo test --quiet"]);
+        assert_eq!(
+            parse_explicit_cloud_vm_slash_command("/vm uname -a").as_deref(),
+            Some("uname -a")
+        );
+        assert_eq!(
+            parse_explicit_cloud_vm_slash_command("/exec ls -la /workspace").as_deref(),
+            Some("ls -la /workspace")
+        );
+        assert!(parse_explicit_cloud_vm_slash_command("hello world").is_none());
     }
 }

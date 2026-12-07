@@ -2293,6 +2293,8 @@ mod tests {
                     summary: "Reviewed diff cleanly.".into(),
                     target_conversation_id: None,
                     target_group_id: None,
+                    transport_label: Some("ACP · eigna://bot/cw-coding".into()),
+                    elapsed_ms: Some(215),
                 }],
                 sender_bot_id: Some("cw-general".into()),
                 generated_media: None,

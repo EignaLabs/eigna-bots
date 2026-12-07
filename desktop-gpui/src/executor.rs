@@ -1,13 +1,22 @@
 use crate::acp::{
-    validate_plugin_mcp_server, AcpAgentAudience, AcpClient, AcpClientCapabilities,
-    AcpPermissionHandler, AcpPluginMcpServer, AcpSessionConfig, AcpSessionUpdate, AcpTransport,
-    AcpTurnReport, DefaultAcpPermissionPolicy, StdioAcpTransport,
+    build_pq_bot_acp_transport, detect_forbidden_shell_action, split_acp_stream_chunks,
+    validate_plugin_mcp_server, AcpAgentAudience, AcpBotPromptInput, AcpBotToolEvent,
+    AcpBotTurnOutput, AcpClient, AcpClientCapabilities, AcpPermissionHandler, AcpPluginMcpServer,
+    AcpSessionConfig, AcpSessionUpdate, AcpToolLocation, AcpTransport, AcpTurnReport,
+    DefaultAcpPermissionPolicy, StdioAcpTransport,
 };
 use crate::api::{
-    eigna_model_uri, ApprovalItem, BotHandoffEvent, ChatMessage, EignaModelTier,
+    canonical_bot_uri, eigna_model_uri, ApprovalItem, BotHandoffEvent, ChatMessage, EignaModelTier,
     GeneratedMediaAsset, GeneratedMediaKind, HandoffKind, HandoffStatus, ModelItem,
     DEFAULT_EIGNA_MODEL_ID, EIGNA_ORIGIN_HEADER_VALUE, EIGNA_PROTOCOL_HEADER,
     EIGNA_PROTOCOL_HEADER_VALUE, EIGNA_URI_HEADER,
+};
+use crate::cloud_vms::{
+    ensure_awake_and_exec_cloud_vm_with_transport, format_cloud_vm_exec_output,
+    is_forbidden_cloud_vm_model, parse_cloud_vm_exec_directives,
+    parse_explicit_cloud_vm_slash_command, CloudGatewayAuth, CloudHttpTransport,
+    CreateCloudVmPayload, ReqwestCloudTransport, CYBERSECURITY_CLOUD_BLOCKED_MSG,
+    DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS,
 };
 use crate::engines::{
     clamp_effort_for, clamp_speed_tier_for, parse_eigna_model_capabilities,
@@ -135,9 +144,15 @@ pub enum DispatchProtocol {
 }
 
 /// Returns the default dispatch protocol for `target`.
+/// Every Eigna Bot (Eigna models, OpenAI-compat, Anthropic, Gemini, local models, Cloud microVMs)
+/// speaks ACP v1 over `PqEnvelopeAcpTransport`, while external coding harnesses speak ACP v1 over
+/// `StdioAcpTransport` behind the Privacy Firewall.
 pub fn default_dispatch_protocol(target: &ExecutionTarget) -> DispatchProtocol {
     match target {
-        ExecutionTarget::EignaApi { .. } => DispatchProtocol::AcpEignaPq,
+        ExecutionTarget::EignaApi { .. }
+        | ExecutionTarget::OpenAiCompat { .. }
+        | ExecutionTarget::Anthropic { .. }
+        | ExecutionTarget::GoogleGemini { .. } => DispatchProtocol::AcpEignaPq,
         ExecutionTarget::AcpSession { audience, .. } => {
             if audience.is_external() {
                 DispatchProtocol::AcpStdio
@@ -147,9 +162,6 @@ pub fn default_dispatch_protocol(target: &ExecutionTarget) -> DispatchProtocol {
         }
         ExecutionTarget::LocalCli { .. } => DispatchProtocol::AcpStdio,
         ExecutionTarget::MarketsMcp { .. } => DispatchProtocol::PluginMcpOnly,
-        ExecutionTarget::OpenAiCompat { .. }
-        | ExecutionTarget::Anthropic { .. }
-        | ExecutionTarget::GoogleGemini { .. } => DispatchProtocol::HttpApi,
         ExecutionTarget::LocalPrivacyBlocked { .. } | ExecutionTarget::Unconfigured => {
             DispatchProtocol::Blocked
         }
@@ -210,7 +222,7 @@ pub fn build_acp_session_config(
                 .map(str::trim)
                 .filter(|u| !u.is_empty())
                 .map(str::to_string)
-                .unwrap_or_else(|| format!("eigna://bot/{effective_cw}"));
+                .unwrap_or_else(|| canonical_bot_uri(effective_cw).canonical());
             Ok(AcpSessionConfig {
                 audience: AcpAgentAudience::EignaInternal {
                     eigna_uri: resolved_uri,
@@ -223,6 +235,19 @@ pub fn build_acp_session_config(
                 resume_session_id: None,
             })
         }
+        ExecutionTarget::OpenAiCompat { .. }
+        | ExecutionTarget::Anthropic { .. }
+        | ExecutionTarget::GoogleGemini { .. } => Ok(AcpSessionConfig {
+            audience: AcpAgentAudience::EignaInternal {
+                eigna_uri: canonical_bot_uri(effective_cw).canonical(),
+            },
+            coworker_id: effective_cw.to_string(),
+            cwd: effective_cwd.to_string(),
+            workspace_scope: vec![effective_cwd.to_string()],
+            plugin_mcp_servers,
+            auth_method_id: Some("eigna-pq-pop".to_string()),
+            resume_session_id: None,
+        }),
         ExecutionTarget::LocalCli { kind, label, .. } => Ok(AcpSessionConfig {
             audience: AcpAgentAudience::ExternalHarness {
                 kind: *kind,
@@ -289,6 +314,17 @@ pub fn build_acp_session_config(
     }
 }
 
+/// Cloud microVM routing context attached when a Bot is placed on `Eigna Cloud · Isolated VM`.
+#[derive(Debug, Clone)]
+pub struct CloudVmAcpContext {
+    pub gateway_url: String,
+    pub auth: CloudGatewayAuth,
+    pub bot_id: String,
+    pub bot_name: String,
+    pub model_kind: Option<String>,
+    pub model_id: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatExecutionRequest {
     pub target: ExecutionTarget,
@@ -306,12 +342,37 @@ pub struct ChatExecutionRequest {
     pub sandbox_mode: SandboxRuntimeMode,
     pub cloud_quota: Option<QuotaState>,
     pub sandbox_endpoint: Option<SandboxEndpoint>,
+    pub cloud_vm_context: Option<CloudVmAcpContext>,
 }
 
-/// Fail-closed pre-dispatch gate enforcing local-free vs Eigna Cloud quota and PQ endpoint validity.
+fn target_model_id_hint(target: &ExecutionTarget) -> Option<&str> {
+    match target {
+        ExecutionTarget::EignaApi { model_id, .. }
+        | ExecutionTarget::OpenAiCompat { model_id, .. }
+        | ExecutionTarget::Anthropic { model_id, .. }
+        | ExecutionTarget::GoogleGemini { model_id, .. } => Some(model_id.as_str()),
+        ExecutionTarget::LocalCli { model_id, .. } => model_id.as_deref(),
+        _ => None,
+    }
+}
+
+/// Fail-closed pre-dispatch gate enforcing local-free vs Eigna Cloud quota, cybersecurity
+/// local-only safety block, and PQ endpoint validity.
 pub fn enforce_sandbox_dispatch(req: &ChatExecutionRequest) -> Result<Option<String>, String> {
-    if req.sandbox_mode == SandboxRuntimeMode::LocalFree {
+    if req.sandbox_mode == SandboxRuntimeMode::LocalFree && req.cloud_vm_context.is_none() {
         return Ok(None);
+    }
+    let ctx_kind = req
+        .cloud_vm_context
+        .as_ref()
+        .and_then(|c| c.model_kind.as_deref());
+    let ctx_model = req
+        .cloud_vm_context
+        .as_ref()
+        .and_then(|c| c.model_id.as_deref())
+        .or_else(|| target_model_id_hint(&req.target));
+    if is_forbidden_cloud_vm_model(ctx_kind, ctx_model) {
+        return Err(CYBERSECURITY_CLOUD_BLOCKED_MSG.to_string());
     }
     let quota = req.cloud_quota.as_ref().ok_or_else(|| {
         "Eigna Cloud dispatch blocked: workspace cloud quota snapshot is missing.".to_string()
@@ -343,6 +404,11 @@ pub struct ChatExecutionResult {
     pub warming_model_id: Option<String>,
     pub clear_stale_delegation: bool,
     pub handoffs: Vec<BotHandoffEvent>,
+    pub acp_transport_kind: Option<String>,
+    pub acp_session_id: Option<String>,
+    pub acp_protocol_version: Option<u32>,
+    pub generated_media: Option<GeneratedMediaAsset>,
+    pub cloud_vm_exec_used: bool,
 }
 
 /// Alias matching the turn-outcome naming for UI handoff rendering.
@@ -498,6 +564,8 @@ fn push_tool_use_subagent(
         summary: concise_handoff_summary(summary_raw, &format!("Delegated task to {to_name}")),
         target_conversation_id: None,
         target_group_id: None,
+        transport_label: None,
+        elapsed_ms: None,
     });
 }
 
@@ -602,6 +670,8 @@ fn parse_subagent_json_value(
                     summary: concise_handoff_summary(summary_raw, &format!("Spawned {to_name}")),
                     target_conversation_id: None,
                     target_group_id: None,
+                    transport_label: None,
+                    elapsed_ms: None,
                 });
             }
         }
@@ -704,6 +774,11 @@ pub fn extract_acp_subagent_handoffs(
         });
         let to_name = format_subagent_name(role_raw, "Sub-Agent");
         let summary = concise_handoff_summary(summary_raw, &tc.title);
+        let transport_label = if report.transport_kind == "eigna-pq-acp" {
+            Some("ACP · eigna://".to_string())
+        } else {
+            Some("ACP · stdio".to_string())
+        };
         events.push(BotHandoffEvent {
             id: tc.tool_call_id.clone(),
             from_bot_id: from_bot_id.to_string(),
@@ -715,6 +790,8 @@ pub fn extract_acp_subagent_handoffs(
             summary,
             target_conversation_id: None,
             target_group_id: None,
+            transport_label,
+            elapsed_ms: None,
         });
     }
 
@@ -1877,9 +1954,17 @@ pub fn prepare_outbound_dispatch(
     }
 }
 
+fn normalized_acp_transport_kind(raw: &str) -> String {
+    match raw {
+        "eigna-pq-acp" => "pq-eigna://".to_string(),
+        "acp-stdio" => "stdio".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Executes a chat turn over ACP (Zed JSON-RPC 2.0) using any [`AcpTransport`]
-/// (`StdioAcpTransport` for local coding harnesses, `PqEnvelopeAcpTransport` for remote Eigna
-/// agents, or `MockAcpTransport` in unit tests).
+/// (`StdioAcpTransport` for local coding harnesses, `PqEnvelopeAcpTransport` for Eigna
+/// Bots, or `MockAcpTransport` in unit tests).
 ///
 /// Enforces Eigna-Only Mode, P0.5 pre-dispatch masking/blocking (`prepare_outbound_dispatch`)
 /// before a single byte touches `transport`, and fail-closed client authority on every incoming
@@ -1934,6 +2019,11 @@ pub fn execute_chat_via_acp<T: AcpTransport>(
             warming_model_id: None,
             clear_stale_delegation: false,
             handoffs: Vec::new(),
+            acp_transport_kind: None,
+            acp_session_id: None,
+            acp_protocol_version: None,
+            generated_media: None,
+            cloud_vm_exec_used: false,
         });
     }
 
@@ -1983,11 +2073,17 @@ pub fn execute_chat_via_acp<T: AcpTransport>(
             warming_model_id: None,
             clear_stale_delegation: false,
             handoffs: Vec::new(),
+            acp_transport_kind: Some(normalized_acp_transport_kind(report.transport_kind)),
+            acp_session_id: Some(report.session_id),
+            acp_protocol_version: Some(report.protocol_version),
+            generated_media: None,
+            cloud_vm_exec_used: false,
         });
     }
 
     let from_bot_id = req.coworker_id.as_deref().unwrap_or("cw-general");
     let handoffs = extract_acp_subagent_handoffs(&report, from_bot_id, &label);
+    let acp_kind = normalized_acp_transport_kind(report.transport_kind);
 
     let routing_receipt = req.routing_receipt.clone().or(sandbox_receipt).or_else(|| {
         if is_external && report.masked_count > 0 {
@@ -2019,7 +2115,436 @@ pub fn execute_chat_via_acp<T: AcpTransport>(
         warming_model_id: None,
         clear_stale_delegation: false,
         handoffs,
+        acp_transport_kind: Some(acp_kind),
+        acp_session_id: Some(report.session_id),
+        acp_protocol_version: Some(report.protocol_version),
+        generated_media: None,
+        cloud_vm_exec_used: false,
     })
+}
+
+/// Executes an in-process Eigna Bot turn over real ACP v1 (`AcpClient` + `PqEnvelopeAcpTransport`
+/// + `EignaBotAcpTransport`) bound to `eigna://bot/<bot_id>`.
+///
+/// The `backend` closure receives the decrypted `AcpBotPromptInput` (after PQ opening and sequence
+/// validation), the pre-firewalled `outbound_system` and `outbound_history`, and the cancellation
+/// flag. Offline unit tests pass a deterministic mock backend; production `execute_chat` runs the
+/// real Eigna/OpenAI/Anthropic/Gemini/Cloud microVM inference pipeline.
+pub fn execute_bot_turn_via_pq_acp_with_backend<F>(
+    req: &ChatExecutionRequest,
+    mut backend: F,
+) -> Result<ChatExecutionResult, String>
+where
+    F: FnMut(
+        &AcpBotPromptInput,
+        Option<&str>,
+        &[ChatMessage],
+        &AtomicBool,
+    ) -> Result<AcpBotTurnOutput, String>,
+{
+    let label = req.target.display_label();
+    if req.cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled by user.".into());
+    }
+    let sandbox_receipt = enforce_sandbox_dispatch(req)?;
+    let is_external = req.target.is_third_party_external();
+    if req.eigna_only_mode && is_external {
+        return Err(format!(
+            "Blocked by Eigna-Only Mode: third-party external provider ({label}) is disabled. Zero bytes left your device. Route to Eigna API, local Ollama/LM Studio, or local MCP specialist sidecars."
+        ));
+    }
+
+    // Airtight pre-dispatch Privacy Firewall BEFORE touching any transport or backend.
+    let prepared = prepare_outbound_dispatch(
+        &req.target,
+        req.system_prompt.as_deref(),
+        &req.history,
+        &req.restore_token_map,
+    );
+    if let Some(reason) = prepared.blocked_reason {
+        return Ok(ChatExecutionResult {
+            reply: reason,
+            reasoning_content: None,
+            engine_label: "Local Privacy Shield".into(),
+            routing_receipt: prepared
+                .blocked_receipt
+                .or_else(|| req.routing_receipt.clone()),
+            pending_approval: None,
+            warming_model_id: None,
+            clear_stale_delegation: false,
+            handoffs: Vec::new(),
+            acp_transport_kind: None,
+            acp_session_id: None,
+            acp_protocol_version: None,
+            generated_media: None,
+            cloud_vm_exec_used: false,
+        });
+    }
+
+    let coworker_id = req.coworker_id.as_deref().unwrap_or("cw-general");
+    let bot_uri = canonical_bot_uri(coworker_id);
+    let cwd = req
+        .workspace_cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(".");
+    let session_cfg = AcpSessionConfig {
+        audience: AcpAgentAudience::EignaInternal {
+            eigna_uri: bot_uri.canonical(),
+        },
+        coworker_id: coworker_id.to_string(),
+        cwd: cwd.to_string(),
+        workspace_scope: vec![cwd.to_string()],
+        plugin_mcp_servers: req.plugin_mcp_servers.clone(),
+        auth_method_id: Some("eigna-pq-pop".to_string()),
+        resume_session_id: None,
+    };
+
+    let outbound_system = prepared.system_prompt;
+    let outbound_history = prepared.history;
+    let restore_map = prepared.restore_token_map;
+    let masked_count = prepared.masked_count;
+
+    let outbound_sys_ref = outbound_system.clone();
+    let outbound_hist_ref = outbound_history.clone();
+    let transport = build_pq_bot_acp_transport(
+        coworker_id,
+        bot_uri.clone(),
+        "eigna-bot-acp",
+        Arc::clone(&req.cancel),
+        move |input, cancel| {
+            backend(
+                input,
+                outbound_sys_ref.as_deref(),
+                &outbound_hist_ref,
+                cancel,
+            )
+        },
+    )?;
+
+    let mut client = AcpClient::new(transport);
+    let init = client.initialize(AcpClientCapabilities::eigna_default(true))?;
+    if let Some(method_id) = session_cfg.auth_method_id.as_deref() {
+        let should_auth =
+            init.auth_methods.is_empty() || init.auth_methods.iter().any(|m| m.id == method_id);
+        if should_auth {
+            let _ = client.authenticate(method_id, &session_cfg.audience, None)?;
+        }
+    }
+    let session = client.new_session(&session_cfg)?;
+    let mut policy = DefaultAcpPermissionPolicy::SafeWorkspaceReadOnly;
+    let report = client.prompt_turn(
+        &session.session_id,
+        &session_cfg,
+        outbound_system.as_deref(),
+        &outbound_history,
+        &restore_map,
+        &req.cancel,
+        &mut policy,
+    )?;
+
+    let turn_meta = client
+        .transport_mut()
+        .inner_mut()
+        .take_last_turn_meta()
+        .unwrap_or_default();
+
+    if let Some(reason) = report.blocked_reason {
+        return Ok(ChatExecutionResult {
+            reply: reason,
+            reasoning_content: None,
+            engine_label: "Local Privacy Shield".into(),
+            routing_receipt: report
+                .blocked_receipt
+                .or_else(|| req.routing_receipt.clone()),
+            pending_approval: None,
+            warming_model_id: None,
+            clear_stale_delegation: false,
+            handoffs: Vec::new(),
+            acp_transport_kind: Some(normalized_acp_transport_kind(report.transport_kind)),
+            acp_session_id: Some(report.session_id),
+            acp_protocol_version: Some(report.protocol_version),
+            generated_media: None,
+            cloud_vm_exec_used: false,
+        });
+    }
+
+    let mut handoffs = extract_acp_subagent_handoffs(&report, coworker_id, &label);
+    handoffs.extend(turn_meta.extra_handoffs);
+
+    let is_cloud_vm =
+        req.sandbox_mode == SandboxRuntimeMode::EignaCloud || req.cloud_vm_context.is_some();
+    let routing_receipt = if is_cloud_vm {
+        Some(format!("ACP · Cloud microVM · {}", bot_uri.canonical()))
+    } else if is_external && masked_count > 0 && req.routing_receipt.is_none() {
+        let noun = if masked_count == 1 { "item" } else { "items" };
+        Some(format!(
+            "ACP · Redacted {masked_count} sensitive {noun} locally"
+        ))
+    } else {
+        req.routing_receipt.clone().or(sandbox_receipt).or_else(|| {
+            Some(format!(
+                "ACP ({}) -> Eigna PQ channel",
+                report.transport_kind
+            ))
+        })
+    };
+
+    let engine_label = turn_meta.engine_label_override.unwrap_or(label);
+
+    Ok(ChatExecutionResult {
+        reply: report.reply,
+        reasoning_content: report.reasoning_content,
+        engine_label,
+        routing_receipt,
+        pending_approval: report.pending_approvals.into_iter().next(),
+        warming_model_id: turn_meta.warming_model_id,
+        clear_stale_delegation: turn_meta.clear_stale_delegation,
+        handoffs,
+        acp_transport_kind: Some(normalized_acp_transport_kind(report.transport_kind)),
+        acp_session_id: Some(report.session_id),
+        acp_protocol_version: Some(report.protocol_version),
+        generated_media: turn_meta.generated_media,
+        cloud_vm_exec_used: turn_meta.cloud_vm_exec_used,
+    })
+}
+
+fn run_cloud_vm_acp_exec_step(
+    ctx: &CloudVmAcpContext,
+    command: &str,
+    step_index: usize,
+    transport: &dyn CloudHttpTransport,
+) -> Result<(AcpBotToolEvent, String), String> {
+    if let Some(reason) = detect_forbidden_shell_action(command) {
+        return Err(format!(
+            "Blocked forbidden Cloud microVM command by ACP firewall ({reason})."
+        ));
+    }
+    let payload = CreateCloudVmPayload {
+        bot_id: ctx.bot_id.clone(),
+        bot_name: Some(ctx.bot_name.clone()),
+        idle_auto_pause_secs: None,
+        model_kind: ctx.model_kind.clone(),
+        model_id: ctx.model_id.clone(),
+    };
+    let outcome = ensure_awake_and_exec_cloud_vm_with_transport(
+        &ctx.gateway_url,
+        &ctx.auth,
+        &payload,
+        &["sh", "-c", command],
+        Some(DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS),
+        transport,
+    )
+    .map_err(|e| e.to_string())?;
+    let formatted = format_cloud_vm_exec_output(&outcome.exec);
+    let status = if outcome.exec.exit_code == 0 {
+        "completed"
+    } else {
+        "failed"
+    };
+    let tool_event = AcpBotToolEvent {
+        tool_call_id: format!("cloud-vm-exec-{}-{}", ctx.bot_id, step_index),
+        title: format!("Cloud microVM exec: {command}"),
+        kind: Some("execute".to_string()),
+        raw_input: Some(json!({
+            "command": command,
+            "bot_id": ctx.bot_id,
+            "vm_id": outcome.vm.vm_id,
+            "region": outcome.vm.public_region_badge(),
+            "woke_vm": outcome.woke_vm,
+        })),
+        locations: vec![AcpToolLocation {
+            path: "/workspace".to_string(),
+            line: None,
+        }],
+        output_text: Some(formatted.clone()),
+        final_status: status.to_string(),
+    };
+    Ok((tool_event, formatted))
+}
+
+/// Runs a Cloud microVM Bot turn over `PqEnvelopeAcpTransport` using an injectable
+/// [`CloudHttpTransport`] and model inference callback so offline unit tests can prove full
+/// wake -> `/v1/cloud-vms/:bot_id/exec` -> ACP `ToolCall`/`ToolCallUpdate` mapping and
+/// fail-closed `cybersecurity` blocking without touching the network.
+pub fn execute_cloud_vm_acp_turn_with_transport<F>(
+    req: &ChatExecutionRequest,
+    cloud_transport: &dyn CloudHttpTransport,
+    mut infer: F,
+) -> Result<ChatExecutionResult, String>
+where
+    F: FnMut(Option<&str>, &[ChatMessage]) -> Result<(String, Option<String>), String>,
+{
+    let cloud_ctx = req.cloud_vm_context.clone();
+    execute_bot_turn_via_pq_acp_with_backend(req, move |_input, out_sys, out_hist, cancel| {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Stopped by user.".into());
+        }
+        let last_user_prompt = out_hist
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .map(|m| m.content.as_str())
+            .unwrap_or("");
+
+        // Direct `/vm <cmd>` or `/exec <cmd>` executes straight inside the Bot's isolated microVM.
+        if let (Some(ref ctx), Some(explicit_cmd)) = (
+            &cloud_ctx,
+            parse_explicit_cloud_vm_slash_command(last_user_prompt),
+        ) {
+            let (tool_ev, formatted) =
+                run_cloud_vm_acp_exec_step(ctx, &explicit_cmd, 1, cloud_transport)?;
+            let reply =
+                format!("Ran `{explicit_cmd}` in isolated Cloud microVM:\n```\n{formatted}\n```");
+            return Ok(AcpBotTurnOutput {
+                message_chunks: split_acp_stream_chunks(&reply, 240),
+                tool_events: vec![tool_ev],
+                cloud_vm_exec_used: true,
+                ..Default::default()
+            });
+        }
+
+        let (mut reply, reasoning) = infer(out_sys, out_hist)?;
+        let mut tool_events = Vec::new();
+        let mut cloud_vm_exec_used = false;
+
+        if let Some(ref ctx) = cloud_ctx {
+            let directives = parse_cloud_vm_exec_directives(&reply);
+            for (idx, cmd) in directives.into_iter().take(3).enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Stopped by user.".into());
+                }
+                match run_cloud_vm_acp_exec_step(ctx, &cmd, idx + 1, cloud_transport) {
+                    Ok((tool_ev, formatted)) => {
+                        tool_events.push(tool_ev);
+                        cloud_vm_exec_used = true;
+                        reply.push_str(&format!(
+                            "\n\n**Cloud microVM (`{cmd}`)**\n```\n{formatted}\n```"
+                        ));
+                    }
+                    Err(err) => {
+                        tool_events.push(AcpBotToolEvent {
+                            tool_call_id: format!("cloud-vm-exec-{}-{}", ctx.bot_id, idx + 1),
+                            title: format!("Cloud microVM exec: {cmd}"),
+                            kind: Some("execute".to_string()),
+                            raw_input: Some(json!({ "command": cmd, "bot_id": ctx.bot_id })),
+                            locations: vec![AcpToolLocation {
+                                path: "/workspace".to_string(),
+                                line: None,
+                            }],
+                            output_text: Some(err.clone()),
+                            final_status: "failed".to_string(),
+                        });
+                        reply.push_str(&format!("\n\nCloud microVM command blocked/failed: {err}"));
+                    }
+                }
+            }
+        }
+
+        Ok(AcpBotTurnOutput {
+            thought_chunks: reasoning
+                .as_deref()
+                .map(|r| split_acp_stream_chunks(r, 240))
+                .unwrap_or_default(),
+            message_chunks: split_acp_stream_chunks(&reply, 240),
+            tool_events,
+            cloud_vm_exec_used,
+            ..Default::default()
+        })
+    })
+}
+
+/// Executes an Eigna media generation turn (video/motion/swap/image) over ACP v1
+/// (`PqEnvelopeAcpTransport<EignaBotAcpTransport>`), emitting standard ACP `ToolCall` and
+/// `ToolCallUpdate` events and returning the generated [`GeneratedMediaAsset`] cleanly inside
+/// [`ChatExecutionResult`].
+pub fn execute_media_via_pq_acp<F>(
+    bot_id: &str,
+    model_id: &str,
+    model_label: &str,
+    prompt: &str,
+    tool_kind_label: &str,
+    cancel: Arc<AtomicBool>,
+    mut generate_fn: F,
+) -> Result<ChatExecutionResult, String>
+where
+    F: FnMut(&AtomicBool) -> Result<(GeneratedMediaAsset, String, String), String>,
+{
+    let req = ChatExecutionRequest {
+        target: ExecutionTarget::EignaApi {
+            base_url: "https://api.eigna.ai".to_string(),
+            api_key: None,
+            session_cookie: None,
+            delegation_token: None,
+            model_id: model_id.to_string(),
+            eigna_uri: Some(canonical_bot_uri(bot_id).canonical()),
+        },
+        system_prompt: None,
+        history: vec![ChatMessage {
+            id: "media-prompt-1".into(),
+            role: "user".into(),
+            content: prompt.to_string(),
+            timestamp: "Now".into(),
+            engine_label: None,
+            routing_receipt: None,
+            reasoning_content: None,
+            handoffs: Vec::new(),
+            sender_bot_id: None,
+            generated_media: None,
+            attached_image_paths: Vec::new(),
+            reply_to: None,
+        }],
+        cancel,
+        eigna_only_mode: false,
+        restore_token_map: Vec::new(),
+        routing_receipt: None,
+        reasoning_effort: ReasoningEffort::Medium,
+        speed_tier: SpeedTier::Standard,
+        coworker_id: Some(bot_id.to_string()),
+        workspace_cwd: None,
+        plugin_mcp_servers: Vec::new(),
+        sandbox_mode: SandboxRuntimeMode::LocalFree,
+        cloud_quota: None,
+        sandbox_endpoint: None,
+        cloud_vm_context: None,
+    };
+
+    let model_label_owned = model_label.to_string();
+    let tool_label_owned = tool_kind_label.to_string();
+    let mut receipt_override: Option<String> = None;
+    let mut res =
+        execute_bot_turn_via_pq_acp_with_backend(&req, |input, _sys, _hist, cancel_flag| {
+            let (asset, summary, receipt) = generate_fn(cancel_flag)?;
+            receipt_override = Some(receipt);
+            let tool_ev = AcpBotToolEvent {
+                tool_call_id: format!("media-{}-1", input.bot_id),
+                title: format!("Generate {tool_label_owned}"),
+                kind: Some("execute".to_string()),
+                raw_input: Some(json!({
+                    "kind": tool_label_owned,
+                    "size": asset.size,
+                    "seconds": asset.seconds,
+                })),
+                locations: vec![AcpToolLocation {
+                    path: asset.path.clone(),
+                    line: None,
+                }],
+                output_text: Some(summary.clone()),
+                final_status: "completed".to_string(),
+            };
+            Ok(AcpBotTurnOutput {
+                message_chunks: split_acp_stream_chunks(&summary, 240),
+                tool_events: vec![tool_ev],
+                generated_media: Some(asset),
+                engine_label_override: Some(model_label_owned.clone()),
+                ..Default::default()
+            })
+        })?;
+    if let Some(rcpt) = receipt_override {
+        res.routing_receipt = Some(format!("{rcpt} · ACP · eigna://"));
+    }
+    Ok(res)
 }
 
 fn try_run_local_cli_via_acp(
@@ -2068,7 +2593,12 @@ fn try_run_local_cli_via_acp(
     None
 }
 
-/// Executes a real chat turn against an ACP agent, API endpoint, local CLI, or local MCP sidecar.
+/// Executes a real chat turn under unified ACP v1:
+/// - Eigna models, OpenAI-compatible (including local Ollama/LM Studio), Anthropic, Google Gemini,
+///   and Cloud microVM Bots execute through `AcpClient` + `PqEnvelopeAcpTransport<EignaBotAcpTransport>`.
+/// - External coding harnesses execute through `AcpClient` + `StdioAcpTransport` behind the Privacy
+///   Firewall (with pre-masked non-interactive CLI fallback when no ACP adapter binary is installed).
+/// - Markets MCP remains on its dedicated local MCP sidecar.
 pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, String> {
     install_pq_tls_provider();
     let label = req.target.display_label();
@@ -2084,8 +2614,279 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
         ));
     }
 
-    // Airtight pre-dispatch firewall: blocks forbidden/Restricted external egress and guarantees
-    // every external harness/provider receives ONLY masked `[EIGNA_..._N]` tokens across history.
+    match &req.target {
+        ExecutionTarget::EignaApi { .. }
+        | ExecutionTarget::OpenAiCompat { .. }
+        | ExecutionTarget::Anthropic { .. }
+        | ExecutionTarget::GoogleGemini { .. } => {
+            let target_cloned = req.target.clone();
+            let reasoning_effort = req.reasoning_effort;
+            let from_bot_id = req
+                .coworker_id
+                .clone()
+                .unwrap_or_else(|| "cw-general".to_string());
+            let label_for_handoffs = label.clone();
+            let cloud_ctx = req.cloud_vm_context.clone();
+
+            return execute_bot_turn_via_pq_acp_with_backend(
+                &req,
+                move |_input, outbound_system, outbound_history, cancel| {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Stopped by user.".into());
+                    }
+
+                    // Handle direct `/vm <cmd>` / `/exec <cmd>` on Cloud microVM Bots cleanly.
+                    let last_user_prompt = outbound_history
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == "user")
+                        .map(|m| m.content.as_str())
+                        .unwrap_or("");
+                    if let (Some(ref ctx), Some(explicit_cmd)) = (
+                        &cloud_ctx,
+                        parse_explicit_cloud_vm_slash_command(last_user_prompt),
+                    ) {
+                        let http_transport = ReqwestCloudTransport::new()?;
+                        let (tool_ev, formatted) =
+                            run_cloud_vm_acp_exec_step(ctx, &explicit_cmd, 1, &http_transport)?;
+                        let reply = format!(
+                            "Ran `{explicit_cmd}` in isolated Cloud microVM:\n```\n{formatted}\n```"
+                        );
+                        return Ok(AcpBotTurnOutput {
+                            message_chunks: split_acp_stream_chunks(&reply, 240),
+                            tool_events: vec![tool_ev],
+                            cloud_vm_exec_used: true,
+                            ..Default::default()
+                        });
+                    }
+
+                    let mut output = match &target_cloned {
+                        ExecutionTarget::EignaApi {
+                            base_url,
+                            api_key,
+                            session_cookie,
+                            delegation_token,
+                            model_id,
+                            eigna_uri,
+                        } => {
+                            let url = openai_chat_completions_url(base_url);
+                            let payload = build_eigna_payload(
+                                model_id,
+                                outbound_system,
+                                outbound_history,
+                                reasoning_effort,
+                            );
+                            let folded_payload = outbound_system.map(|sys| {
+                                build_eigna_payload_folded_system(
+                                    model_id,
+                                    Some(sys),
+                                    outbound_history,
+                                    reasoning_effort,
+                                )
+                            });
+                            let outcome = post_eigna_chat(
+                                &url,
+                                api_key.as_deref(),
+                                session_cookie.as_deref(),
+                                delegation_token.as_deref(),
+                                eigna_uri.as_deref(),
+                                model_id,
+                                &payload,
+                                folded_payload.as_ref(),
+                            )?;
+                            if outcome.model_warming {
+                                return Ok(AcpBotTurnOutput {
+                                    message_chunks: vec![
+                                        "Your company model is waking up (~12 min). Switch to Eigna Base to keep working now.".into(),
+                                    ],
+                                    warming_model_id: Some(model_id.clone()),
+                                    clear_stale_delegation: outcome.cleared_stale_delegation,
+                                    engine_label_override: Some(format!(
+                                        "Eigna · {model_id} (waking)"
+                                    )),
+                                    ..Default::default()
+                                });
+                            }
+                            AcpBotTurnOutput {
+                                thought_chunks: outcome
+                                    .reasoning_content
+                                    .as_deref()
+                                    .map(|rc| split_acp_stream_chunks(rc, 240))
+                                    .unwrap_or_default(),
+                                message_chunks: split_acp_stream_chunks(&outcome.reply, 240),
+                                clear_stale_delegation: outcome.cleared_stale_delegation,
+                                ..Default::default()
+                            }
+                        }
+                        ExecutionTarget::OpenAiCompat {
+                            endpoint,
+                            api_key,
+                            model_id,
+                            ..
+                        } => {
+                            let url = openai_chat_completions_url(endpoint);
+                            let payload =
+                                build_openai_payload(model_id, outbound_system, outbound_history);
+                            let parsed =
+                                post_openai_compat(&url, api_key.as_deref(), None, &payload)?;
+                            AcpBotTurnOutput {
+                                thought_chunks: parsed
+                                    .reasoning_content
+                                    .as_deref()
+                                    .map(|rc| split_acp_stream_chunks(rc, 240))
+                                    .unwrap_or_default(),
+                                message_chunks: split_acp_stream_chunks(&parsed.content, 240),
+                                ..Default::default()
+                            }
+                        }
+                        ExecutionTarget::Anthropic {
+                            endpoint,
+                            api_key,
+                            model_id,
+                            ..
+                        } => {
+                            let url = anthropic_messages_url(endpoint);
+                            let payload = build_anthropic_payload(
+                                model_id,
+                                outbound_system,
+                                outbound_history,
+                            );
+                            let client = reqwest::blocking::Client::builder()
+                                .timeout(Duration::from_secs(90))
+                                .build()
+                                .map_err(|e| format!("HTTP client error: {e}"))?;
+                            let resp = client
+                                .post(&url)
+                                .header("x-api-key", api_key)
+                                .header("anthropic-version", "2023-06-01")
+                                .json(&payload)
+                                .send()
+                                .map_err(|e| format!("Anthropic request failed: {e}"))?;
+                            let status = resp.status();
+                            let body = resp
+                                .text()
+                                .map_err(|e| format!("Failed reading Anthropic response: {e}"))?;
+                            if !status.is_success() {
+                                let detail = parse_anthropic_reply(&body).err().unwrap_or(body);
+                                return Err(format!(
+                                    "Anthropic HTTP {}: {}",
+                                    status.as_u16(),
+                                    detail
+                                ));
+                            }
+                            let handoffs = extract_harness_subagent_handoffs(
+                                &body,
+                                &from_bot_id,
+                                &label_for_handoffs,
+                            );
+                            let reply = parse_anthropic_reply(&body)?;
+                            AcpBotTurnOutput {
+                                message_chunks: split_acp_stream_chunks(&reply, 240),
+                                extra_handoffs: handoffs,
+                                ..Default::default()
+                            }
+                        }
+                        ExecutionTarget::GoogleGemini {
+                            endpoint,
+                            api_key,
+                            model_id,
+                            ..
+                        } => {
+                            let url = gemini_generate_url(endpoint, model_id);
+                            let payload = build_gemini_payload(outbound_system, outbound_history);
+                            let client = reqwest::blocking::Client::builder()
+                                .timeout(Duration::from_secs(90))
+                                .build()
+                                .map_err(|e| format!("HTTP client error: {e}"))?;
+                            let resp = client
+                                .post(&url)
+                                .header("x-goog-api-key", api_key)
+                                .json(&payload)
+                                .send()
+                                .map_err(|e| format!("Gemini request failed: {e}"))?;
+                            let status = resp.status();
+                            let body = resp
+                                .text()
+                                .map_err(|e| format!("Failed reading Gemini response: {e}"))?;
+                            if !status.is_success() {
+                                let detail = parse_gemini_reply(&body).err().unwrap_or(body);
+                                return Err(format!("Gemini HTTP {}: {}", status.as_u16(), detail));
+                            }
+                            let reply = parse_gemini_reply(&body)?;
+                            AcpBotTurnOutput {
+                                message_chunks: split_acp_stream_chunks(&reply, 240),
+                                ..Default::default()
+                            }
+                        }
+                        _ => unreachable!("filtered above"),
+                    };
+
+                    // Execute any `[CLOUD_EXEC: {"command": "..."}]` directives emitted by a Cloud microVM Bot.
+                    if let Some(ref ctx) = cloud_ctx {
+                        let full_reply = output.message_chunks.concat();
+                        let directives = parse_cloud_vm_exec_directives(&full_reply);
+                        if !directives.is_empty() {
+                            let http_transport = ReqwestCloudTransport::new()?;
+                            let mut suffix = String::new();
+                            for (idx, cmd) in directives.into_iter().take(3).enumerate() {
+                                if cancel.load(Ordering::Relaxed) {
+                                    return Err("Stopped by user.".into());
+                                }
+                                match run_cloud_vm_acp_exec_step(
+                                    ctx,
+                                    &cmd,
+                                    idx + 1,
+                                    &http_transport,
+                                ) {
+                                    Ok((tool_ev, formatted)) => {
+                                        output.tool_events.push(tool_ev);
+                                        output.cloud_vm_exec_used = true;
+                                        suffix.push_str(&format!(
+                                            "\n\n**Cloud microVM (`{cmd}`)**\n```\n{formatted}\n```"
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        output.tool_events.push(AcpBotToolEvent {
+                                            tool_call_id: format!(
+                                                "cloud-vm-exec-{}-{}",
+                                                ctx.bot_id,
+                                                idx + 1
+                                            ),
+                                            title: format!("Cloud microVM exec: {cmd}"),
+                                            kind: Some("execute".to_string()),
+                                            raw_input: Some(json!({
+                                                "command": cmd,
+                                                "bot_id": ctx.bot_id,
+                                            })),
+                                            locations: vec![AcpToolLocation {
+                                                path: "/workspace".to_string(),
+                                                line: None,
+                                            }],
+                                            output_text: Some(err.clone()),
+                                            final_status: "failed".to_string(),
+                                        });
+                                        suffix.push_str(&format!(
+                                            "\n\nCloud microVM command blocked/failed: {err}"
+                                        ));
+                                    }
+                                }
+                            }
+                            if !suffix.is_empty() {
+                                output
+                                    .message_chunks
+                                    .extend(split_acp_stream_chunks(&suffix, 240));
+                            }
+                        }
+                    }
+
+                    Ok(output)
+                },
+            );
+        }
+        _ => {}
+    }
+
+    // Airtight pre-dispatch firewall for non-PQ targets (LocalCli, AcpSession, MarketsMcp, etc.).
     let prepared = prepare_outbound_dispatch(
         &req.target,
         req.system_prompt.as_deref(),
@@ -2102,6 +2903,11 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
             warming_model_id: None,
             clear_stale_delegation: false,
             handoffs: Vec::new(),
+            acp_transport_kind: None,
+            acp_session_id: None,
+            acp_protocol_version: None,
+            generated_media: None,
+            cloud_vm_exec_used: false,
         });
     }
 
@@ -2131,6 +2937,11 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
             warming_model_id: None,
             clear_stale_delegation: false,
             handoffs: Vec::new(),
+            acp_transport_kind: None,
+            acp_session_id: None,
+            acp_protocol_version: None,
+            generated_media: None,
+            cloud_vm_exec_used: false,
         }),
         ExecutionTarget::LocalPrivacyBlocked { reason } => Ok(ChatExecutionResult {
             reply: reason,
@@ -2141,6 +2952,11 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
             warming_model_id: None,
             clear_stale_delegation: false,
             handoffs: Vec::new(),
+            acp_transport_kind: None,
+            acp_session_id: None,
+            acp_protocol_version: None,
+            generated_media: None,
+            cloud_vm_exec_used: false,
         }),
         ExecutionTarget::MarketsMcp { endpoint } => {
             let prompt = req
@@ -2160,174 +2976,18 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 warming_model_id: None,
                 clear_stale_delegation: false,
                 handoffs: Vec::new(),
+                acp_transport_kind: None,
+                acp_session_id: None,
+                acp_protocol_version: None,
+                generated_media: None,
+                cloud_vm_exec_used: false,
             })
         }
-        ExecutionTarget::EignaApi {
-            base_url,
-            api_key,
-            session_cookie,
-            delegation_token,
-            model_id,
-            eigna_uri,
-        } => {
-            let url = openai_chat_completions_url(&base_url);
-            let payload = build_eigna_payload(
-                &model_id,
-                outbound_system.as_deref(),
-                &outbound_history,
-                req.reasoning_effort,
-            );
-            let folded_payload = outbound_system.as_deref().map(|sys| {
-                build_eigna_payload_folded_system(
-                    &model_id,
-                    Some(sys),
-                    &outbound_history,
-                    req.reasoning_effort,
-                )
-            });
-            let outcome = post_eigna_chat(
-                &url,
-                api_key.as_deref(),
-                session_cookie.as_deref(),
-                delegation_token.as_deref(),
-                eigna_uri.as_deref(),
-                &model_id,
-                &payload,
-                folded_payload.as_ref(),
-            )?;
-            if outcome.model_warming {
-                return Ok(ChatExecutionResult {
-                    reply: "Your company model is waking up (~12 min). Switch to Eigna Base to keep working now.".into(),
-                    reasoning_content: None,
-                    engine_label: format!("Eigna · {model_id} (waking)"),
-                    routing_receipt: receipt,
-                    pending_approval: None,
-                    warming_model_id: Some(model_id),
-                    clear_stale_delegation: outcome.cleared_stale_delegation,
-                    handoffs: Vec::new(),
-                });
-            }
-            Ok(ChatExecutionResult {
-                reply: restore_tokens(&outcome.reply, &restore_map),
-                reasoning_content: outcome
-                    .reasoning_content
-                    .map(|rc| restore_tokens(&rc, &restore_map)),
-                engine_label: label,
-                routing_receipt: receipt,
-                pending_approval: None,
-                warming_model_id: None,
-                clear_stale_delegation: outcome.cleared_stale_delegation,
-                handoffs: Vec::new(),
-            })
-        }
-        ExecutionTarget::OpenAiCompat {
-            endpoint,
-            api_key,
-            model_id,
-            ..
-        } => {
-            let url = openai_chat_completions_url(&endpoint);
-            let payload = build_openai_payload(
-                &model_id,
-                outbound_system.as_deref(),
-                &outbound_history,
-            );
-            let parsed = post_openai_compat(&url, api_key.as_deref(), None, &payload)?;
-            Ok(ChatExecutionResult {
-                reply: restore_tokens(&parsed.content, &restore_map),
-                reasoning_content: parsed
-                    .reasoning_content
-                    .map(|rc| restore_tokens(&rc, &restore_map)),
-                engine_label: label,
-                routing_receipt: receipt,
-                pending_approval: None,
-                warming_model_id: None,
-                clear_stale_delegation: false,
-                handoffs: Vec::new(),
-            })
-        }
-        ExecutionTarget::Anthropic {
-            endpoint,
-            api_key,
-            model_id,
-            ..
-        } => {
-            let url = anthropic_messages_url(&endpoint);
-            let payload = build_anthropic_payload(
-                &model_id,
-                outbound_system.as_deref(),
-                &outbound_history,
-            );
-            let client = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(90))
-                .build()
-                .map_err(|e| format!("HTTP client error: {e}"))?;
-            let resp = client
-                .post(&url)
-                .header("x-api-key", api_key)
-                .header("anthropic-version", "2023-06-01")
-                .json(&payload)
-                .send()
-                .map_err(|e| format!("Anthropic request failed: {e}"))?;
-            let status = resp.status();
-            let body = resp
-                .text()
-                .map_err(|e| format!("Failed reading Anthropic response: {e}"))?;
-            if !status.is_success() {
-                let detail = parse_anthropic_reply(&body).err().unwrap_or(body);
-                return Err(format!("Anthropic HTTP {}: {}", status.as_u16(), detail));
-            }
-            let from_bot_id = req.coworker_id.as_deref().unwrap_or("cw-general");
-            let handoffs = extract_harness_subagent_handoffs(&body, from_bot_id, &label);
-            let reply = parse_anthropic_reply(&body)?;
-            Ok(ChatExecutionResult {
-                reply: restore_tokens(&reply, &restore_map),
-                reasoning_content: None,
-                engine_label: label,
-                routing_receipt: receipt,
-                pending_approval: None,
-                warming_model_id: None,
-                clear_stale_delegation: false,
-                handoffs,
-            })
-        }
-        ExecutionTarget::GoogleGemini {
-            endpoint,
-            api_key,
-            model_id,
-            ..
-        } => {
-            let url = gemini_generate_url(&endpoint, &model_id);
-            let payload = build_gemini_payload(outbound_system.as_deref(), &outbound_history);
-            let client = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(90))
-                .build()
-                .map_err(|e| format!("HTTP client error: {e}"))?;
-            let resp = client
-                .post(&url)
-                .header("x-goog-api-key", api_key)
-                .json(&payload)
-                .send()
-                .map_err(|e| format!("Gemini request failed: {e}"))?;
-            let status = resp.status();
-            let body = resp
-                .text()
-                .map_err(|e| format!("Failed reading Gemini response: {e}"))?;
-            if !status.is_success() {
-                let detail = parse_gemini_reply(&body).err().unwrap_or(body);
-                return Err(format!("Gemini HTTP {}: {}", status.as_u16(), detail));
-            }
-            let reply = parse_gemini_reply(&body)?;
-            Ok(ChatExecutionResult {
-                reply: restore_tokens(&reply, &restore_map),
-                reasoning_content: None,
-                engine_label: label,
-                routing_receipt: receipt,
-                pending_approval: None,
-                warming_model_id: None,
-                clear_stale_delegation: false,
-                handoffs: Vec::new(),
-            })
+        ExecutionTarget::EignaApi { .. }
+        | ExecutionTarget::OpenAiCompat { .. }
+        | ExecutionTarget::Anthropic { .. }
+        | ExecutionTarget::GoogleGemini { .. } => {
+            unreachable!("handled by unified PQ ACP dispatch above")
         }
         ExecutionTarget::LocalCli {
             kind,
@@ -2358,6 +3018,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 sandbox_mode: req.sandbox_mode,
                 cloud_quota: req.cloud_quota.clone(),
                 sandbox_endpoint: req.sandbox_endpoint.clone(),
+                cloud_vm_context: req.cloud_vm_context.clone(),
             };
             if let Some(acp_outcome) =
                 try_run_local_cli_via_acp(kind, &cli_label, model_id.as_deref(), &acp_req)
@@ -2385,6 +3046,11 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 warming_model_id: None,
                 clear_stale_delegation: false,
                 handoffs,
+                acp_transport_kind: None,
+                acp_session_id: None,
+                acp_protocol_version: None,
+                generated_media: None,
+                cloud_vm_exec_used: false,
             })
         }
         ExecutionTarget::AcpSession {
@@ -2435,8 +3101,248 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 sandbox_mode: req.sandbox_mode,
                 cloud_quota: req.cloud_quota,
                 sandbox_endpoint: req.sandbox_endpoint,
+                cloud_vm_context: req.cloud_vm_context,
             };
             execute_chat_via_acp(&acp_req, &session_cfg, &mut transport, &mut policy)
+        }
+    }
+}
+
+/// Maximum Bot-to-Bot ACP delegation hops permitted in one user turn chain.
+pub const MAX_BOT_TO_BOT_ACP_HOPS: u8 = 3;
+
+/// Loop-protection policy governing live Bot-to-Bot ACP delegations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotAcpDelegationPolicy {
+    pub max_hops: u8,
+    pub current_hop: u8,
+    pub visited_bot_ids: Vec<String>,
+}
+
+impl BotAcpDelegationPolicy {
+    pub fn root(caller_bot_id: impl Into<String>) -> Self {
+        Self {
+            max_hops: MAX_BOT_TO_BOT_ACP_HOPS,
+            current_hop: 0,
+            visited_bot_ids: vec![caller_bot_id.into()],
+        }
+    }
+
+    pub fn evaluate(
+        &self,
+        caller_bot_id: &str,
+        target_bot_id: &str,
+        target_bot_name: &str,
+    ) -> BotAcpDelegationDecision {
+        if caller_bot_id.eq_ignore_ascii_case(target_bot_id) {
+            return BotAcpDelegationDecision::IgnoreSelf;
+        }
+        if self
+            .visited_bot_ids
+            .iter()
+            .any(|visited| visited.eq_ignore_ascii_case(target_bot_id))
+        {
+            return BotAcpDelegationDecision::RefuseCycle {
+                reason: format!(
+                    "Blocked Bot-to-Bot ACP cycle: {target_bot_name} already participated in this delegation chain."
+                ),
+            };
+        }
+        if self.current_hop >= self.max_hops {
+            return BotAcpDelegationDecision::RefuseHopLimit {
+                reason: format!(
+                    "Blocked Bot-to-Bot ACP delegation to {target_bot_name}: max hop limit ({}) reached.",
+                    self.max_hops
+                ),
+            };
+        }
+        let mut next_visited = self.visited_bot_ids.clone();
+        next_visited.push(target_bot_id.to_string());
+        BotAcpDelegationDecision::Allow {
+            next_policy: Self {
+                max_hops: self.max_hops,
+                current_hop: self.current_hop.saturating_add(1),
+                visited_bot_ids: next_visited,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotAcpDelegationDecision {
+    Allow { next_policy: BotAcpDelegationPolicy },
+    IgnoreSelf,
+    RefuseCycle { reason: String },
+    RefuseHopLimit { reason: String },
+}
+
+#[derive(Debug, Clone)]
+pub struct BotAcpDelegationRequest {
+    pub handoff_id: String,
+    pub from_bot_id: String,
+    pub from_bot_name: String,
+    pub from_bot_role: String,
+    pub to_bot_id: String,
+    pub to_bot_name: String,
+    pub to_bot_role: String,
+    pub original_user_intent: String,
+    pub delegated_message: String,
+    pub target_request: ChatExecutionRequest,
+    pub policy: BotAcpDelegationPolicy,
+}
+
+#[derive(Debug, Clone)]
+pub enum BotAcpDelegationOutcome {
+    Executed {
+        result: Box<ChatExecutionResult>,
+        next_policy: BotAcpDelegationPolicy,
+        elapsed_ms: u64,
+        transport_label: String,
+    },
+    Failed {
+        error: String,
+        elapsed_ms: u64,
+        transport_label: String,
+    },
+    Refused {
+        handoff: Box<BotHandoffEvent>,
+    },
+    Ignored,
+}
+
+/// Live Bot-to-Bot ACP delegation broker enforcing cycle detection, hop limits, Privacy Firewall,
+/// and canonical `eigna://bot/<bot_id>` PQ or external stdio transport routing.
+pub struct BotAcpBroker;
+
+impl BotAcpBroker {
+    pub fn build_delegated_prompt(
+        from_bot_name: &str,
+        from_bot_role: &str,
+        original_user_intent: &str,
+        delegated_message: &str,
+    ) -> String {
+        let intent_clean: String = original_user_intent
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(240)
+            .collect();
+        let role_suffix = if from_bot_role.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", from_bot_role.trim())
+        };
+        let mut lines = vec![format!(
+            "[ACP Bot-to-Bot Delegation from {from_bot_name}{role_suffix}]"
+        )];
+        if !intent_clean.is_empty() {
+            lines.push(format!("Original user intent: {intent_clean}"));
+        }
+        lines.push(format!("Delegated task: {}", delegated_message.trim()));
+        lines.push(
+            "Reply directly with your specialist answer for the user conversation.".to_string(),
+        );
+        lines.join("\n")
+    }
+
+    pub fn transport_badge_for(
+        target: &ExecutionTarget,
+        to_bot_id: &str,
+        is_cloud_vm: bool,
+    ) -> String {
+        let uri = canonical_bot_uri(to_bot_id).canonical();
+        if is_cloud_vm {
+            format!("ACP · Cloud microVM · {uri}")
+        } else if matches!(target, ExecutionTarget::LocalCli { .. })
+            || matches!(
+                target,
+                ExecutionTarget::AcpSession { audience, .. } if audience.is_external()
+            )
+        {
+            "ACP · stdio".to_string()
+        } else {
+            format!("ACP · {uri}")
+        }
+    }
+
+    pub fn execute_delegation(req: BotAcpDelegationRequest) -> BotAcpDelegationOutcome {
+        Self::execute_delegation_with(req, execute_chat)
+    }
+
+    pub fn execute_delegation_with<F>(
+        req: BotAcpDelegationRequest,
+        runner: F,
+    ) -> BotAcpDelegationOutcome
+    where
+        F: FnOnce(ChatExecutionRequest) -> Result<ChatExecutionResult, String>,
+    {
+        let next_policy =
+            match req
+                .policy
+                .evaluate(&req.from_bot_id, &req.to_bot_id, &req.to_bot_name)
+            {
+                BotAcpDelegationDecision::Allow { next_policy } => next_policy,
+                BotAcpDelegationDecision::IgnoreSelf => return BotAcpDelegationOutcome::Ignored,
+                BotAcpDelegationDecision::RefuseCycle { reason }
+                | BotAcpDelegationDecision::RefuseHopLimit { reason } => {
+                    return BotAcpDelegationOutcome::Refused {
+                        handoff: Box::new(BotHandoffEvent {
+                            id: req.handoff_id,
+                            from_bot_id: req.from_bot_id,
+                            from_bot_name: req.from_bot_name,
+                            to_bot_id: Some(req.to_bot_id),
+                            to_name: req.to_bot_name,
+                            kind: HandoffKind::PolicyRefused,
+                            status: HandoffStatus::Refused,
+                            summary: reason,
+                            target_conversation_id: None,
+                            target_group_id: None,
+                            transport_label: Some("ACP · Guard".to_string()),
+                            elapsed_ms: None,
+                        }),
+                    };
+                }
+            };
+
+        let is_cloud_vm = req.target_request.sandbox_mode == SandboxRuntimeMode::EignaCloud
+            || req.target_request.cloud_vm_context.is_some();
+        let default_badge =
+            Self::transport_badge_for(&req.target_request.target, &req.to_bot_id, is_cloud_vm);
+        let started = Instant::now();
+
+        match runner(req.target_request) {
+            Ok(result) => {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let transport_label = if is_cloud_vm {
+                    format!(
+                        "ACP · Cloud microVM · {}",
+                        canonical_bot_uri(&req.to_bot_id).canonical()
+                    )
+                } else {
+                    match result.acp_transport_kind.as_deref() {
+                        Some("stdio") => "ACP · stdio".to_string(),
+                        Some("pq-eigna://") => {
+                            format!("ACP · {}", canonical_bot_uri(&req.to_bot_id).canonical())
+                        }
+                        _ => default_badge,
+                    }
+                };
+                BotAcpDelegationOutcome::Executed {
+                    result: Box::new(result),
+                    next_policy,
+                    elapsed_ms,
+                    transport_label,
+                }
+            }
+            Err(error) => {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                BotAcpDelegationOutcome::Failed {
+                    error,
+                    elapsed_ms,
+                    transport_label: default_badge,
+                }
+            }
         }
     }
 }
@@ -4373,6 +5279,7 @@ mod tests {
             sandbox_mode: SandboxRuntimeMode::LocalFree,
             cloud_quota: None,
             sandbox_endpoint: None,
+            cloud_vm_context: None,
         })
         .unwrap();
         assert!(res.reply.contains("Harnesses"));
@@ -4438,6 +5345,7 @@ mod tests {
                 sandbox_mode: SandboxRuntimeMode::LocalFree,
                 cloud_quota: None,
                 sandbox_endpoint: None,
+                cloud_vm_context: None,
             })
             .unwrap_err();
             assert!(
@@ -4705,6 +5613,7 @@ mod tests {
             sandbox_mode: SandboxRuntimeMode::LocalFree,
             cloud_quota: None,
             sandbox_endpoint: None,
+            cloud_vm_context: None,
         })
         .unwrap();
         assert_eq!(blocked_phi.engine_label, "Local Privacy Shield");
@@ -4748,6 +5657,7 @@ mod tests {
             sandbox_mode: SandboxRuntimeMode::LocalFree,
             cloud_quota: None,
             sandbox_endpoint: None,
+            cloud_vm_context: None,
         })
         .unwrap();
         assert_eq!(blocked_wipe.engine_label, "Local Privacy Shield");
@@ -4908,6 +5818,7 @@ mod tests {
             sandbox_mode: SandboxRuntimeMode::LocalFree,
             cloud_quota: None,
             sandbox_endpoint: None,
+            cloud_vm_context: None,
         };
         let err = execute_chat_via_acp(&blocked_req, &ext_cfg, &mut blocked_transport, &mut policy)
             .unwrap_err();
@@ -4958,6 +5869,7 @@ mod tests {
             sandbox_mode: SandboxRuntimeMode::LocalFree,
             cloud_quota: None,
             sandbox_endpoint: None,
+            cloud_vm_context: None,
         };
         let ext_res =
             execute_chat_via_acp(&ext_req, &ext_cfg, &mut ext_transport, &mut policy).unwrap();
@@ -5053,6 +5965,7 @@ mod tests {
             sandbox_mode: SandboxRuntimeMode::LocalFree,
             cloud_quota: None,
             sandbox_endpoint: None,
+            cloud_vm_context: None,
         };
         let int_res =
             execute_chat_via_acp(&int_req, &int_cfg, &mut pq_transport, &mut policy).unwrap();
@@ -5090,6 +6003,7 @@ mod tests {
             sandbox_mode: SandboxRuntimeMode::EignaCloud,
             cloud_quota: Some(QuotaState::for_plan(CloudPlanTier::FreeLocal)),
             sandbox_endpoint: Some(cloud_endpoint.clone()),
+            cloud_vm_context: None,
         })
         .unwrap_err();
         assert!(free_err.contains("Pro Cloud"));
@@ -5113,6 +6027,7 @@ mod tests {
             sandbox_mode: SandboxRuntimeMode::EignaCloud,
             cloud_quota: Some(zero_pro),
             sandbox_endpoint: Some(cloud_endpoint.clone()),
+            cloud_vm_context: None,
         })
         .unwrap_err();
         assert!(zero_err.contains("$0.00"));
@@ -5135,6 +6050,7 @@ mod tests {
             sandbox_mode: SandboxRuntimeMode::EignaCloud,
             cloud_quota: Some(funded_pro),
             sandbox_endpoint: Some(cloud_endpoint),
+            cloud_vm_context: None,
         })
         .unwrap();
         assert_eq!(
@@ -5184,6 +6100,7 @@ mod tests {
         // 3. ACP TurnReport with Antigravity/Claude/Codex sub-agent tool_call and Other update.
         let report = AcpTurnReport {
             session_id: "sess-1".into(),
+            protocol_version: 1,
             stop_reason: crate::acp::AcpStopReason::EndTurn,
             reply: "Done.".into(),
             reasoning_content: None,
@@ -6169,5 +7086,550 @@ mod tests {
         assert_eq!(&batch[1].as_bytes(0).unwrap()[0..4], &[255, 0, 0, 255]);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unified_pq_acp_executes_eigna_unmasked_and_external_api_masked_with_metadata() {
+        // 1. EignaApi Bot runs over real PqEnvelopeAcpTransport + EignaBotAcpTransport unmasked.
+        let eigna_req = ChatExecutionRequest {
+            target: ExecutionTarget::EignaApi {
+                base_url: "https://api.eigna.ai".into(),
+                api_key: Some("ek_test".into()),
+                session_cookie: None,
+                delegation_token: None,
+                model_id: "eigna-coding-v1".into(),
+                eigna_uri: Some("eigna://bot/cw-coding".into()),
+            },
+            system_prompt: Some("You are Coding Bot.".into()),
+            history: vec![ChatMessage {
+                id: "u1".into(),
+                role: "user".into(),
+                content: "Check MRN-77821 for alice@acme.io".into(),
+                timestamp: "Now".into(),
+                engine_label: None,
+                routing_receipt: None,
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
+                attached_image_paths: Vec::new(),
+                reply_to: None,
+            }],
+            cancel: Arc::new(AtomicBool::new(false)),
+            eigna_only_mode: true,
+            restore_token_map: Vec::new(),
+            routing_receipt: None,
+            reasoning_effort: ReasoningEffort::High,
+            speed_tier: SpeedTier::Standard,
+            coworker_id: Some("cw-coding".into()),
+            workspace_cwd: Some("/workspace/demo".into()),
+            plugin_mcp_servers: Vec::new(),
+            sandbox_mode: SandboxRuntimeMode::LocalFree,
+            cloud_quota: None,
+            sandbox_endpoint: None,
+            cloud_vm_context: None,
+        };
+
+        let eigna_res =
+            execute_bot_turn_via_pq_acp_with_backend(&eigna_req, |input, _sys, hist, _cancel| {
+                assert_eq!(input.bot_uri, "eigna://bot/cw-coding");
+                assert!(hist[0].content.contains("MRN-77821"));
+                assert!(hist[0].content.contains("alice@acme.io"));
+                Ok(AcpBotTurnOutput {
+                    thought_chunks: vec!["Checking record inside PQ tunnel.".into()],
+                    message_chunks: split_acp_stream_chunks(
+                        "Confirmed MRN-77821 for alice@acme.io cleanly.",
+                        20,
+                    ),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+
+        assert_eq!(eigna_res.acp_transport_kind.as_deref(), Some("pq-eigna://"));
+        assert_eq!(eigna_res.acp_protocol_version, Some(1));
+        assert!(eigna_res
+            .acp_session_id
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("acp-cw-coding-"));
+        assert_eq!(
+            eigna_res.reply,
+            "Confirmed MRN-77821 for alice@acme.io cleanly."
+        );
+        assert_eq!(
+            eigna_res.reasoning_content.as_deref(),
+            Some("Checking record inside PQ tunnel.")
+        );
+
+        // 2. External API Bot (Anthropic) ALSO runs unified ACP, masking PII before egress and restoring locally.
+        let ext_api_req = ChatExecutionRequest {
+            target: ExecutionTarget::Anthropic {
+                label: "Anthropic".into(),
+                endpoint: "https://api.anthropic.com".into(),
+                api_key: "sk-ant-test".into(),
+                model_id: "claude-sonnet".into(),
+            },
+            system_prompt: Some("Help bob@acme.io review code.".into()),
+            history: vec![ChatMessage {
+                id: "u2".into(),
+                role: "user".into(),
+                content: "Rotate ghp_1234567890abcdefghij1234 for bob@acme.io".into(),
+                timestamp: "Now".into(),
+                engine_label: None,
+                routing_receipt: None,
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
+                attached_image_paths: Vec::new(),
+                reply_to: None,
+            }],
+            cancel: Arc::new(AtomicBool::new(false)),
+            eigna_only_mode: false,
+            restore_token_map: Vec::new(),
+            routing_receipt: None,
+            reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
+            coworker_id: Some("cw-review".into()),
+            workspace_cwd: Some("/workspace/demo".into()),
+            plugin_mcp_servers: Vec::new(),
+            sandbox_mode: SandboxRuntimeMode::LocalFree,
+            cloud_quota: None,
+            sandbox_endpoint: None,
+            cloud_vm_context: None,
+        };
+        let ext_res =
+            execute_bot_turn_via_pq_acp_with_backend(&ext_api_req, |input, sys, hist, _cancel| {
+                // Backend NEVER sees raw PII or token!
+                let joined = format!(
+                    "{}\n{}\n{}",
+                    input.prompt_text,
+                    sys.unwrap_or(""),
+                    hist[0].content
+                );
+                assert!(!joined.contains("bob@acme.io"));
+                assert!(!joined.contains("ghp_1234567890abcdefghij1234"));
+                assert!(joined.contains("[EIGNA_EMAIL_1]"));
+                assert!(joined.contains("[EIGNA_SECRET_1]"));
+                Ok(AcpBotTurnOutput {
+                    message_chunks: vec!["Rotated [EIGNA_SECRET_1] for [EIGNA_EMAIL_1].".into()],
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        assert_eq!(ext_res.acp_transport_kind.as_deref(), Some("pq-eigna://"));
+        assert_eq!(ext_res.acp_protocol_version, Some(1));
+        assert!(ext_res.reply.contains("bob@acme.io"));
+        assert!(ext_res.reply.contains("ghp_1234567890abcdefghij1234"));
+    }
+
+    #[test]
+    fn bot_acp_broker_executes_live_delegation_enforces_hops_cycles_and_privacy_firewall() {
+        use crate::acp::MockAcpTransport;
+
+        let make_delegation = |from_id: &str,
+                               to_id: &str,
+                               to_name: &str,
+                               target: ExecutionTarget,
+                               prompt: &str,
+                               policy: BotAcpDelegationPolicy|
+         -> BotAcpDelegationRequest {
+            BotAcpDelegationRequest {
+                handoff_id: format!("h-{from_id}-{to_id}"),
+                from_bot_id: from_id.into(),
+                from_bot_name: format!("Bot {from_id}"),
+                from_bot_role: "Lead".into(),
+                to_bot_id: to_id.into(),
+                to_bot_name: to_name.into(),
+                to_bot_role: "Specialist".into(),
+                original_user_intent: "Audit the release".into(),
+                delegated_message: prompt.into(),
+                target_request: ChatExecutionRequest {
+                    target,
+                    system_prompt: Some(format!("You are {to_name}.")),
+                    history: vec![ChatMessage {
+                        id: "b2b-u1".into(),
+                        role: "user".into(),
+                        content: BotAcpBroker::build_delegated_prompt(
+                            &format!("Bot {from_id}"),
+                            "Lead",
+                            "Audit the release",
+                            prompt,
+                        ),
+                        timestamp: "Now".into(),
+                        engine_label: None,
+                        routing_receipt: None,
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: None,
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    }],
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    eigna_only_mode: false,
+                    restore_token_map: Vec::new(),
+                    routing_receipt: None,
+                    reasoning_effort: ReasoningEffort::Medium,
+                    speed_tier: SpeedTier::Standard,
+                    coworker_id: Some(to_id.into()),
+                    workspace_cwd: Some("/workspace/demo".into()),
+                    plugin_mcp_servers: Vec::new(),
+                    sandbox_mode: SandboxRuntimeMode::LocalFree,
+                    cloud_quota: None,
+                    sandbox_endpoint: None,
+                    cloud_vm_context: None,
+                },
+                policy,
+            }
+        };
+
+        let eigna_target = |bot_id: &str| ExecutionTarget::EignaApi {
+            base_url: "https://api.eigna.ai".into(),
+            api_key: Some("ek_test".into()),
+            session_cookie: None,
+            delegation_token: None,
+            model_id: "eigna-base".into(),
+            eigna_uri: Some(format!("eigna://bot/{bot_id}")),
+        };
+
+        // 1. Self-delegation (A -> A) is ignored cleanly.
+        let p0 = BotAcpDelegationPolicy::root("bot-a");
+        let self_out = BotAcpBroker::execute_delegation_with(
+            make_delegation(
+                "bot-a",
+                "bot-a",
+                "Bot A",
+                eigna_target("bot-a"),
+                "Loop",
+                p0.clone(),
+            ),
+            |_| panic!("self delegation must never execute"),
+        );
+        assert!(matches!(self_out, BotAcpDelegationOutcome::Ignored));
+
+        // 2. Hop 1: Bot A -> Bot B executes over real PqEnvelopeAcpTransport!
+        let hop1 = BotAcpBroker::execute_delegation_with(
+            make_delegation(
+                "bot-a",
+                "bot-b",
+                "Coding Bot",
+                eigna_target("bot-b"),
+                "Check TLS ciphers",
+                p0,
+            ),
+            |req| {
+                execute_bot_turn_via_pq_acp_with_backend(&req, |input, _, _, _| {
+                    assert_eq!(input.bot_uri, "eigna://bot/bot-b");
+                    Ok(AcpBotTurnOutput {
+                        message_chunks: vec!["TLS 1.3 + X25519MLKEM768 verified.".into()],
+                        ..Default::default()
+                    })
+                })
+            },
+        );
+        let p1 = match hop1 {
+            BotAcpDelegationOutcome::Executed {
+                result,
+                next_policy,
+                transport_label,
+                ..
+            } => {
+                assert_eq!(result.reply, "TLS 1.3 + X25519MLKEM768 verified.");
+                assert_eq!(result.acp_transport_kind.as_deref(), Some("pq-eigna://"));
+                assert_eq!(transport_label, "ACP · eigna://bot/bot-b");
+                assert_eq!(next_policy.current_hop, 1);
+                next_policy
+            }
+            other => panic!("expected Executed, got {other:?}"),
+        };
+
+        // 3. Cycle guard: Bot B -> Bot A MUST be refused without executing!
+        let cycle_out = BotAcpBroker::execute_delegation_with(
+            make_delegation(
+                "bot-b",
+                "bot-a",
+                "Bot A",
+                eigna_target("bot-a"),
+                "Ping back",
+                p1.clone(),
+            ),
+            |_| panic!("cycle delegation must never execute"),
+        );
+        match cycle_out {
+            BotAcpDelegationOutcome::Refused { handoff } => {
+                assert_eq!(handoff.kind, HandoffKind::PolicyRefused);
+                assert_eq!(handoff.status, HandoffStatus::Refused);
+                assert!(handoff.summary.contains("cycle"));
+                assert_eq!(handoff.transport_label.as_deref(), Some("ACP · Guard"));
+            }
+            other => panic!("expected Refused cycle, got {other:?}"),
+        }
+
+        // 4. Hop limit guard: hops 2 and 3 allowed; hop 4 refused!
+        let p2 = match p1.evaluate("bot-b", "bot-c", "Legal Bot") {
+            BotAcpDelegationDecision::Allow { next_policy } => next_policy,
+            other => panic!("expected hop 2 allow, got {other:?}"),
+        };
+        let p3 = match p2.evaluate("bot-c", "bot-d", "Security Bot") {
+            BotAcpDelegationDecision::Allow { next_policy } => next_policy,
+            other => panic!("expected hop 3 allow, got {other:?}"),
+        };
+        assert_eq!(p3.current_hop, MAX_BOT_TO_BOT_ACP_HOPS);
+        let hop4 = BotAcpBroker::execute_delegation_with(
+            make_delegation(
+                "bot-d",
+                "bot-e",
+                "Ops Bot",
+                eigna_target("bot-e"),
+                "Exceed limit",
+                p3,
+            ),
+            |_| panic!("hop 4 must never execute"),
+        );
+        match hop4 {
+            BotAcpDelegationOutcome::Refused { handoff } => {
+                assert_eq!(handoff.kind, HandoffKind::PolicyRefused);
+                assert!(handoff.summary.contains("max hop limit"));
+            }
+            other => panic!("expected Refused hop limit, got {other:?}"),
+        }
+
+        // 5. Bot B as external harness enforces Privacy Firewall masking over ACP stdio!
+        let ext_target = ExecutionTarget::LocalCli {
+            kind: EngineKind::Codex,
+            label: "Codex".into(),
+            command: "codex".into(),
+            model_id: None,
+        };
+        let ext_transcript = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"result":{"sessionId":"sess-b2b-codex"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-b2b-codex","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Reviewed config for [EIGNA_EMAIL_1]."}}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#,
+            "\n"
+        );
+        let ext_out = BotAcpBroker::execute_delegation_with(
+            make_delegation(
+                "bot-a",
+                "bot-codex",
+                "Codex Bot",
+                ext_target.clone(),
+                "Check build settings for lead@acme.io",
+                BotAcpDelegationPolicy::root("bot-a"),
+            ),
+            move |req| {
+                let cfg = build_acp_session_config(
+                    &ext_target,
+                    "bot-codex",
+                    "/workspace/demo",
+                    Vec::new(),
+                )?;
+                let mut mock = MockAcpTransport::from_jsonl_transcript(ext_transcript)?;
+                let mut perm = DefaultAcpPermissionPolicy::SafeWorkspaceReadOnly;
+                let res = execute_chat_via_acp(&req, &cfg, &mut mock, &mut perm)?;
+                let sent_wire = mock.sent_lines().join("\n");
+                assert!(!sent_wire.contains("lead@acme.io"));
+                assert!(sent_wire.contains("[EIGNA_EMAIL_1]"));
+                Ok(res)
+            },
+        );
+        match ext_out {
+            BotAcpDelegationOutcome::Executed {
+                result,
+                transport_label,
+                ..
+            } => {
+                assert!(result.reply.contains("lead@acme.io"));
+                assert_eq!(transport_label, "ACP · stdio");
+            }
+            other => panic!("expected Executed external harness, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cloud_microvm_acp_bridge_maps_exec_to_tool_updates_and_blocks_cybersecurity() {
+        use crate::cloud_vms::{CloudHttpRequest, CloudHttpResponse};
+        use eigna_sandboxd::{derive_iroh_node_id, CloudPlanTier, DEFAULT_EIGNA_RELAY_URL};
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        struct MockCloudTransport {
+            responses: Mutex<VecDeque<CloudHttpResponse>>,
+            seen_urls: Mutex<Vec<String>>,
+        }
+        impl CloudHttpTransport for MockCloudTransport {
+            fn send(&self, req: &CloudHttpRequest) -> Result<CloudHttpResponse, String> {
+                self.seen_urls.lock().unwrap().push(req.url.clone());
+                self.responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or_else(|| "Unexpected cloud HTTP request".into())
+            }
+        }
+
+        let sleeping_vm = r#"{"vm_id":"vm-1","bot_id":"cw-cloud-1","region":"eu","runtime":"isolated_microvm","power_state":"sleeping","idle_auto_pause_secs":300,"last_activity_at":"2026-12-07T14:00:00Z","created_at":"2026-12-07T13:00:00Z","updated_at":"2026-12-07T14:00:00Z"}"#;
+        let awake_vm = r#"{"vm_id":"vm-1","bot_id":"cw-cloud-1","region":"eu","runtime":"isolated_microvm","power_state":"awake","idle_auto_pause_secs":300,"last_activity_at":"2026-12-07T14:01:00Z","created_at":"2026-12-07T13:00:00Z","updated_at":"2026-12-07T14:01:00Z"}"#;
+        let exec_ok =
+            r#"{"exit_code":0,"stdout":"ok /workspace/Cargo.toml\n","stderr":"","duration_ms":88}"#;
+
+        let transport = MockCloudTransport {
+            responses: Mutex::new(VecDeque::from(vec![
+                CloudHttpResponse {
+                    status: 200,
+                    body: sleeping_vm.into(),
+                },
+                CloudHttpResponse {
+                    status: 200,
+                    body: awake_vm.into(),
+                },
+                CloudHttpResponse {
+                    status: 200,
+                    body: exec_ok.into(),
+                },
+            ])),
+            seen_urls: Mutex::new(Vec::new()),
+        };
+
+        let cloud_endpoint = SandboxEndpoint::CloudIrohP2p {
+            node_id: derive_iroh_node_id("acme", "cw-cloud-1", "pqfp_test"),
+            relay_url: DEFAULT_EIGNA_RELAY_URL.into(),
+            pq_uri: "eigna://bot/cw-cloud-1".into(),
+        };
+        let req = ChatExecutionRequest {
+            target: ExecutionTarget::EignaApi {
+                base_url: "https://api.eigna.ai".into(),
+                api_key: Some("ek_test".into()),
+                session_cookie: None,
+                delegation_token: None,
+                model_id: "eigna-coding-v1".into(),
+                eigna_uri: Some("eigna://bot/cw-cloud-1".into()),
+            },
+            system_prompt: None,
+            history: sample_history(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            eigna_only_mode: true,
+            restore_token_map: Vec::new(),
+            routing_receipt: None,
+            reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
+            coworker_id: Some("cw-cloud-1".into()),
+            workspace_cwd: Some("/workspace".into()),
+            plugin_mcp_servers: Vec::new(),
+            sandbox_mode: SandboxRuntimeMode::EignaCloud,
+            cloud_quota: Some(QuotaState::for_plan(CloudPlanTier::ProCloud)),
+            sandbox_endpoint: Some(cloud_endpoint.clone()),
+            cloud_vm_context: Some(CloudVmAcpContext {
+                gateway_url: "https://api.eigna.ai".into(),
+                auth: CloudGatewayAuth {
+                    session_cookie: Some("eigna_session=ok".into()),
+                    api_key: None,
+                    delegation_token: None,
+                },
+                bot_id: "cw-cloud-1".into(),
+                bot_name: "Cloud Coder".into(),
+                model_kind: Some("coding".into()),
+                model_id: Some("eigna-coding-v1".into()),
+            }),
+        };
+
+        let res = execute_cloud_vm_acp_turn_with_transport(&req, &transport, |_, _| {
+            Ok((
+                r#"Checking project files now. [CLOUD_EXEC: {"command": "ls /workspace/Cargo.toml"}]"#
+                    .into(),
+                None,
+            ))
+        })
+        .unwrap();
+
+        assert!(res.cloud_vm_exec_used);
+        assert_eq!(res.acp_transport_kind.as_deref(), Some("pq-eigna://"));
+        assert_eq!(res.acp_protocol_version, Some(1));
+        assert_eq!(
+            res.routing_receipt.as_deref(),
+            Some("ACP · Cloud microVM · eigna://bot/cw-cloud-1")
+        );
+        assert!(res.reply.contains("ok /workspace/Cargo.toml"));
+        let urls = transport.seen_urls.lock().unwrap().clone();
+        assert_eq!(
+            urls,
+            vec![
+                "https://api.eigna.ai/v1/cloud-vms",
+                "https://api.eigna.ai/v1/cloud-vms/cw-cloud-1/wake",
+                "https://api.eigna.ai/v1/cloud-vms/cw-cloud-1/exec",
+            ]
+        );
+
+        // Cybersecurity model on Cloud microVM fails closed with zero HTTP calls!
+        let blocked_transport = MockCloudTransport {
+            responses: Mutex::new(VecDeque::new()),
+            seen_urls: Mutex::new(Vec::new()),
+        };
+        let mut cyber_req = req;
+        cyber_req.cloud_vm_context = Some(CloudVmAcpContext {
+            gateway_url: "https://api.eigna.ai".into(),
+            auth: CloudGatewayAuth {
+                session_cookie: Some("eigna_session=ok".into()),
+                api_key: None,
+                delegation_token: None,
+            },
+            bot_id: "cw-red".into(),
+            bot_name: "Red Team".into(),
+            model_kind: Some("cybersecurity".into()),
+            model_id: Some("eigna-cybersecurity-v1".into()),
+        });
+        let err =
+            execute_cloud_vm_acp_turn_with_transport(&cyber_req, &blocked_transport, |_, _| {
+                panic!("cybersecurity cloud model must never infer");
+            })
+            .unwrap_err();
+        assert_eq!(err, CYBERSECURITY_CLOUD_BLOCKED_MSG);
+        assert!(blocked_transport.seen_urls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn media_generation_runs_over_pq_acp_and_preserves_asset_metadata() {
+        let out = execute_media_via_pq_acp(
+            "cw-media",
+            "studio-video-v2",
+            "Studio Video",
+            "Cinematic studio pan",
+            "video",
+            Arc::new(AtomicBool::new(false)),
+            |_cancel| {
+                Ok((
+                    GeneratedMediaAsset {
+                        kind: GeneratedMediaKind::Video,
+                        path: "/tmp/studio-test.mp4".into(),
+                        size: "1280x720".into(),
+                        seconds: Some(3),
+                        prompt: "Cinematic studio pan".into(),
+                        model_id: "studio-video-v2".into(),
+                        poster_path: None,
+                        preview_frames: Vec::new(),
+                    },
+                    "Generated 16:9 · 3s video.".into(),
+                    "Studio Video · Video".into(),
+                ))
+            },
+        )
+        .unwrap();
+
+        assert_eq!(out.acp_transport_kind.as_deref(), Some("pq-eigna://"));
+        assert_eq!(out.acp_protocol_version, Some(1));
+        assert!(out
+            .routing_receipt
+            .as_deref()
+            .unwrap_or_default()
+            .contains("ACP · eigna://"));
+        assert_eq!(
+            out.generated_media.as_ref().map(|a| a.path.as_str()),
+            Some("/tmp/studio-test.mp4")
+        );
     }
 }

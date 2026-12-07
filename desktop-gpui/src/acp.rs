@@ -10,7 +10,7 @@
 //!
 //! MCP remains strictly scoped to external `#plugins` passed in `session/new` and `session/load`.
 
-use crate::api::{ApprovalItem, ChatMessage, PluginItem};
+use crate::api::{ApprovalItem, BotHandoffEvent, ChatMessage, GeneratedMediaAsset, PluginItem};
 use crate::engines::EngineKind;
 use crate::executor::{prepare_outbound_dispatch, ExecutionTarget};
 use crate::local_detect::enriched_path_env;
@@ -28,6 +28,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 pub const ACP_PROTOCOL_VERSION: u32 = 1;
 pub const ACP_JSONRPC_VERSION: &str = "2.0";
@@ -1775,6 +1776,10 @@ impl<T: AcpTransport> PqEnvelopeAcpTransport<T> {
     pub fn inner(&self) -> &T {
         &self.inner
     }
+
+    pub fn inner_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
 }
 
 impl<T: AcpTransport> AcpTransport for PqEnvelopeAcpTransport<T> {
@@ -1819,6 +1824,514 @@ impl<T: AcpTransport> AcpTransport for PqEnvelopeAcpTransport<T> {
     fn transport_kind(&self) -> &'static str {
         "eigna-pq-acp"
     }
+}
+
+/// Tool call lifecycle emitted by an in-process Eigna Bot ACP handler (such as a Cloud microVM
+/// exec check or media generation tool) and encoded as ACP `tool_call` + `tool_call_update`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AcpBotToolEvent {
+    pub tool_call_id: String,
+    pub title: String,
+    pub kind: Option<String>,
+    pub raw_input: Option<Value>,
+    pub locations: Vec<AcpToolLocation>,
+    pub output_text: Option<String>,
+    pub final_status: String,
+}
+
+/// Decrypted ACP `session/prompt` input passed to an in-process Eigna Bot handler after
+/// `eigna-acp-envelope-v1` PQ decryption, signature verification, and sequence validation.
+#[derive(Debug, Clone)]
+pub struct AcpBotPromptInput {
+    pub session_id: String,
+    pub bot_id: String,
+    pub bot_uri: String,
+    pub prompt_text: String,
+    pub meta: Option<AcpPromptMeta>,
+    pub mcp_servers: Vec<AcpPluginMcpServer>,
+    pub cwd: String,
+}
+
+/// Structured output produced by an in-process Eigna Bot ACP handler.
+#[derive(Debug, Clone)]
+pub struct AcpBotTurnOutput {
+    pub thought_chunks: Vec<String>,
+    pub message_chunks: Vec<String>,
+    pub tool_events: Vec<AcpBotToolEvent>,
+    pub stop_reason: AcpStopReason,
+    pub generated_media: Option<GeneratedMediaAsset>,
+    pub warming_model_id: Option<String>,
+    pub clear_stale_delegation: bool,
+    pub extra_handoffs: Vec<BotHandoffEvent>,
+    pub engine_label_override: Option<String>,
+    pub cloud_vm_exec_used: bool,
+}
+
+impl Default for AcpBotTurnOutput {
+    fn default() -> Self {
+        Self {
+            thought_chunks: Vec::new(),
+            message_chunks: Vec::new(),
+            tool_events: Vec::new(),
+            stop_reason: AcpStopReason::EndTurn,
+            generated_media: None,
+            warming_model_id: None,
+            clear_stale_delegation: false,
+            extra_handoffs: Vec::new(),
+            engine_label_override: None,
+            cloud_vm_exec_used: false,
+        }
+    }
+}
+
+/// Side-channel metadata captured from the Bot's latest ACP turn (media assets, warming state,
+/// delegated sub-agent handoffs, and Cloud microVM execution flag).
+#[derive(Debug, Clone, Default)]
+pub struct AcpBotTurnMeta {
+    pub generated_media: Option<GeneratedMediaAsset>,
+    pub warming_model_id: Option<String>,
+    pub clear_stale_delegation: bool,
+    pub extra_handoffs: Vec<BotHandoffEvent>,
+    pub engine_label_override: Option<String>,
+    pub cloud_vm_exec_used: bool,
+}
+
+/// Splits UTF-8 text into bounded streaming chunks without breaking multi-byte characters.
+pub fn split_acp_stream_chunks(text: &str, max_bytes: usize) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let limit = max_bytes.max(16);
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < text.len() {
+        let mut end = (start + limit).min(text.len());
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            end = text[start..]
+                .char_indices()
+                .nth(1)
+                .map(|(i, _)| start + i)
+                .unwrap_or(text.len());
+        }
+        chunks.push(text[start..end].to_string());
+        start = end;
+    }
+    chunks
+}
+
+/// In-process Eigna Bot ACP v1 agent transport designed to sit inside [`PqEnvelopeAcpTransport`].
+///
+/// Opens and authenticates every incoming client-to-agent `eigna-acp-envelope-v1` frame with
+/// strict monotonic sequence enforcement (`c2a`), dispatches JSON-RPC 2.0 ACP methods
+/// (`initialize`, `authenticate`, `session/new`, `session/load`, `session/prompt`, `session/cancel`),
+/// invokes the Bot's real inference/tool/media handler, and seals every `session/update`
+/// notification and response back with `seal_acp_envelope` (`a2c`).
+pub struct EignaBotAcpTransport<F> {
+    bot_identity: EignaIdentity,
+    client_public: EignaPublicIdentity,
+    target_uri: EignaUri,
+    bot_id: String,
+    agent_name: String,
+    next_recv_seq: u64,
+    next_send_seq: u64,
+    active_session_id: Option<String>,
+    session_cwd: String,
+    session_mcp_servers: Vec<AcpPluginMcpServer>,
+    cancel: Arc<AtomicBool>,
+    outbox: VecDeque<Value>,
+    frames_opened: u64,
+    frames_sealed: u64,
+    last_turn_meta: Option<AcpBotTurnMeta>,
+    handler: F,
+}
+
+impl<F> EignaBotAcpTransport<F>
+where
+    F: FnMut(&AcpBotPromptInput, &AtomicBool) -> Result<AcpBotTurnOutput, String>,
+{
+    pub fn new(
+        bot_id: impl Into<String>,
+        bot_identity: EignaIdentity,
+        client_public: EignaPublicIdentity,
+        target_uri: EignaUri,
+        agent_name: impl Into<String>,
+        cancel: Arc<AtomicBool>,
+        handler: F,
+    ) -> Result<Self, String> {
+        target_uri
+            .validate()
+            .map_err(|e| format!("Invalid eigna:// URI for EignaBotAcpTransport: {e}"))?;
+        Ok(Self {
+            bot_identity,
+            client_public,
+            target_uri,
+            bot_id: bot_id.into(),
+            agent_name: agent_name.into(),
+            next_recv_seq: 1,
+            next_send_seq: 1,
+            active_session_id: None,
+            session_cwd: ".".to_string(),
+            session_mcp_servers: Vec::new(),
+            cancel,
+            outbox: VecDeque::new(),
+            frames_opened: 0,
+            frames_sealed: 0,
+            last_turn_meta: None,
+            handler,
+        })
+    }
+
+    pub fn frames_opened(&self) -> u64 {
+        self.frames_opened
+    }
+
+    pub fn frames_sealed(&self) -> u64 {
+        self.frames_sealed
+    }
+
+    pub fn target_uri(&self) -> &EignaUri {
+        &self.target_uri
+    }
+
+    pub fn take_last_turn_meta(&mut self) -> Option<AcpBotTurnMeta> {
+        self.last_turn_meta.take()
+    }
+
+    fn push_sealed_reply(&mut self, msg: &Value) -> Result<(), String> {
+        let seq = self.next_send_seq;
+        let frame = seal_acp_envelope(
+            &self.bot_identity,
+            &self.client_public,
+            &self.target_uri,
+            ACP_PQ_DIR_AGENT_TO_CLIENT,
+            seq,
+            msg,
+        )?;
+        self.next_send_seq = self
+            .next_send_seq
+            .checked_add(1)
+            .ok_or_else(|| "EignaBotAcpTransport send sequence exhausted.".to_string())?;
+        self.frames_sealed = self.frames_sealed.saturating_add(1);
+        self.outbox.push_back(frame);
+        Ok(())
+    }
+
+    fn emit_session_update(&mut self, session_id: &str, update: Value) -> Result<(), String> {
+        let notif = json!({
+            "jsonrpc": ACP_JSONRPC_VERSION,
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": update,
+            }
+        });
+        self.push_sealed_reply(&notif)
+    }
+
+    fn handle_decrypted_request(&mut self, msg: Value) -> Result<(), String> {
+        validate_jsonrpc_envelope(&msg)?;
+        let Some(method) = msg.get("method").and_then(|v| v.as_str()) else {
+            return Ok(());
+        };
+        let req_id = msg.get("id").cloned();
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+
+        match method {
+            "initialize" => {
+                if let Some(id) = req_id {
+                    self.push_sealed_reply(&json!({
+                        "jsonrpc": ACP_JSONRPC_VERSION,
+                        "id": id,
+                        "result": {
+                            "protocolVersion": ACP_PROTOCOL_VERSION,
+                            "agentCapabilities": {
+                                "loadSession": true,
+                                "eigna_pq_transport": true,
+                            },
+                            "agentInfo": {
+                                "name": self.agent_name,
+                                "version": ACP_CLIENT_VERSION,
+                                "title": "Eigna Bot ACP",
+                            },
+                            "authMethods": [
+                                {
+                                    "id": "eigna-pq-pop",
+                                    "name": "Eigna PQ Proof-of-Possession",
+                                    "description": "Hybrid post-quantum identity authentication over eigna://",
+                                }
+                            ]
+                        }
+                    }))?;
+                }
+            }
+            "authenticate" => {
+                if let Some(id) = req_id {
+                    self.push_sealed_reply(&json!({
+                        "jsonrpc": ACP_JSONRPC_VERSION,
+                        "id": id,
+                        "result": { "authenticated": true }
+                    }))?;
+                }
+            }
+            "session/new" => {
+                if let Ok(parsed) = serde_json::from_value::<AcpSessionNewParams>(params) {
+                    self.session_cwd = parsed.cwd;
+                    self.session_mcp_servers = parsed.mcp_servers;
+                }
+                let session_id = format!("acp-{}-{}", self.bot_id, self.frames_opened);
+                self.active_session_id = Some(session_id.clone());
+                if let Some(id) = req_id {
+                    self.push_sealed_reply(&json!({
+                        "jsonrpc": ACP_JSONRPC_VERSION,
+                        "id": id,
+                        "result": { "sessionId": session_id }
+                    }))?;
+                }
+            }
+            "session/load" => {
+                let session_id = match serde_json::from_value::<AcpSessionLoadParams>(params) {
+                    Ok(parsed) => {
+                        self.session_cwd = parsed.cwd;
+                        self.session_mcp_servers = parsed.mcp_servers;
+                        parsed.session_id
+                    }
+                    Err(_) => format!("acp-{}-{}", self.bot_id, self.frames_opened),
+                };
+                self.active_session_id = Some(session_id.clone());
+                if let Some(id) = req_id {
+                    self.push_sealed_reply(&json!({
+                        "jsonrpc": ACP_JSONRPC_VERSION,
+                        "id": id,
+                        "result": { "sessionId": session_id }
+                    }))?;
+                }
+            }
+            "session/cancel" => {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+            "session/prompt" => {
+                let parsed: AcpPromptParams = serde_json::from_value(params)
+                    .map_err(|e| format!("Invalid ACP session/prompt params: {e}"))?;
+                let session_id = parsed.session_id.clone();
+                if self.cancel.load(Ordering::Relaxed) {
+                    if let Some(id) = req_id {
+                        self.push_sealed_reply(&json!({
+                            "jsonrpc": ACP_JSONRPC_VERSION,
+                            "id": id,
+                            "result": { "stopReason": "cancelled" }
+                        }))?;
+                    }
+                    return Ok(());
+                }
+
+                let prompt_text = parsed
+                    .prompt
+                    .iter()
+                    .map(|b| match b {
+                        AcpContentBlock::Text { text } => text.as_str(),
+                        AcpContentBlock::ResourceLink { uri, .. } => uri.as_str(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                let input = AcpBotPromptInput {
+                    session_id: session_id.clone(),
+                    bot_id: self.bot_id.clone(),
+                    bot_uri: self.target_uri.canonical(),
+                    prompt_text,
+                    meta: parsed.meta,
+                    mcp_servers: self.session_mcp_servers.clone(),
+                    cwd: self.session_cwd.clone(),
+                };
+
+                let handler_res = (self.handler)(&input, &self.cancel);
+                match handler_res {
+                    Ok(output) => {
+                        for tool in &output.tool_events {
+                            let mut call_val = json!({
+                                "sessionUpdate": "tool_call",
+                                "toolCallId": tool.tool_call_id,
+                                "title": tool.title,
+                                "status": "in_progress",
+                                "locations": tool.locations,
+                            });
+                            if let Some(ref kind) = tool.kind {
+                                call_val["kind"] = Value::String(kind.clone());
+                            }
+                            if let Some(ref raw_in) = tool.raw_input {
+                                call_val["rawInput"] = raw_in.clone();
+                            }
+                            self.emit_session_update(&session_id, call_val)?;
+
+                            let mut upd_val = json!({
+                                "sessionUpdate": "tool_call_update",
+                                "toolCallId": tool.tool_call_id,
+                                "status": tool.final_status,
+                                "locations": tool.locations,
+                            });
+                            if let Some(ref out_txt) = tool.output_text {
+                                upd_val["content"] = json!([
+                                    {
+                                        "type": "content",
+                                        "content": {
+                                            "type": "text",
+                                            "text": out_txt,
+                                        }
+                                    }
+                                ]);
+                            }
+                            self.emit_session_update(&session_id, upd_val)?;
+                        }
+
+                        for thought in &output.thought_chunks {
+                            if !thought.is_empty() {
+                                self.emit_session_update(
+                                    &session_id,
+                                    json!({
+                                        "sessionUpdate": "agent_thought_chunk",
+                                        "content": {
+                                            "type": "text",
+                                            "text": thought,
+                                        }
+                                    }),
+                                )?;
+                            }
+                        }
+
+                        for chunk in &output.message_chunks {
+                            if !chunk.is_empty() {
+                                self.emit_session_update(
+                                    &session_id,
+                                    json!({
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": {
+                                            "type": "text",
+                                            "text": chunk,
+                                        }
+                                    }),
+                                )?;
+                            }
+                        }
+
+                        self.last_turn_meta = Some(AcpBotTurnMeta {
+                            generated_media: output.generated_media,
+                            warming_model_id: output.warming_model_id,
+                            clear_stale_delegation: output.clear_stale_delegation,
+                            extra_handoffs: output.extra_handoffs,
+                            engine_label_override: output.engine_label_override,
+                            cloud_vm_exec_used: output.cloud_vm_exec_used,
+                        });
+
+                        if let Some(id) = req_id {
+                            let stop_str = match output.stop_reason {
+                                AcpStopReason::EndTurn => "end_turn",
+                                AcpStopReason::MaxTokens => "max_tokens",
+                                AcpStopReason::MaxTurnRequests => "max_turn_requests",
+                                AcpStopReason::Refusal => "refusal",
+                                AcpStopReason::Cancelled => "cancelled",
+                            };
+                            self.push_sealed_reply(&json!({
+                                "jsonrpc": ACP_JSONRPC_VERSION,
+                                "id": id,
+                                "result": { "stopReason": stop_str }
+                            }))?;
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(id) = req_id {
+                            self.push_sealed_reply(&json!({
+                                "jsonrpc": ACP_JSONRPC_VERSION,
+                                "id": id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": err,
+                                }
+                            }))?;
+                        }
+                    }
+                }
+            }
+            other => {
+                if let Some(id) = req_id {
+                    self.push_sealed_reply(&json!({
+                        "jsonrpc": ACP_JSONRPC_VERSION,
+                        "id": id,
+                        "error": {
+                            "code": JSONRPC_ERR_METHOD_NOT_FOUND,
+                            "message": format!("Unsupported Eigna Bot ACP method '{other}'."),
+                        }
+                    }))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<F> AcpTransport for EignaBotAcpTransport<F>
+where
+    F: FnMut(&AcpBotPromptInput, &AtomicBool) -> Result<AcpBotTurnOutput, String>,
+{
+    fn send_message(&mut self, frame: &Value) -> Result<(), String> {
+        let seq = self.next_recv_seq;
+        let decrypted = open_acp_envelope(
+            &self.bot_identity,
+            &self.client_public,
+            &self.target_uri,
+            ACP_PQ_DIR_CLIENT_TO_AGENT,
+            seq,
+            frame,
+        )?;
+        self.next_recv_seq = self
+            .next_recv_seq
+            .checked_add(1)
+            .ok_or_else(|| "EignaBotAcpTransport receive sequence exhausted.".to_string())?;
+        self.frames_opened = self.frames_opened.saturating_add(1);
+        self.handle_decrypted_request(decrypted)
+    }
+
+    fn recv_message(&mut self) -> Result<Option<Value>, String> {
+        Ok(self.outbox.pop_front())
+    }
+
+    fn transport_kind(&self) -> &'static str {
+        "eigna-bot-inproc"
+    }
+}
+
+/// Creates a paired `PqEnvelopeAcpTransport<EignaBotAcpTransport<F>>` bound to the Bot's
+/// canonical `eigna://bot/<bot_id>` URI using real `eigna-protocol` hybrid PQ identities
+/// (`X25519 + ML-KEM-1024 + HKDF-SHA-384 + AES-256-GCM + Ed25519 + ML-DSA-87`).
+pub fn build_pq_bot_acp_transport<F>(
+    bot_id: impl Into<String>,
+    bot_uri: EignaUri,
+    agent_name: impl Into<String>,
+    cancel: Arc<AtomicBool>,
+    handler: F,
+) -> Result<PqEnvelopeAcpTransport<EignaBotAcpTransport<F>>, String>
+where
+    F: FnMut(&AcpBotPromptInput, &AtomicBool) -> Result<AcpBotTurnOutput, String>,
+{
+    let client_identity = EignaIdentity::generate()
+        .map_err(|e| format!("Failed generating local ACP client PQ identity: {e}"))?;
+    let bot_identity = EignaIdentity::generate()
+        .map_err(|e| format!("Failed generating Bot ACP peer PQ identity: {e}"))?;
+    let bot_public = bot_identity.public_identity();
+    let client_public = client_identity.public_identity();
+
+    let inner = EignaBotAcpTransport::new(
+        bot_id,
+        bot_identity,
+        client_public,
+        bot_uri.clone(),
+        agent_name,
+        cancel,
+        handler,
+    )?;
+    PqEnvelopeAcpTransport::new(inner, client_identity, bot_public, bot_uri)
 }
 
 /// In-memory recorded JSON-RPC 2.0 mock transport for deterministic offline unit tests.
@@ -1894,6 +2407,7 @@ impl AcpTransport for MockAcpTransport {
 #[derive(Debug, Clone)]
 pub struct AcpTurnReport {
     pub session_id: String,
+    pub protocol_version: u32,
     pub stop_reason: AcpStopReason,
     pub reply: String,
     pub reasoning_content: Option<String>,
@@ -1932,6 +2446,10 @@ impl<T: AcpTransport> AcpClient<T> {
 
     pub fn transport(&self) -> &T {
         &self.transport
+    }
+
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
     }
 
     pub fn into_transport(self) -> T {
@@ -2199,6 +2717,7 @@ impl<T: AcpTransport> AcpClient<T> {
         if let Some(reason) = prepared.blocked_reason {
             return Ok(AcpTurnReport {
                 session_id: session_id.to_string(),
+                protocol_version: self.negotiated_version.unwrap_or(ACP_PROTOCOL_VERSION),
                 stop_reason: AcpStopReason::Refusal,
                 reply: reason.clone(),
                 reasoning_content: None,
@@ -2461,6 +2980,7 @@ impl<T: AcpTransport> AcpClient<T> {
 
         Ok(AcpTurnReport {
             session_id: session_id.to_string(),
+            protocol_version: self.negotiated_version.unwrap_or(ACP_PROTOCOL_VERSION),
             stop_reason,
             reply,
             reasoning_content,
@@ -3334,5 +3854,186 @@ mod tests {
             cancel_client.transport().sent_messages()[0]["method"],
             "session/cancel"
         );
+    }
+
+    #[test]
+    fn inproc_eigna_bot_acp_transport_runs_pq_handshake_streaming_media_replay_and_cancel() {
+        use crate::api::{GeneratedMediaAsset, GeneratedMediaKind};
+
+        let uri = EignaUri::parse("eigna://bot/cw-coding").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let transport = build_pq_bot_acp_transport(
+            "cw-coding",
+            uri.clone(),
+            "eigna-bot-acp",
+            Arc::clone(&cancel),
+            |input, _cancel_flag| {
+                assert_eq!(input.bot_id, "cw-coding");
+                assert_eq!(input.bot_uri, "eigna://bot/cw-coding");
+                assert!(input.prompt_text.contains("MRN-44821"));
+                assert_eq!(input.mcp_servers.len(), 1);
+                Ok(AcpBotTurnOutput {
+                    thought_chunks: vec!["Inspecting ".into(), "encrypted record.".into()],
+                    message_chunks: split_acp_stream_chunks(
+                        "Verified MRN-44821 cleanly inside PQ ACP tunnel.",
+                        18,
+                    ),
+                    tool_events: vec![AcpBotToolEvent {
+                        tool_call_id: "tc-vm-1".into(),
+                        title: "Cloud microVM exec: uname -a".into(),
+                        kind: Some("execute".into()),
+                        raw_input: Some(json!({"command": "uname -a"})),
+                        locations: vec![AcpToolLocation {
+                            path: "/workspace".into(),
+                            line: None,
+                        }],
+                        output_text: Some("Linux eigna-vm-01\n[exit 0]".into()),
+                        final_status: "completed".into(),
+                    }],
+                    stop_reason: AcpStopReason::EndTurn,
+                    generated_media: Some(GeneratedMediaAsset {
+                        kind: GeneratedMediaKind::Image,
+                        path: "/tmp/mock-preview.png".into(),
+                        size: "1024x1024".into(),
+                        seconds: None,
+                        prompt: "diagram".into(),
+                        model_id: "eigna-media-v1".into(),
+                        poster_path: None,
+                        preview_frames: Vec::new(),
+                    }),
+                    warming_model_id: None,
+                    clear_stale_delegation: false,
+                    extra_handoffs: Vec::new(),
+                    engine_label_override: None,
+                    cloud_vm_exec_used: true,
+                })
+            },
+        )
+        .unwrap();
+
+        let mut client = AcpClient::new(transport);
+        let cfg = internal_eigna_session_config();
+
+        let init = client
+            .initialize(AcpClientCapabilities::eigna_default(true))
+            .unwrap();
+        assert_eq!(init.protocol_version, 1);
+        assert!(init.agent_capabilities.eigna_pq_transport);
+        assert!(init.agent_capabilities.load_session);
+
+        let auth = client
+            .authenticate("eigna-pq-pop", &cfg.audience, None)
+            .unwrap();
+        assert!(auth.authenticated);
+
+        let session = client.new_session(&cfg).unwrap();
+        assert!(session.session_id.starts_with("acp-cw-coding-"));
+
+        let mut policy = DefaultAcpPermissionPolicy::SafeWorkspaceReadOnly;
+        let report = client
+            .prompt_turn(
+                &session.session_id,
+                &cfg,
+                Some("Work inside Eigna."),
+                &[user_message("u1", "Analyze MRN-44821 inside Eigna.")],
+                &[],
+                &cancel,
+                &mut policy,
+            )
+            .unwrap();
+
+        assert_eq!(report.protocol_version, 1);
+        assert_eq!(report.stop_reason, AcpStopReason::EndTurn);
+        assert_eq!(report.transport_kind, "eigna-pq-acp");
+        assert_eq!(
+            report.reply,
+            "Verified MRN-44821 cleanly inside PQ ACP tunnel."
+        );
+        assert_eq!(
+            report.reasoning_content.as_deref(),
+            Some("Inspecting encrypted record.")
+        );
+        assert_eq!(report.tool_calls.len(), 1);
+        assert_eq!(report.tool_calls[0].tool_call_id, "tc-vm-1");
+        assert_eq!(report.tool_calls[0].status.as_deref(), Some("completed"));
+        assert!(
+            report
+                .updates
+                .iter()
+                .filter(|u| matches!(u, AcpSessionUpdate::AgentMessageChunk { .. }))
+                .count()
+                >= 2
+        );
+
+        let inner = client.transport_mut().inner_mut();
+        assert_eq!(inner.frames_opened(), 4); // initialize, authenticate, session/new, session/prompt
+        assert!(inner.frames_sealed() >= 8);
+        let meta = inner.take_last_turn_meta().unwrap();
+        assert!(meta.cloud_vm_exec_used);
+        assert_eq!(
+            meta.generated_media.as_ref().map(|m| m.kind),
+            Some(GeneratedMediaKind::Image)
+        );
+
+        // Replay / out-of-order PQ envelope MUST fail closed on EignaBotAcpTransport!
+        let replay_client = EignaIdentity::generate().unwrap();
+        let replay_bot = EignaIdentity::generate().unwrap();
+        let mut raw_bot = EignaBotAcpTransport::new(
+            "cw-coding",
+            EignaIdentity::from_secret(&replay_bot.export_secret().unwrap()).unwrap(),
+            replay_client.public_identity(),
+            uri.clone(),
+            "eigna-bot-acp",
+            Arc::new(AtomicBool::new(false)),
+            |_, _| Ok(AcpBotTurnOutput::default()),
+        )
+        .unwrap();
+        let seq1_frame = seal_acp_envelope(
+            &replay_client,
+            &replay_bot.public_identity(),
+            &uri,
+            ACP_PQ_DIR_CLIENT_TO_AGENT,
+            1,
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        )
+        .unwrap();
+        assert!(raw_bot.send_message(&seq1_frame).is_ok());
+        // Replaying seq=1 when seq=2 is expected fails closed!
+        let replay_err = raw_bot.send_message(&seq1_frame).unwrap_err();
+        assert!(replay_err.contains("replay or out-of-order"));
+
+        // Cancellation aborts cleanly via session/cancel without invoking handler!
+        let cancel_flag = Arc::new(AtomicBool::new(true));
+        let invoked = Arc::new(AtomicBool::new(false));
+        let invoked_inner = Arc::clone(&invoked);
+        let cancel_transport = build_pq_bot_acp_transport(
+            "cw-coding",
+            uri,
+            "eigna-bot-acp",
+            Arc::clone(&cancel_flag),
+            move |_, _| {
+                invoked_inner.store(true, Ordering::Relaxed);
+                Ok(AcpBotTurnOutput::default())
+            },
+        )
+        .unwrap();
+        let mut cancel_client = AcpClient::new(cancel_transport);
+        cancel_client
+            .initialize(AcpClientCapabilities::eigna_default(true))
+            .unwrap();
+        let cancel_sess = cancel_client.new_session(&cfg).unwrap();
+        let err = cancel_client
+            .prompt_turn(
+                &cancel_sess.session_id,
+                &cfg,
+                None,
+                &[user_message("u-cancel", "Abort me")],
+                &[],
+                &cancel_flag,
+                &mut policy,
+            )
+            .unwrap_err();
+        assert_eq!(err, "Stopped by user.");
+        assert!(!invoked.load(Ordering::Relaxed));
     }
 }

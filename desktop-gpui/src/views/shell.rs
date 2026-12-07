@@ -3,7 +3,7 @@ use crate::api::{
     exchange_eigna_handoff, fetch_eigna_models_with_session, fetch_eigna_session_with_plan,
     generate_pkce_s256, is_eigna_session_expired_error, resolve_eigna_gateway_url,
     start_eigna_handoff, switch_eigna_org, ChatMessage, GeneratedMediaKind, HandoffExchangeOutcome,
-    EIGNA_SESSION_EXPIRED_MSG,
+    HandoffStatus, EIGNA_SESSION_EXPIRED_MSG,
 };
 use crate::avatar::derive_coworker_bot_dna;
 use crate::bot_spawner::{
@@ -16,9 +16,10 @@ use crate::bot_sync::{
     BotSyncSnapshot,
 };
 use crate::cloud_vms::{
-    exec_cloud_vm, format_cloud_vm_exec_output, list_cloud_vms, pause_cloud_vm, provision_cloud_vm,
-    wake_cloud_vm, CloudGatewayAuth, CloudVmError, CloudVmRemotePowerState, CreateCloudVmPayload,
-    CYBERSECURITY_CLOUD_BLOCKED_MSG, DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS, DEFAULT_CLOUD_VM_TEST_CMD,
+    exec_cloud_vm, format_cloud_vm_exec_output, is_forbidden_cloud_vm_model, list_cloud_vms,
+    pause_cloud_vm, provision_cloud_vm, wake_cloud_vm, CloudGatewayAuth, CloudVmError,
+    CloudVmRemotePowerState, CreateCloudVmPayload, CYBERSECURITY_CLOUD_BLOCKED_MSG,
+    DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS, DEFAULT_CLOUD_VM_TEST_CMD,
 };
 use crate::cross_harness_learning::{
     append_observation_jsonl, capture_external_harness_turn, clear_observations_jsonl,
@@ -35,10 +36,11 @@ use crate::engines::{
     AttachmentRoute, AuthMode, EngineAccount, EngineKind, MediaGenMode, VideoAspectPreset,
 };
 use crate::executor::{
-    execute_chat, generate_eigna_image, generate_eigna_video, resolve_execution_target,
-    sync_eigna_models, test_engine_target, validate_reference_video_bytes, ChatExecutionRequest,
-    EignaImageGenerationRequest, EignaVideoGenerationRequest, ExecutionTarget,
-    MAX_REFERENCE_VIDEO_BYTES,
+    execute_chat, execute_media_via_pq_acp, generate_eigna_image, generate_eigna_video,
+    resolve_execution_target, sync_eigna_models, test_engine_target,
+    validate_reference_video_bytes, BotAcpBroker, BotAcpDelegationOutcome, BotAcpDelegationPolicy,
+    BotAcpDelegationRequest, ChatExecutionRequest, CloudVmAcpContext, EignaImageGenerationRequest,
+    EignaVideoGenerationRequest, ExecutionTarget, MAX_REFERENCE_VIDEO_BYTES,
 };
 use crate::handoff_callback::{
     plan_a_initial_wait_ms, wait_for_callback_or_cancel, CallbackWaitOutcome,
@@ -54,9 +56,10 @@ use crate::pq_vault::PqVaultIdentity;
 use crate::router::{route_turn, RouteRequest};
 use crate::state::{
     active_cloud_plan_badge_label, asset_skeleton_kind_for, cloud_subscribe_url,
-    coworker_uses_cybersecurity_model, initials_for_name, sidebar_profile_lines,
-    ActiveMediaGeneration, AppState, AssetSkeletonKind, CloudPlanTier, CloudVmPowerState,
-    EignaSignInState, QuotaError, Route, SandboxRuntimeMode, SettingsTab,
+    coworker_uses_cybersecurity_model, directives_require_bots_sync, initials_for_name,
+    sidebar_profile_lines, ActiveMediaGeneration, AppState, AssetSkeletonKind, CloudPlanTier,
+    CloudVmPowerState, EignaSignInState, PlannedBotAcpDelegation, QuotaError, Route,
+    SandboxRuntimeMode, SettingsTab,
 };
 use crate::storage::{
     default_config_dir, export_encrypted_backup, issue_and_store_hq_entitlement,
@@ -166,9 +169,10 @@ pub struct EignaBotsShell {
     pub(crate) inline_video_cache: InlineVideoFrameCache,
     // Synchronized native audio player with RAII Drop cleanup for inline MP4 playback
     pub(crate) video_audio: crate::video_audio::VideoAudioController,
-    // Active execution, auto-updater & browser sign-in cancellation tracking
+    // Active execution, live Bot-to-Bot ACP delegations, auto-updater & browser sign-in tracking
     active_run_cancel: Option<Arc<AtomicBool>>,
     active_run_id: u64,
+    active_delegation_cancels: Vec<Arc<AtomicBool>>,
     sign_in_cancel: Option<Arc<AtomicBool>>,
     sign_in_run_id: u64,
     update_download_cancel: Option<Arc<AtomicBool>>,
@@ -540,6 +544,7 @@ impl EignaBotsShell {
             video_audio: crate::video_audio::VideoAudioController::new(),
             active_run_cancel: None,
             active_run_id: 0,
+            active_delegation_cancels: Vec::new(),
             sign_in_cancel: None,
             sign_in_run_id: 0,
             update_download_cancel: None,
@@ -561,6 +566,230 @@ impl EignaBotsShell {
         }
 
         shell
+    }
+
+    /// Debug-only synthetic fixture shell for non-focus-stealing visual verification of ACP v1
+    /// Bot-to-Bot handoff cards and live Group/chat replies. Never touches user config, vault,
+    /// secrets, or network endpoints, and is compiled out in `--release` builds.
+    #[cfg(debug_assertions)]
+    pub fn new_acp_fixture(cx: &mut Context<Self>) -> Self {
+        use crate::api::{BotHandoffEvent, CoWorker, EignaAccount, HandoffKind};
+        use crate::engines::{ReasoningEffort, SpeedTier};
+
+        let mut state = AppState::bootstrap();
+        state.company = "Acme Studio".into();
+        state.user_name = "Alex Rivera".into();
+        state.eigna_account = Some(EignaAccount {
+            user_id: "usr-fixture".into(),
+            email: "alex@acme.example".into(),
+            name: Some("Alex Rivera".into()),
+            role: "owner".into(),
+            org_id: "org-fixture".into(),
+            org_slug: "acme".into(),
+            org_name: "Acme Studio".into(),
+            company_id: Some("co-fixture".into()),
+            approved: true,
+            memberships: Vec::new(),
+        });
+        state.hq_entitlement_verified = true;
+        if let Some(theme) = parse_start_theme() {
+            state.theme_mode = theme;
+        }
+        cx.set_global(state.theme_mode);
+
+        let lead_id = state.coworkers[0].id.clone();
+        let lead_name = state.coworkers[0].name.clone();
+        state.coworkers.push(CoWorker {
+            id: "cw-coding-fixture".into(),
+            name: "Coding Bot".into(),
+            role: "Rust Systems".into(),
+            status: "idle".into(),
+            responsibilities: vec!["Review Rust and ACP transport code.".into()],
+            ownerless: false,
+            outfit_id: Some("coding".into()),
+            system_prompt: Some("You are Coding Bot.".into()),
+            model_id: Some("eigna-coding-v1".into()),
+            harness_id: None,
+            reasoning_effort: ReasoningEffort::High,
+            speed_tier: SpeedTier::Standard,
+            runtime_mode: SandboxRuntimeMode::LocalFree,
+            cloud_vm_state: CloudVmPowerState::LocalOnly,
+            host_device_id: None,
+            is_orchestrator: false,
+            pinned: true,
+        });
+        state.coworkers.push(CoWorker {
+            id: "cw-cloud-fixture".into(),
+            name: "Cloud Runner".into(),
+            role: "Isolated VM QA".into(),
+            status: "working".into(),
+            responsibilities: vec!["Run workspace checks inside isolated Cloud microVM.".into()],
+            ownerless: false,
+            outfit_id: Some("security".into()),
+            system_prompt: Some("You are Cloud Runner.".into()),
+            model_id: Some("eigna-base".into()),
+            harness_id: None,
+            reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
+            runtime_mode: SandboxRuntimeMode::EignaCloud,
+            cloud_vm_state: CloudVmPowerState::Awake,
+            host_device_id: None,
+            is_orchestrator: false,
+            pinned: true,
+        });
+
+        let group_res = state.create_bot_group(
+            "ACP Release Crew".into(),
+            vec![
+                lead_id.clone(),
+                "cw-coding-fixture".into(),
+                "cw-cloud-fixture".into(),
+            ],
+        );
+        let conv_id = group_res
+            .ok()
+            .and_then(|g| g.active_conversation_id)
+            .unwrap_or_else(|| state.selected_conversation_id.clone());
+        if std::env::var("EIGNA_BOTS_FIXTURE_PANEL").as_deref() == Ok("0") {
+            state.right_panel_open = false;
+        }
+        state.selected_conversation_id = conv_id.clone();
+        state.route = Route::Chat;
+
+        state.messages_by_conversation.insert(
+            conv_id.clone(),
+            vec![
+                ChatMessage {
+                    id: "fx-1".into(),
+                    role: "user".into(),
+                    content: "Audit the PQ envelope transport and verify the Cloud microVM workspace check.".into(),
+                    timestamp: "14:20".into(),
+                    engine_label: None,
+                    routing_receipt: None,
+                    reasoning_content: None,
+                    handoffs: Vec::new(),
+                    sender_bot_id: None,
+                    generated_media: None,
+                    attached_image_paths: Vec::new(),
+                    reply_to: None,
+                },
+                ChatMessage {
+                    id: "fx-2".into(),
+                    role: "assistant".into(),
+                    content: "Delegating the PQ-TLS transport audit to Coding Bot and workspace microVM check to Cloud Runner live over ACP v1.".into(),
+                    timestamp: "14:20".into(),
+                    engine_label: Some("Eigna API · eigna-base".into()),
+                    routing_receipt: Some("ACP (eigna-pq-acp) -> Eigna PQ channel".into()),
+                    reasoning_content: None,
+                    handoffs: vec![
+                        BotHandoffEvent {
+                            id: "fx-h-1".into(),
+                            from_bot_id: lead_id.clone(),
+                            from_bot_name: lead_name.clone(),
+                            to_bot_id: Some("cw-coding-fixture".into()),
+                            to_name: "Coding Bot".into(),
+                            kind: HandoffKind::BotToBot,
+                            status: HandoffStatus::Completed,
+                            summary: "Verified monotonic seq=1..8 and X25519+ML-KEM-1024 envelope sealing.".into(),
+                            target_conversation_id: None,
+                            target_group_id: None,
+                            transport_label: Some("ACP · eigna://bot/cw-coding-fixture".into()),
+                            elapsed_ms: Some(318),
+                        },
+                        BotHandoffEvent {
+                            id: "fx-h-2".into(),
+                            from_bot_id: lead_id.clone(),
+                            from_bot_name: lead_name.clone(),
+                            to_bot_id: Some("cw-cloud-fixture".into()),
+                            to_name: "Cloud Runner".into(),
+                            kind: HandoffKind::BotToBot,
+                            status: HandoffStatus::Running,
+                            summary: "Running cargo test inside isolated Cloud microVM (/workspace)".into(),
+                            target_conversation_id: None,
+                            target_group_id: None,
+                            transport_label: Some("ACP · Cloud microVM · eigna://bot/cw-cloud-fixture".into()),
+                            elapsed_ms: None,
+                        },
+                        BotHandoffEvent {
+                            id: "fx-h-3".into(),
+                            from_bot_id: "cw-coding-fixture".into(),
+                            from_bot_name: "Coding Bot".into(),
+                            to_bot_id: Some(lead_id.clone()),
+                            to_name: lead_name.clone(),
+                            kind: HandoffKind::PolicyRefused,
+                            status: HandoffStatus::Refused,
+                            summary: "Blocked Bot-to-Bot ACP cycle: Eigna already participated in this delegation chain.".into(),
+                            target_conversation_id: None,
+                            target_group_id: None,
+                            transport_label: Some("ACP · Guard".into()),
+                            elapsed_ms: None,
+                        },
+                    ],
+                    sender_bot_id: Some(lead_id),
+                    generated_media: None,
+                    attached_image_paths: Vec::new(),
+                    reply_to: None,
+                },
+                ChatMessage {
+                    id: "fx-3".into(),
+                    role: "assistant".into(),
+                    content: "Confirmed `PqEnvelopeAcpTransport<EignaBotAcpTransport>` seals every JSON-RPC 2.0 frame with `X25519+ML-KEM-1024` and `Ed25519+ML-DSA-87`, enforces monotonic sequence numbers, and rejects replays fail-closed.".into(),
+                    timestamp: "14:20".into(),
+                    engine_label: Some("Eigna API · eigna-coding-v1".into()),
+                    routing_receipt: Some("ACP · eigna://bot/cw-coding-fixture · 318 ms".into()),
+                    reasoning_content: None,
+                    handoffs: Vec::new(),
+                    sender_bot_id: Some("cw-coding-fixture".into()),
+                    generated_media: None,
+                    attached_image_paths: Vec::new(),
+                    reply_to: None,
+                },
+            ],
+        );
+
+        let root_focus = cx.focus_handle();
+        let make_input = |id: &'static str, ph: &'static str, cx: &mut Context<Self>| {
+            cx.new(|cx| TextInput::new(id, ph, cx).borderless(true).compact(true))
+        };
+
+        Self {
+            state,
+            secrets: SecretStore::default(),
+            root_focus,
+            search_input: make_input("fx-search", "Search", cx),
+            chat_composer: cx.new(|cx| {
+                TextInput::new("fx-chat-composer", "Message ACP Release Crew...", cx)
+                    .multiline(true)
+                    .borderless(true)
+                    .min_height(32.0)
+            }),
+            home_composer: make_input("fx-home", "Message...", cx),
+            engine_endpoint_input: make_input("fx-ep", "Endpoint", cx),
+            engine_key_input: make_input("fx-key", "Key", cx),
+            forge_name_input: make_input("fx-fn", "Name", cx),
+            forge_role_input: make_input("fx-fr", "Role", cx),
+            forge_instructions_input: make_input("fx-fi", "Instructions", cx),
+            forge_api_key_input: make_input("fx-fak", "API Key", cx),
+            routine_input: make_input("fx-rt", "Routine", cx),
+            settings_user_input: make_input("fx-su", "User", cx),
+            settings_company_input: make_input("fx-sc", "Company", cx),
+            settings_eigna_url_input: make_input("fx-surl", "URL", cx),
+            settings_eigna_key_input: make_input("fx-skey", "Key", cx),
+            settings_markets_mcp_input: make_input("fx-smcp", "MCP", cx),
+            vm_ssh_host_input: make_input("fx-vm", "Host", cx),
+            create_group_name_input: make_input("fx-grp", "Group", cx),
+            inline_video_cache: InlineVideoFrameCache::default(),
+            video_audio: crate::video_audio::VideoAudioController::new(),
+            active_run_cancel: None,
+            active_run_id: 0,
+            active_delegation_cancels: Vec::new(),
+            sign_in_cancel: None,
+            sign_in_run_id: 0,
+            update_download_cancel: None,
+            update_download_run_id: 0,
+            revealed_secret_run_id: 0,
+            _subscriptions: Vec::new(),
+        }
     }
 
     pub fn persist_state(&self) {
@@ -2698,9 +2927,13 @@ impl EignaBotsShell {
             }
         }
         if let Some(group_dir) = detect_create_group_intent(&combined, &self.state.coworkers) {
-            let _ = self
+            if self
                 .state
-                .create_group_from_directive(&cw_id, &conv_id, group_dir);
+                .create_group_from_directive(&cw_id, &conv_id, group_dir)
+                .is_ok()
+            {
+                self.trigger_push_bots_sync(cx);
+            }
         }
         if let Some(last_msg) = self.state.messages_for(&conv_id).last().cloned() {
             if let Ok(payload) = serde_json::to_vec(&serde_json::json!({
@@ -2854,52 +3087,111 @@ impl EignaBotsShell {
             let worker_progress = Arc::clone(&shared_progress);
             let worker_done = Arc::clone(&finished);
             let worker_cancel = Arc::clone(&cancel);
+            let model_label_for_acp = model_label.clone();
             let media_task = cx.background_executor().spawn(async move {
-                let res = match media_mode {
-                    MediaGenMode::Video | MediaGenMode::Motion | MediaGenMode::Swap => {
-                        let req = EignaVideoGenerationRequest {
-                            gateway_url,
-                            model_id: model_id_bg,
-                            prompt: media_prompt,
-                            size: video_size,
-                            seconds: video_seconds,
-                            mode: media_mode.video_wire_mode().map(str::to_string),
-                            reference_image_b64: ref_image_b64,
-                            reference_video_b64: ref_video_b64,
-                            consent_confirmed,
-                            keep_audio,
-                            bot_id: bot_id_bg,
-                            workspace_dir: None,
-                            api_key: api_key_bg,
-                            session_cookie: cookie_bg,
-                            delegation_token: delegation_bg,
-                            eigna_uri: uri_bg,
-                            cancel: worker_cancel,
-                        };
-                        generate_eigna_video(&req, |status_line| {
-                            if let Ok(mut guard) = worker_progress.lock() {
-                                *guard = Some(status_line);
-                            }
-                        })
-                    }
-                    MediaGenMode::Image => {
-                        let req = EignaImageGenerationRequest {
-                            gateway_url,
-                            model_id: model_id_bg,
-                            prompt: media_prompt,
-                            size: "1024x1024".into(),
-                            reference_image_b64: ref_image_b64,
-                            bot_id: bot_id_bg,
-                            workspace_dir: None,
-                            api_key: api_key_bg,
-                            session_cookie: cookie_bg,
-                            delegation_token: delegation_bg,
-                            eigna_uri: uri_bg,
-                            cancel: worker_cancel,
-                        };
-                        generate_eigna_image(&req)
-                    }
+                let tool_kind_label = match media_mode {
+                    MediaGenMode::Video => "video",
+                    MediaGenMode::Motion => "motion video",
+                    MediaGenMode::Swap => "character swap video",
+                    MediaGenMode::Image => "image",
                 };
+                let bot_id_for_acp = bot_id_bg.clone();
+                let model_id_for_acp = model_id_bg.clone();
+                let prompt_for_acp = media_prompt.clone();
+                let model_label_in_closure = model_label_for_acp.clone();
+                let progress_in_closure = Arc::clone(&worker_progress);
+                let res = execute_media_via_pq_acp(
+                    &bot_id_for_acp,
+                    &model_id_for_acp,
+                    &model_label_for_acp,
+                    &prompt_for_acp,
+                    tool_kind_label,
+                    Arc::clone(&worker_cancel),
+                    move |cancel_flag| {
+                        let asset = match media_mode {
+                            MediaGenMode::Video | MediaGenMode::Motion | MediaGenMode::Swap => {
+                                let req = EignaVideoGenerationRequest {
+                                    gateway_url: gateway_url.clone(),
+                                    model_id: model_id_bg.clone(),
+                                    prompt: media_prompt.clone(),
+                                    size: video_size.clone(),
+                                    seconds: video_seconds,
+                                    mode: media_mode.video_wire_mode().map(str::to_string),
+                                    reference_image_b64: ref_image_b64.clone(),
+                                    reference_video_b64: ref_video_b64.clone(),
+                                    consent_confirmed,
+                                    keep_audio,
+                                    bot_id: bot_id_bg.clone(),
+                                    workspace_dir: None,
+                                    api_key: api_key_bg.clone(),
+                                    session_cookie: cookie_bg.clone(),
+                                    delegation_token: delegation_bg.clone(),
+                                    eigna_uri: uri_bg.clone(),
+                                    cancel: Arc::clone(&worker_cancel),
+                                };
+                                let _ = cancel_flag;
+                                generate_eigna_video(&req, |status_line| {
+                                    if let Ok(mut guard) = progress_in_closure.lock() {
+                                        *guard = Some(status_line);
+                                    }
+                                })?
+                            }
+                            MediaGenMode::Image => {
+                                let req = EignaImageGenerationRequest {
+                                    gateway_url: gateway_url.clone(),
+                                    model_id: model_id_bg.clone(),
+                                    prompt: media_prompt.clone(),
+                                    size: "1024x1024".into(),
+                                    reference_image_b64: ref_image_b64.clone(),
+                                    bot_id: bot_id_bg.clone(),
+                                    workspace_dir: None,
+                                    api_key: api_key_bg.clone(),
+                                    session_cookie: cookie_bg.clone(),
+                                    delegation_token: delegation_bg.clone(),
+                                    eigna_uri: uri_bg.clone(),
+                                    cancel: Arc::clone(&worker_cancel),
+                                };
+                                let _ = cancel_flag;
+                                generate_eigna_image(&req)?
+                            }
+                        };
+                        let summary = match (asset.kind, media_mode) {
+                            (GeneratedMediaKind::Video, MediaGenMode::Motion) => {
+                                let aspect = VideoAspectPreset::badge_for_size(&asset.size);
+                                let secs = asset.seconds.unwrap_or(3);
+                                format!("Generated {aspect} · {secs}s motion video.")
+                            }
+                            (GeneratedMediaKind::Video, MediaGenMode::Swap) => {
+                                let aspect = VideoAspectPreset::badge_for_size(&asset.size);
+                                let secs = asset.seconds.unwrap_or(3);
+                                format!("Generated {aspect} · {secs}s character swap video.")
+                            }
+                            (GeneratedMediaKind::Video, _) => {
+                                let aspect = VideoAspectPreset::badge_for_size(&asset.size);
+                                let secs = asset.seconds.unwrap_or(3);
+                                format!("Generated {aspect} · {secs}s video.")
+                            }
+                            (GeneratedMediaKind::Image, _) => {
+                                format!("Generated {} image.", asset.size)
+                            }
+                        };
+                        let receipt = match (asset.kind, media_mode) {
+                            (GeneratedMediaKind::Video, MediaGenMode::Motion) => {
+                                format!("{model_label_in_closure} · Motion")
+                            }
+                            (GeneratedMediaKind::Video, MediaGenMode::Swap) => {
+                                format!("{model_label_in_closure} · Swap")
+                            }
+                            (GeneratedMediaKind::Video, _) => {
+                                format!("{model_label_in_closure} · Video")
+                            }
+                            (GeneratedMediaKind::Image, _) => {
+                                format!("{model_label_in_closure} · Image")
+                            }
+                        };
+                        Ok((asset, summary, receipt))
+                    },
+                );
                 if let Ok(mut guard) = worker_progress.lock() {
                     *guard = None;
                 }
@@ -2962,53 +3254,20 @@ impl EignaBotsShell {
 
                     let next_num = shell.state.messages_for(&conv_id_bg).len() + 1;
                     let assistant_msg = match outcome {
-                        Ok(asset) => {
-                            let summary = match (asset.kind, media_mode) {
-                                (GeneratedMediaKind::Video, MediaGenMode::Motion) => {
-                                    let aspect = VideoAspectPreset::badge_for_size(&asset.size);
-                                    let secs = asset.seconds.unwrap_or(3);
-                                    format!("Generated {aspect} · {secs}s motion video.")
-                                }
-                                (GeneratedMediaKind::Video, MediaGenMode::Swap) => {
-                                    let aspect = VideoAspectPreset::badge_for_size(&asset.size);
-                                    let secs = asset.seconds.unwrap_or(3);
-                                    format!("Generated {aspect} · {secs}s character swap video.")
-                                }
-                                (GeneratedMediaKind::Video, _) => {
-                                    let aspect = VideoAspectPreset::badge_for_size(&asset.size);
-                                    let secs = asset.seconds.unwrap_or(3);
-                                    format!("Generated {aspect} · {secs}s video.")
-                                }
-                                (GeneratedMediaKind::Image, _) => {
-                                    format!("Generated {} image.", asset.size)
-                                }
-                            };
-                            let receipt = match (asset.kind, media_mode) {
-                                (GeneratedMediaKind::Video, MediaGenMode::Motion) => {
-                                    Some(format!("{model_label} · Motion"))
-                                }
-                                (GeneratedMediaKind::Video, MediaGenMode::Swap) => {
-                                    Some(format!("{model_label} · Swap"))
-                                }
-                                (GeneratedMediaKind::Video, _) => {
-                                    Some(format!("{model_label} · Video"))
-                                }
-                                (GeneratedMediaKind::Image, _) => {
-                                    Some(format!("{model_label} · Image"))
-                                }
-                            };
+                        Ok(res) => {
+                            let summary = res.reply;
                             shell.state.status_banner = Some(summary.clone());
                             ChatMessage {
                                 id: format!("m-{next_num}"),
                                 role: "assistant".into(),
                                 content: summary,
                                 timestamp: "Just now".into(),
-                                engine_label: Some(model_label),
-                                routing_receipt: receipt,
-                                reasoning_content: None,
-                                handoffs: Vec::new(),
+                                engine_label: Some(res.engine_label),
+                                routing_receipt: res.routing_receipt,
+                                reasoning_content: res.reasoning_content,
+                                handoffs: res.handoffs,
                                 sender_bot_id: Some(sender_bot_bg),
-                                generated_media: Some(asset),
+                                generated_media: res.generated_media,
                                 attached_image_paths: Vec::new(),
                                 reply_to: None,
                             }
@@ -3175,33 +3434,13 @@ impl EignaBotsShell {
             }
         }
 
-        let mut system_prompt = self
-            .state
-            .coworker_by_id(&effective_cw_id)
-            .and_then(|c| c.system_prompt.clone());
-        if let Some(ref gid) = active_group_ctx {
-            if let Some(group) = self.state.group_by_id(gid) {
-                let teammates: Vec<String> = group
-                    .member_bot_ids
-                    .iter()
-                    .filter(|id| id.as_str() != effective_cw_id.as_str())
-                    .filter_map(|id| {
-                        self.state
-                            .coworker_by_id(id)
-                            .map(|c| format!("{} ({})", c.name, c.role))
-                    })
-                    .collect();
-                let group_hint = format!(
-                    "You are participating in Bot Group '{}' with teammates: {}. To ask another teammate, you may include [ASK_BOT: {{\"to\": \"Bot Name\", \"message\": \"...\"}}].",
-                    group.name,
-                    teammates.join(", ")
-                );
-                system_prompt = Some(match system_prompt {
-                    Some(base) => format!("{base}\n\n{group_hint}"),
-                    None => group_hint,
-                });
-            }
-        }
+        let system_prompt = self.state.build_bot_system_prompt(
+            &effective_cw_id,
+            active_group_ctx.as_deref(),
+            &[],
+            true,
+            host_placement.is_cloud_vm,
+        );
 
         let mut outbound_history = self.state.messages_for(&conv_id).to_vec();
         if let Some(last_user) = outbound_history.iter_mut().rev().find(|m| m.role == "user") {
@@ -3274,6 +3513,11 @@ impl EignaBotsShell {
             .or_else(|| self.state.models.first().map(|m| m.id.clone()))
             .unwrap_or_else(|| crate::api::DEFAULT_EIGNA_MODEL_ID.to_string());
 
+        let cloud_vm_context = if host_placement.is_cloud_vm {
+            self.build_cloud_vm_acp_context(&effective_cw_id, selected_model)
+        } else {
+            None
+        };
         let active_bot_id_for_handoffs = effective_cw_id.clone();
         let req = ChatExecutionRequest {
             target: decision.target,
@@ -3291,6 +3535,7 @@ impl EignaBotsShell {
             sandbox_mode,
             cloud_quota: Some(self.state.cloud_quota.clone()),
             sandbox_endpoint: Some(sandbox_endpoint),
+            cloud_vm_context,
         };
 
         cx.notify();
@@ -3441,13 +3686,29 @@ impl EignaBotsShell {
                 }
                 shell.state.push_message(&conv_id, assistant_msg);
                 if succeeded {
-                    let directive_events = shell.state.process_bot_response_directives(
-                        &active_bot_id_for_handoffs,
-                        &conv_id,
-                        &content,
-                    );
+                    let root_policy = BotAcpDelegationPolicy::root(&active_bot_id_for_handoffs);
+                    let (directive_events, planned_delegations) = shell
+                        .state
+                        .process_bot_response_directives_with_delegations(
+                            &active_bot_id_for_handoffs,
+                            &conv_id,
+                            &content,
+                            &root_policy,
+                        );
+                    let should_sync_bots = directives_require_bots_sync(&directive_events);
                     for ev in directive_events {
                         shell.state.attach_handoff_to_conversation(&conv_id, ev);
+                    }
+                    if should_sync_bots {
+                        shell.trigger_push_bots_sync(cx);
+                    }
+                    for plan in planned_delegations {
+                        shell.dispatch_bot_to_bot_acp_delegation(
+                            conv_id.clone(),
+                            raw_prompt_for_learning.clone(),
+                            plan,
+                            cx,
+                        );
                     }
                 }
 
@@ -3475,8 +3736,563 @@ impl EignaBotsShell {
         .detach();
     }
 
+    fn build_cloud_vm_acp_context(
+        &self,
+        bot_id: &str,
+        selected_model_id: Option<&str>,
+    ) -> Option<CloudVmAcpContext> {
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            return None;
+        }
+        let cw = self.state.coworker_by_id(bot_id);
+        let bot_name = cw
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| bot_id.to_string());
+        let resolved_model_id = selected_model_id
+            .map(str::to_string)
+            .or_else(|| cw.and_then(|c| c.model_id.clone()));
+        let model_kind = resolved_model_id
+            .as_deref()
+            .and_then(|mid| {
+                self.state
+                    .models
+                    .iter()
+                    .find(|m| m.id == mid)
+                    .map(|m| m.kind.clone())
+            })
+            .or_else(|| cw.map(|c| c.role.clone()));
+        Some(CloudVmAcpContext {
+            gateway_url: resolve_eigna_gateway_url(Some(&self.state.eigna_api_base)),
+            auth,
+            bot_id: bot_id.to_string(),
+            bot_name,
+            model_kind,
+            model_id: resolved_model_id,
+        })
+    }
+
+    /// Dispatches a real background Bot-to-Bot ACP turn for `plan` using target Bot B's own
+    /// configured model, system instructions, plugins, and execution placement (local Eigna model
+    /// over `PqEnvelopeAcpTransport`, external harness over `StdioAcpTransport` behind Privacy
+    /// Firewall, or `Eigna Cloud · Isolated VM`), updating the live handoff card and appending
+    /// Bot B's real response directly into `conv_id`.
+    fn dispatch_bot_to_bot_acp_delegation(
+        &mut self,
+        conv_id: String,
+        original_user_intent: String,
+        plan: PlannedBotAcpDelegation,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target_bot) = self.state.coworker_by_id(&plan.to_bot_id).cloned() else {
+            return;
+        };
+        let caller_bot = self.state.coworker_by_id(&plan.from_bot_id).cloned();
+        let from_bot_name = caller_bot
+            .as_ref()
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| plan.from_bot_id.clone());
+        let from_bot_role = caller_bot
+            .as_ref()
+            .map(|c| c.role.clone())
+            .unwrap_or_default();
+
+        let target_placement = self.state.bot_device_placement(&target_bot.id);
+        let workspace_cwd = std::env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().to_string());
+        let sandbox_mode = self.state.coworker_runtime_mode(&target_bot.id);
+        let sandbox_endpoint = match self.state.resolve_coworker_sandbox_endpoint(
+            &target_bot.id,
+            workspace_cwd.as_deref().unwrap_or("."),
+        ) {
+            Ok(ep) => ep,
+            Err(err) => {
+                self.state.update_handoff_in_conversation(
+                    &conv_id,
+                    &plan.handoff_id,
+                    HandoffStatus::Refused,
+                    Some(err.to_string()),
+                    None,
+                    None,
+                );
+                self.persist_state();
+                cx.notify();
+                return;
+            }
+        };
+
+        let target_account = self.effective_engine_account(&target_bot.id).cloned();
+        let target_is_eigna = target_account
+            .as_ref()
+            .map(|a| a.kind == EngineKind::Eigna)
+            .unwrap_or(true);
+        let target_model_override = self
+            .state
+            .coworker_selected_model_id(&target_bot.id)
+            .map(str::to_string);
+        let target_selected_model = if target_is_eigna {
+            target_model_override
+                .as_deref()
+                .or(self.state.selected_model_id.as_deref())
+                .or_else(|| self.state.models.first().map(|m| m.id.as_str()))
+        } else {
+            target_model_override.as_deref()
+        };
+
+        let cloud_vm_context = if target_placement.is_cloud_vm {
+            let ctx = self.build_cloud_vm_acp_context(&target_bot.id, target_selected_model);
+            let model_kind = ctx.as_ref().and_then(|c| c.model_kind.as_deref());
+            let model_id = ctx
+                .as_ref()
+                .and_then(|c| c.model_id.as_deref())
+                .or(target_selected_model);
+            if is_forbidden_cloud_vm_model(model_kind, model_id)
+                || coworker_uses_cybersecurity_model(&self.state, &target_bot.id)
+            {
+                self.state.update_handoff_in_conversation(
+                    &conv_id,
+                    &plan.handoff_id,
+                    HandoffStatus::Refused,
+                    Some(CYBERSECURITY_CLOUD_BLOCKED_MSG.to_string()),
+                    Some("ACP · Guard".to_string()),
+                    None,
+                );
+                self.persist_state();
+                cx.notify();
+                return;
+            }
+            ctx
+        } else {
+            None
+        };
+
+        let delegated_prompt = BotAcpBroker::build_delegated_prompt(
+            &from_bot_name,
+            &from_bot_role,
+            &original_user_intent,
+            &plan.message,
+        );
+        let org_slug = self.state.eigna_account.as_ref().map(|a| {
+            if !a.org_slug.trim().is_empty() {
+                a.org_slug.as_str()
+            } else {
+                a.org_id.as_str()
+            }
+        });
+        let decision = route_turn(&RouteRequest {
+            prompt: &delegated_prompt,
+            active_coworker_id: &target_bot.id,
+            auto_router_enabled: false,
+            eigna_only_mode: self.state.eigna_only_mode,
+            bound_account: target_account.as_ref(),
+            all_accounts: &self.state.engine_accounts,
+            eigna_api_base: &self.state.eigna_api_base,
+            selected_model_id: target_selected_model,
+            org_slug,
+            secrets: &self.secrets,
+            markets_mcp_url: &self.state.markets_mcp_url,
+        });
+
+        let active_group_id = self
+            .state
+            .conversation_by_id(&conv_id)
+            .and_then(|c| c.group_id.clone());
+        let can_chain_further = plan.policy.current_hop.saturating_add(1) < plan.policy.max_hops;
+        let system_prompt = self.state.build_bot_system_prompt(
+            &target_bot.id,
+            active_group_id.as_deref(),
+            &plan.policy.visited_bot_ids,
+            can_chain_further,
+            target_placement.is_cloud_vm,
+        );
+
+        let outbound_prompt = if decision.sent_redacted {
+            decision.outbound_prompt.clone()
+        } else {
+            delegated_prompt.clone()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active_delegation_cancels.push(Arc::clone(&cancel));
+
+        let plugin_mcp_servers =
+            plugin_mcp_servers_from_enabled(&self.state.plugins, &self.state.eigna_api_base);
+        let target_is_external = decision.target.is_third_party_external();
+        let source_harness_label = decision.target.display_label();
+        let target_eigna_model_id = self
+            .state
+            .selected_model_id
+            .clone()
+            .or_else(|| self.state.models.first().map(|m| m.id.clone()))
+            .unwrap_or_else(|| crate::api::DEFAULT_EIGNA_MODEL_ID.to_string());
+
+        let target_media_mode =
+            if let ExecutionTarget::EignaApi { ref model_id, .. } = decision.target {
+                self.state
+                    .models
+                    .iter()
+                    .find(|m| m.id == *model_id)
+                    .map(|m| m.effective_capabilities())
+                    .filter(|caps| !caps.text_out)
+                    .and_then(|caps| caps.available_media_modes().into_iter().next())
+            } else {
+                None
+            };
+        let target_media_model_label = target_selected_model
+            .and_then(|mid| {
+                self.state
+                    .models
+                    .iter()
+                    .find(|m| m.id == mid)
+                    .map(|m| m.name.clone())
+            })
+            .unwrap_or_else(|| target_bot.name.clone());
+        let video_size = self.state.video_aspect_preset.wire_size().to_string();
+        let video_seconds = self.state.video_duration_secs;
+
+        let target_request = ChatExecutionRequest {
+            target: decision.target,
+            system_prompt,
+            history: vec![ChatMessage {
+                id: format!("b2b-prompt-{}", plan.handoff_id),
+                role: "user".into(),
+                content: outbound_prompt,
+                timestamp: "Just now".into(),
+                engine_label: None,
+                routing_receipt: None,
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: Some(plan.from_bot_id.clone()),
+                generated_media: None,
+                attached_image_paths: Vec::new(),
+                reply_to: None,
+            }],
+            cancel: Arc::clone(&cancel),
+            eigna_only_mode: self.state.eigna_only_mode,
+            restore_token_map: decision.verdict.token_map,
+            routing_receipt: None,
+            reasoning_effort: target_bot.reasoning_effort,
+            speed_tier: target_bot.speed_tier,
+            coworker_id: Some(target_bot.id.clone()),
+            workspace_cwd,
+            plugin_mcp_servers,
+            sandbox_mode,
+            cloud_quota: Some(self.state.cloud_quota.clone()),
+            sandbox_endpoint: Some(sandbox_endpoint),
+            cloud_vm_context,
+        };
+
+        let delegation_req = BotAcpDelegationRequest {
+            handoff_id: plan.handoff_id.clone(),
+            from_bot_id: plan.from_bot_id.clone(),
+            from_bot_name,
+            from_bot_role,
+            to_bot_id: target_bot.id.clone(),
+            to_bot_name: target_bot.name.clone(),
+            to_bot_role: target_bot.role.clone(),
+            original_user_intent: original_user_intent.clone(),
+            delegated_message: plan.message.clone(),
+            target_request,
+            policy: plan.policy.clone(),
+        };
+
+        let handoff_id_bg = plan.handoff_id.clone();
+        let to_bot_id_bg = target_bot.id.clone();
+        let to_bot_name_bg = target_bot.name.clone();
+        let delegated_msg_bg = plan.message.clone();
+        let conv_id_bg = conv_id.clone();
+        let intent_bg = original_user_intent;
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(media_mode) = target_media_mode {
+                        BotAcpBroker::execute_delegation_with(delegation_req, move |req| {
+                            let ExecutionTarget::EignaApi {
+                                base_url,
+                                api_key,
+                                session_cookie,
+                                delegation_token,
+                                model_id,
+                                eigna_uri,
+                            } = req.target
+                            else {
+                                return execute_chat(req);
+                            };
+                            let bot_id_m = req
+                                .coworker_id
+                                .clone()
+                                .unwrap_or_else(|| "cw-media".to_string());
+                            let tool_label = if media_mode == MediaGenMode::Image {
+                                "image"
+                            } else {
+                                "video"
+                            };
+                            let bot_id_arg = bot_id_m.clone();
+                            let model_id_arg = model_id.clone();
+                            let prompt_arg = delegated_msg_bg.clone();
+                            let model_label_arg = target_media_model_label.clone();
+                            let prompt_m = delegated_msg_bg.clone();
+                            let model_label_m = target_media_model_label.clone();
+                            execute_media_via_pq_acp(
+                                &bot_id_arg,
+                                &model_id_arg,
+                                &model_label_arg,
+                                &prompt_arg,
+                                tool_label,
+                                Arc::clone(&req.cancel),
+                                move |_cancel_flag| {
+                                    let asset = if media_mode == MediaGenMode::Image {
+                                        generate_eigna_image(&EignaImageGenerationRequest {
+                                            gateway_url: base_url.clone(),
+                                            model_id: model_id.clone(),
+                                            prompt: prompt_m.clone(),
+                                            size: "1024x1024".into(),
+                                            reference_image_b64: None,
+                                            bot_id: bot_id_m.clone(),
+                                            workspace_dir: None,
+                                            api_key: api_key.clone(),
+                                            session_cookie: session_cookie.clone(),
+                                            delegation_token: delegation_token.clone(),
+                                            eigna_uri: eigna_uri.clone(),
+                                            cancel: Arc::clone(&req.cancel),
+                                        })?
+                                    } else {
+                                        generate_eigna_video(
+                                            &EignaVideoGenerationRequest {
+                                                gateway_url: base_url.clone(),
+                                                model_id: model_id.clone(),
+                                                prompt: prompt_m.clone(),
+                                                size: video_size.clone(),
+                                                seconds: video_seconds,
+                                                mode: None,
+                                                reference_image_b64: None,
+                                                reference_video_b64: None,
+                                                consent_confirmed: false,
+                                                keep_audio: false,
+                                                bot_id: bot_id_m.clone(),
+                                                workspace_dir: None,
+                                                api_key: api_key.clone(),
+                                                session_cookie: session_cookie.clone(),
+                                                delegation_token: delegation_token.clone(),
+                                                eigna_uri: eigna_uri.clone(),
+                                                cancel: Arc::clone(&req.cancel),
+                                            },
+                                            |_| {},
+                                        )?
+                                    };
+                                    let summary = match asset.kind {
+                                        GeneratedMediaKind::Image => {
+                                            format!("Generated {} image.", asset.size)
+                                        }
+                                        GeneratedMediaKind::Video => {
+                                            let aspect =
+                                                VideoAspectPreset::badge_for_size(&asset.size);
+                                            let secs = asset.seconds.unwrap_or(3);
+                                            format!("Generated {aspect} · {secs}s video.")
+                                        }
+                                    };
+                                    let rcpt = format!("{model_label_m} · Media");
+                                    Ok((asset, summary, rcpt))
+                                },
+                            )
+                        })
+                    } else {
+                        BotAcpBroker::execute_delegation(delegation_req)
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell
+                    .active_delegation_cancels
+                    .retain(|c| !Arc::ptr_eq(c, &cancel));
+
+                match outcome {
+                    BotAcpDelegationOutcome::Ignored => {}
+                    BotAcpDelegationOutcome::Refused { handoff } => {
+                        shell.state.update_handoff_in_conversation(
+                            &conv_id_bg,
+                            &handoff_id_bg,
+                            HandoffStatus::Refused,
+                            Some(handoff.summary),
+                            handoff.transport_label,
+                            None,
+                        );
+                    }
+                    BotAcpDelegationOutcome::Failed {
+                        error,
+                        elapsed_ms,
+                        transport_label,
+                    } => {
+                        shell.state.update_handoff_in_conversation(
+                            &conv_id_bg,
+                            &handoff_id_bg,
+                            HandoffStatus::Refused,
+                            Some(format!("ACP delegation failed: {error}")),
+                            Some(transport_label),
+                            Some(elapsed_ms),
+                        );
+                        shell.state.status_banner =
+                            Some(format!("{to_bot_name_bg} ACP delegation failed: {error}"));
+                    }
+                    BotAcpDelegationOutcome::Executed {
+                        result,
+                        next_policy,
+                        elapsed_ms,
+                        transport_label,
+                    } => {
+                        if result.clear_stale_delegation {
+                            shell.secrets.set_eigna_delegation_token(None);
+                            shell.persist_secrets();
+                        }
+                        let compact_summary: String = result
+                            .reply
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("Completed ACP delegation.")
+                            .trim()
+                            .chars()
+                            .take(120)
+                            .collect();
+                        shell.state.update_handoff_in_conversation(
+                            &conv_id_bg,
+                            &handoff_id_bg,
+                            HandoffStatus::Completed,
+                            Some(compact_summary),
+                            Some(transport_label.clone()),
+                            Some(elapsed_ms),
+                        );
+
+                        let mut reply_handoffs = result.handoffs;
+                        for ev in &mut reply_handoffs {
+                            ev.from_bot_id = to_bot_id_bg.clone();
+                            ev.from_bot_name = to_bot_name_bg.clone();
+                        }
+
+                        let next_num = shell.state.messages_for(&conv_id_bg).len() + 1;
+                        let reply_msg_id = format!("m-{next_num}-acp");
+                        let reply_receipt = format!("{transport_label} · {elapsed_ms} ms");
+                        let reply_text = result.reply.clone();
+                        let reply_msg = ChatMessage {
+                            id: reply_msg_id.clone(),
+                            role: "assistant".into(),
+                            content: reply_text.clone(),
+                            timestamp: "Just now".into(),
+                            engine_label: Some(result.engine_label),
+                            routing_receipt: Some(reply_receipt),
+                            reasoning_content: result.reasoning_content,
+                            handoffs: reply_handoffs,
+                            sender_bot_id: Some(to_bot_id_bg.clone()),
+                            generated_media: result.generated_media,
+                            attached_image_paths: Vec::new(),
+                            reply_to: None,
+                        };
+
+                        if target_is_external && shell.state.learn_from_external_harnesses {
+                            let org_id = shell
+                                .state
+                                .eigna_account
+                                .as_ref()
+                                .map(|a| a.org_id.as_str())
+                                .unwrap_or("local-workspace");
+                            let composite_msg_id = format!("{conv_id_bg}:{reply_msg_id}");
+                            if let Some(obs) = capture_external_harness_turn(
+                                shell.state.learn_from_external_harnesses,
+                                true,
+                                CaptureTurnInput {
+                                    org_id,
+                                    target_eigna_model_id: &target_eigna_model_id,
+                                    source_harness: &source_harness_label,
+                                    raw_prompt: &intent_bg,
+                                    raw_response: &reply_text,
+                                    message_id: Some(&composite_msg_id),
+                                },
+                            ) {
+                                shell.state.record_learning_observation(obs.clone());
+                                let queue_path = default_learning_queue_path();
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        let _ = append_observation_jsonl(&queue_path, &obs);
+                                    })
+                                    .detach();
+                                if shell.secrets.has_eigna_auth() {
+                                    shell.trigger_sync_learning_bucket(cx);
+                                }
+                            }
+                        }
+
+                        if let Ok(payload) = serde_json::to_vec(&serde_json::json!({
+                            "conversation_id": conv_id_bg,
+                            "message": &reply_msg,
+                        })) {
+                            let rec_id = sanitize_vault_record_id(
+                                "chat",
+                                &format!("{conv_id_bg}-{reply_msg_id}"),
+                            );
+                            shell.trigger_seal_and_sync_record(
+                                rec_id,
+                                ZkRecordKind::ChatText,
+                                "application/json",
+                                payload,
+                                cx,
+                            );
+                        }
+
+                        shell.state.push_message(&conv_id_bg, reply_msg);
+
+                        // Process any follow-up directives emitted by Bot B under remaining hop budget.
+                        let (next_events, next_plans) = shell
+                            .state
+                            .process_bot_response_directives_with_delegations(
+                                &to_bot_id_bg,
+                                &conv_id_bg,
+                                &reply_text,
+                                &next_policy,
+                            );
+                        let should_sync_bots = directives_require_bots_sync(&next_events);
+                        for ev in next_events {
+                            shell.state.attach_handoff_to_conversation(&conv_id_bg, ev);
+                        }
+                        if should_sync_bots {
+                            shell.trigger_push_bots_sync(cx);
+                        }
+                        for next_plan in next_plans {
+                            shell.dispatch_bot_to_bot_acp_delegation(
+                                conv_id_bg.clone(),
+                                intent_bg.clone(),
+                                next_plan,
+                                cx,
+                            );
+                        }
+
+                        if let Some(conv) = shell
+                            .state
+                            .conversations
+                            .iter_mut()
+                            .find(|c| c.id == conv_id_bg)
+                        {
+                            let preview: String =
+                                reply_text.split_whitespace().collect::<Vec<_>>().join(" ");
+                            conv.preview = preview.chars().take(110).collect();
+                            conv.updated_at = "Now".into();
+                        }
+                    }
+                }
+
+                shell.persist_state();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn stop_running_turn(&mut self, cx: &mut Context<Self>) {
         if let Some(cancel) = self.active_run_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        for cancel in self.active_delegation_cancels.drain(..) {
             cancel.store(true, Ordering::Relaxed);
         }
         self.active_run_id = self.active_run_id.wrapping_add(1);

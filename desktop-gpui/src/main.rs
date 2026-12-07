@@ -39,7 +39,20 @@ fn main() {
                 }]);
             }
 
-            let bounds = Bounds::centered(None, size(px(1240.0), px(820.0)), cx);
+            #[cfg(debug_assertions)]
+            let fixture_mode = std::env::var("EIGNA_BOTS_FIXTURE_MODE").as_deref() == Ok("1");
+            #[cfg(not(debug_assertions))]
+            let fixture_mode = false;
+
+            let win_w = if fixture_mode {
+                std::env::var("EIGNA_BOTS_FIXTURE_WIDTH")
+                    .ok()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(1240.0)
+            } else {
+                1240.0
+            };
+            let bounds = Bounds::centered(None, size(px(win_w), px(820.0)), cx);
             #[cfg(target_os = "macos")]
             let window_background = WindowBackgroundAppearance::Blurred;
             #[cfg(not(target_os = "macos"))]
@@ -49,6 +62,8 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_background,
+                    focus: !fixture_mode,
+                    show: true,
                     titlebar: Some(TitlebarOptions {
                         title: Some("Eigna Bots".into()),
                         appears_transparent: cfg!(target_os = "macos"),
@@ -56,9 +71,17 @@ fn main() {
                     }),
                     ..Default::default()
                 },
-                |_window, cx| cx.new(EignaBotsShell::new),
+                |_window, cx| {
+                    #[cfg(debug_assertions)]
+                    if fixture_mode {
+                        return cx.new(EignaBotsShell::new_acp_fixture);
+                    }
+                    cx.new(EignaBotsShell::new)
+                },
             )
             .expect("open Eigna Bots GPUI window");
-            cx.activate(true);
+            if !fixture_mode {
+                cx.activate(true);
+            }
         });
 }

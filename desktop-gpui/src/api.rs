@@ -180,6 +180,14 @@ pub fn eigna_bot_uri(coworker_id: &str) -> Option<EignaUri> {
     Some(uri)
 }
 
+/// Returns the canonical `eigna://bot/<bot_id>` URI, falling back to `eigna://bot/cw-general`
+/// if `coworker_id` is empty or contains non-URI characters.
+pub fn canonical_bot_uri(coworker_id: &str) -> EignaUri {
+    eigna_bot_uri(coworker_id).unwrap_or_else(|| EignaUri::Bot {
+        coworker_id: "cw-general".into(),
+    })
+}
+
 /// Formats the canonical `eigna://vm/shared` URI for the reusable shared VM.
 pub fn eigna_shared_vm_uri() -> EignaUri {
     EignaUri::Vm {
@@ -799,6 +807,10 @@ pub struct BotHandoffEvent {
     pub target_conversation_id: Option<String>,
     #[serde(default)]
     pub target_group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2161,5 +2173,34 @@ mod tests {
         let err_503 = format_eigna_session_http_error("Eigna models returned an error", 503, "");
         assert!(!is_eigna_session_expired_error(&err_503));
         assert!(err_503.contains("HTTP 503"));
+    }
+
+    #[test]
+    fn bot_handoff_event_deserializes_v011_json_without_transport_or_latency() {
+        let legacy_v011 = r#"{
+            "id": "h-legacy-1",
+            "fromBotId": "cw-general",
+            "fromBotName": "Eigna",
+            "toBotId": "cw-coding",
+            "toName": "Coding Bot",
+            "kind": "botToBot",
+            "status": "completed",
+            "summary": "Reviewed patch."
+        }"#;
+        let parsed: BotHandoffEvent = serde_json::from_str(legacy_v011).expect("v0.11 parse");
+        assert_eq!(parsed.transport_label, None);
+        assert_eq!(parsed.elapsed_ms, None);
+        assert_eq!(parsed.kind, HandoffKind::BotToBot);
+
+        let mut v012 = parsed;
+        v012.transport_label = Some("ACP · eigna://bot/cw-coding".into());
+        v012.elapsed_ms = Some(318);
+        let encoded = serde_json::to_string(&v012).unwrap();
+        let decoded: BotHandoffEvent = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(
+            decoded.transport_label.as_deref(),
+            Some("ACP · eigna://bot/cw-coding")
+        );
+        assert_eq!(decoded.elapsed_ms, Some(318));
     }
 }

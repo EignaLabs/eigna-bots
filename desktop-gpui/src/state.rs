@@ -1,13 +1,14 @@
 use crate::api::{
-    resolve_eigna_gateway_url, ApprovalItem, BotGroup, BotHandoffEvent, ChatMessage, CoWorker,
-    ComputerState, ConversationSummary, EignaAccount, EignaBotsClient, HandoffKind, HandoffStatus,
-    HealthStatus, ModelItem, PluginItem, ReplyQuote, DEFAULT_EIGNA_MODEL_ID,
+    canonical_bot_uri, resolve_eigna_gateway_url, ApprovalItem, BotGroup, BotHandoffEvent,
+    ChatMessage, CoWorker, ComputerState, ConversationSummary, EignaAccount, EignaBotsClient,
+    HandoffKind, HandoffStatus, HealthStatus, ModelItem, PluginItem, ReplyQuote,
+    DEFAULT_EIGNA_MODEL_ID,
 };
 use crate::bot_spawner::{
     build_bot_to_bot_handoffs, build_queued_specialist_model_item, classify_bot_request,
-    parse_create_group_directives, parse_spawn_bot_directives, resolve_existing_bot,
-    verify_orchestrator_caller, BotActionRefusal, BotModality, BotSpawnProposal,
-    CreateGroupDirective, SpawnBotDirective, SpawnDecision, SpawnProposalStatus,
+    parse_ask_bot_directives, parse_create_group_directives, parse_spawn_bot_directives,
+    resolve_existing_bot, verify_orchestrator_caller, BotActionRefusal, BotModality,
+    BotSpawnProposal, CreateGroupDirective, SpawnBotDirective, SpawnDecision, SpawnProposalStatus,
     SpecialistModelCreationRequest, TRAINING_METHOD_OWN_WEIGHTS,
 };
 use crate::cloud_vms::{is_forbidden_cloud_vm_model, CloudVmView, CYBERSECURITY_CLOUD_BLOCKED_MSG};
@@ -27,6 +28,7 @@ use crate::engines::{
     AttachmentRoute, AuthMode, DetectedLocalEngine, EngineAccount, EngineKind, MediaGenMode,
     ModelCapabilities, ReasoningEffort, SpeedTier, VideoAspectPreset,
 };
+use crate::executor::{BotAcpDelegationDecision, BotAcpDelegationPolicy};
 use crate::imports::{ImportResult, ImportStatus, LocalSessionSummary, LocalSessionsResponse};
 use crate::mcp_client::DEFAULT_MARKETS_MCP_URL;
 use crate::permissions::PermissionsSnapshot;
@@ -50,6 +52,26 @@ use std::path::Path;
 
 pub const EIGNA_ACCOUNT_ENGINE_ID: &str = "eng-eigna-account";
 pub const EIGNA_CLOUD_BILLING_URL: &str = "https://app.eigna.ai/billing/cloud";
+
+/// Scheduled live Bot-to-Bot ACP delegation emitted from `[ASK_BOT: ...]` or `@BotName`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedBotAcpDelegation {
+    pub handoff_id: String,
+    pub from_bot_id: String,
+    pub to_bot_id: String,
+    pub to_bot_name: String,
+    pub message: String,
+    pub policy: BotAcpDelegationPolicy,
+}
+
+/// Returns `true` when directive execution created a new Bot or Group that should immediately
+/// trigger encrypted `bot_sync` push to sibling devices.
+pub fn directives_require_bots_sync(events: &[BotHandoffEvent]) -> bool {
+    events.iter().any(|ev| {
+        matches!(ev.kind, HandoffKind::BotSpawned | HandoffKind::GroupCreated)
+            && ev.status == HandoffStatus::Completed
+    })
+}
 
 /// Returns `true` when `coworker_id` is bound to an offensive `cybersecurity` model and must
 /// remain local or on a dedicated GPU only (never on internet-connected Eigna Cloud microVMs).
@@ -3845,6 +3867,8 @@ impl AppState {
             summary: refusal.to_string(),
             target_conversation_id: None,
             target_group_id: None,
+            transport_label: None,
+            elapsed_ms: None,
         };
         self.attach_handoff_to_conversation(conversation_id, event.clone());
         self.status_banner = Some(refusal.to_string());
@@ -3961,6 +3985,8 @@ impl AppState {
             summary: format!("Spawned {clean_name} ({clean_role})."),
             target_conversation_id: Some(new_conv_id),
             target_group_id: None,
+            transport_label: None,
+            elapsed_ms: None,
         };
         self.attach_handoff_to_conversation(conversation_id, handoff.clone());
         self.status_banner = Some(format!("Spawned {clean_name}."));
@@ -4184,9 +4210,260 @@ impl AppState {
             ),
             target_conversation_id: group.active_conversation_id.clone(),
             target_group_id: Some(group.id.clone()),
+            transport_label: None,
+            elapsed_ms: None,
         };
         self.attach_handoff_to_conversation(conversation_id, handoff.clone());
         Ok((group, handoff))
+    }
+
+    /// Builds a Bot's effective system prompt including teammate `[ASK_BOT: ...]` delegation
+    /// instructions (for both Bot Groups and direct chats when other Bots exist) and isolated
+    /// Cloud microVM `[CLOUD_EXEC: ...]` instructions when running on `Eigna Cloud · Isolated VM`.
+    pub fn build_bot_system_prompt(
+        &self,
+        bot_id: &str,
+        active_group_id: Option<&str>,
+        excluded_bot_ids: &[String],
+        include_delegation_hint: bool,
+        is_cloud_vm: bool,
+    ) -> Option<String> {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(base) = self
+            .coworker_by_id(bot_id)
+            .and_then(|c| c.system_prompt.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(base.to_string());
+        }
+
+        if include_delegation_hint {
+            if let Some(gid) = active_group_id {
+                if let Some(group) = self.group_by_id(gid) {
+                    let teammates: Vec<String> = group
+                        .member_bot_ids
+                        .iter()
+                        .filter(|id| {
+                            id.as_str() != bot_id
+                                && !excluded_bot_ids
+                                    .iter()
+                                    .any(|ex| ex.eq_ignore_ascii_case(id))
+                        })
+                        .filter_map(|id| {
+                            self.coworker_by_id(id)
+                                .map(|c| format!("{} ({})", c.name, c.role))
+                        })
+                        .collect();
+                    if !teammates.is_empty() {
+                        parts.push(format!(
+                            "You are participating in Bot Group '{}' with teammates: {}. To delegate a specialist subtask live over ACP, include [ASK_BOT: {{\"to\": \"Bot Name\", \"message\": \"...\"}}].",
+                            group.name,
+                            teammates.join(", ")
+                        ));
+                    }
+                }
+            } else {
+                let teammates: Vec<String> = self
+                    .coworkers
+                    .iter()
+                    .filter(|c| {
+                        c.id != bot_id
+                            && !excluded_bot_ids
+                                .iter()
+                                .any(|ex| ex.eq_ignore_ascii_case(&c.id))
+                    })
+                    .take(12)
+                    .map(|c| format!("{} ({})", c.name, c.role))
+                    .collect();
+                if !teammates.is_empty() {
+                    parts.push(format!(
+                        "Available workspace specialist Bots: {}. When a request benefits from another Bot's expertise, delegate live over ACP by including [ASK_BOT: {{\"to\": \"Bot Name\", \"message\": \"...\"}}].",
+                        teammates.join(", ")
+                    ));
+                }
+            }
+        }
+
+        if is_cloud_vm {
+            parts.push(
+                "You are running inside an isolated Eigna Cloud microVM (/workspace). To run a workspace shell check inside your isolated microVM, include [CLOUD_EXEC: {\"command\": \"...\"}]."
+                    .to_string(),
+            );
+        }
+
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n\n"))
+        }
+    }
+
+    /// Updates an existing `BotHandoffEvent` by ID inside `conv_id` when a live Bot-to-Bot ACP
+    /// delegation completes or fails.
+    pub fn update_handoff_in_conversation(
+        &mut self,
+        conv_id: &str,
+        handoff_id: &str,
+        status: HandoffStatus,
+        summary: Option<String>,
+        transport_label: Option<String>,
+        elapsed_ms: Option<u64>,
+    ) -> bool {
+        let Some(entries) = self.messages_by_conversation.get_mut(conv_id) else {
+            return false;
+        };
+        for msg in entries.iter_mut().rev() {
+            if let Some(ev) = msg.handoffs.iter_mut().find(|h| h.id == handoff_id) {
+                ev.status = status;
+                if let Some(text) = summary {
+                    ev.summary = text;
+                }
+                if let Some(label) = transport_label {
+                    ev.transport_label = Some(label);
+                }
+                if let Some(ms) = elapsed_ms {
+                    ev.elapsed_ms = Some(ms);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Processes `[SPAWN_BOT: ...]`, `[CREATE_GROUP: ...]`, `[ASK_BOT: ...]`, and `@BotName`
+    /// directives emitted in a Bot response, returning both immediate handoff UI events (with
+    /// `Running` status for admitted live Bot-to-Bot delegations and `PolicyRefused` for blocked
+    /// cycles/hop limits) and the executable [`PlannedBotAcpDelegation`] queue.
+    pub fn process_bot_response_directives_with_delegations(
+        &mut self,
+        caller_bot_id: &str,
+        conversation_id: &str,
+        response_text: &str,
+        policy: &BotAcpDelegationPolicy,
+    ) -> (Vec<BotHandoffEvent>, Vec<PlannedBotAcpDelegation>) {
+        let mut events = Vec::new();
+        let mut delegations = Vec::new();
+
+        for spawn_dir in parse_spawn_bot_directives(response_text) {
+            match self.spawn_bot_from_directive(caller_bot_id, conversation_id, spawn_dir) {
+                Ok((_, _, handoff)) => events.push(handoff),
+                Err(_) => {
+                    if let Some(last) = self
+                        .messages_for(conversation_id)
+                        .last()
+                        .and_then(|m| m.handoffs.last())
+                        .cloned()
+                    {
+                        events.push(last);
+                    }
+                }
+            }
+        }
+
+        for group_dir in parse_create_group_directives(response_text) {
+            match self.create_group_from_directive(caller_bot_id, conversation_id, group_dir) {
+                Ok((_, handoff)) => events.push(handoff),
+                Err(_) => {
+                    if let Some(last) = self
+                        .messages_for(conversation_id)
+                        .last()
+                        .and_then(|m| m.handoffs.last())
+                        .cloned()
+                    {
+                        events.push(last);
+                    }
+                }
+            }
+        }
+
+        if let Some(caller) = self.coworker_by_id(caller_bot_id).cloned() {
+            let msg_count = self.messages_for(conversation_id).len() + 1;
+            let id_prefix = format!(
+                "handoff-{conversation_id}-{msg_count}-h{}",
+                policy.current_hop
+            );
+            let directives = parse_ask_bot_directives(response_text, &self.coworkers, &caller.id);
+            for (idx, directive) in directives.into_iter().enumerate() {
+                let Some(target) = resolve_existing_bot(&self.coworkers, &directive.to).cloned()
+                else {
+                    continue;
+                };
+                let handoff_id = format!("{id_prefix}-b2b-{}", idx + 1);
+                let direct_conv_id = self
+                    .conversations
+                    .iter()
+                    .find(|c| c.coworker_id == target.id && c.group_id.is_none())
+                    .map(|c| c.id.clone());
+
+                match policy.evaluate(&caller.id, &target.id, &target.name) {
+                    BotAcpDelegationDecision::IgnoreSelf => {}
+                    BotAcpDelegationDecision::RefuseCycle { reason }
+                    | BotAcpDelegationDecision::RefuseHopLimit { reason } => {
+                        events.push(BotHandoffEvent {
+                            id: handoff_id,
+                            from_bot_id: caller.id.clone(),
+                            from_bot_name: caller.name.clone(),
+                            to_bot_id: Some(target.id.clone()),
+                            to_name: target.name.clone(),
+                            kind: HandoffKind::PolicyRefused,
+                            status: HandoffStatus::Refused,
+                            summary: reason,
+                            target_conversation_id: direct_conv_id,
+                            target_group_id: None,
+                            transport_label: Some("ACP · Guard".to_string()),
+                            elapsed_ms: None,
+                        });
+                    }
+                    BotAcpDelegationDecision::Allow { .. } => {
+                        let is_cloud = self.coworker_runtime_mode(&target.id)
+                            == SandboxRuntimeMode::EignaCloud;
+                        let is_external_cli = self
+                            .resolved_engine_account_for(&target.id)
+                            .is_some_and(|acc| acc.kind.is_local_cli());
+                        let uri = canonical_bot_uri(&target.id).canonical();
+                        let transport_label = if is_cloud {
+                            format!("ACP · Cloud microVM · {uri}")
+                        } else if is_external_cli {
+                            "ACP · stdio".to_string()
+                        } else {
+                            format!("ACP · {uri}")
+                        };
+                        let task_msg = if directive.message.trim().is_empty() {
+                            format!("Delegated task to {}", target.name)
+                        } else {
+                            directive.message.clone()
+                        };
+                        let summary: String = task_msg.chars().take(120).collect();
+
+                        events.push(BotHandoffEvent {
+                            id: handoff_id.clone(),
+                            from_bot_id: caller.id.clone(),
+                            from_bot_name: caller.name.clone(),
+                            to_bot_id: Some(target.id.clone()),
+                            to_name: target.name.clone(),
+                            kind: HandoffKind::BotToBot,
+                            status: HandoffStatus::Running,
+                            summary,
+                            target_conversation_id: direct_conv_id,
+                            target_group_id: None,
+                            transport_label: Some(transport_label),
+                            elapsed_ms: None,
+                        });
+                        delegations.push(PlannedBotAcpDelegation {
+                            handoff_id,
+                            from_bot_id: caller.id.clone(),
+                            to_bot_id: target.id.clone(),
+                            to_bot_name: target.name.clone(),
+                            message: task_msg,
+                            policy: policy.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        (events, delegations)
     }
 
     /// Processes `[SPAWN_BOT: ...]`, `[CREATE_GROUP: ...]`, `[ASK_BOT: ...]`, and `@BotName`
@@ -4449,6 +4726,8 @@ impl AppState {
             summary: note.clone(),
             target_conversation_id: Some(new_conv_id),
             target_group_id: None,
+            transport_label: None,
+            elapsed_ms: None,
         };
         self.attach_handoff_to_conversation(&proposal.conversation_id, handoff.clone());
 
@@ -7717,5 +7996,122 @@ mod tests {
         state.apply_synced_eigna_session(account, Some(CloudPlanTier::Unlimited));
         assert!(!state.session_expired);
         assert_eq!(state.cloud_quota.plan, CloudPlanTier::Unlimited);
+    }
+
+    #[test]
+    fn live_bot_directives_emit_running_delegations_enforce_cycles_and_flag_bot_sync() {
+        let mut state = AppState::bootstrap();
+        // Orchestrator spawns a new Bot via directive -> flags bot_sync!
+        let orch_id = state.coworkers[0].id.clone();
+        let orch_conv = state.conversations[0].id.clone();
+
+        let root_policy = BotAcpDelegationPolicy::root(&orch_id);
+        let (spawn_events, spawn_delegations) = state
+            .process_bot_response_directives_with_delegations(
+                &orch_id,
+                &orch_conv,
+                r#"Spawning a specialist now. [SPAWN_BOT: {"name": "Security Scout", "role": "Defensive Security", "instructions": "Audit TLS and headers."}]"#,
+                &root_policy,
+            );
+        assert!(spawn_delegations.is_empty());
+        assert!(directives_require_bots_sync(&spawn_events));
+        assert!(spawn_events
+            .iter()
+            .any(|ev| ev.kind == HandoffKind::BotSpawned && ev.status == HandoffStatus::Completed));
+
+        let scout_id = state
+            .coworkers
+            .iter()
+            .find(|c| c.name == "Security Scout")
+            .unwrap()
+            .id
+            .clone();
+
+        // Group creation via directive ALSO flags bot_sync!
+        let (group_events, _) = state.process_bot_response_directives_with_delegations(
+            &orch_id,
+            &orch_conv,
+            &format!(
+                r#"[CREATE_GROUP: {{"name": "Security Squad", "members": ["{}", "Security Scout"]}}]"#,
+                state.coworkers[0].name
+            ),
+            &root_policy,
+        );
+        assert!(directives_require_bots_sync(&group_events));
+        assert!(group_events
+            .iter()
+            .any(|ev| ev.kind == HandoffKind::GroupCreated));
+
+        // Direct chat system prompt includes workspace teammates and [ASK_BOT: ...] directive!
+        let sys_prompt = state
+            .build_bot_system_prompt(&orch_id, None, &[], true, true)
+            .unwrap();
+        assert!(sys_prompt.contains("Security Scout (Defensive Security)"));
+        assert!(sys_prompt.contains("[ASK_BOT:"));
+        assert!(sys_prompt.contains("[CLOUD_EXEC:"));
+
+        // Live [ASK_BOT: ...] delegation emits Running handoff with ACP eigna:// transport badge.
+        let (b2b_events, planned) = state.process_bot_response_directives_with_delegations(
+            &orch_id,
+            &orch_conv,
+            r#"Asking Security Scout. [ASK_BOT: {"to": "Security Scout", "message": "Verify PQ-TLS"}]"#,
+            &root_policy,
+        );
+        assert!(!directives_require_bots_sync(&b2b_events));
+        assert_eq!(b2b_events.len(), 1);
+        assert_eq!(b2b_events[0].kind, HandoffKind::BotToBot);
+        assert_eq!(b2b_events[0].status, HandoffStatus::Running);
+        assert_eq!(
+            b2b_events[0].transport_label.as_deref(),
+            Some(format!("ACP · eigna://bot/{scout_id}").as_str())
+        );
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].to_bot_id, scout_id);
+
+        // Attach & update handoff to Completed with elapsed ms.
+        state.attach_handoff_to_conversation(&orch_conv, b2b_events[0].clone());
+        let updated = state.update_handoff_in_conversation(
+            &orch_conv,
+            &b2b_events[0].id,
+            HandoffStatus::Completed,
+            Some("PQ-TLS verified cleanly.".into()),
+            Some(format!("ACP · eigna://bot/{scout_id}")),
+            Some(240),
+        );
+        assert!(updated);
+        let stored = state
+            .messages_for(&orch_conv)
+            .last()
+            .unwrap()
+            .handoffs
+            .iter()
+            .find(|h| h.id == b2b_events[0].id)
+            .unwrap();
+        assert_eq!(stored.status, HandoffStatus::Completed);
+        assert_eq!(stored.elapsed_ms, Some(240));
+        assert_eq!(stored.summary, "PQ-TLS verified cleanly.");
+
+        // Cycle guard: Security Scout trying to delegate back to orchestrator emits PolicyRefused!
+        let next_policy = match root_policy.evaluate(&orch_id, &scout_id, "Security Scout") {
+            BotAcpDelegationDecision::Allow { next_policy } => next_policy,
+            other => panic!("expected Allow, got {other:?}"),
+        };
+        let (cycle_events, cycle_planned) = state.process_bot_response_directives_with_delegations(
+            &scout_id,
+            &orch_conv,
+            &format!(
+                r#"[ASK_BOT: {{"to": "{}", "message": "Bounce back"}}]"#,
+                state.coworkers[0].name
+            ),
+            &next_policy,
+        );
+        assert!(cycle_planned.is_empty());
+        assert_eq!(cycle_events.len(), 1);
+        assert_eq!(cycle_events[0].kind, HandoffKind::PolicyRefused);
+        assert_eq!(cycle_events[0].status, HandoffStatus::Refused);
+        assert_eq!(
+            cycle_events[0].transport_label.as_deref(),
+            Some("ACP · Guard")
+        );
     }
 }

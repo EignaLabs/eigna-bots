@@ -532,6 +532,15 @@ pub fn compact_receipt_label(raw: &str) -> Option<String> {
     if lower.contains("markets") {
         return Some("Private · Markets".into());
     }
+    if lower.contains("cloud microvm") {
+        return Some("ACP · Cloud microVM · eigna://".into());
+    }
+    if raw.starts_with("ACP · eigna://") || lower.contains("eigna-pq-acp") {
+        return Some("ACP · eigna://".into());
+    }
+    if raw.starts_with("ACP · stdio") || lower.contains("acp-stdio") {
+        return Some("ACP · stdio".into());
+    }
     if lower.contains("eigna-only")
         || lower.contains("0 bytes")
         || lower.contains("private · local")
@@ -1119,6 +1128,35 @@ fn handoff_status_pill(
     }
 }
 
+/// Formats a compact, responsive ACP transport pill label for a [`BotHandoffEvent`]
+/// (`ACP · eigna://`, `ACP · Cloud microVM · eigna://`, `ACP · stdio`, or `ACP · Guard`),
+/// appending measured latency once completed.
+pub fn format_handoff_transport_badge(ev: &BotHandoffEvent) -> Option<String> {
+    let raw = ev
+        .transport_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let base = if raw.contains("Cloud microVM") {
+        "ACP · Cloud microVM · eigna://"
+    } else if raw.starts_with("ACP · eigna://") || raw == "pq-eigna://" {
+        "ACP · eigna://"
+    } else if raw.contains("stdio") {
+        "ACP · stdio"
+    } else {
+        raw
+    };
+    if ev.status == HandoffStatus::Completed {
+        if let Some(ms) = ev.elapsed_ms {
+            if ms >= 1000 {
+                return Some(format!("{base} · {:.1}s", ms as f64 / 1000.0));
+            }
+            return Some(format!("{base} · {ms} ms"));
+        }
+    }
+    Some(base.to_string())
+}
+
 fn render_handoff_cards(
     state: &AppState,
     handoffs: &[BotHandoffEvent],
@@ -1161,6 +1199,8 @@ fn render_handoff_cards(
             };
             let (status_label, status_bg, status_ink) =
                 handoff_status_pill(ev.kind, ev.status, theme);
+            let transport_badge = format_handoff_transport_badge(ev);
+            let is_running = ev.status == HandoffStatus::Running;
 
             let target_node: AnyElement = if let Some(target_cw) = to_bot {
                 let target_dna = derive_coworker_bot_dna(
@@ -1251,7 +1291,7 @@ fn render_handoff_cards(
                 .flex()
                 .flex_col()
                 .gap_2()
-                // Visual flow row: <(From Bot) ────▶ (Target Bot / Sub-Agent)> + status badge
+                // Visual flow row: <(From Bot) ────▶ (Target Bot / Sub-Agent)> + ACP transport & status badges
                 .child(
                     div()
                         .w_full()
@@ -1262,12 +1302,10 @@ fn render_handoff_cards(
                         .gap_2()
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
                                 .flex()
                                 .items_center()
                                 .flex_wrap()
-                                .gap_2()
+                                .gap_1p5()
                                 // From Bot node
                                 .child(
                                     div()
@@ -1301,40 +1339,76 @@ fn render_handoff_cards(
                                                 .child(ev.from_bot_name.clone()),
                                         ),
                                 )
-                                // Brand-colored handoff connector line + arrow
+                                // Brand-colored handoff connector line + arrow + target Bot kept paired
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(2.0))
+                                        .gap_1p5()
                                         .child(
                                             div()
-                                                .w(px(26.0))
-                                                .h(px(2.0))
-                                                .rounded_full()
-                                                .bg(arrow_color),
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(20.0))
+                                                        .h(px(2.0))
+                                                        .rounded_full()
+                                                        .bg(arrow_color),
+                                                )
+                                                .child(
+                                                    svg()
+                                                        .path("icons/arrow-right.svg")
+                                                        .size(px(13.0))
+                                                        .text_color(arrow_color),
+                                                ),
                                         )
-                                        .child(
-                                            svg()
-                                                .path("icons/arrow-right.svg")
-                                                .size(px(13.0))
-                                                .text_color(arrow_color),
-                                        ),
-                                )
-                                // Target Bot / Sub-Agent / Group node
-                                .child(target_node),
+                                        // Target Bot / Sub-Agent / Group node
+                                        .child(target_node),
+                                ),
                         )
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded_full()
-                                .bg(status_bg)
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(status_ink)
-                                .child(status_label),
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .when_some(transport_badge, |row, badge| {
+                                    row.child(
+                                        div()
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded_full()
+                                            .bg(theme.canvas)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.soft)
+                                            .child(badge),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(status_bg)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(status_ink)
+                                        .when(is_running, |pill| {
+                                            pill.child(
+                                                div().size(px(5.5)).rounded_full().bg(status_ink),
+                                            )
+                                        })
+                                        .child(status_label),
+                                ),
                         ),
                 )
                 // Summary line + optional Open -> action
@@ -6681,6 +6755,18 @@ mod tests {
             compact_receipt_label("Privacy Shield · Blocked Restricted (PHI) · 0 bytes sent"),
             Some("Blocked · Private".into())
         );
+        assert_eq!(
+            compact_receipt_label("ACP · eigna://bot/cw-coding · 318 ms"),
+            Some("ACP · eigna://".into())
+        );
+        assert_eq!(
+            compact_receipt_label("ACP · Cloud microVM · eigna://bot/cw-cloud-1"),
+            Some("ACP · Cloud microVM · eigna://".into())
+        );
+        assert_eq!(
+            compact_receipt_label("ACP · stdio · 520 ms"),
+            Some("ACP · stdio".into())
+        );
     }
 
     #[test]
@@ -7390,5 +7476,75 @@ mod tests {
         let chat_src = include_str!("chat.rs");
         assert!(chat_src.matches("\"msg-reply-{}\"").count() >= 2);
         assert!(chat_src.matches("\"msg-copy-{}\"").count() >= 2);
+    }
+
+    #[test]
+    fn handoff_transport_badge_formats_acp_pq_cloud_stdio_and_latency_cleanly() {
+        let base_event = |transport: Option<&str>,
+                          status: HandoffStatus,
+                          elapsed_ms: Option<u64>| BotHandoffEvent {
+            id: "h-1".into(),
+            from_bot_id: "cw-general".into(),
+            from_bot_name: "Eigna".into(),
+            to_bot_id: Some("cw-coding".into()),
+            to_name: "Coding Bot".into(),
+            kind: HandoffKind::BotToBot,
+            status,
+            summary: "Audit TLS".into(),
+            target_conversation_id: None,
+            target_group_id: None,
+            transport_label: transport.map(str::to_string),
+            elapsed_ms,
+        };
+
+        assert_eq!(
+            format_handoff_transport_badge(&base_event(
+                Some("ACP · eigna://bot/cw-coding"),
+                HandoffStatus::Running,
+                None,
+            ))
+            .as_deref(),
+            Some("ACP · eigna://")
+        );
+        assert_eq!(
+            format_handoff_transport_badge(&base_event(
+                Some("ACP · eigna://bot/cw-coding"),
+                HandoffStatus::Completed,
+                Some(318),
+            ))
+            .as_deref(),
+            Some("ACP · eigna:// · 318 ms")
+        );
+        assert_eq!(
+            format_handoff_transport_badge(&base_event(
+                Some("ACP · Cloud microVM · eigna://bot/cw-coding"),
+                HandoffStatus::Completed,
+                Some(1420),
+            ))
+            .as_deref(),
+            Some("ACP · Cloud microVM · eigna:// · 1.4s")
+        );
+        assert_eq!(
+            format_handoff_transport_badge(&base_event(
+                Some("ACP · stdio"),
+                HandoffStatus::Completed,
+                Some(520),
+            ))
+            .as_deref(),
+            Some("ACP · stdio · 520 ms")
+        );
+        assert_eq!(
+            format_handoff_transport_badge(&base_event(
+                Some("ACP · Guard"),
+                HandoffStatus::Refused,
+                None,
+            ))
+            .as_deref(),
+            Some("ACP · Guard")
+        );
+        assert!(
+            format_handoff_transport_badge(&base_event(None, HandoffStatus::Completed, None,))
+                .is_none()
+        );
     }
 }
