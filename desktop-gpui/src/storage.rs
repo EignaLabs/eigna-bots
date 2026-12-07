@@ -90,6 +90,12 @@ pub struct PersistedAppState {
     pub groups: Vec<BotGroup>,
     #[serde(default)]
     pub active_group_id: Option<String>,
+    #[serde(default)]
+    pub bot_sync_revision: i64,
+    #[serde(default)]
+    pub deleted_bot_ids: Vec<String>,
+    #[serde(default)]
+    pub deleted_group_ids: Vec<String>,
 }
 
 fn default_schema_version() -> u32 {
@@ -648,6 +654,9 @@ mod tests {
             known_devices: Vec::new(),
             groups: Vec::new(),
             active_group_id: None,
+            bot_sync_revision: 0,
+            deleted_bot_ids: Vec::new(),
+            deleted_group_ids: Vec::new(),
         };
 
         save_state_to_dir(&dir, &persisted).unwrap();

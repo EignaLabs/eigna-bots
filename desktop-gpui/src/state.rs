@@ -10,6 +10,7 @@ use crate::bot_spawner::{
     CreateGroupDirective, SpawnBotDirective, SpawnDecision, SpawnProposalStatus,
     SpecialistModelCreationRequest, TRAINING_METHOD_OWN_WEIGHTS,
 };
+use crate::cloud_vms::{is_forbidden_cloud_vm_model, CloudVmView, CYBERSECURITY_CLOUD_BLOCKED_MSG};
 use crate::cross_harness_learning::{
     default_learning_queue_path, load_observations_jsonl, set_observation_feedback,
     LearningObservation,
@@ -49,6 +50,12 @@ use std::path::Path;
 
 pub const EIGNA_ACCOUNT_ENGINE_ID: &str = "eng-eigna-account";
 pub const EIGNA_CLOUD_BILLING_URL: &str = "https://app.eigna.ai/billing/cloud";
+
+/// Returns `true` when `coworker_id` is bound to an offensive `cybersecurity` model and must
+/// remain local or on a dedicated GPU only (never on internet-connected Eigna Cloud microVMs).
+pub fn coworker_uses_cybersecurity_model(state: &AppState, coworker_id: &str) -> bool {
+    state.coworker_uses_cybersecurity_model(coworker_id)
+}
 
 /// Builds the Stripe checkout URL on `app.eigna.ai` for the selected Eigna Cloud plan.
 pub fn cloud_subscribe_url(plan: CloudPlanTier) -> String {
@@ -452,6 +459,7 @@ pub struct AppState {
     pub playing_video_frame_idx: usize,
     pub playing_video_seq: u64,
     pub extracting_video_msg_id: Option<String>,
+    pub video_muted: bool,
     pub sidebar_search_query: String,
     pub approvals: Vec<ApprovalItem>,
     pub plugins: Vec<PluginItem>,
@@ -496,6 +504,7 @@ pub struct AppState {
     // v0.3.2 real Eigna account sign-in & web onboarding handoff
     pub eigna_account: Option<EignaAccount>,
     pub eigna_sign_in_state: EignaSignInState,
+    pub session_expired: bool,
     pub onboarding_completed: bool,
     pub settings_tab: SettingsTab,
     // v0.4.0 workspace approval gate, model warming fallback, org switcher, and reusable Shared VM
@@ -557,6 +566,16 @@ pub struct AppState {
     pub create_group_modal_open: bool,
     pub create_group_selected_bot_ids: Vec<String>,
     pub create_group_error: Option<String>,
+    // Live Eigna Cloud microVM runtime state (transient; reconciled via GET /v1/cloud-vms)
+    pub cloud_vm_busy_action: Option<(String, String)>,
+    pub cloud_vm_records: HashMap<String, CloudVmView>,
+    pub cloud_vm_last_output_by_bot: HashMap<String, String>,
+    // Zero-knowledge encrypted cross-device Bot sync state (/v1/bots/sync)
+    pub bot_sync_revision: i64,
+    pub syncing_bots: bool,
+    pub bot_sync_status: Option<String>,
+    pub deleted_bot_ids: Vec<String>,
+    pub deleted_group_ids: Vec<String>,
 }
 
 impl AppState {
@@ -642,6 +661,7 @@ impl AppState {
             playing_video_frame_idx: 0,
             playing_video_seq: 0,
             extracting_video_msg_id: None,
+            video_muted: false,
             sidebar_search_query: String::new(),
             approvals: Vec::new(),
             plugins: Vec::new(),
@@ -688,6 +708,7 @@ impl AppState {
             pq_vault_status: PqVaultStatus::default_pending(),
             eigna_account: None,
             eigna_sign_in_state: EignaSignInState::Idle,
+            session_expired: false,
             onboarding_completed: false,
             settings_tab: SettingsTab::General,
             hq_entitlement_verified: false,
@@ -736,6 +757,14 @@ impl AppState {
             create_group_modal_open: false,
             create_group_selected_bot_ids: Vec::new(),
             create_group_error: None,
+            cloud_vm_busy_action: None,
+            cloud_vm_records: HashMap::new(),
+            cloud_vm_last_output_by_bot: HashMap::new(),
+            bot_sync_revision: 0,
+            syncing_bots: false,
+            bot_sync_status: None,
+            deleted_bot_ids: Vec::new(),
+            deleted_group_ids: Vec::new(),
         }
     }
 
@@ -865,6 +894,7 @@ impl AppState {
         }
         let account_changed = self.eigna_account.as_ref() != Some(&account);
         self.eigna_account = Some(account);
+        self.session_expired = false;
         let plan_changed = self.sync_cloud_plan_from_session(maybe_plan);
         (account_changed, plan_changed)
     }
@@ -1231,6 +1261,9 @@ impl AppState {
         self.active_group_id = saved
             .active_group_id
             .filter(|gid| self.groups.iter().any(|g| g.id == *gid));
+        self.bot_sync_revision = saved.bot_sync_revision.max(0);
+        self.deleted_bot_ids = saved.deleted_bot_ids;
+        self.deleted_group_ids = saved.deleted_group_ids;
         if let Some(cw) = self.coworker_by_id(&self.selected_coworker_id) {
             self.computer.active_coworker = cw.name.clone();
         }
@@ -1295,6 +1328,9 @@ impl AppState {
                 .collect(),
             groups: self.groups.clone(),
             active_group_id: self.active_group_id.clone(),
+            bot_sync_revision: self.bot_sync_revision,
+            deleted_bot_ids: self.deleted_bot_ids.clone(),
+            deleted_group_ids: self.deleted_group_ids.clone(),
         }
     }
 
@@ -2677,6 +2713,17 @@ impl AppState {
             updated_at: Some("Just now".into()),
         };
         self.upsert_coworker_engine_binding(binding.clone());
+        if self.coworker_uses_cybersecurity_model(agent_id) {
+            if let Some(cw) = self.coworkers.iter_mut().find(|c| c.id == agent_id) {
+                if cw.runtime_mode == SandboxRuntimeMode::EignaCloud {
+                    cw.runtime_mode = SandboxRuntimeMode::LocalFree;
+                    cw.cloud_vm_state = CloudVmPowerState::LocalOnly;
+                    self.status_banner = Some(CYBERSECURITY_CLOUD_BLOCKED_MSG.into());
+                }
+            }
+            self.sync_cloud_quota_counts();
+            self.refresh_local_device_hosted_bots();
+        }
         if agent_id == self.selected_coworker_id {
             let caps = self.active_capabilities_for_coworker(agent_id);
             self.sync_composer_for_capabilities(&caps);
@@ -3032,10 +3079,16 @@ impl AppState {
             created_at: "Just now".into(),
             updated_at: "Just now".into(),
         });
+        let prev_org_id = self.eigna_account.as_ref().map(|a| a.org_id.clone());
         let approved = account.approved;
+        if prev_org_id.as_deref() != Some(account.org_id.as_str()) {
+            self.bot_sync_revision = 0;
+            self.cloud_vm_records.clear();
+        }
         self.eigna_account = Some(account);
         self.hq_entitlement_verified = approved;
         self.eigna_sign_in_state = EignaSignInState::Idle;
+        self.session_expired = false;
         self.onboarding_completed = approved;
         self.warming_model_id = None;
     }
@@ -3047,11 +3100,16 @@ impl AppState {
         self.hq_entitlement_verified = false;
         self.onboarding_completed = false;
         self.eigna_sign_in_state = EignaSignInState::Idle;
+        self.session_expired = false;
         self.warming_model_id = None;
         self.company_switcher_open = false;
         self.user_menu_open = false;
         self.update_modal_open = false;
         self.route = Route::Onboarding;
+        self.bot_sync_revision = 0;
+        self.bot_sync_status = None;
+        self.cloud_vm_records.clear();
+        self.cloud_vm_last_output_by_bot.clear();
         self.sync_cloud_plan_from_session(None);
         self.remove_engine_account(EIGNA_ACCOUNT_ENGINE_ID);
         if !keep_manual_api_models {
@@ -3187,6 +3245,162 @@ impl AppState {
         self.cloud_quota.active_cloud_vms = active;
     }
 
+    /// Resolves `(model_kind, model_id)` pinned to `coworker_id` for Cloud microVM policy checks.
+    pub fn coworker_model_kind_and_id(
+        &self,
+        coworker_id: &str,
+    ) -> (Option<String>, Option<String>) {
+        let bound_acc_is_external = self
+            .resolved_engine_account_for(coworker_id)
+            .is_some_and(|acc| acc.kind != EngineKind::Eigna);
+        let pinned_model_id = self
+            .coworker_selected_model_id(coworker_id)
+            .map(str::to_string)
+            .or_else(|| {
+                self.coworker_by_id(coworker_id)
+                    .and_then(|cw| cw.model_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                if bound_acc_is_external {
+                    None
+                } else {
+                    self.selected_model_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                }
+            });
+
+        let model_kind = pinned_model_id.as_deref().and_then(|mid| {
+            self.models
+                .iter()
+                .find(|m| m.id == mid)
+                .map(|m| {
+                    let k = m.kind.trim();
+                    if !k.is_empty() {
+                        k.to_string()
+                    } else {
+                        m.pack_kind.clone().unwrap_or_default()
+                    }
+                })
+                .filter(|k| !k.is_empty())
+        });
+        (model_kind, pinned_model_id)
+    }
+
+    /// Returns `true` when `coworker_id` uses an offensive `cybersecurity` model (defensive
+    /// `security` and all other kinds return `false`).
+    pub fn coworker_uses_cybersecurity_model(&self, coworker_id: &str) -> bool {
+        let (model_kind, model_id) = self.coworker_model_kind_and_id(coworker_id);
+        if is_forbidden_cloud_vm_model(model_kind.as_deref(), model_id.as_deref()) {
+            return true;
+        }
+        if let Some(mid) = model_id.as_deref() {
+            if let Some(m) = self.models.iter().find(|m| m.id == mid) {
+                if is_forbidden_cloud_vm_model(m.pack_kind.as_deref(), Some(&m.id)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when the currently configured Forge draft pins an offensive `cybersecurity` model.
+    pub fn forge_uses_cybersecurity_model(&self) -> bool {
+        if let Some((ref kind, _, _)) = self.forge_specialist_request {
+            if is_forbidden_cloud_vm_model(Some(kind), None) {
+                return true;
+            }
+        }
+        let candidate_model_id = match &self.forge_binding_choice {
+            ForgeBindingChoice::EignaPrivate { model_id } => model_id
+                .as_deref()
+                .or(self.selected_model_id.as_deref())
+                .or_else(|| self.models.first().map(|m| m.id.as_str())),
+            ForgeBindingChoice::EngineModel { model_id, .. } => Some(model_id.as_str()),
+            _ => None,
+        };
+        if let Some(mid) = candidate_model_id {
+            if is_forbidden_cloud_vm_model(None, Some(mid)) {
+                return true;
+            }
+            if let Some(m) = self.models.iter().find(|m| m.id == mid) {
+                if is_forbidden_cloud_vm_model(Some(&m.kind), Some(&m.id))
+                    || is_forbidden_cloud_vm_model(m.pack_kind.as_deref(), None)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Reconciles live Cloud microVM records from `GET /v1/cloud-vms` into persisted Bot power state.
+    pub fn apply_synced_cloud_vms(&mut self, vms: Vec<CloudVmView>) -> bool {
+        let mut changed = false;
+        let mut by_bot: HashMap<String, CloudVmView> = HashMap::with_capacity(vms.len());
+        for vm in vms {
+            by_bot.insert(vm.bot_id.clone(), vm);
+        }
+        for cw in &mut self.coworkers {
+            if cw.runtime_mode == SandboxRuntimeMode::EignaCloud {
+                let next_state = by_bot
+                    .get(&cw.id)
+                    .map(|vm| vm.power_state.to_local_power_state())
+                    .unwrap_or(CloudVmPowerState::Sleeping);
+                if cw.cloud_vm_state != next_state {
+                    cw.cloud_vm_state = next_state;
+                    changed = true;
+                }
+            }
+        }
+        if self.cloud_vm_records != by_bot {
+            self.cloud_vm_records = by_bot;
+            changed = true;
+        }
+        self.sync_cloud_quota_counts();
+        changed
+    }
+
+    /// Applies one newly provisioned/woken/paused Cloud microVM record to local state.
+    pub fn apply_single_cloud_vm(&mut self, vm: CloudVmView) {
+        let next_state = vm.power_state.to_local_power_state();
+        if let Some(cw) = self.coworkers.iter_mut().find(|c| c.id == vm.bot_id) {
+            cw.cloud_vm_state = next_state;
+        }
+        self.cloud_vm_records.insert(vm.bot_id.clone(), vm);
+        self.sync_cloud_quota_counts();
+    }
+
+    /// Deletes a user-created Bot and records a tombstone for encrypted cross-device Bot sync.
+    pub fn delete_coworker(&mut self, coworker_id: &str) -> bool {
+        if coworker_id == "cw-general" {
+            return false;
+        }
+        let before = self.coworkers.len();
+        self.coworkers.retain(|c| c.id != coworker_id);
+        if self.coworkers.len() == before {
+            return false;
+        }
+        if !self.deleted_bot_ids.iter().any(|id| id == coworker_id) {
+            self.deleted_bot_ids.push(coworker_id.to_string());
+        }
+        self.cloud_vm_records.remove(coworker_id);
+        self.cloud_vm_last_output_by_bot.remove(coworker_id);
+        if self.selected_coworker_id == coworker_id {
+            if let Some(first) = self.coworkers.first() {
+                self.selected_coworker_id = first.id.clone();
+            }
+        }
+        self.sync_cloud_quota_counts();
+        self.refresh_local_device_hosted_bots();
+        true
+    }
+
     /// Switches a Bot between `LocalFree` (`$0`) and `EignaCloud` with fail-closed quota checks.
     pub fn set_coworker_runtime_mode(
         &mut self,
@@ -3196,6 +3410,14 @@ impl AppState {
         let Some(current) = self.coworker_by_id(coworker_id).map(|c| c.runtime_mode) else {
             return Ok(());
         };
+        if mode == SandboxRuntimeMode::EignaCloud
+            && coworker_uses_cybersecurity_model(self, coworker_id)
+        {
+            self.cloud_upgrade_notice = None;
+            return Err(QuotaError::ModelKindLocalOnly {
+                reason: CYBERSECURITY_CLOUD_BLOCKED_MSG.to_string(),
+            });
+        }
         if current == mode {
             if mode == SandboxRuntimeMode::LocalFree {
                 self.cloud_upgrade_notice = None;
@@ -3824,7 +4046,11 @@ impl AppState {
         if self.active_group_id.as_deref() == Some(group_id) {
             self.active_group_id = None;
         }
-        self.groups.len() < before
+        let removed = self.groups.len() < before;
+        if removed && !self.deleted_group_ids.iter().any(|id| id == group_id) {
+            self.deleted_group_ids.push(group_id.to_string());
+        }
+        removed
     }
 
     /// Opens `group_id` in Chat, selecting or creating its active group conversation.
@@ -7323,5 +7549,173 @@ mod tests {
                 .and_then(|a| a.company_id.as_deref()),
             Some("comp-99")
         );
+    }
+
+    #[test]
+    fn cybersecurity_model_blocks_cloud_vm_fail_closed_while_security_and_media_stay_allowed() {
+        use crate::api::EignaModelTier;
+        use crate::cloud_vms::{CloudVmRemotePowerState, CloudVmView};
+
+        let mut state = AppState::bootstrap();
+        state.cloud_quota = CloudQuotaSnapshot::for_plan(CloudPlanTier::Unlimited);
+        state.models = vec![
+            ModelItem {
+                id: "mod-cyber".into(),
+                name: "Red Team Offensive".into(),
+                kind: "cybersecurity".into(),
+                status: "ready".into(),
+                version: "v1".into(),
+                auto_learning_units: 0,
+                auto_learning_target: 100,
+                tier: EignaModelTier::Company,
+                business: None,
+                variant: None,
+                pack_kind: Some("cybersecurity".into()),
+                readiness: None,
+                missing: Vec::new(),
+                serving_state: None,
+                protocol_uri: None,
+                capabilities: None,
+            },
+            ModelItem {
+                id: "mod-defense".into(),
+                name: "Defensive Security".into(),
+                kind: "security".into(),
+                status: "ready".into(),
+                version: "v1".into(),
+                auto_learning_units: 0,
+                auto_learning_target: 100,
+                tier: EignaModelTier::Company,
+                business: None,
+                variant: None,
+                pack_kind: Some("security".into()),
+                readiness: None,
+                missing: Vec::new(),
+                serving_state: None,
+                protocol_uri: None,
+                capabilities: None,
+            },
+            ModelItem {
+                id: "mod-media".into(),
+                name: "Roman Video".into(),
+                kind: "media".into(),
+                status: "ready".into(),
+                version: "v2".into(),
+                auto_learning_units: 0,
+                auto_learning_target: 100,
+                tier: EignaModelTier::Company,
+                business: None,
+                variant: None,
+                pack_kind: Some("media".into()),
+                readiness: None,
+                missing: Vec::new(),
+                serving_state: None,
+                protocol_uri: None,
+                capabilities: None,
+            },
+        ];
+
+        // Pin offensive cybersecurity model -> switching to Eigna Cloud fails closed!
+        state.set_coworker_engine("cw-general", None, Some("mod-cyber".into()));
+        assert!(coworker_uses_cybersecurity_model(&state, "cw-general"));
+        let err = state
+            .set_coworker_runtime_mode("cw-general", SandboxRuntimeMode::EignaCloud)
+            .unwrap_err();
+        assert!(matches!(err, QuotaError::ModelKindLocalOnly { .. }));
+        assert_eq!(err.to_string(), CYBERSECURITY_CLOUD_BLOCKED_MSG);
+        assert_eq!(
+            state.coworker_runtime_mode("cw-general"),
+            SandboxRuntimeMode::LocalFree
+        );
+
+        // Pin defensive security model -> Eigna Cloud IS allowed!
+        state.set_coworker_engine("cw-general", None, Some("mod-defense".into()));
+        assert!(!coworker_uses_cybersecurity_model(&state, "cw-general"));
+        assert!(state
+            .set_coworker_runtime_mode("cw-general", SandboxRuntimeMode::EignaCloud)
+            .is_ok());
+        assert_eq!(
+            state.coworker_runtime_mode("cw-general"),
+            SandboxRuntimeMode::EignaCloud
+        );
+
+        // Switching an already-Cloud Bot onto a cybersecurity model auto-demotes it to LocalFree!
+        state.set_coworker_engine("cw-general", None, Some("mod-cyber".into()));
+        assert_eq!(
+            state.coworker_runtime_mode("cw-general"),
+            SandboxRuntimeMode::LocalFree
+        );
+
+        // Pin media model -> Eigna Cloud IS allowed and reconciles live Cloud VM power state!
+        state.set_coworker_engine("cw-general", None, Some("mod-media".into()));
+        assert!(state
+            .set_coworker_runtime_mode("cw-general", SandboxRuntimeMode::EignaCloud)
+            .is_ok());
+        let changed = state.apply_synced_cloud_vms(vec![CloudVmView {
+            vm_id: "vm-1".into(),
+            bot_id: "cw-general".into(),
+            region: "eu".into(),
+            runtime: "isolated_microvm".into(),
+            power_state: CloudVmRemotePowerState::Awake,
+            idle_auto_pause_secs: 300,
+            last_activity_at: "2026-12-07T03:30:00Z".into(),
+            created_at: "2026-12-07T03:20:00Z".into(),
+            updated_at: "2026-12-07T03:30:00Z".into(),
+        }]);
+        assert!(changed);
+        assert_eq!(
+            state.coworker_cloud_status("cw-general"),
+            CloudVmPowerState::Awake
+        );
+    }
+
+    #[test]
+    fn session_expired_flag_clears_on_sign_in_and_session_sync_without_losing_bots() {
+        let mut state = AppState::bootstrap();
+        assert!(!state.session_expired);
+        state.coworkers.push(CoWorker {
+            id: "cw-video".into(),
+            name: "Video maker".into(),
+            role: "Video".into(),
+            status: "idle".into(),
+            responsibilities: vec!["Make videos".into()],
+            ownerless: false,
+            outfit_id: Some("b04".into()),
+            system_prompt: None,
+            model_id: None,
+            harness_id: None,
+            reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
+            runtime_mode: SandboxRuntimeMode::LocalFree,
+            cloud_vm_state: CloudVmPowerState::LocalOnly,
+            host_device_id: None,
+            is_orchestrator: false,
+            pinned: true,
+        });
+
+        let account = EignaAccount {
+            user_id: "usr-1".into(),
+            email: "alex@example.com".into(),
+            name: Some("Alex".into()),
+            org_id: "org-1".into(),
+            org_slug: "eigna".into(),
+            org_name: "Eigna".into(),
+            role: "owner".into(),
+            approved: true,
+            company_id: None,
+            memberships: Vec::new(),
+        };
+
+        // Mark expired on 401 -> in-place apply_eigna_sign_in clears flag and keeps all Bots!
+        state.session_expired = true;
+        state.apply_eigna_sign_in(account.clone(), Vec::new());
+        assert!(!state.session_expired);
+        assert!(state.coworker_by_id("cw-video").is_some());
+
+        // Mark expired again -> successful session sync clears flag too!
+        state.session_expired = true;
+        state.apply_synced_eigna_session(account, Some(CloudPlanTier::Unlimited));
+        assert!(!state.session_expired);
+        assert_eq!(state.cloud_quota.plan, CloudPlanTier::Unlimited);
     }
 }

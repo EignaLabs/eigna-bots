@@ -1,6 +1,6 @@
 [package]
 name = "eigna-bots-desktop"
-version = "0.10.1"
+version = "0.11.0"
 edition = "2021"
 license = "LicenseRef-Proprietary"
 publish = false

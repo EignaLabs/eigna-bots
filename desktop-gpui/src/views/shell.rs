@@ -1,14 +1,24 @@
 use crate::acp::plugin_mcp_servers_from_enabled;
 use crate::api::{
     exchange_eigna_handoff, fetch_eigna_models_with_session, fetch_eigna_session_with_plan,
-    generate_pkce_s256, resolve_eigna_gateway_url, start_eigna_handoff, switch_eigna_org,
-    ChatMessage, GeneratedMediaKind, HandoffExchangeOutcome,
+    generate_pkce_s256, is_eigna_session_expired_error, resolve_eigna_gateway_url,
+    start_eigna_handoff, switch_eigna_org, ChatMessage, GeneratedMediaKind, HandoffExchangeOutcome,
+    EIGNA_SESSION_EXPIRED_MSG,
 };
 use crate::avatar::derive_coworker_bot_dna;
 use crate::bot_spawner::{
     build_bot_spawn_proposal_for_caller, detect_create_group_intent,
     submit_specialist_model_creation, ReqwestSpecialistTransport, SpecialistModelCreationOutcome,
     SpecialistModelCreationRequest,
+};
+use crate::bot_sync::{
+    merge_synced_bots_snapshot, pull_and_reconcile_bot_sync, push_bot_sync_with_retry,
+    BotSyncSnapshot,
+};
+use crate::cloud_vms::{
+    exec_cloud_vm, format_cloud_vm_exec_output, list_cloud_vms, pause_cloud_vm, provision_cloud_vm,
+    wake_cloud_vm, CloudGatewayAuth, CloudVmError, CloudVmRemotePowerState, CreateCloudVmPayload,
+    CYBERSECURITY_CLOUD_BLOCKED_MSG, DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS, DEFAULT_CLOUD_VM_TEST_CMD,
 };
 use crate::cross_harness_learning::{
     append_observation_jsonl, capture_external_harness_turn, clear_observations_jsonl,
@@ -43,9 +53,10 @@ use crate::permissions::{prompt_accessibility_access, PermissionKind, Permission
 use crate::pq_vault::PqVaultIdentity;
 use crate::router::{route_turn, RouteRequest};
 use crate::state::{
-    active_cloud_plan_badge_label, asset_skeleton_kind_for, cloud_subscribe_url, initials_for_name,
-    sidebar_profile_lines, ActiveMediaGeneration, AppState, AssetSkeletonKind, CloudPlanTier,
-    CloudVmPowerState, EignaSignInState, QuotaError, Route, SandboxRuntimeMode, SettingsTab,
+    active_cloud_plan_badge_label, asset_skeleton_kind_for, cloud_subscribe_url,
+    coworker_uses_cybersecurity_model, initials_for_name, sidebar_profile_lines,
+    ActiveMediaGeneration, AppState, AssetSkeletonKind, CloudPlanTier, CloudVmPowerState,
+    EignaSignInState, QuotaError, Route, SandboxRuntimeMode, SettingsTab,
 };
 use crate::storage::{
     default_config_dir, export_encrypted_backup, issue_and_store_hq_entitlement,
@@ -153,6 +164,8 @@ pub struct EignaBotsShell {
     pub create_group_name_input: Entity<TextInput>,
     // Pre-decoded BGRA GPU frame cache for zero-flicker inline video playback
     pub(crate) inline_video_cache: InlineVideoFrameCache,
+    // Synchronized native audio player with RAII Drop cleanup for inline MP4 playback
+    pub(crate) video_audio: crate::video_audio::VideoAudioController,
     // Active execution, auto-updater & browser sign-in cancellation tracking
     active_run_cancel: Option<Arc<AtomicBool>>,
     active_run_id: u64,
@@ -524,6 +537,7 @@ impl EignaBotsShell {
             vm_ssh_host_input,
             create_group_name_input,
             inline_video_cache: InlineVideoFrameCache::default(),
+            video_audio: crate::video_audio::VideoAudioController::new(),
             active_run_cancel: None,
             active_run_id: 0,
             sign_in_cancel: None,
@@ -788,6 +802,12 @@ impl EignaBotsShell {
         self.persist_state();
         self.state.status_banner = Some("Signed out.".into());
         cx.notify();
+    }
+
+    /// Re-authenticates the signed-in Eigna account in-place via browser handoff without signing
+    /// out or discarding any local Bots or conversations.
+    pub fn trigger_eigna_sign_in(&mut self, cx: &mut Context<Self>) {
+        self.trigger_eigna_browser_sign_in(cx);
     }
 
     pub fn trigger_eigna_browser_sign_in(&mut self, cx: &mut Context<Self>) {
@@ -1071,6 +1091,8 @@ impl EignaBotsShell {
                             }
                             shell.trigger_inspect_shared_vm(cx);
                             shell.trigger_register_zk_public_key(cx);
+                            shell.trigger_pull_and_reconcile_bots_sync(false, cx);
+                            shell.trigger_sync_cloud_vms(cx);
                             cx.activate(true);
                             cx.notify();
                         });
@@ -1198,11 +1220,16 @@ impl EignaBotsShell {
                             if model_count == 1 { "model" } else { "models" }
                         ));
                         shell.trigger_register_zk_public_key(cx);
+                        shell.trigger_pull_and_reconcile_bots_sync(false, cx);
+                        shell.trigger_sync_cloud_vms(cx);
                         cx.notify();
                     });
                 }
                 Err(err) => {
                     let _ = this.update(cx, |shell, cx| {
+                        if is_eigna_session_expired_error(&err) {
+                            shell.state.session_expired = true;
+                        }
                         shell.state.status_banner = Some(err);
                         cx.notify();
                     });
@@ -1397,6 +1424,448 @@ impl EignaBotsShell {
         self.trigger_inspect_shared_vm(cx);
     }
 
+    fn cloud_gateway_auth(&self) -> CloudGatewayAuth {
+        CloudGatewayAuth {
+            session_cookie: self.secrets.eigna_session_cookie().map(str::to_string),
+            api_key: self.secrets.eigna_key().map(str::to_string),
+            delegation_token: self.secrets.eigna_delegation_token().map(str::to_string),
+        }
+    }
+
+    fn bot_sync_identity(&self) -> Option<(String, String)> {
+        let acc = self.state.eigna_account.as_ref()?;
+        let org_id = acc.org_id.trim();
+        let email = acc.email.trim();
+        if org_id.is_empty() || email.is_empty() {
+            None
+        } else {
+            Some((org_id.to_string(), email.to_string()))
+        }
+    }
+
+    /// Reconciles live isolated Cloud microVM power state from `GET /v1/cloud-vms`.
+    pub fn trigger_sync_cloud_vms(&mut self, cx: &mut Context<Self>) {
+        if !self.state.cloud_quota.plan.allows_cloud() {
+            return;
+        }
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            return;
+        }
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { list_cloud_vms(&gateway_url, &auth) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Ok(vms) = res {
+                    if shell.state.apply_synced_cloud_vms(vms) {
+                        shell.persist_state();
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Provisions (idempotently) and wakes the isolated Eigna Cloud microVM for `coworker_id`.
+    pub fn trigger_wake_cloud_vm(&mut self, coworker_id: String, cx: &mut Context<Self>) {
+        if coworker_uses_cybersecurity_model(&self.state, &coworker_id) {
+            self.state.status_banner = Some(CYBERSECURITY_CLOUD_BLOCKED_MSG.into());
+            cx.notify();
+            return;
+        }
+        if !self.state.cloud_quota.plan.allows_cloud() {
+            self.state.status_banner = Some(
+                "Eigna Cloud requires an active paid Cloud plan. Local Bots on this computer remain free."
+                    .into(),
+            );
+            self.state.open_cloud_subscribe_modal();
+            cx.notify();
+            return;
+        }
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            self.state.status_banner =
+                Some("Sign in with your Eigna account to wake isolated Cloud microVMs.".into());
+            cx.notify();
+            return;
+        }
+        let bot_name = self
+            .state
+            .coworker_by_id(&coworker_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Bot".into());
+        let (model_kind, model_id) = self.state.coworker_model_kind_and_id(&coworker_id);
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let bot_id_for_req = coworker_id.clone();
+        let bot_name_for_req = bot_name.clone();
+
+        self.state.cloud_vm_busy_action = Some((coworker_id.clone(), "Waking".into()));
+        self.state.status_banner = Some(format!("Waking {bot_name} Cloud microVM…"));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let created = provision_cloud_vm(
+                        &gateway_url,
+                        &auth,
+                        &CreateCloudVmPayload {
+                            bot_id: bot_id_for_req.clone(),
+                            bot_name: Some(bot_name_for_req),
+                            idle_auto_pause_secs: None,
+                            model_kind,
+                            model_id,
+                        },
+                    )?;
+                    if created.power_state == CloudVmRemotePowerState::Awake {
+                        Ok(created)
+                    } else {
+                        wake_cloud_vm(&gateway_url, &auth, &bot_id_for_req)
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.cloud_vm_busy_action = None;
+                match res {
+                    Ok(vm) => {
+                        let region = vm.public_region_badge();
+                        shell.state.apply_single_cloud_vm(vm);
+                        shell
+                            .state
+                            .record_event(format!("{bot_name} Cloud microVM awake ({region})"));
+                        shell.state.status_banner = Some(format!(
+                            "{bot_name} isolated Cloud microVM is awake ({region})."
+                        ));
+                        shell.persist_state();
+                    }
+                    Err(err) => {
+                        match &err {
+                            CloudVmError::PlanRequired => {
+                                shell.state.open_cloud_subscribe_modal();
+                            }
+                            CloudVmError::Unauthorized => {
+                                shell.state.session_expired = true;
+                            }
+                            CloudVmError::ForbiddenModelKind(_) => {
+                                let _ = shell.state.set_coworker_runtime_mode(
+                                    &coworker_id,
+                                    SandboxRuntimeMode::LocalFree,
+                                );
+                                shell.persist_state();
+                            }
+                            _ => {}
+                        }
+                        shell.state.status_banner = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Pauses an awake Eigna Cloud microVM so it scales to zero (`$0/sec`, `Asleep`).
+    pub fn trigger_pause_cloud_vm(&mut self, coworker_id: String, cx: &mut Context<Self>) {
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            self.state.status_banner =
+                Some("Sign in with your Eigna account to pause Cloud microVMs.".into());
+            cx.notify();
+            return;
+        }
+        let bot_name = self
+            .state
+            .coworker_by_id(&coworker_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Bot".into());
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let bot_id_for_req = coworker_id.clone();
+
+        self.state.cloud_vm_busy_action = Some((coworker_id.clone(), "Pausing".into()));
+        self.state.status_banner = Some(format!("Pausing {bot_name} Cloud microVM…"));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { pause_cloud_vm(&gateway_url, &auth, &bot_id_for_req) })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.cloud_vm_busy_action = None;
+                match res {
+                    Ok(vm) => {
+                        shell.state.apply_single_cloud_vm(vm);
+                        shell.state.record_event(format!(
+                            "{bot_name} Cloud microVM paused (asleep · $0/sec)"
+                        ));
+                        shell.state.status_banner =
+                            Some(format!("{bot_name} Cloud microVM paused ($0/sec)."));
+                        shell.persist_state();
+                    }
+                    Err(CloudVmError::NotFound) => {
+                        if let Some(cw) = shell
+                            .state
+                            .coworkers
+                            .iter_mut()
+                            .find(|c| c.id == coworker_id)
+                        {
+                            cw.cloud_vm_state = CloudVmPowerState::Sleeping;
+                        }
+                        shell.state.sync_cloud_quota_counts();
+                        shell.state.status_banner = Some(format!(
+                            "{bot_name} Cloud microVM is already asleep ($0/sec)."
+                        ));
+                        shell.persist_state();
+                    }
+                    Err(err) => {
+                        if matches!(err, CloudVmError::Unauthorized) {
+                            shell.state.session_expired = true;
+                        }
+                        shell.state.status_banner = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Runs a live bounded check command (`uname -a && id && hostname && ls -la /workspace ...`)
+    /// inside `coworker_id`'s isolated Eigna Cloud microVM (auto-provisioning/waking if needed).
+    pub fn trigger_exec_cloud_vm_test(&mut self, coworker_id: String, cx: &mut Context<Self>) {
+        if coworker_uses_cybersecurity_model(&self.state, &coworker_id) {
+            self.state.status_banner = Some(CYBERSECURITY_CLOUD_BLOCKED_MSG.into());
+            cx.notify();
+            return;
+        }
+        if !self.state.cloud_quota.plan.allows_cloud() {
+            self.state.status_banner = Some(
+                "Eigna Cloud requires an active paid Cloud plan. Local Bots on this computer remain free."
+                    .into(),
+            );
+            self.state.open_cloud_subscribe_modal();
+            cx.notify();
+            return;
+        }
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            self.state.status_banner =
+                Some("Sign in with your Eigna account to run Cloud microVM checks.".into());
+            cx.notify();
+            return;
+        }
+        let bot_name = self
+            .state
+            .coworker_by_id(&coworker_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Bot".into());
+        let (model_kind, model_id) = self.state.coworker_model_kind_and_id(&coworker_id);
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let bot_id_for_req = coworker_id.clone();
+        let bot_name_for_req = bot_name.clone();
+
+        self.state.cloud_vm_busy_action = Some((coworker_id.clone(), "Testing VM".into()));
+        self.state.status_banner = Some(format!(
+            "Running VM check in {bot_name} isolated Cloud microVM…"
+        ));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut vm = provision_cloud_vm(
+                        &gateway_url,
+                        &auth,
+                        &CreateCloudVmPayload {
+                            bot_id: bot_id_for_req.clone(),
+                            bot_name: Some(bot_name_for_req),
+                            idle_auto_pause_secs: None,
+                            model_kind,
+                            model_id,
+                        },
+                    )?;
+                    if vm.power_state != CloudVmRemotePowerState::Awake {
+                        vm = wake_cloud_vm(&gateway_url, &auth, &bot_id_for_req)?;
+                    }
+                    let exec_out = exec_cloud_vm(
+                        &gateway_url,
+                        &auth,
+                        &bot_id_for_req,
+                        DEFAULT_CLOUD_VM_TEST_CMD,
+                        Some(DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS),
+                    )?;
+                    vm.power_state = CloudVmRemotePowerState::Awake;
+                    Ok::<_, CloudVmError>((vm, exec_out))
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.cloud_vm_busy_action = None;
+                match res {
+                    Ok((vm, exec_out)) => {
+                        let region = vm.public_region_badge();
+                        let duration_ms = exec_out.duration_ms;
+                        let exit_code = exec_out.exit_code;
+                        let formatted = format_cloud_vm_exec_output(&exec_out);
+                        shell.state.apply_single_cloud_vm(vm);
+                        shell
+                            .state
+                            .cloud_vm_last_output_by_bot
+                            .insert(coworker_id.clone(), formatted);
+                        shell.state.record_event(format!(
+                            "{bot_name} Cloud microVM check exit {exit_code} ({duration_ms} ms · {region})"
+                        ));
+                        shell.state.status_banner = Some(format!(
+                            "{bot_name} Cloud microVM check passed in {duration_ms} ms ({region})."
+                        ));
+                        shell.persist_state();
+                    }
+                    Err(err) => {
+                        match &err {
+                            CloudVmError::PlanRequired => {
+                                shell.state.open_cloud_subscribe_modal();
+                            }
+                            CloudVmError::Unauthorized => {
+                                shell.state.session_expired = true;
+                            }
+                            CloudVmError::ForbiddenModelKind(_) => {
+                                let _ = shell.state.set_coworker_runtime_mode(
+                                    &coworker_id,
+                                    SandboxRuntimeMode::LocalFree,
+                                );
+                                shell.persist_state();
+                            }
+                            _ => {}
+                        }
+                        shell.state.status_banner = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Pulls and reconciles the zero-knowledge encrypted cross-device Bot snapshot (`/v1/bots/sync`).
+    pub fn trigger_pull_and_reconcile_bots_sync(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.state.syncing_bots {
+            return;
+        }
+        let Some((org_id, email)) = self.bot_sync_identity() else {
+            return;
+        };
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            return;
+        }
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let device_id = self.state.current_device.device_id.clone();
+        let local_snapshot = BotSyncSnapshot::from_state(&self.state);
+        self.state.syncing_bots = true;
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    pull_and_reconcile_bot_sync(
+                        &gateway_url,
+                        &auth,
+                        &org_id,
+                        &email,
+                        Some(&device_id),
+                        &local_snapshot,
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.syncing_bots = false;
+                if let Ok(outcome) = res {
+                    let prev_rev = shell.state.bot_sync_revision;
+                    shell.state.bot_sync_revision = outcome.revision.max(prev_rev);
+                    shell.state.bot_sync_status =
+                        Some(format!("Encrypted Bot sync rev {}", outcome.revision));
+                    let mut state_changed = outcome.revision != prev_rev;
+                    if let Some(ref remote_snap) = outcome.remote_snapshot {
+                        let report = merge_synced_bots_snapshot(&mut shell.state, remote_snap);
+                        if report.any_local_state_change() {
+                            state_changed = true;
+                            shell.state.record_event(format!(
+                                "Synced Bots across devices (+{} bots, +{} groups · rev {})",
+                                report.added_bots, report.added_groups, outcome.revision
+                            ));
+                        }
+                    }
+                    if outcome.pushed && manual {
+                        shell.state.record_event(format!(
+                            "Uploaded encrypted Bot snapshot (rev {})",
+                            outcome.revision
+                        ));
+                    }
+                    if state_changed {
+                        shell.persist_state();
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Encrypts and pushes the current sanitized Bot/Group snapshot to `PUT /v1/bots/sync`
+    /// on a background thread with automatic `409 Conflict` merge + retry.
+    pub fn trigger_push_bots_sync(&mut self, cx: &mut Context<Self>) {
+        let Some((org_id, email)) = self.bot_sync_identity() else {
+            return;
+        };
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            return;
+        }
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let device_id = self.state.current_device.device_id.clone();
+        let snapshot = BotSyncSnapshot::from_state(&self.state);
+        let expected_rev = self.state.bot_sync_revision;
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    push_bot_sync_with_retry(
+                        &gateway_url,
+                        &auth,
+                        &org_id,
+                        &email,
+                        Some(&device_id),
+                        &snapshot,
+                        expected_rev,
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                if let Ok((new_rev, merged_snap)) = res {
+                    shell.state.bot_sync_revision = new_rev.max(shell.state.bot_sync_revision);
+                    shell.state.bot_sync_status = Some(format!("Encrypted Bot sync rev {new_rev}"));
+                    let report = merge_synced_bots_snapshot(&mut shell.state, &merged_snap);
+                    shell.persist_state();
+                    if report.any_local_state_change() {
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn set_coworker_runtime_mode(
         &mut self,
         coworker_id: &str,
@@ -1408,6 +1877,14 @@ impl EignaBotsShell {
             .coworker_by_id(coworker_id)
             .map(|c| c.name.clone())
             .unwrap_or_else(|| "Bot".into());
+        if mode == SandboxRuntimeMode::EignaCloud
+            && coworker_uses_cybersecurity_model(&self.state, coworker_id)
+        {
+            self.state.cloud_upgrade_notice = None;
+            self.state.status_banner = Some(CYBERSECURITY_CLOUD_BLOCKED_MSG.into());
+            cx.notify();
+            return;
+        }
         match self.state.set_coworker_runtime_mode(coworker_id, mode) {
             Ok(()) => {
                 self.persist_state();
@@ -1416,11 +1893,13 @@ impl EignaBotsShell {
                     mode.segmented_label()
                 ));
                 self.trigger_sync_devices(false, cx);
+                self.trigger_push_bots_sync(cx);
             }
             Err(err) => {
-                let needs_subscription =
-                    matches!(err, QuotaError::CloudRequiresSubscription { .. })
-                        || !self.state.cloud_quota.plan.allows_cloud();
+                let is_cyber_block = matches!(err, QuotaError::ModelKindLocalOnly { .. });
+                let needs_subscription = !is_cyber_block
+                    && (matches!(err, QuotaError::CloudRequiresSubscription { .. })
+                        || !self.state.cloud_quota.plan.allows_cloud());
                 self.state.status_banner = Some(err.to_string());
                 if mode == SandboxRuntimeMode::EignaCloud && needs_subscription {
                     self.state.open_cloud_subscribe_modal();
@@ -1466,44 +1945,67 @@ impl EignaBotsShell {
 
             let _ = this.update(cx, |shell, cx| {
                 let mut changed = false;
+                let mut saw_expired = false;
 
-                if let Some(Ok((account, maybe_plan))) = session_res {
-                    let email = account.email.clone();
-                    let org = account.org_name.clone();
-                    let (account_changed, plan_changed) =
-                        shell.state.apply_synced_eigna_session(account, maybe_plan);
-                    if plan_changed {
-                        let active_plan = shell.state.cloud_quota.plan;
-                        shell.state.record_event(format!(
-                            "Synced {} cloud plan for {email} ({org})",
-                            active_plan.display_name()
-                        ));
-                    }
-                    changed = changed || plan_changed || account_changed;
-                }
-
-                if let Ok((synced, new_delegation)) = models_res {
-                    if let Some(tok) = new_delegation {
-                        shell.secrets.set_eigna_delegation_token(Some(tok));
-                        shell.persist_secrets();
-                    }
-                    if !synced.is_empty() {
-                        let models_changed = shell.state.models != synced;
-                        let migrated = shell.state.apply_synced_eigna_models(synced);
-                        if migrated > 0 {
+                match session_res {
+                    Some(Ok((account, maybe_plan))) => {
+                        let email = account.email.clone();
+                        let org = account.org_name.clone();
+                        let (account_changed, plan_changed) =
+                            shell.state.apply_synced_eigna_session(account, maybe_plan);
+                        if plan_changed {
+                            let active_plan = shell.state.cloud_quota.plan;
                             shell.state.record_event(format!(
-                                "Migrated {migrated} upgraded Eigna model pin{} after startup sync",
-                                if migrated == 1 { "" } else { "s" }
+                                "Synced {} cloud plan for {email} ({org})",
+                                active_plan.display_name()
                             ));
                         }
-                        changed = changed || models_changed || migrated > 0;
+                        changed = changed || plan_changed || account_changed;
                     }
+                    Some(Err(ref err)) if is_eigna_session_expired_error(err) => {
+                        saw_expired = true;
+                    }
+                    _ => {}
+                }
+
+                match models_res {
+                    Ok((synced, new_delegation)) => {
+                        shell.state.session_expired = false;
+                        if let Some(tok) = new_delegation {
+                            shell.secrets.set_eigna_delegation_token(Some(tok));
+                            shell.persist_secrets();
+                        }
+                        if !synced.is_empty() {
+                            let models_changed = shell.state.models != synced;
+                            let migrated = shell.state.apply_synced_eigna_models(synced);
+                            if migrated > 0 {
+                                shell.state.record_event(format!(
+                                    "Migrated {migrated} upgraded Eigna model pin{} after startup sync",
+                                    if migrated == 1 { "" } else { "s" }
+                                ));
+                            }
+                            changed = changed || models_changed || migrated > 0;
+                        }
+                    }
+                    Err(ref err) if is_eigna_session_expired_error(err) => {
+                        saw_expired = true;
+                    }
+                    Err(_) => {}
+                }
+
+                if saw_expired {
+                    shell.state.session_expired = true;
+                    shell.state.status_banner = Some(EIGNA_SESSION_EXPIRED_MSG.into());
+                    cx.notify();
+                    return;
                 }
 
                 if changed {
                     shell.persist_state();
                     cx.notify();
                 }
+                shell.trigger_pull_and_reconcile_bots_sync(false, cx);
+                shell.trigger_sync_cloud_vms(cx);
             });
         })
         .detach();
@@ -1553,6 +2055,7 @@ impl EignaBotsShell {
                         let email = account.email.clone();
                         let org = account.org_name.clone();
                         shell.state.eigna_account = Some(account);
+                        shell.state.session_expired = false;
                         shell.trigger_sync_eigna_models(cx);
                         shell.trigger_sync_devices(false, cx);
 
@@ -1578,9 +2081,16 @@ impl EignaBotsShell {
                         );
                     }
                     Err(err) => {
-                        shell.state.cloud_subscribe_status = Some(format!(
-                            "Could not refresh plan right now ({err}). Try again after checkout."
-                        ));
+                        if is_eigna_session_expired_error(&err) {
+                            shell.state.session_expired = true;
+                            shell.state.status_banner = Some(EIGNA_SESSION_EXPIRED_MSG.into());
+                            shell.state.cloud_subscribe_status =
+                                Some(EIGNA_SESSION_EXPIRED_MSG.into());
+                        } else {
+                            shell.state.cloud_subscribe_status = Some(format!(
+                                "Could not refresh plan right now ({err}). Try again after checkout."
+                            ));
+                        }
                     }
                 }
                 cx.notify();
@@ -1687,6 +2197,7 @@ impl EignaBotsShell {
                                 "Synced {count} workspace devices ({online} online)."
                             ));
                         }
+                        shell.trigger_sync_cloud_vms(cx);
                     }
                     Err(err) => {
                         shell.state.last_device_sync_detail = Some(format!(
@@ -1918,6 +2429,7 @@ impl EignaBotsShell {
                 self.state.open_bot_group(&group.id);
                 self.update_composer_placeholder(cx);
                 self.persist_state();
+                self.trigger_push_bots_sync(cx);
                 cx.notify();
             }
             Err(err) => {
@@ -3178,6 +3690,7 @@ impl EignaBotsShell {
             return;
         };
         self.persist_state();
+        self.trigger_push_bots_sync(cx);
         if let Some(req) = specialist_req {
             self.trigger_specialist_model_creation(req, cx);
         }
@@ -3837,23 +4350,36 @@ impl EignaBotsShell {
         self.inline_video_cache.get_poster(msg_id)
     }
 
+    pub fn stop_inline_video_playback(&mut self, cx: &mut Context<Self>) {
+        self.state.stop_inline_video_playback();
+        self.video_audio.stop();
+        cx.notify();
+    }
+
+    pub fn toggle_inline_video_mute(&mut self, cx: &mut Context<Self>) {
+        let muted = self.video_audio.toggle_mute();
+        self.state.video_muted = muted;
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn play_or_extract_inline_video(
         &mut self,
         msg_id: String,
         mp4_path: String,
         existing_frame_paths: Vec<String>,
         existing_poster_path: Option<String>,
+        duration_secs: Option<u32>,
         cx: &mut Context<Self>,
     ) {
         if self.state.playing_video_msg_id.as_deref() == Some(msg_id.as_str()) {
-            self.state.stop_inline_video_playback();
-            cx.notify();
+            self.stop_inline_video_playback(cx);
             return;
         }
         if let Some(cached) = self.inline_video_cache.get_frames(&msg_id) {
             if !cached.is_empty() {
                 let count = cached.len();
-                self.start_inline_video_playback(msg_id, count, cx);
+                self.start_inline_video_playback(msg_id, mp4_path, count, duration_secs, cx);
                 return;
             }
         }
@@ -3928,7 +4454,7 @@ impl EignaBotsShell {
                         shell.persist_state();
                     }
                     shell.state.status_banner = None;
-                    shell.start_inline_video_playback(msg_id, count, cx);
+                    shell.start_inline_video_playback(msg_id, mp4_path, count, duration_secs, cx);
                 } else {
                     shell.state.status_banner = None;
                     if let Err(err) = crate::permissions::open_target(&mp4_path) {
@@ -3945,7 +4471,9 @@ impl EignaBotsShell {
     pub fn start_inline_video_playback(
         &mut self,
         msg_id: String,
+        mp4_path: String,
         frame_count: usize,
+        duration_secs: Option<u32>,
         cx: &mut Context<Self>,
     ) {
         if frame_count == 0 {
@@ -3955,21 +4483,31 @@ impl EignaBotsShell {
         let seq = self.state.playing_video_seq;
         self.state.playing_video_msg_id = Some(msg_id.clone());
         self.state.playing_video_frame_idx = 0;
+        self.video_audio.set_muted(self.state.video_muted);
+        self.video_audio.play(msg_id.clone(), &mp4_path);
+        let frame_interval_ms =
+            crate::video_audio::inline_video_frame_interval_ms(duration_secs, frame_count);
         cx.notify();
 
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(95))
+                .timer(std::time::Duration::from_millis(frame_interval_ms))
                 .await;
             let keep = this
                 .update(cx, |shell, cx| {
                     if shell.state.playing_video_seq != seq
                         || shell.state.playing_video_msg_id.as_deref() != Some(msg_id.as_str())
                     {
+                        if shell.video_audio.active_msg_id() == Some(msg_id.as_str()) {
+                            shell.video_audio.stop();
+                        }
                         return false;
                     }
-                    shell.state.playing_video_frame_idx =
-                        (shell.state.playing_video_frame_idx + 1) % frame_count;
+                    let next_idx = (shell.state.playing_video_frame_idx + 1) % frame_count;
+                    shell.state.playing_video_frame_idx = next_idx;
+                    if next_idx == 0 {
+                        shell.video_audio.restart_loop();
+                    }
                     cx.notify();
                     true
                 })
@@ -4598,22 +5136,30 @@ impl EignaBotsShell {
                 .await;
             this.update(cx, |shell, cx| {
                 let mut session_synced = false;
-                if let Some(Ok((account, maybe_plan))) = session_res {
-                    let email = account.email.clone();
-                    let org = account.org_name.clone();
-                    let (_, plan_changed) =
-                        shell.state.apply_synced_eigna_session(account, maybe_plan);
-                    if plan_changed {
-                        let active_plan = shell.state.cloud_quota.plan;
-                        shell.state.record_event(format!(
-                            "Synced {} cloud plan for {email} ({org})",
-                            active_plan.display_name()
-                        ));
+                let mut session_expired_err = false;
+                match session_res {
+                    Some(Ok((account, maybe_plan))) => {
+                        let email = account.email.clone();
+                        let org = account.org_name.clone();
+                        let (_, plan_changed) =
+                            shell.state.apply_synced_eigna_session(account, maybe_plan);
+                        if plan_changed {
+                            let active_plan = shell.state.cloud_quota.plan;
+                            shell.state.record_event(format!(
+                                "Synced {} cloud plan for {email} ({org})",
+                                active_plan.display_name()
+                            ));
+                        }
+                        session_synced = true;
                     }
-                    session_synced = true;
+                    Some(Err(ref err)) if is_eigna_session_expired_error(err) => {
+                        session_expired_err = true;
+                    }
+                    _ => {}
                 }
                 match res {
                     Ok((synced, new_delegation)) => {
+                        shell.state.session_expired = false;
                         let count = synced.len();
                         if let Some(tok) = new_delegation {
                             shell.secrets.set_eigna_delegation_token(Some(tok));
@@ -4632,8 +5178,13 @@ impl EignaBotsShell {
                         } else {
                             format!("Connected to Eigna{plan_suffix} and synced {count} models.")
                         });
+                        shell.trigger_pull_and_reconcile_bots_sync(true, cx);
+                        shell.trigger_sync_cloud_vms(cx);
                     }
                     Err(err) => {
+                        if session_expired_err || is_eigna_session_expired_error(&err) {
+                            shell.state.session_expired = true;
+                        }
                         if session_synced {
                             shell.persist_state();
                         }
@@ -4809,6 +5360,16 @@ pub fn read_reference_video_for_composer(path: &Path) -> Result<(String, String,
 
 impl Render for EignaBotsShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if (!self.state.is_hq_approved() || self.state.route != Route::Chat)
+            && self.state.playing_video_msg_id.is_some()
+        {
+            self.state.stop_inline_video_playback();
+        }
+        if self.video_audio.is_active()
+            && self.state.playing_video_msg_id.as_deref() != self.video_audio.active_msg_id()
+        {
+            self.video_audio.stop();
+        }
         if self.state.revealed_pq_secret.is_some()
             && (self.state.route != Route::Settings
                 || self.state.settings_tab != SettingsTab::General)
@@ -5117,6 +5678,7 @@ impl Render for EignaBotsShell {
                             cx.stop_propagation();
                             this.state.toggle_group_pin(&group_id_pin);
                             this.persist_state();
+                            this.trigger_push_bots_sync(cx);
                             cx.notify();
                         }))
                         .child(svg().path("icons/pin.svg").size(px(12.0)).text_color(
@@ -5362,6 +5924,7 @@ impl Render for EignaBotsShell {
                             cx.stop_propagation();
                             this.state.toggle_bot_pin(&bot_id_pin);
                             this.persist_state();
+                            this.trigger_push_bots_sync(cx);
                             cx.notify();
                         }))
                         .child(svg().path("icons/pin.svg").size(px(12.0)).text_color(
@@ -6390,6 +6953,26 @@ impl Render for EignaBotsShell {
                                         .items_center()
                                         .gap_2()
                                         .flex_shrink_0()
+                                        .when(self.state.session_expired, |row| {
+                                            row.child(
+                                                div()
+                                                    .id("banner-sign-in-again")
+                                                    .px_3()
+                                                    .py(px(3.5))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(theme.accent)
+                                                    .text_color(theme.accent_ink)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .on_click(cx.listener(
+                                                        |this, _ev, _window, cx| {
+                                                            this.trigger_eigna_sign_in(cx);
+                                                        },
+                                                    ))
+                                                    .child("Sign in again"),
+                                            )
+                                        })
                                         .when(show_subscribe_cta, |row| {
                                             row.child(
                                                 div()

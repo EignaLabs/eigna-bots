@@ -371,15 +371,12 @@ pub fn render_coworkers(
                                     .text_xs()
                                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                                         cx.stop_propagation();
-                                        this.state.coworkers.retain(|c| c.id != cw_id_del);
-                                        if this.state.selected_coworker_id == cw_id_del {
-                                            if let Some(first) = this.state.coworkers.first() {
-                                                this.state.selected_coworker_id = first.id.clone();
-                                            }
+                                        if this.state.delete_coworker(&cw_id_del) {
+                                            this.persist_state();
+                                            this.trigger_push_bots_sync(cx);
+                                            this.state.status_banner =
+                                                Some(format!("Removed {cw_name_del}."));
                                         }
-                                        this.persist_state();
-                                        this.state.status_banner =
-                                            Some(format!("Removed {cw_name_del}."));
                                         cx.notify();
                                     }))
                                     .child("Remove"),

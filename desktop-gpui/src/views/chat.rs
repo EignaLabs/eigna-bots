@@ -2946,6 +2946,8 @@ fn render_generated_media_card(
         None
     };
     let cached_poster = shell.cached_inline_video_poster(msg_id);
+    let is_muted = state.video_muted;
+    let duration_secs = asset.seconds;
     let msg_id_card = msg_id.to_string();
     let msg_id_btn = msg_id.to_string();
     let path_card_play = asset.path.clone();
@@ -2981,6 +2983,7 @@ fn render_generated_media_card(
                 path_card_play.clone(),
                 frames_card_play.clone(),
                 poster_card_play.clone(),
+                duration_secs,
                 cx,
             );
         }))
@@ -3129,12 +3132,42 @@ fn render_generated_media_card(
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .child(
                                 div()
+                                    .id(SharedString::from(format!("media-overlay-mute-{msg_id}")))
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(if is_muted {
+                                        gpui::rgba(0xffffff1a)
+                                    } else {
+                                        gpui::rgba(0xffffff29)
+                                    })
+                                    .hover(|s| s.bg(gpui::rgba(0xffffff38)))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
                                     .text_size(px(10.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(gpui::rgb(0xffffff))
-                                    .child("Playing inline preview"),
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_inline_video_mute(cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path(if is_muted {
+                                                "icons/volume-x.svg"
+                                            } else {
+                                                "icons/volume-2.svg"
+                                            })
+                                            .size(px(11.0))
+                                            .flex_shrink_0()
+                                            .text_color(gpui::rgb(0xffffff)),
+                                    )
+                                    .child(if is_muted { "Muted" } else { "Sound" }),
                             )
                             .child(
                                 div()
@@ -3187,6 +3220,7 @@ fn render_generated_media_card(
                                 path_btn_play.clone(),
                                 frames_btn_play.clone(),
                                 poster_btn_play.clone(),
+                                duration_secs,
                                 cx,
                             );
                         }))
@@ -3211,6 +3245,47 @@ fn render_generated_media_card(
                 )
                 .child(
                     div()
+                        .id(SharedString::from(format!("media-inline-mute-{msg_id}")))
+                        .px_2p5()
+                        .py_1()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(if is_muted {
+                            theme.surface_3
+                        } else {
+                            theme.surface_2
+                        })
+                        .border_1()
+                        .border_color(if is_muted {
+                            theme.line_strong
+                        } else {
+                            theme.line
+                        })
+                        .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.ink)
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.toggle_inline_video_mute(cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(if is_muted {
+                                    "icons/volume-x.svg"
+                                } else {
+                                    "icons/volume-2.svg"
+                                })
+                                .size(px(11.5))
+                                .flex_shrink_0()
+                                .text_color(if is_muted { theme.muted } else { theme.ink }),
+                        )
+                        .child(if is_muted { "Unmute" } else { "Mute" }),
+                )
+                .child(
+                    div()
                         .id(SharedString::from(format!("media-open-{msg_id}")))
                         .px_2p5()
                         .py_1()
@@ -3224,12 +3299,13 @@ fn render_generated_media_card(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.ink)
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.stop_inline_video_playback(cx);
                             if let Err(err) = open_target(&path_open) {
                                 this.state.status_banner = Some(err);
                                 cx.notify();
                             }
                         }))
-                        .child("Open with Audio"),
+                        .child("Open in Player"),
                 )
                 .child(
                     div()

@@ -14,6 +14,10 @@ import {
   toggleSpawnProposalOverride,
   TRAINING_METHOD_OWN_WEIGHTS,
 } from "./botSpawner";
+import {
+  CYBERSECURITY_CLOUD_BLOCKED_MSG,
+  isForbiddenCloudVmModel,
+} from "./cloudVms";
 import type { LearningObservation } from "./crossHarnessLearning";
 import { updateObservationFeedback } from "./crossHarnessLearning";
 import {
@@ -1239,6 +1243,28 @@ export function coworkerCloudStatusChip(
   return { state: "sleeping", label: "Cloud · Sleeping" };
 }
 
+export function coworkerUsesCybersecurityModel(
+  state: AppState,
+  coworkerId: string
+): boolean {
+  const cw = state.coworkers.find((c) => c.id === coworkerId);
+  if (!cw) return false;
+  let modelId: string | null = null;
+  if (cw.modelChoice.kind === "eigna") {
+    modelId = cw.modelChoice.modelId;
+  } else if (cw.modelChoice.kind === "harness") {
+    modelId = cw.modelChoice.modelId ?? null;
+  } else if (cw.modelChoice.kind === "auto") {
+    modelId = state.selectedModelId ?? null;
+  }
+  if (!modelId) return false;
+  const matched = state.models.find((m) => m.id === modelId);
+  return (
+    isForbiddenCloudVmModel(matched?.kind ?? null, modelId) ||
+    isForbiddenCloudVmModel(matched?.packKind ?? null, null)
+  );
+}
+
 export function setCoworkerRuntimeMode(
   state: AppState,
   coworkerId: string,
@@ -1247,6 +1273,17 @@ export function setCoworkerRuntimeMode(
   const target = state.coworkers.find((c) => c.id === coworkerId);
   if (!target) {
     return { nextState: state, allowed: false, error: "Bot not found." };
+  }
+  if (mode === "eigna_cloud" && coworkerUsesCybersecurityModel(state, coworkerId)) {
+    return {
+      nextState: {
+        ...state,
+        cloudUpgradeNotice: null,
+        statusBanner: CYBERSECURITY_CLOUD_BLOCKED_MSG,
+      },
+      allowed: false,
+      error: CYBERSECURITY_CLOUD_BLOCKED_MSG,
+    };
   }
   if (target.runtimeMode === mode) {
     return {

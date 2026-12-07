@@ -1,5 +1,5 @@
 use crate::avatar::derive_coworker_bot_dna;
-use crate::state::AppState;
+use crate::state::{AppState, CloudVmPowerState, SandboxRuntimeMode};
 use crate::theme::EignaBotsTheme;
 use crate::views::shell::EignaBotsShell;
 use crate::vm_runtime::{
@@ -171,6 +171,139 @@ pub fn render_computer(
         })
         .collect();
 
+    let cloud_vm_rows: Vec<_> = state
+        .coworkers
+        .iter()
+        .filter(|cw| cw.runtime_mode == SandboxRuntimeMode::EignaCloud)
+        .map(|cw| {
+            let bot = derive_coworker_bot_dna(&state.company, &cw.id, cw.outfit_id.as_deref());
+            let awake = state.coworker_cloud_status(&cw.id) == CloudVmPowerState::Awake;
+            let region = state
+                .cloud_vm_records
+                .get(&cw.id)
+                .map(|r| r.public_region_badge())
+                .unwrap_or("EU");
+            let id_wake = cw.id.clone();
+            let id_pause = cw.id.clone();
+            let id_test = cw.id.clone();
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .rounded_lg()
+                .bg(theme.sunk)
+                .border_1()
+                .border_color(theme.line)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .size(px(28.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(theme.line)
+                                .child(
+                                    img(bot.image())
+                                        .size_full()
+                                        .rounded_full()
+                                        .object_fit(ObjectFit::Cover),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .child(cw.name.clone()),
+                                )
+                                .child(div().text_xs().text_color(theme.muted).child(if awake {
+                                    format!("Isolated microVM · {region} · Awake")
+                                } else {
+                                    "Isolated microVM · Asleep ($0/sec)".to_string()
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(if awake {
+                            div()
+                                .id(gpui::SharedString::from(format!(
+                                    "comp-cloud-pause-{}",
+                                    cw.id
+                                )))
+                                .px_2p5()
+                                .py(px(3.5))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.surface)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.trigger_pause_cloud_vm(id_pause.clone(), cx);
+                                }))
+                                .child("Pause")
+                        } else {
+                            div()
+                                .id(gpui::SharedString::from(format!(
+                                    "comp-cloud-wake-{}",
+                                    cw.id
+                                )))
+                                .px_2p5()
+                                .py(px(3.5))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.accent)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.accent_ink)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.trigger_wake_cloud_vm(id_wake.clone(), cx);
+                                }))
+                                .child("Wake now")
+                        })
+                        .child(
+                            div()
+                                .id(gpui::SharedString::from(format!(
+                                    "comp-cloud-test-{}",
+                                    cw.id
+                                )))
+                                .px_2p5()
+                                .py(px(3.5))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.surface)
+                                .border_1()
+                                .border_color(theme.line)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.trigger_exec_cloud_vm_test(id_test.clone(), cx);
+                                }))
+                                .child("Test VM"),
+                        ),
+                )
+        })
+        .collect();
+
     let timeline_rows: Vec<_> = state
         .computer
         .recent_events
@@ -321,6 +454,43 @@ pub fn render_computer(
                                     }))
                                     .child("Subscribe"),
                             ),
+                    )
+                })
+                .when(!cloud_vm_rows.is_empty(), |el| {
+                    let count = cloud_vm_rows.len();
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .p_5()
+                            .rounded_xl()
+                            .bg(theme.surface)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(14.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.ink)
+                                            .child("Eigna Cloud · Isolated MicroVMs"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted)
+                                            .child(format!(
+                                                "{count} {}",
+                                                if count == 1 { "VM" } else { "VMs" }
+                                            )),
+                                    ),
+                            )
+                            .child(div().flex().flex_col().gap_1p5().children(cloud_vm_rows)),
                     )
                 })
                 // Primary Shared VM lifecycle card

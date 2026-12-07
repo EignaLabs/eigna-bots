@@ -1,7 +1,7 @@
 !include "MUI2.nsh"
 
 !ifndef VERSION
-  !define VERSION "0.10.1"
+  !define VERSION "0.11.0"
 !endif
 !ifndef BIN_PATH
   !define BIN_PATH "..\target\release\eigna-bots-desktop.exe"

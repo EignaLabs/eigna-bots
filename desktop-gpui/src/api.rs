@@ -29,6 +29,32 @@ pub const EIGNA_ORIGIN_HEADER_VALUE: &str = "https://app.eigna.ai";
 pub const EIGNA_PROTOCOL_HEADER: &str = eigna_protocol::HEADER_PROTOCOL;
 pub const EIGNA_PROTOCOL_HEADER_VALUE: &str = "eigna/1";
 pub const EIGNA_URI_HEADER: &str = "X-Eigna-Uri";
+pub const EIGNA_SESSION_EXPIRED_MSG: &str =
+    "Your Eigna session expired. Click Sign in again to reconnect.";
+
+/// Returns `true` when an Eigna gateway error represents an expired/unauthorized session (`401`).
+pub fn is_eigna_session_expired_error(err: &str) -> bool {
+    err == EIGNA_SESSION_EXPIRED_MSG
+        || err.contains("HTTP 401")
+        || err.to_ascii_lowercase().contains("session expired")
+}
+
+/// Maps non-2xx HTTP status codes from session-authenticated Eigna endpoints into clean copy,
+/// replacing raw `401` JSON payloads with [`EIGNA_SESSION_EXPIRED_MSG`].
+pub fn format_eigna_session_http_error(context: &str, status: u16, body: &str) -> String {
+    if status == 401 {
+        return EIGNA_SESSION_EXPIRED_MSG.to_string();
+    }
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        format!("{context} (HTTP {status}).")
+    } else {
+        format!(
+            "{context} (HTTP {status}): {}",
+            trimmed.chars().take(200).collect::<String>()
+        )
+    }
+}
 
 /// Organization membership returned in `session.memberships` by the Eigna gateway.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -585,7 +611,11 @@ pub fn fetch_eigna_session_with_plan(
         .text()
         .map_err(|e| format!("Failed reading session response: {e}"))?;
     if status != 200 {
-        return Err(format!("Eigna session returned HTTP {status}."));
+        return Err(format_eigna_session_http_error(
+            "Eigna session returned an error",
+            status,
+            "",
+        ));
     }
     parse_session_response_with_plan(&body)
 }
@@ -638,8 +668,10 @@ pub fn switch_eigna_org(
         .text()
         .map_err(|e| format!("Failed reading switch-org response: {e}"))?;
     if status != 200 {
-        return Err(format!(
-            "Could not switch company workspace (HTTP {status})."
+        return Err(format_eigna_session_http_error(
+            "Could not switch company workspace",
+            status,
+            "",
         ));
     }
     let (account, plan) = parse_session_response_with_plan(&body)?;
@@ -713,10 +745,10 @@ pub fn fetch_eigna_models_with_session(
         .text()
         .map_err(|e| format!("Could not read response from {url}: {e}"))?;
     if !status.is_success() {
-        return Err(format!(
-            "Eigna models returned HTTP {}: {}",
+        return Err(format_eigna_session_http_error(
+            "Eigna models returned an error",
             status.as_u16(),
-            body.chars().take(200).collect::<String>()
+            &body,
         ));
     }
     let models = crate::executor::parse_eigna_models_response(&body)?;
@@ -2109,5 +2141,25 @@ mod tests {
         let encoded = serde_json::to_string(&with_reply).expect("encode with reply");
         let decoded: ChatMessage = serde_json::from_str(&encoded).expect("decode with reply");
         assert_eq!(decoded.reply_to, Some(bot_quote));
+    }
+
+    #[test]
+    fn maps_401_session_errors_to_friendly_reconnect_message() {
+        let raw_401_body = r#"{"error":{"code":"unauthorized"}}"#;
+        for ctx in [
+            "Eigna models returned an error",
+            "Could not switch company workspace",
+            "Eigna session returned an error",
+        ] {
+            let msg = format_eigna_session_http_error(ctx, 401, raw_401_body);
+            assert_eq!(msg, EIGNA_SESSION_EXPIRED_MSG);
+            assert!(!msg.contains("unauthorized"));
+            assert!(!msg.contains("HTTP 401"));
+            assert!(is_eigna_session_expired_error(&msg));
+        }
+
+        let err_503 = format_eigna_session_http_error("Eigna models returned an error", 503, "");
+        assert!(!is_eigna_session_expired_error(&err_503));
+        assert!(err_503.contains("HTTP 503"));
     }
 }

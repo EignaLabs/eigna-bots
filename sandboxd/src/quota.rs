@@ -237,12 +237,16 @@ pub enum QuotaError {
         used_mib: u64,
         limit_mib: u64,
     },
+    ModelKindLocalOnly {
+        reason: String,
+    },
 }
 
 impl fmt::Display for QuotaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::CloudRequiresSubscription { upgrade_hint } => f.write_str(upgrade_hint),
+            Self::ModelKindLocalOnly { reason } => f.write_str(reason),
             Self::SavedBotLimitReached { used, limit, plan } => write!(
                 f,
                 "{} allows up to {limit} saved Eigna Cloud Bots ({used} currently saved). Pause or remove one, or upgrade your plan.",

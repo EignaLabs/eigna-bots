@@ -319,16 +319,24 @@ pub fn forge_coworker_with_binding(
 
     let requested_mode = state.forge_runtime_mode;
     let (runtime_mode, cloud_vm_state) = if requested_mode == SandboxRuntimeMode::EignaCloud {
-        state.sync_cloud_quota_counts();
-        match state.cloud_quota.admit_create_bot(requested_mode, false, 0) {
-            QuotaDecision::Allow => (SandboxRuntimeMode::EignaCloud, CloudVmPowerState::Sleeping),
-            QuotaDecision::Deny(err) => {
-                state.cloud_upgrade_notice = Some(err.to_string());
-                (SandboxRuntimeMode::LocalFree, CloudVmPowerState::LocalOnly)
-            }
-            QuotaDecision::PauseRequired { reason } => {
-                state.cloud_upgrade_notice = Some(reason);
-                (SandboxRuntimeMode::LocalFree, CloudVmPowerState::LocalOnly)
+        if state.forge_uses_cybersecurity_model() {
+            state.cloud_upgrade_notice = None;
+            state.status_banner = Some(crate::cloud_vms::CYBERSECURITY_CLOUD_BLOCKED_MSG.into());
+            (SandboxRuntimeMode::LocalFree, CloudVmPowerState::LocalOnly)
+        } else {
+            state.sync_cloud_quota_counts();
+            match state.cloud_quota.admit_create_bot(requested_mode, false, 0) {
+                QuotaDecision::Allow => {
+                    (SandboxRuntimeMode::EignaCloud, CloudVmPowerState::Sleeping)
+                }
+                QuotaDecision::Deny(err) => {
+                    state.cloud_upgrade_notice = Some(err.to_string());
+                    (SandboxRuntimeMode::LocalFree, CloudVmPowerState::LocalOnly)
+                }
+                QuotaDecision::PauseRequired { reason } => {
+                    state.cloud_upgrade_notice = Some(reason);
+                    (SandboxRuntimeMode::LocalFree, CloudVmPowerState::LocalOnly)
+                }
             }
         }
     } else {
@@ -1487,6 +1495,17 @@ pub fn render_forge(
                                                     theme.ink
                                                 })
                                                 .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    if this.state.forge_uses_cybersecurity_model() {
+                                                        this.state.forge_runtime_mode =
+                                                            SandboxRuntimeMode::LocalFree;
+                                                        this.state.cloud_upgrade_notice = None;
+                                                        this.state.status_banner = Some(
+                                                            crate::cloud_vms::CYBERSECURITY_CLOUD_BLOCKED_MSG
+                                                                .into(),
+                                                        );
+                                                        cx.notify();
+                                                        return;
+                                                    }
                                                     this.state.forge_runtime_mode =
                                                         SandboxRuntimeMode::EignaCloud;
                                                     if !this.state.cloud_quota.plan.allows_cloud() {
@@ -1854,6 +1873,7 @@ pub fn render_forge(
 
                                             this.state.status_banner =
                                                 Some(format!("Created {}.", created.name));
+                                            this.trigger_push_bots_sync(cx);
                                             this.start_new_conversation(
                                                 Some(created.id),
                                                 window,

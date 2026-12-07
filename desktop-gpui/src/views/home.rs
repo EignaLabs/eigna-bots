@@ -131,6 +131,7 @@ pub fn render_home(
                         this.state.engine_picker_open = false;
                         this.update_composer_placeholder(cx);
                         this.persist_state();
+                        this.trigger_push_bots_sync(cx);
                         this.state.status_banner = Some(format!("Using {model_name}."));
                         cx.notify();
                     }))

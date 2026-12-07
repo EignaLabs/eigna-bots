@@ -2,7 +2,10 @@ use crate::api::{BotGroup, CoWorker, GeneratedMediaKind, HandoffStatus};
 use crate::avatar::derive_coworker_bot_dna;
 use crate::engines::VideoAspectPreset;
 use crate::permissions::open_target;
-use crate::state::{active_cloud_plan_badge_label, AppState, BotPanelTab, SandboxRuntimeMode};
+use crate::state::{
+    active_cloud_plan_badge_label, coworker_uses_cybersecurity_model, AppState, BotPanelTab,
+    CloudVmPowerState, SandboxRuntimeMode,
+};
 use crate::storage::bot_workspace_dir;
 use crate::theme::{ui_mono_font_family, EignaBotsTheme};
 use crate::turns::{extract_sent_files, server_carries_turn};
@@ -271,20 +274,48 @@ pub fn build_terminal_lines(
     conv_id: &str,
     host_label: &str,
 ) -> Vec<(bool, String)> {
-    let ws = coworker_workspace_path(cw_id).unwrap_or_else(|_| format!("/workspace/{cw_id}"));
+    let is_cloud = state.coworker_runtime_mode(cw_id) == SandboxRuntimeMode::EignaCloud;
+    let ws = if is_cloud {
+        "/workspace".to_string()
+    } else {
+        coworker_workspace_path(cw_id).unwrap_or_else(|_| format!("/workspace/{cw_id}"))
+    };
     let mut lines: Vec<(bool, String)> = Vec::new();
-    lines.push((true, format!("{host_label}:{ws} $")));
-
-    if let Some(check_out) = state
-        .shared_vm_status
-        .last_check_output
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        lines.push((true, "$ uname -a && ls -la /workspace".into()));
-        for line in check_out.lines().take(12) {
-            lines.push((false, line.to_string()));
+    if is_cloud {
+        let region = state
+            .cloud_vm_records
+            .get(cw_id)
+            .map(|r| r.public_region_badge())
+            .unwrap_or("EU");
+        lines.push((true, format!("eigna-cloud ({region}):{ws} $")));
+        if let Some(cloud_out) = state
+            .cloud_vm_last_output_by_bot
+            .get(cw_id)
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            lines.push((
+                true,
+                "$ uname -a && id && hostname && ls -la /workspace 2>/dev/null || pwd".into(),
+            ));
+            for line in cloud_out.lines().take(24) {
+                lines.push((false, line.to_string()));
+            }
+        }
+    } else {
+        lines.push((true, format!("{host_label}:{ws} $")));
+        if let Some(check_out) = state
+            .shared_vm_status
+            .last_check_output
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            lines.push((true, "$ uname -a && ls -la /workspace".into()));
+            for line in check_out.lines().take(12) {
+                lines.push((false, line.to_string()));
+            }
         }
     }
 
@@ -338,11 +369,14 @@ pub fn is_test_vm_enabled(state: &AppState) -> bool {
     state.has_active_cloud_subscription()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_test_vm_button(
     id: &'static str,
     label: &'static str,
     compact: bool,
     enabled: bool,
+    is_cloud: bool,
+    cw_id: String,
     theme: &EignaBotsTheme,
     cx: &mut Context<EignaBotsShell>,
 ) -> AnyElement {
@@ -368,8 +402,12 @@ fn render_test_vm_button(
             .cursor_pointer()
             .text_color(theme.ink)
             .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
-            .on_click(cx.listener(|this, _ev, _window, cx| {
-                this.trigger_shared_vm_check(cx);
+            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                if is_cloud {
+                    this.trigger_exec_cloud_vm_test(cw_id.clone(), cx);
+                } else {
+                    this.trigger_shared_vm_check(cx);
+                }
             }))
             .child(label)
             .into_any_element()
@@ -388,6 +426,39 @@ fn render_test_vm_button(
             .child(label)
             .into_any_element()
     }
+}
+
+fn render_pause_cloud_vm_button(
+    id: &'static str,
+    compact: bool,
+    cw_id: String,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let base = div()
+        .id(id)
+        .rounded_full()
+        .cursor_pointer()
+        .bg(theme.canvas)
+        .border_1()
+        .border_color(theme.line_strong)
+        .hover(|s| s.bg(theme.surface_3))
+        .flex()
+        .items_center()
+        .gap_1()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.ink);
+    let sized = if compact {
+        base.px_2p5().py(px(2.5)).text_size(px(10.5))
+    } else {
+        base.px_3().py_1().text_xs()
+    };
+    sized
+        .on_click(cx.listener(move |this, _ev, _window, cx| {
+            this.trigger_pause_cloud_vm(cw_id.clone(), cx);
+        }))
+        .child("Pause")
+        .into_any_element()
 }
 
 /// Renders the approved 3rd-column right sidebar (`aside.comp`, `400px`) inside every Bot or Group view.
@@ -417,20 +488,48 @@ pub fn render_bot_right_panel(
     let bot_dna = derive_coworker_bot_dna(&state.company, &cw_id, cw_outfit);
     let placement = state.bot_device_placement(&cw_id);
     let is_carrying_turn = state.thinking || server_carries_turn(&state.carried_work);
-    let vm_running = state.shared_vm_status.power_state == VmPowerState::Running;
-    let vm_busy = state.shared_vm_busy;
-    let test_vm_enabled = is_test_vm_enabled(state);
     let is_local = runtime_mode == SandboxRuntimeMode::LocalFree;
     let is_cloud = runtime_mode == SandboxRuntimeMode::EignaCloud;
+    let is_cybersecurity = coworker_uses_cybersecurity_model(state, &cw_id);
+    let cloud_awake = is_cloud && state.coworker_cloud_status(&cw_id) == CloudVmPowerState::Awake;
+    let cloud_region = state
+        .cloud_vm_records
+        .get(&cw_id)
+        .map(|r| r.public_region_badge())
+        .unwrap_or("EU");
+    let cloud_busy_label = state
+        .cloud_vm_busy_action
+        .as_ref()
+        .filter(|(id, _)| id == &cw_id)
+        .map(|(_, action)| action.clone());
+    let vm_running = if is_cloud {
+        cloud_awake
+    } else {
+        state.shared_vm_status.power_state == VmPowerState::Running
+    };
+    let vm_busy = if is_cloud {
+        cloud_busy_label.is_some()
+    } else {
+        state.shared_vm_busy
+    };
+    let test_vm_enabled = is_test_vm_enabled(state);
 
     let (status_label, status_bg, status_ink, show_live_dot) = if is_carrying_turn {
-        ("Running", theme.ok_bg, theme.ok_ink, true)
+        ("Running".to_string(), theme.ok_bg, theme.ok_ink, true)
+    } else if let Some(busy_lbl) = cloud_busy_label {
+        (busy_lbl, theme.info_bg, theme.info_ink, true)
     } else if vm_busy {
-        ("Waking", theme.info_bg, theme.info_ink, true)
+        ("Waking".to_string(), theme.info_bg, theme.info_ink, true)
+    } else if is_cloud {
+        if cloud_awake {
+            ("Awake".to_string(), theme.ok_bg, theme.ok_ink, true)
+        } else {
+            ("Asleep".to_string(), theme.sunk, theme.muted, false)
+        }
     } else if vm_running || placement.online {
-        ("Ready", theme.ok_bg, theme.ok_ink, false)
+        ("Ready".to_string(), theme.ok_bg, theme.ok_ink, false)
     } else {
-        ("Asleep", theme.sunk, theme.muted, false)
+        ("Asleep".to_string(), theme.sunk, theme.muted, false)
     };
 
     let header_title = if active_group.is_some() {
@@ -631,9 +730,35 @@ pub fn render_bot_right_panel(
             .collect();
 
         let host_desc = if is_cloud {
-            "Isolated microVM in Eigna Cloud. Keeps running when this computer sleeps.".to_string()
+            if cloud_awake {
+                format!(
+                    "Isolated microVM running in Eigna Cloud ({cloud_region}). Auto-pauses to $0/sec when idle."
+                )
+            } else {
+                "Isolated microVM in Eigna Cloud · Asleep ($0/sec). Wakes on demand and pauses when idle."
+                    .to_string()
+            }
+        } else if is_cybersecurity {
+            format!(
+                "Runs on {}, in its own workspace. Cybersecurity models stay local or on a dedicated GPU.",
+                placement.label
+            )
         } else {
             format!("Runs on {}, in its own workspace.", placement.label)
+        };
+        let header_place_label = if is_cloud {
+            if cloud_awake {
+                format!("Cloud VM · {cloud_region} · running")
+            } else {
+                "Cloud VM · asleep ($0/sec)".to_string()
+            }
+        } else {
+            placement.label.clone()
+        };
+        let header_place_online = if is_cloud {
+            cloud_awake
+        } else {
+            placement.online
         };
         let upgrade_note = state.cloud_upgrade_notice.clone();
 
@@ -674,13 +799,13 @@ pub fn render_bot_right_panel(
                                     .text_size(px(11.0))
                                     .text_color(theme.soft)
                                     .child(div().size(px(6.0)).rounded_full().bg(
-                                        if placement.online {
+                                        if header_place_online {
                                             theme.ok_ink
                                         } else {
                                             theme.muted
                                         },
                                     ))
-                                    .child(placement.label.clone()),
+                                    .child(header_place_label),
                             ),
                     )
                     .child(
@@ -761,6 +886,8 @@ pub fn render_bot_right_panel(
                             .flex()
                             .items_center()
                             .justify_center()
+                            .gap_1()
+                            .when(is_cybersecurity, |el| el.opacity(0.6))
                             .text_size(px(11.0))
                             .font_weight(if is_cloud {
                                 FontWeight::SEMIBOLD
@@ -775,6 +902,15 @@ pub fn render_bot_right_panel(
                                     cx,
                                 );
                             }))
+                            .when(is_cybersecurity, |el| {
+                                el.child(
+                                    svg()
+                                        .path("icons/lock.svg")
+                                        .size(px(10.5))
+                                        .flex_shrink_0()
+                                        .text_color(theme.muted),
+                                )
+                            })
                             .child("Eigna Cloud · Isolated VM"),
                     ),
             )
@@ -893,8 +1029,11 @@ pub fn render_bot_right_panel(
     // Active tab body
     let tab_body: AnyElement = match state.right_panel_tab {
         BotPanelTab::Screen => {
-            let ws_path =
-                coworker_workspace_path(&cw_id).unwrap_or_else(|_| format!("/workspace/{cw_id}"));
+            let ws_path = if is_cloud {
+                "/workspace".to_string()
+            } else {
+                coworker_workspace_path(&cw_id).unwrap_or_else(|_| format!("/workspace/{cw_id}"))
+            };
             let latest_handoff = state
                 .messages_for(conv_id)
                 .iter()
@@ -916,20 +1055,42 @@ pub fn render_bot_right_panel(
                         .take(180)
                         .collect::<String>()
                 });
-            let vm_out_snippet = state
-                .shared_vm_status
-                .last_check_output
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.lines().take(5).collect::<Vec<_>>().join("\n"));
+            let vm_out_snippet = if is_cloud {
+                state
+                    .cloud_vm_last_output_by_bot
+                    .get(&cw_id)
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.lines().take(8).collect::<Vec<_>>().join("\n"))
+            } else {
+                state
+                    .shared_vm_status
+                    .last_check_output
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.lines().take(5).collect::<Vec<_>>().join("\n"))
+            };
 
-            let has_live_surface = is_carrying_turn
-                || vm_running
-                || latest_handoff.is_some()
-                || vm_out_snippet.is_some();
+            let has_live_surface = if is_cloud {
+                is_carrying_turn || cloud_awake || latest_handoff.is_some()
+            } else {
+                is_carrying_turn
+                    || vm_running
+                    || latest_handoff.is_some()
+                    || vm_out_snippet.is_some()
+            };
             let takeover = state.right_panel_takeover;
-            let addr_text = if is_carrying_turn {
+            let addr_text = if is_cloud {
+                if is_carrying_turn {
+                    format!("Cloud VM ({cloud_region}) · running")
+                } else if cloud_awake {
+                    format!("Cloud VM ({cloud_region}) · /workspace")
+                } else {
+                    "Cloud VM · asleep ($0/sec)".to_string()
+                }
+            } else if is_carrying_turn {
                 format!("{} · running", placement.label)
             } else if vm_running {
                 format!("{} · {ws_path}", placement.label)
@@ -937,11 +1098,16 @@ pub fn render_bot_right_panel(
                 format!("{} · standby", placement.label)
             };
 
+            let cw_id_wake_idle = cw_id.clone();
+            let cw_id_wake_ctl = cw_id.clone();
+
             let viewport: AnyElement = if has_live_surface {
                 let active_headline = if is_carrying_turn {
                     format!("{cw_name} is executing the current turn")
                 } else if let Some(ref h) = latest_handoff {
                     format!("{} -> {}", h.from_bot_name, h.to_name)
+                } else if is_cloud && cloud_awake {
+                    format!("Isolated microVM awake ({cloud_region})")
                 } else if vm_running {
                     format!("VM active on {}", placement.label)
                 } else {
@@ -958,6 +1124,10 @@ pub fn render_bot_right_panel(
                     h.summary.clone()
                 } else if let Some(ref out) = vm_out_snippet {
                     out.clone()
+                } else if is_cloud && cloud_awake {
+                    format!(
+                        "Isolated Linux microVM running in Eigna Cloud ({cloud_region}). Click Test VM to run a live check or Pause to sleep at $0/sec."
+                    )
                 } else if let Some(ref snip) = latest_reply_snippet {
                     snip.clone()
                 } else {
@@ -1006,6 +1176,8 @@ pub fn render_bot_right_panel(
                                     .rounded_full()
                                     .bg(if takeover {
                                         theme.info_bg
+                                    } else if is_cloud && cloud_awake {
+                                        theme.ok_bg
                                     } else {
                                         theme.surface_2
                                     })
@@ -1013,6 +1185,8 @@ pub fn render_bot_right_panel(
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if takeover {
                                         theme.info_ink
+                                    } else if is_cloud && cloud_awake {
+                                        theme.ok_ink
                                     } else {
                                         theme.muted
                                     })
@@ -1020,6 +1194,8 @@ pub fn render_bot_right_panel(
                                         "Manual control"
                                     } else if is_carrying_turn {
                                         "Live"
+                                    } else if is_cloud && cloud_awake {
+                                        "Awake"
                                     } else {
                                         "Synced"
                                     }),
@@ -1052,14 +1228,31 @@ pub fn render_bot_right_panel(
                                     .text_color(theme.muted)
                                     .child(ws_path.clone()),
                             )
-                            .child(render_test_vm_button(
-                                "bot-panel-screen-check-btn",
-                                "Test VM",
-                                true,
-                                test_vm_enabled,
-                                theme,
-                                cx,
-                            )),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when(is_cloud && cloud_awake, |el| {
+                                        el.child(render_pause_cloud_vm_button(
+                                            "bot-panel-cloud-pause-btn",
+                                            true,
+                                            cw_id.clone(),
+                                            theme,
+                                            cx,
+                                        ))
+                                    })
+                                    .child(render_test_vm_button(
+                                        "bot-panel-screen-check-btn",
+                                        "Test VM",
+                                        true,
+                                        test_vm_enabled,
+                                        is_cloud,
+                                        cw_id.clone(),
+                                        theme,
+                                        cx,
+                                    )),
+                            ),
                     )
                     .into_any_element()
             } else {
@@ -1093,7 +1286,11 @@ pub fn render_bot_right_panel(
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.ink)
                             .text_center()
-                            .child(format!("Ready on {}", placement.label)),
+                            .child(if is_cloud {
+                                "Asleep in Eigna Cloud ($0/sec)".to_string()
+                            } else {
+                                format!("Ready on {}", placement.label)
+                            }),
                     )
                     .child(
                         div()
@@ -1101,9 +1298,15 @@ pub fn render_bot_right_panel(
                             .line_height(px(17.0))
                             .text_color(theme.muted)
                             .text_center()
-                            .child(format!(
-                                "When a task needs a browser, terminal or files, {cw_name} works here and you can watch every step."
-                            )),
+                            .child(if is_cloud {
+                                format!(
+                                    "{cw_name}'s isolated Cloud microVM is scaled to zero ($0/sec). Click Wake now or Test VM to boot it on demand."
+                                )
+                            } else {
+                                format!(
+                                    "When a task needs a browser, terminal or files, {cw_name} works here and you can watch every step."
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -1122,8 +1325,12 @@ pub fn render_bot_right_panel(
                                     .text_color(theme.accent_ink)
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                                        this.trigger_wake_shared_vm(cx);
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        if is_cloud {
+                                            this.trigger_wake_cloud_vm(cw_id_wake_idle.clone(), cx);
+                                        } else {
+                                            this.trigger_wake_shared_vm(cx);
+                                        }
                                     }))
                                     .child("Wake now"),
                             )
@@ -1132,6 +1339,8 @@ pub fn render_bot_right_panel(
                                 "Test VM",
                                 false,
                                 test_vm_enabled,
+                                is_cloud,
+                                cw_id.clone(),
                                 theme,
                                 cx,
                             )),
@@ -1157,10 +1366,14 @@ pub fn render_bot_right_panel(
                         .truncate()
                         .text_size(px(11.5))
                         .text_color(theme.soft)
-                        .child(if !has_live_surface {
+                        .child(if is_cloud && !cloud_awake {
+                            "Standing by in Eigna Cloud ($0/sec).".to_string()
+                        } else if !has_live_surface {
                             format!("Standing by on {}.", placement.label)
                         } else if takeover {
                             "You have control.".to_string()
+                        } else if is_cloud && cloud_awake {
+                            format!("Awake in Eigna Cloud ({cloud_region}) · auto-pauses idle.")
                         } else {
                             format!("{cw_name} has control.")
                         }),
@@ -1212,8 +1425,12 @@ pub fn render_bot_right_panel(
                         .text_size(px(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.ink)
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.trigger_wake_shared_vm(cx);
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            if is_cloud {
+                                this.trigger_wake_cloud_vm(cw_id_wake_ctl.clone(), cx);
+                            } else {
+                                this.trigger_wake_shared_vm(cx);
+                            }
                         }))
                         .child("Wake now")
                         .into_any_element()
@@ -1506,6 +1723,7 @@ pub fn render_bot_right_panel(
         }
         BotPanelTab::Terminal => {
             let term_lines = build_terminal_lines(state, &cw_id, conv_id, &placement.label);
+            let cw_id_term_wake = cw_id.clone();
             div()
                 .flex()
                 .flex_col()
@@ -1515,6 +1733,7 @@ pub fn render_bot_right_panel(
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .child(
                             div()
                                 .text_xs()
@@ -1522,14 +1741,52 @@ pub fn render_bot_right_panel(
                                 .text_color(theme.ink)
                                 .child("Live terminal"),
                         )
-                        .child(render_test_vm_button(
-                            "bot-panel-term-run-check",
-                            "Run VM check",
-                            true,
-                            test_vm_enabled,
-                            theme,
-                            cx,
-                        )),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .when(is_cloud && cloud_awake, |el| {
+                                    el.child(render_pause_cloud_vm_button(
+                                        "bot-panel-term-pause-btn",
+                                        true,
+                                        cw_id.clone(),
+                                        theme,
+                                        cx,
+                                    ))
+                                })
+                                .when(is_cloud && !cloud_awake, |el| {
+                                    el.child(
+                                        div()
+                                            .id("bot-panel-term-wake-btn")
+                                            .px_2p5()
+                                            .py(px(2.5))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(theme.accent)
+                                            .text_color(theme.accent_ink)
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                this.trigger_wake_cloud_vm(
+                                                    cw_id_term_wake.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Wake now"),
+                                    )
+                                })
+                                .child(render_test_vm_button(
+                                    "bot-panel-term-run-check",
+                                    "Run VM check",
+                                    true,
+                                    test_vm_enabled,
+                                    is_cloud,
+                                    cw_id.clone(),
+                                    theme,
+                                    cx,
+                                )),
+                        ),
                 )
                 .child(
                     div()
