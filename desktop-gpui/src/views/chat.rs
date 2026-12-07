@@ -4,6 +4,10 @@ use crate::api::{
 };
 use crate::avatar::{derive_coworker_bot_dna, embedded_image_for};
 use crate::bot_spawner::SpawnDecision;
+use crate::chat_selection::{
+    format_full_conversation_text, hit_test_chat_text_position, message_display_text,
+    word_char_bounds, ChatTextPos, SelectableMessageText,
+};
 use crate::engines::{
     capabilities_for_model, composer_plus_menu_items, deduplicate_antigravity_models,
     effort_position_in_stops, interpolate_effort_position, normalize_antigravity_base_model,
@@ -30,9 +34,9 @@ use crate::views::approvals::apply_approval_decision;
 use crate::views::bot_panel;
 use crate::views::shell::EignaBotsShell;
 use gpui::{
-    div, ease_out_quint, hsla, img, point, prelude::*, pulsating_between, px, svg, Animation,
-    AnimationExt, AnyElement, BoxShadow, ClipboardItem, Context, ElementId, FontWeight, ObjectFit,
-    Rgba, SharedString,
+    div, ease_out_quint, hsla, img, point, prelude::*, pulsating_between, px, relative, rgba, svg,
+    Animation, AnimationExt, AnyElement, BoxShadow, ClipboardItem, Context, ElementId, FontWeight,
+    Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Rgba, SharedString,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1283,6 +1287,8 @@ fn render_handoff_cards(
 
             div()
                 .w_full()
+                .min_w_0()
+                .flex_shrink_0()
                 .p_3()
                 .rounded(px(14.0))
                 .bg(card_bg)
@@ -1295,6 +1301,7 @@ fn render_handoff_cards(
                 .child(
                     div()
                         .w_full()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -3523,6 +3530,34 @@ pub fn render_chat(
     let has_draft_or_file =
         !state.composer_draft.trim().is_empty() || state.has_composer_attachment();
 
+    // Clear per-frame text layout registry; each SelectableMessageText repopulates during prepaint.
+    shell.chat_text_layouts.borrow_mut().clear();
+    let selection_bg: Hsla = match state.theme_mode {
+        ThemeMode::Dark => rgba(0x5ea8ff47).into(),
+        ThemeMode::Light => rgba(0x5ea8ff38).into(),
+    };
+    let thread_copy_messages: Vec<(String, String)> = messages
+        .iter()
+        .map(|msg| {
+            let safe = sanitize_markdown_links(&msg.content);
+            if msg.role == "user" {
+                ("You".to_string(), safe)
+            } else {
+                let speaker = msg
+                    .sender_bot_id
+                    .as_deref()
+                    .and_then(|sid| state.coworker_by_id(sid).map(|b| b.name.as_str()))
+                    .unwrap_or(cw_name)
+                    .to_string();
+                (speaker, message_display_text(&safe, true))
+            }
+        })
+        .collect();
+    let has_copyable_thread = thread_copy_messages
+        .iter()
+        .any(|(_, t)| !t.trim().is_empty());
+    let thread_is_copied = state.copied_message_id.as_deref() == Some("__chat_thread__");
+
     let message_rows: Vec<_> = messages
         .iter()
         .enumerate()
@@ -3619,42 +3654,69 @@ pub fn render_chat(
                 let user_msg_id_copy = msg.id.clone();
                 let user_is_copied = state.copied_message_id.as_deref() == Some(msg.id.as_str());
 
+                let user_sel_chars = shell.chat_selection.char_range_for_message(
+                    conv_id,
+                    idx,
+                    safe_text.chars().count(),
+                );
+
                 div()
                     .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap_1p5()
                     .child(
-                        div().w_full().flex().justify_end().child(
-                            div()
-                                .max_w(px(CHAT_USER_BUBBLE_MAX_WIDTH))
-                                .px_4()
-                                .py_3()
-                                .rounded(px(16.0))
-                                .bg(theme.surface_2)
-                                .border_1()
-                                .border_color(theme.hairline_subtle)
-                                .text_color(theme.ink)
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .when_some(msg.reply_to.as_ref(), |bubble, quote| {
-                                    bubble.child(render_reply_quote_chip(quote, theme))
-                                })
-                                .when(!user_image_thumbs.is_empty(), |bubble| {
-                                    bubble.child(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .gap_2()
-                                            .children(user_image_thumbs),
-                                    )
-                                })
-                                .when(!safe_text.trim().is_empty(), |bubble| {
-                                    bubble.child(
-                                        div().text_sm().line_height(px(21.0)).child(safe_text),
-                                    )
-                                }),
+                        div().w_full().min_w_0().flex().justify_end().child(
+                            div().max_w(relative(0.86)).min_w_0().child(
+                                div()
+                                    .max_w(px(CHAT_USER_BUBBLE_MAX_WIDTH))
+                                    .min_w_0()
+                                    .px_4()
+                                    .py_3()
+                                    .rounded(px(16.0))
+                                    .bg(theme.surface_2)
+                                    .border_1()
+                                    .border_color(theme.hairline_subtle)
+                                    .text_color(theme.ink)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .when_some(msg.reply_to.as_ref(), |bubble, quote| {
+                                        bubble.child(render_reply_quote_chip(quote, theme))
+                                    })
+                                    .when(!user_image_thumbs.is_empty(), |bubble| {
+                                        bubble.child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .children(user_image_thumbs),
+                                        )
+                                    })
+                                    .when(!safe_text.trim().is_empty(), |bubble| {
+                                        bubble.child(
+                                            div()
+                                                .max_w_full()
+                                                .cursor_text()
+                                                .text_sm()
+                                                .line_height(px(21.0))
+                                                .child(SelectableMessageText::new(
+                                                    idx,
+                                                    &safe_text,
+                                                    false,
+                                                    true,
+                                                    user_sel_chars,
+                                                    theme.ink.into(),
+                                                    theme.ink.into(),
+                                                    theme.surface_3.into(),
+                                                    selection_bg,
+                                                    shell.chat_text_layouts.clone(),
+                                                )),
+                                        )
+                                    }),
+                            ),
                         ),
                     )
                     // Subtle right-aligned Reply & Copy actions below the user bubble
@@ -3781,8 +3843,17 @@ pub fn render_chat(
                         }
                     });
 
+                let warming_fallback_note = state.warming_fallback_notes.get(&msg.id).cloned();
+                let bot_display_chars = message_display_text(&safe_text, true).chars().count();
+                let bot_sel_chars =
+                    shell
+                        .chat_selection
+                        .char_range_for_message(conv_id, idx, bot_display_chars);
+
                 div()
                     .w_full()
+                    .min_w_0()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -3945,15 +4016,45 @@ pub fn render_chat(
                     .when(!handoff_cards.is_empty(), |el| {
                         el.child(div().flex().flex_col().gap_2().children(handoff_cards))
                     })
+                    .when_some(warming_fallback_note, |el, note| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(10.0))
+                                .bg(theme.info_bg)
+                                .border_1()
+                                .border_color(theme.hairline_subtle)
+                                .text_xs()
+                                .line_height(px(17.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.info_ink)
+                                .child(note),
+                        )
+                    })
                     .when(bot_shows_text, |el| {
                         el.child(
                             div()
                                 .w_full()
                                 .min_w_0()
+                                .cursor_text()
                                 .text_sm()
                                 .line_height(px(22.0))
                                 .text_color(theme.ink)
-                                .child(safe_text),
+                                .child(SelectableMessageText::new(
+                                    idx,
+                                    &safe_text,
+                                    true,
+                                    false,
+                                    bot_sel_chars,
+                                    theme.ink.into(),
+                                    theme.info_ink.into(),
+                                    theme.surface_2.into(),
+                                    selection_bg,
+                                    shell.chat_text_layouts.clone(),
+                                )),
                         )
                     })
                     .when_some(msg.generated_media.as_ref(), |el, asset| {
@@ -5469,7 +5570,7 @@ pub fn render_chat(
                 .min_w_0()
                 .overflow_hidden()
                 .flex_shrink_0()
-                .px_4()
+                .px_3()
                 .py_2p5()
                 .border_b_1()
                 .border_color(theme.hairline_subtle)
@@ -5485,7 +5586,7 @@ pub fn render_chat(
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap_1p5()
                         .child(
                             div()
                                 .id("chat-engine-selector-pill")
@@ -5523,7 +5624,7 @@ pub fn render_chat(
                                 .child(
                                     div()
                                         .min_w_0()
-                                        .max_w(px(150.0))
+                                        .max_w(px(116.0))
                                         .truncate()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
@@ -5580,6 +5681,59 @@ pub fn render_chat(
                                 )
                                 .child(div().text_xs().text_color(theme.muted).child("▾")),
                         )
+                        .when(has_copyable_thread, |row| {
+                            let full_thread_text =
+                                format_full_conversation_text(&thread_copy_messages);
+                            row.child(
+                                div()
+                                    .id("chat-copy-thread-btn")
+                                    .h(px(28.0))
+                                    .px_2()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(if thread_is_copied {
+                                        theme.ok_bg
+                                    } else {
+                                        theme.surface_2
+                                    })
+                                    .border_1()
+                                    .border_color(if thread_is_copied {
+                                        theme.ok_ink
+                                    } else {
+                                        theme.line
+                                    })
+                                    .hover(|s| {
+                                        s.bg(theme.surface_3).border_color(theme.line_strong)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if thread_is_copied {
+                                        theme.ok_ink
+                                    } else {
+                                        theme.soft
+                                    })
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            full_thread_text.clone(),
+                                        ));
+                                        this.mark_message_copied(
+                                            "__chat_thread__".to_string(),
+                                            cx,
+                                        );
+                                        this.state.status_banner =
+                                            Some("Copied full conversation.".into());
+                                    }))
+                                    .child(if thread_is_copied {
+                                        "✓ Copied"
+                                    } else {
+                                        "Copy chat"
+                                    }),
+                            )
+                        })
                         .child(
                             div()
                                 .id("chat-right-panel-toggle")
@@ -5661,12 +5815,15 @@ pub fn render_chat(
                     ),
             )
         })
-        // Centered thread column (max 960px)
-        .child(
+        // Centered thread column (max 960px) with full multi-message mouse drag-to-select
+        .child({
+            let conv_for_down = conv_id.to_string();
             div()
                 .id("chat-thread-scroll")
+                .track_focus(&shell.chat_selection_focus)
                 .flex_1()
                 .min_h_0()
+                .min_w_0()
                 .w_full()
                 .overflow_y_scroll()
                 .flex()
@@ -5674,14 +5831,94 @@ pub fn render_chat(
                 .items_center()
                 .px_6()
                 .py_6()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        let entries = this.chat_text_layouts.borrow().clone();
+                        if let Some(pos) = hit_test_chat_text_position(&entries, ev.position, false)
+                        {
+                            this.chat_selection_focus.focus(window);
+                            if ev.click_count >= 3 {
+                                if let Some(entry) =
+                                    entries.iter().find(|e| e.msg_idx == pos.msg_idx)
+                                {
+                                    this.chat_selection.select_range(
+                                        &conv_for_down,
+                                        ChatTextPos {
+                                            msg_idx: pos.msg_idx,
+                                            char_offset: 0,
+                                        },
+                                        ChatTextPos {
+                                            msg_idx: pos.msg_idx,
+                                            char_offset: entry.char_len(),
+                                        },
+                                    );
+                                }
+                            } else if ev.click_count == 2 {
+                                if let Some(entry) =
+                                    entries.iter().find(|e| e.msg_idx == pos.msg_idx)
+                                {
+                                    let (lo, hi) =
+                                        word_char_bounds(&entry.display_text, pos.char_offset);
+                                    this.chat_selection.select_range(
+                                        &conv_for_down,
+                                        ChatTextPos {
+                                            msg_idx: pos.msg_idx,
+                                            char_offset: lo,
+                                        },
+                                        ChatTextPos {
+                                            msg_idx: pos.msg_idx,
+                                            char_offset: hi,
+                                        },
+                                    );
+                                }
+                            } else {
+                                this.chat_selection.start_drag(&conv_for_down, pos);
+                            }
+                            cx.notify();
+                        } else if this.chat_selection.has_selection_for(&conv_for_down)
+                            || this.chat_selection.dragging
+                        {
+                            this.chat_selection.clear();
+                            cx.notify();
+                        }
+                    }),
+                )
+                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
+                    if !this.chat_selection.dragging {
+                        return;
+                    }
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.chat_selection.end_drag();
+                        cx.notify();
+                        return;
+                    }
+                    let entries = this.chat_text_layouts.borrow().clone();
+                    if let Some(pos) = hit_test_chat_text_position(&entries, ev.position, true) {
+                        if this.chat_selection.head != Some(pos) {
+                            this.chat_selection.update_drag(pos);
+                            cx.notify();
+                        }
+                    }
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                        if this.chat_selection.dragging {
+                            this.chat_selection.end_drag();
+                            cx.notify();
+                        }
+                    }),
+                )
                 .child(
                     div()
                         .w_full()
+                        .min_w_0()
                         .max_w(px(CHAT_COLUMN_MAX_WIDTH))
                         .flex()
                         .flex_col()
                         .gap_6()
-                        // Minimal Bot or Group intro
+                        // Minimal Bot or Group intro (explicit w_full + min_w_0 + flex_shrink_0 prevents Taffy collapse)
                         .child(if let Some(group) = active_group {
                             let member_names: Vec<String> = group
                                 .member_bot_ids
@@ -5715,6 +5952,9 @@ pub fn render_chat(
                                 })
                                 .collect();
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .gap_4()
@@ -5735,6 +5975,8 @@ pub fn render_chat(
                                         .gap(px(2.0))
                                         .child(
                                             div()
+                                                .w_full()
+                                                .min_w_0()
                                                 .text_size(px(18.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme.ink)
@@ -5756,6 +5998,9 @@ pub fn render_chat(
                                 .into_any_element()
                         } else {
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .gap_4()
@@ -5793,6 +6038,8 @@ pub fn render_chat(
                                         .gap(px(2.0))
                                         .child(
                                             div()
+                                                .w_full()
+                                                .min_w_0()
                                                 .text_size(px(18.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme.ink)
@@ -5912,7 +6159,15 @@ pub fn render_chat(
                                 None
                             };
                             let skeleton_progress = state.media_gen_progress.as_deref();
-                            el.child(div().flex().flex_col().gap_5().children(message_rows).when(
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_5()
+                                    .children(message_rows)
+                                    .when(
                                 is_carrying_turn,
                                 |el| {
                                     if let Some(ref active_gen) = active_skeleton {
@@ -6319,9 +6574,9 @@ pub fn render_chat(
                                         )
                                 }),
                         ),
-                ),
-        )
-        // Floating bottom Composer pill + optional warming fallback banner + Engine Picker Popover
+                )
+        })
+        // Floating bottom Composer pill + calm background model-waking notice + Engine Picker Popover
         .child(
             div()
                 .w_full()
@@ -6332,8 +6587,8 @@ pub fn render_chat(
                 .px_6()
                 .pt_1()
                 .pb_5()
-                .when_some(state.warming_model_id.clone(), |el, _warming_id| {
-                    let conv_for_fallback = conv_id.to_string();
+                .when_some(state.warming_model_id.clone(), |el, warming_id| {
+                    let waking_name = state.model_display_name(&warming_id);
                     el.child(
                         div()
                             .w_full()
@@ -6341,11 +6596,11 @@ pub fn render_chat(
                             .flex_shrink_0()
                             .mb_2()
                             .px_4()
-                            .py_2p5()
+                            .py_2()
                             .rounded(px(14.0))
-                            .bg(theme.warn_bg)
+                            .bg(theme.info_bg)
                             .border_1()
-                            .border_color(theme.warn_ink)
+                            .border_color(theme.hairline_subtle)
                             .flex()
                             .items_center()
                             .justify_between()
@@ -6357,43 +6612,27 @@ pub fn render_chat(
                                     .text_xs()
                                     .line_height(px(17.0))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.warn_ink)
-                                    .child("Your company model is waking up (~12 min). Switch to Eigna Base to keep working now."),
+                                    .text_color(theme.info_ink)
+                                    .child(format!(
+                                        "Answered with Eigna Base while {waking_name} wakes up in the background. Switching back automatically once ready."
+                                    )),
                             )
                             .child(
                                 div()
-                                    .id("chat-fallback-eigna-base")
+                                    .id("chat-warming-notice-dismiss")
                                     .flex_shrink_0()
-                                    .px_3()
-                                    .py_1()
+                                    .px_2()
+                                    .py(px(2.0))
                                     .rounded_full()
                                     .cursor_pointer()
-                                    .bg(theme.accent)
-                                    .text_color(theme.accent_ink)
                                     .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                        let eigna_acc_id = this
-                                            .state
-                                            .engine_accounts
-                                            .iter()
-                                            .find(|a| {
-                                                a.id == EIGNA_ACCOUNT_ENGINE_ID
-                                                    || a.kind == EngineKind::Eigna
-                                            })
-                                            .map(|a| a.id.clone());
-                                        this.state.set_conversation_engine(
-                                            &conv_for_fallback,
-                                            eigna_acc_id,
-                                            Some(DEFAULT_EIGNA_MODEL_ID.into()),
-                                        );
+                                    .text_color(theme.info_ink)
+                                    .hover(|s| s.bg(theme.surface_2))
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
                                         this.state.warming_model_id = None;
-                                        this.persist_state();
-                                        this.state.status_banner =
-                                            Some("Switched to Eigna Base.".into());
                                         cx.notify();
                                     }))
-                                    .child("Use Eigna Base"),
+                                    .child("×"),
                             ),
                     )
                 })
@@ -7389,6 +7628,32 @@ mod tests {
         assert!(
             bubble_slice[..text_branch_start].contains("user_image_thumbs"),
             "user bubble must keep thumbnail container alongside horizontal text"
+        );
+    }
+
+    #[test]
+    fn bot_and_group_hero_rows_enforce_full_width_non_shrinking_layout_and_zero_12_min_wall() {
+        let src = include_str!("chat.rs");
+        let prod_src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !prod_src.contains("~12 min"),
+            "chat.rs must never show the legacy dead-end warming wall"
+        );
+        // Verify both hero rows set explicit .w_full().min_w_0().flex_shrink_0() before .flex().items_center().gap_4()
+        let hero_anchor = "Minimal Bot or Group intro";
+        let hero_start = prod_src
+            .find(hero_anchor)
+            .expect("hero section anchor must exist");
+        let hero_end = prod_src[hero_start..]
+            .find("Thread messages")
+            .expect("thread messages anchor must exist");
+        let hero_section = &prod_src[hero_start..hero_start + hero_end];
+        let guarded_rows = hero_section
+            .matches(".w_full()\n                                .min_w_0()\n                                .flex_shrink_0()\n                                .flex()\n                                .items_center()\n                                .gap_4()")
+            .count();
+        assert_eq!(
+            guarded_rows, 2,
+            "both Group hero row and Bot hero row must carry w_full + min_w_0 + flex_shrink_0"
         );
     }
 

@@ -402,6 +402,7 @@ pub struct ChatExecutionResult {
     pub routing_receipt: Option<String>,
     pub pending_approval: Option<ApprovalItem>,
     pub warming_model_id: Option<String>,
+    pub warming_fallback_note: Option<String>,
     pub clear_stale_delegation: bool,
     pub handoffs: Vec<BotHandoffEvent>,
     pub acp_transport_kind: Option<String>,
@@ -2017,6 +2018,7 @@ pub fn execute_chat_via_acp<T: AcpTransport>(
                 .or_else(|| req.routing_receipt.clone()),
             pending_approval: None,
             warming_model_id: None,
+            warming_fallback_note: None,
             clear_stale_delegation: false,
             handoffs: Vec::new(),
             acp_transport_kind: None,
@@ -2071,6 +2073,7 @@ pub fn execute_chat_via_acp<T: AcpTransport>(
                 .or_else(|| req.routing_receipt.clone()),
             pending_approval: None,
             warming_model_id: None,
+            warming_fallback_note: None,
             clear_stale_delegation: false,
             handoffs: Vec::new(),
             acp_transport_kind: Some(normalized_acp_transport_kind(report.transport_kind)),
@@ -2113,6 +2116,7 @@ pub fn execute_chat_via_acp<T: AcpTransport>(
         routing_receipt,
         pending_approval: report.pending_approvals.into_iter().next(),
         warming_model_id: None,
+        warming_fallback_note: None,
         clear_stale_delegation: false,
         handoffs,
         acp_transport_kind: Some(acp_kind),
@@ -2171,6 +2175,7 @@ where
                 .or_else(|| req.routing_receipt.clone()),
             pending_approval: None,
             warming_model_id: None,
+            warming_fallback_note: None,
             clear_stale_delegation: false,
             handoffs: Vec::new(),
             acp_transport_kind: None,
@@ -2260,6 +2265,7 @@ where
                 .or_else(|| req.routing_receipt.clone()),
             pending_approval: None,
             warming_model_id: None,
+            warming_fallback_note: None,
             clear_stale_delegation: false,
             handoffs: Vec::new(),
             acp_transport_kind: Some(normalized_acp_transport_kind(report.transport_kind)),
@@ -2300,6 +2306,7 @@ where
         routing_receipt,
         pending_approval: report.pending_approvals.into_iter().next(),
         warming_model_id: turn_meta.warming_model_id,
+        warming_fallback_note: turn_meta.warming_fallback_note,
         clear_stale_delegation: turn_meta.clear_stale_delegation,
         handoffs,
         acp_transport_kind: Some(normalized_acp_transport_kind(report.transport_kind)),
@@ -2670,53 +2677,25 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                             eigna_uri,
                         } => {
                             let url = openai_chat_completions_url(base_url);
-                            let payload = build_eigna_payload(
+                            execute_eigna_chat_with_warming_fallback(
                                 model_id,
+                                eigna_uri.as_deref(),
                                 outbound_system,
                                 outbound_history,
                                 reasoning_effort,
-                            );
-                            let folded_payload = outbound_system.map(|sys| {
-                                build_eigna_payload_folded_system(
-                                    model_id,
-                                    Some(sys),
-                                    outbound_history,
-                                    reasoning_effort,
-                                )
-                            });
-                            let outcome = post_eigna_chat(
-                                &url,
-                                api_key.as_deref(),
-                                session_cookie.as_deref(),
-                                delegation_token.as_deref(),
-                                eigna_uri.as_deref(),
-                                model_id,
-                                &payload,
-                                folded_payload.as_ref(),
-                            )?;
-                            if outcome.model_warming {
-                                return Ok(AcpBotTurnOutput {
-                                    message_chunks: vec![
-                                        "Your company model is waking up (~12 min). Switch to Eigna Base to keep working now.".into(),
-                                    ],
-                                    warming_model_id: Some(model_id.clone()),
-                                    clear_stale_delegation: outcome.cleared_stale_delegation,
-                                    engine_label_override: Some(format!(
-                                        "Eigna · {model_id} (waking)"
-                                    )),
-                                    ..Default::default()
-                                });
-                            }
-                            AcpBotTurnOutput {
-                                thought_chunks: outcome
-                                    .reasoning_content
-                                    .as_deref()
-                                    .map(|rc| split_acp_stream_chunks(rc, 240))
-                                    .unwrap_or_default(),
-                                message_chunks: split_acp_stream_chunks(&outcome.reply, 240),
-                                clear_stale_delegation: outcome.cleared_stale_delegation,
-                                ..Default::default()
-                            }
+                                |call_model_id, call_uri, call_payload, call_folded| {
+                                    post_eigna_chat(
+                                        &url,
+                                        api_key.as_deref(),
+                                        session_cookie.as_deref(),
+                                        delegation_token.as_deref(),
+                                        call_uri,
+                                        call_model_id,
+                                        call_payload,
+                                        call_folded,
+                                    )
+                                },
+                            )?
                         }
                         ExecutionTarget::OpenAiCompat {
                             endpoint,
@@ -2901,6 +2880,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
             routing_receipt: prepared.blocked_receipt.or(req.routing_receipt),
             pending_approval: None,
             warming_model_id: None,
+            warming_fallback_note: None,
             clear_stale_delegation: false,
             handoffs: Vec::new(),
             acp_transport_kind: None,
@@ -2935,6 +2915,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
             routing_receipt: receipt,
             pending_approval: None,
             warming_model_id: None,
+            warming_fallback_note: None,
             clear_stale_delegation: false,
             handoffs: Vec::new(),
             acp_transport_kind: None,
@@ -2950,6 +2931,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
             routing_receipt: receipt,
             pending_approval: None,
             warming_model_id: None,
+            warming_fallback_note: None,
             clear_stale_delegation: false,
             handoffs: Vec::new(),
             acp_transport_kind: None,
@@ -2974,6 +2956,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 routing_receipt: receipt,
                 pending_approval: out.pending_approval,
                 warming_model_id: None,
+                warming_fallback_note: None,
                 clear_stale_delegation: false,
                 handoffs: Vec::new(),
                 acp_transport_kind: None,
@@ -3044,6 +3027,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 routing_receipt: receipt,
                 pending_approval: None,
                 warming_model_id: None,
+                warming_fallback_note: None,
                 clear_stale_delegation: false,
                 handoffs,
                 acp_transport_kind: None,
@@ -3345,6 +3329,110 @@ impl BotAcpBroker {
             }
         }
     }
+}
+
+/// Builds an unobtrusive status note when `Eigna Base` seamlessly answers a turn while a
+/// company or specialist model wakes up in the background.
+pub fn format_warming_fallback_note(model_display_name: &str) -> String {
+    let trimmed = model_display_name.trim();
+    let label = if trimmed.is_empty() {
+        "your company model"
+    } else {
+        trimmed
+    };
+    format!(
+        "Answered with Eigna Base while {label} wakes up in the background. Switching back automatically once ready."
+    )
+}
+
+/// Calls an Eigna API model and, whenever a company/custom model returns `503 serving_warming`
+/// (`model_warming == true`), immediately runs an automatic transparent fallback turn on
+/// `eigna-base` with the exact same prompt and history so the user never hits a dead-end wall.
+fn execute_eigna_chat_with_warming_fallback<F>(
+    model_id: &str,
+    eigna_uri: Option<&str>,
+    outbound_system: Option<&str>,
+    outbound_history: &[ChatMessage],
+    reasoning_effort: ReasoningEffort,
+    mut post_fn: F,
+) -> Result<AcpBotTurnOutput, String>
+where
+    F: FnMut(&str, Option<&str>, &Value, Option<&Value>) -> Result<EignaChatPostOutcome, String>,
+{
+    let payload = build_eigna_payload(
+        model_id,
+        outbound_system,
+        outbound_history,
+        reasoning_effort,
+    );
+    let folded_payload = outbound_system.map(|sys| {
+        build_eigna_payload_folded_system(model_id, Some(sys), outbound_history, reasoning_effort)
+    });
+    let outcome = post_fn(model_id, eigna_uri, &payload, folded_payload.as_ref())?;
+    if !outcome.model_warming {
+        return Ok(AcpBotTurnOutput {
+            thought_chunks: outcome
+                .reasoning_content
+                .as_deref()
+                .map(|rc| split_acp_stream_chunks(rc, 240))
+                .unwrap_or_default(),
+            message_chunks: split_acp_stream_chunks(&outcome.reply, 240),
+            clear_stale_delegation: outcome.cleared_stale_delegation,
+            ..Default::default()
+        });
+    }
+
+    if model_id.eq_ignore_ascii_case(DEFAULT_EIGNA_MODEL_ID) {
+        return Err("Eigna Base is temporarily starting up. Please retry in a moment.".into());
+    }
+
+    let fallback_payload = build_eigna_payload(
+        DEFAULT_EIGNA_MODEL_ID,
+        outbound_system,
+        outbound_history,
+        reasoning_effort,
+    );
+    let fallback_folded = outbound_system.map(|sys| {
+        build_eigna_payload_folded_system(
+            DEFAULT_EIGNA_MODEL_ID,
+            Some(sys),
+            outbound_history,
+            reasoning_effort,
+        )
+    });
+    let fallback_uri = Some("eigna://base/eigna-base");
+    let fallback = post_fn(
+        DEFAULT_EIGNA_MODEL_ID,
+        fallback_uri,
+        &fallback_payload,
+        fallback_folded.as_ref(),
+    )
+    .map_err(|err| {
+        format!(
+            "{model_id} is waking up in the background, and automatic fallback to Eigna Base failed ({err}). Check your connection or sign in again."
+        )
+    })?;
+
+    if fallback.model_warming {
+        return Err(format!(
+            "{model_id} is waking up in the background and Eigna Base is temporarily busy. Please retry in a moment."
+        ));
+    }
+
+    Ok(AcpBotTurnOutput {
+        thought_chunks: fallback
+            .reasoning_content
+            .as_deref()
+            .map(|rc| split_acp_stream_chunks(rc, 240))
+            .unwrap_or_default(),
+        message_chunks: split_acp_stream_chunks(&fallback.reply, 240),
+        warming_model_id: Some(model_id.to_string()),
+        warming_fallback_note: Some(format_warming_fallback_note(model_id)),
+        clear_stale_delegation: outcome.cleared_stale_delegation
+            || fallback.cleared_stale_delegation,
+        engine_label_override: Some(format!("Eigna Base · {model_id} waking")),
+        ..Default::default()
+    })
 }
 
 struct EignaChatPostOutcome {
@@ -7631,5 +7719,155 @@ mod tests {
             out.generated_media.as_ref().map(|a| a.path.as_str()),
             Some("/tmp/studio-test.mp4")
         );
+    }
+
+    #[test]
+    fn warming_company_model_auto_falls_back_to_eigna_base_preserving_bot_pin() {
+        let mut state = crate::state::AppState::bootstrap();
+        state.set_coworker_engine(
+            "cw-general",
+            Some(crate::state::EIGNA_ACCOUNT_ENGINE_ID.into()),
+            Some("acme-legal-v3".into()),
+        );
+        let history = vec![ChatMessage {
+            id: "u1".into(),
+            role: "user".into(),
+            content: "Draft a concise NDA summary.".into(),
+            timestamp: "15:00".into(),
+            engine_label: None,
+            routing_receipt: None,
+            reasoning_content: None,
+            handoffs: Vec::new(),
+            sender_bot_id: None,
+            generated_media: None,
+            attached_image_paths: Vec::new(),
+            reply_to: None,
+        }];
+
+        let mut called_models: Vec<(String, Option<String>)> = Vec::new();
+        let req = ChatExecutionRequest {
+            target: ExecutionTarget::EignaApi {
+                base_url: "https://api.eigna.ai".into(),
+                api_key: Some("eigna_test".into()),
+                session_cookie: None,
+                delegation_token: None,
+                model_id: "acme-legal-v3".into(),
+                eigna_uri: Some("eigna://org/acme/model/acme-legal-v3".into()),
+            },
+            system_prompt: Some("You are Legal Bot.".into()),
+            history: history.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            eigna_only_mode: true,
+            restore_token_map: Vec::new(),
+            routing_receipt: None,
+            reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
+            coworker_id: Some("cw-general".into()),
+            workspace_cwd: None,
+            plugin_mcp_servers: Vec::new(),
+            sandbox_mode: SandboxRuntimeMode::LocalFree,
+            cloud_quota: None,
+            sandbox_endpoint: None,
+            cloud_vm_context: None,
+        };
+
+        let result = execute_bot_turn_via_pq_acp_with_backend(
+            &req,
+            |_input, outbound_system, outbound_history, _cancel| {
+                execute_eigna_chat_with_warming_fallback(
+                    "acme-legal-v3",
+                    Some("eigna://org/acme/model/acme-legal-v3"),
+                    outbound_system,
+                    outbound_history,
+                    ReasoningEffort::Medium,
+                    |model_id, uri, payload, _folded| {
+                        called_models.push((model_id.to_string(), uri.map(str::to_string)));
+                        assert_eq!(payload["model"], model_id);
+                        if model_id == "acme-legal-v3" {
+                            // Simulates HTTP 503 serving_warming from the gateway.
+                            assert!(is_model_warming_response(
+                                503,
+                                r#"{"error":{"code":"model_not_ready","missing":["serving_warming"]}}"#,
+                            ));
+                            Ok(EignaChatPostOutcome {
+                                reply: String::new(),
+                                reasoning_content: None,
+                                model_warming: true,
+                                cleared_stale_delegation: false,
+                            })
+                        } else {
+                            assert_eq!(model_id, DEFAULT_EIGNA_MODEL_ID);
+                            assert_eq!(uri, Some("eigna://base/eigna-base"));
+                            Ok(EignaChatPostOutcome {
+                                reply: "Here is the concise mutual NDA summary.".into(),
+                                reasoning_content: None,
+                                model_warming: false,
+                                cleared_stale_delegation: false,
+                            })
+                        }
+                    },
+                )
+            },
+        )
+        .expect("warming fallback turn must succeed transparently");
+
+        assert_eq!(called_models.len(), 2);
+        assert_eq!(called_models[0].0, "acme-legal-v3");
+        assert_eq!(called_models[1].0, DEFAULT_EIGNA_MODEL_ID);
+        assert_eq!(result.reply, "Here is the concise mutual NDA summary.");
+        assert_eq!(result.warming_model_id.as_deref(), Some("acme-legal-v3"));
+        let note = result
+            .warming_fallback_note
+            .as_deref()
+            .expect("must attach fallback status note");
+        assert!(note.contains("Answered with Eigna Base while acme-legal-v3 wakes up"));
+        assert!(!note.contains("12 min"));
+        assert!(!result.reply.contains("12 min"));
+        // Bot's configured model stays pinned to the company model!
+        assert_eq!(
+            state.coworker_selected_model_id("cw-general"),
+            Some("acme-legal-v3")
+        );
+    }
+
+    #[test]
+    fn warming_fallback_returns_actionable_error_without_12_min_when_eigna_base_also_fails() {
+        let history = vec![ChatMessage {
+            id: "u1".into(),
+            role: "user".into(),
+            content: "Hello".into(),
+            timestamp: "15:01".into(),
+            engine_label: None,
+            routing_receipt: None,
+            reasoning_content: None,
+            handoffs: Vec::new(),
+            sender_bot_id: None,
+            generated_media: None,
+            attached_image_paths: Vec::new(),
+            reply_to: None,
+        }];
+        let err = execute_eigna_chat_with_warming_fallback(
+            "acme-legal-v3",
+            None,
+            None,
+            &history,
+            ReasoningEffort::Low,
+            |model_id, _uri, _payload, _folded| {
+                if model_id == "acme-legal-v3" {
+                    Ok(EignaChatPostOutcome {
+                        reply: String::new(),
+                        reasoning_content: None,
+                        model_warming: true,
+                        cleared_stale_delegation: false,
+                    })
+                } else {
+                    Err("HTTP 401: session expired".into())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("acme-legal-v3"));
+        assert!(err.contains("Eigna Base"));
+        assert!(!err.contains("12 min"));
     }
 }

@@ -12,14 +12,20 @@ use crate::bot_spawner::{
     SpecialistModelCreationRequest,
 };
 use crate::bot_sync::{
-    merge_synced_bots_snapshot, pull_and_reconcile_bot_sync, push_bot_sync_with_retry,
-    BotSyncSnapshot,
+    merge_synced_bots_snapshot, pull_and_reconcile_bot_sync, pull_bot_sync_if_newer,
+    push_bot_sync_with_retry, BotSyncSnapshot,
+};
+use crate::chat_selection::{
+    extract_selected_conversation_text, hit_test_chat_text_position, message_display_text,
+    select_all_conversation_bounds, ChatSelectionState, ChatTextLayoutRegistry,
 };
 use crate::cloud_vms::{
-    exec_cloud_vm, format_cloud_vm_exec_output, is_forbidden_cloud_vm_model, list_cloud_vms,
-    pause_cloud_vm, provision_cloud_vm, wake_cloud_vm, CloudGatewayAuth, CloudVmError,
-    CloudVmRemotePowerState, CreateCloudVmPayload, CYBERSECURITY_CLOUD_BLOCKED_MSG,
-    DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS, DEFAULT_CLOUD_VM_TEST_CMD,
+    decode_screen_base64_to_render_image, exec_cloud_vm, fetch_cloud_vm_screen,
+    format_cloud_vm_exec_output, is_forbidden_cloud_vm_model, list_cloud_vm_files, list_cloud_vms,
+    normalize_browser_url, pause_cloud_vm, provision_cloud_vm, run_cloud_vm_terminal,
+    send_cloud_vm_input, wake_cloud_vm, CloudGatewayAuth, CloudVmError, CloudVmFileEntry,
+    CloudVmInputPayload, CloudVmRemotePowerState, CloudVmScreenResponse, CreateCloudVmPayload,
+    CYBERSECURITY_CLOUD_BLOCKED_MSG, DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS, DEFAULT_CLOUD_VM_TEST_CMD,
 };
 use crate::cross_harness_learning::{
     append_observation_jsonl, capture_external_harness_turn, clear_observations_jsonl,
@@ -57,9 +63,9 @@ use crate::router::{route_turn, RouteRequest};
 use crate::state::{
     active_cloud_plan_badge_label, asset_skeleton_kind_for, cloud_subscribe_url,
     coworker_uses_cybersecurity_model, directives_require_bots_sync, initials_for_name,
-    sidebar_profile_lines, ActiveMediaGeneration, AppState, AssetSkeletonKind, CloudPlanTier,
-    CloudVmPowerState, EignaSignInState, PlannedBotAcpDelegation, QuotaError, Route,
-    SandboxRuntimeMode, SettingsTab,
+    sidebar_bot_host_tag, sidebar_profile_lines, ActiveMediaGeneration, AppState,
+    AssetSkeletonKind, BotPanelTab, CloudPlanTier, CloudVmPowerState, EignaSignInState,
+    PlannedBotAcpDelegation, QuotaError, Route, SandboxRuntimeMode, SettingsTab,
 };
 use crate::storage::{
     default_config_dir, export_encrypted_backup, issue_and_store_hq_entitlement,
@@ -75,7 +81,9 @@ use crate::vault_sync::{
     sanitize_vault_record_id, sync_encrypted_record_to_gateway, sync_local_public_key_to_gateway,
 };
 use crate::views::{
-    approvals, chat, coworkers, forge, home, models, onboarding, routines, settings,
+    approvals, chat, coworkers, forge, home, models, onboarding,
+    plan_badge::{render_plan_badge, PlanBadgeHoverState, PlanBadgeSize},
+    routines, settings,
 };
 use crate::vm_runtime::{
     exec_in_shared_vm, humanize_vm_runtime_error, inspect_shared_vm, reset_shared_vm,
@@ -86,12 +94,15 @@ use crate::zk_data::{
 };
 use base64::Engine as _;
 use gpui::{
-    div, img, prelude::*, px, rgba, svg, AnyElement, ClipboardItem, Context, Entity, FocusHandle,
-    Focusable, FontWeight, IntoElement, KeyDownEvent, ObjectFit, PathPromptOptions, Render,
-    RenderImage, Rgba, SharedString, Subscription, Window,
+    div, img, prelude::*, px, rgba, svg, AnyElement, Bounds, ClipboardItem, Context, Entity,
+    FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Render, RenderImage, Rgba, SharedString,
+    Subscription, Window,
 };
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -143,6 +154,30 @@ impl InlineVideoFrameCache {
     }
 }
 
+/// Ephemeral GPU-ready live framebuffer state for a Bot's isolated Cloud microVM screen.
+#[derive(Default)]
+pub struct CloudVmLiveScreenState {
+    pub frame: Option<Arc<RenderImage>>,
+    pub width: u32,
+    pub height: u32,
+    pub url: String,
+    pub title: String,
+    pub cwd: String,
+    pub has_browser: bool,
+    pub has_terminal: bool,
+    pub loading: bool,
+    pub last_error: Option<String>,
+}
+
+/// Ephemeral remote directory listing for a Bot's isolated Cloud microVM `Files` tab.
+#[derive(Clone, Default)]
+pub struct CloudVmLiveFilesState {
+    pub path: String,
+    pub entries: Vec<CloudVmFileEntry>,
+    pub loading: bool,
+    pub last_error: Option<String>,
+}
+
 pub struct EignaBotsShell {
     pub state: AppState,
     pub secrets: SecretStore,
@@ -165,11 +200,25 @@ pub struct EignaBotsShell {
     pub settings_markets_mcp_input: Entity<TextInput>,
     pub vm_ssh_host_input: Entity<TextInput>,
     pub create_group_name_input: Entity<TextInput>,
+    // Live Cloud microVM desktop controls (`Screen` URL bar, `Terminal` input, `Take over` focus & framebuffers)
+    pub vm_url_input: Entity<TextInput>,
+    pub vm_terminal_input: Entity<TextInput>,
+    pub vm_screen_focus: FocusHandle,
+    pub vm_screen_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub vm_screens: HashMap<String, CloudVmLiveScreenState>,
+    pub vm_files: HashMap<String, CloudVmLiveFilesState>,
+    // Full-conversation drag-to-select state & per-frame painted text layout registry
+    pub chat_selection: ChatSelectionState,
+    pub chat_selection_focus: FocusHandle,
+    pub chat_text_layouts: ChatTextLayoutRegistry,
+    // Metallic plan badge hover/pointer sheen tracking (0% idle CPU)
+    plan_badge_hovers: HashMap<String, PlanBadgeHoverState>,
+    plan_badge_anim_running: bool,
     // Pre-decoded BGRA GPU frame cache for zero-flicker inline video playback
     pub(crate) inline_video_cache: InlineVideoFrameCache,
     // Synchronized native audio player with RAII Drop cleanup for inline MP4 playback
     pub(crate) video_audio: crate::video_audio::VideoAudioController,
-    // Active execution, live Bot-to-Bot ACP delegations, auto-updater & browser sign-in tracking
+    // Active execution, live Bot-to-Bot ACP delegations, auto-updater, warming poll & live sync tracking
     active_run_cancel: Option<Arc<AtomicBool>>,
     active_run_id: u64,
     active_delegation_cancels: Vec<Arc<AtomicBool>>,
@@ -178,6 +227,9 @@ pub struct EignaBotsShell {
     update_download_cancel: Option<Arc<AtomicBool>>,
     update_download_run_id: u64,
     revealed_secret_run_id: u64,
+    vm_screen_poll_run_id: u64,
+    warming_poll_run_id: u64,
+    live_bot_sync_loop_started: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -470,7 +522,7 @@ impl EignaBotsShell {
                 TextInputEvent::ImagePasted(payload) => {
                     this.handle_composer_image_pasted(payload.clone(), cx);
                 }
-                TextInputEvent::Blur => {}
+                TextInputEvent::Blur | TextInputEvent::HistoryUp | TextInputEvent::HistoryDown => {}
             }),
         );
 
@@ -486,7 +538,7 @@ impl EignaBotsShell {
                 TextInputEvent::ImagePasted(payload) => {
                     this.handle_composer_image_pasted(payload.clone(), cx);
                 }
-                TextInputEvent::Blur => {}
+                TextInputEvent::Blur | TextInputEvent::HistoryUp | TextInputEvent::HistoryDown => {}
             }),
         );
 
@@ -501,7 +553,10 @@ impl EignaBotsShell {
                     routines::evaluate_routine_input(&mut this.state);
                     cx.notify();
                 }
-                TextInputEvent::Blur | TextInputEvent::ImagePasted(_) => {}
+                TextInputEvent::Blur
+                | TextInputEvent::ImagePasted(_)
+                | TextInputEvent::HistoryUp
+                | TextInputEvent::HistoryDown => {}
             }),
         );
 
@@ -518,6 +573,68 @@ impl EignaBotsShell {
                 }
             }),
         );
+
+        let vm_url_input = cx.new(|cx| {
+            TextInput::new("vm-url-input", "https://...", cx)
+                .borderless(true)
+                .compact(true)
+                .min_height(24.0)
+        });
+        let vm_terminal_input = cx.new(|cx| {
+            TextInput::new("vm-terminal-input", "Run a command in /workspace...", cx)
+                .borderless(true)
+                .compact(true)
+                .min_height(26.0)
+        });
+        let vm_screen_focus = cx.focus_handle();
+        let chat_selection_focus = cx.focus_handle();
+
+        subscriptions.push(cx.subscribe(&vm_url_input, |this, _, event, cx| {
+            if let TextInputEvent::Submit(_) = event {
+                let bot_id = this.active_bot_id_for_panel();
+                this.trigger_navigate_cloud_vm_url(bot_id, cx);
+            }
+        }));
+
+        subscriptions.push(cx.subscribe(&vm_terminal_input, |this, _, event, cx| {
+            let bot_id = this.active_bot_id_for_panel();
+            match event {
+                TextInputEvent::Submit(cmd) => {
+                    let trimmed = cmd.trim().to_string();
+                    if !trimmed.is_empty() {
+                        this.vm_terminal_input.update(cx, |i, cx| i.clear(cx));
+                        this.trigger_run_cloud_vm_terminal_command(bot_id, trimmed, cx);
+                    }
+                }
+                TextInputEvent::HistoryUp => {
+                    if let Some(prev) = this
+                        .state
+                        .cloud_vm_terminals
+                        .entry(bot_id)
+                        .or_default()
+                        .navigate_history(true)
+                    {
+                        this.vm_terminal_input
+                            .update(cx, |i, cx| i.set_text(prev, cx));
+                    }
+                }
+                TextInputEvent::HistoryDown => {
+                    if let Some(next) = this
+                        .state
+                        .cloud_vm_terminals
+                        .entry(bot_id)
+                        .or_default()
+                        .navigate_history(false)
+                    {
+                        this.vm_terminal_input
+                            .update(cx, |i, cx| i.set_text(next, cx));
+                    }
+                }
+                TextInputEvent::Changed(_)
+                | TextInputEvent::ImagePasted(_)
+                | TextInputEvent::Blur => {}
+            }
+        }));
 
         let mut shell = Self {
             state,
@@ -540,6 +657,17 @@ impl EignaBotsShell {
             settings_markets_mcp_input,
             vm_ssh_host_input,
             create_group_name_input,
+            vm_url_input,
+            vm_terminal_input,
+            vm_screen_focus,
+            vm_screen_bounds: Rc::new(RefCell::new(None)),
+            vm_screens: HashMap::new(),
+            vm_files: HashMap::new(),
+            chat_selection: ChatSelectionState::default(),
+            chat_selection_focus,
+            chat_text_layouts: Rc::new(RefCell::new(Vec::new())),
+            plan_badge_hovers: HashMap::new(),
+            plan_badge_anim_running: false,
             inline_video_cache: InlineVideoFrameCache::default(),
             video_audio: crate::video_audio::VideoAudioController::new(),
             active_run_cancel: None,
@@ -550,10 +678,13 @@ impl EignaBotsShell {
             update_download_cancel: None,
             update_download_run_id: 0,
             revealed_secret_run_id: 0,
+            vm_screen_poll_run_id: 0,
+            warming_poll_run_id: 0,
+            live_bot_sync_loop_started: false,
             _subscriptions: subscriptions,
         };
 
-        // Kick off real background discovery and silent update check on launch.
+        // Kick off real background discovery, silent update check, and live cross-device sync loop.
         shell.trigger_local_engine_scan(cx);
         shell.trigger_local_session_scan(cx);
         shell.trigger_server_health_check(cx);
@@ -563,6 +694,7 @@ impl EignaBotsShell {
             shell.trigger_inspect_shared_vm(cx);
             shell.trigger_register_zk_public_key(cx);
             shell.trigger_sync_devices(false, cx);
+            shell.start_live_bot_sync_loop(cx);
         }
 
         shell
@@ -592,13 +724,40 @@ impl EignaBotsShell {
             memberships: Vec::new(),
         });
         state.hq_entitlement_verified = true;
+        state.sync_cloud_plan_from_session(Some(CloudPlanTier::Unlimited));
         if let Some(theme) = parse_start_theme() {
             state.theme_mode = theme;
         }
         cx.set_global(state.theme_mode);
 
+        let scenario = std::env::var("EIGNA_BOTS_FIXTURE_SCENARIO")
+            .unwrap_or_else(|_| "default".into())
+            .to_ascii_lowercase();
+
+        // Add a peer device (`MacBook Air`) so sidebar Bot host tags demonstrate Local, Peer, and Cloud VM.
+        state
+            .workspace_devices
+            .push(crate::devices::WorkspaceDevice {
+                device_id: "dev-macbook-air-fx".into(),
+                hostname: "macbook-air.local".into(),
+                display_name: "MacBook Air".into(),
+                os: "macos".into(),
+                arch: "aarch64".into(),
+                device_kind: crate::devices::DeviceKind::Mac,
+                iroh_node_id: "iroh-air-fx".into(),
+                tailscale_ip: Some("100.64.0.12".into()),
+                lan_ip: Some("192.168.1.44".into()),
+                pq_pubkey_fingerprint: "pqfp-air-fx".into(),
+                hosted_bot_ids: vec!["cw-coding-fixture".into()],
+                online: true,
+                last_seen_at: "Just now".into(),
+                is_current_device: false,
+            });
+
         let lead_id = state.coworkers[0].id.clone();
         let lead_name = state.coworkers[0].name.clone();
+        state.coworkers[0].responsibilities =
+            vec!["Runs tasks, spawns specialist Bots and Groups".into()];
         state.coworkers.push(CoWorker {
             id: "cw-coding-fixture".into(),
             name: "Coding Bot".into(),
@@ -614,7 +773,7 @@ impl EignaBotsShell {
             speed_tier: SpeedTier::Standard,
             runtime_mode: SandboxRuntimeMode::LocalFree,
             cloud_vm_state: CloudVmPowerState::LocalOnly,
-            host_device_id: None,
+            host_device_id: Some("dev-macbook-air-fx".into()),
             is_orchestrator: false,
             pinned: true,
         });
@@ -638,116 +797,334 @@ impl EignaBotsShell {
             pinned: true,
         });
 
-        let group_res = state.create_bot_group(
-            "ACP Release Crew".into(),
-            vec![
-                lead_id.clone(),
-                "cw-coding-fixture".into(),
-                "cw-cloud-fixture".into(),
-            ],
+        let mut vm_screens: HashMap<String, CloudVmLiveScreenState> = HashMap::new();
+        let mut vm_files: HashMap<String, CloudVmLiveFilesState> = HashMap::new();
+        let mut plan_badge_hovers: HashMap<String, PlanBadgeHoverState> = HashMap::new();
+        let mut chat_selection = ChatSelectionState::default();
+
+        // Synthesize a crisp 640x360 Chromium browser desktop preview image (BGRA RenderImage) for fixture mode.
+        let synthetic_browser_frame = {
+            let mut img_buf = image::RgbaImage::new(640, 360);
+            for (x, y, px_rgba) in img_buf.enumerate_pixels_mut() {
+                if y < 34 {
+                    // Dark browser chrome bar
+                    *px_rgba = image::Rgba([0x18, 0x1D, 0x28, 0xFF]);
+                } else if y < 36 {
+                    // Hairline divider
+                    *px_rgba = image::Rgba([0x33, 0x41, 0x55, 0xFF]);
+                } else if y > 82 && y < 148 && x > 48 && x < 592 {
+                    // Hero banner card with Eigna purple -> blue gradient
+                    let t = (x - 48) as f32 / 544.0;
+                    let r = (0x2B as f32 * (1.0 - t) + 0x1A as f32 * t) as u8;
+                    let g = (0x22 as f32 * (1.0 - t) + 0x3A as f32 * t) as u8;
+                    let b = (0x5C as f32 * (1.0 - t) + 0x6E as f32 * t) as u8;
+                    *px_rgba = image::Rgba([r, g, b, 0xFF]);
+                } else if y > 170 && y < 316 && ((x > 48 && x < 308) || (x > 332 && x < 592)) {
+                    // Two crisp dashboard content cards
+                    *px_rgba = image::Rgba([0x16, 0x1B, 0x26, 0xFF]);
+                } else {
+                    *px_rgba = image::Rgba([0x0D, 0x11, 0x19, 0xFF]);
+                }
+            }
+            // Traffic-light dots in browser chrome
+            for (cx_dot, col) in [
+                (18u32, [0xEF, 0x44, 0x44, 0xFF]),
+                (34u32, [0xF5, 0x9E, 0x0B, 0xFF]),
+                (50u32, [0x22, 0xC5, 0x5E, 0xFF]),
+            ] {
+                for dy in 12..22 {
+                    for dx in (cx_dot - 5)..(cx_dot + 5) {
+                        img_buf.put_pixel(dx, dy, image::Rgba(col));
+                    }
+                }
+            }
+            // Convert RGBA -> BGRA for GPUI RenderImage
+            for px_c in img_buf.chunks_exact_mut(4) {
+                px_c.swap(0, 2);
+            }
+            Arc::new(RenderImage::new(vec![image::Frame::new(img_buf)]))
+        };
+
+        vm_screens.insert(
+            "cw-cloud-fixture".into(),
+            CloudVmLiveScreenState {
+                frame: Some(synthetic_browser_frame),
+                width: 1280,
+                height: 720,
+                url: "https://app.eigna.ai/models".into(),
+                title: "Eigna Control Plane · Chromium".into(),
+                cwd: "/workspace".into(),
+                has_browser: true,
+                has_terminal: true,
+                loading: false,
+                last_error: None,
+            },
         );
-        let conv_id = group_res
-            .ok()
-            .and_then(|g| g.active_conversation_id)
-            .unwrap_or_else(|| state.selected_conversation_id.clone());
+        vm_files.insert(
+            "cw-cloud-fixture".into(),
+            CloudVmLiveFilesState {
+                path: "/workspace".into(),
+                entries: vec![
+                    CloudVmFileEntry {
+                        name: "src".into(),
+                        is_dir: true,
+                        size: 0,
+                    },
+                    CloudVmFileEntry {
+                        name: "Cargo.toml".into(),
+                        is_dir: false,
+                        size: 1_842,
+                    },
+                    CloudVmFileEntry {
+                        name: "launch_notes.md".into(),
+                        is_dir: false,
+                        size: 4_620,
+                    },
+                ],
+                loading: false,
+                last_error: None,
+            },
+        );
+        state.cloud_vm_terminals.insert(
+            "cw-cloud-fixture".into(),
+            crate::state::CloudVmTerminalSession {
+                cwd: "/workspace".into(),
+                entries: vec![
+                    crate::state::CloudVmTerminalLogEntry {
+                        prompt_cwd: "/workspace".into(),
+                        command: "ls -la && python3 --version".into(),
+                        stdout: "drwxr-xr-x src\n-rw-r--r-- Cargo.toml\n-rw-r--r-- launch_notes.md\nPython 3.12.7".into(),
+                        stderr: String::new(),
+                        exit_code: 0,
+                        duration_ms: 34,
+                    },
+                    crate::state::CloudVmTerminalLogEntry {
+                        prompt_cwd: "/workspace".into(),
+                        command: "git status -s".into(),
+                        stdout: " M src/main.rs\n?? launch_notes.md".into(),
+                        stderr: String::new(),
+                        exit_code: 0,
+                        duration_ms: 19,
+                    },
+                ],
+                history: vec![
+                    "ls -la && python3 --version".into(),
+                    "git status -s".into(),
+                ],
+                history_cursor: None,
+                running: false,
+            },
+        );
+
+        let conv_id = if scenario == "bot-narrow"
+            || scenario == "cloud-screen"
+            || scenario == "cloud-terminal"
+            || scenario == "cloud-files"
+            || scenario == "hover-unlimited"
+        {
+            if scenario == "cloud-screen"
+                || scenario == "cloud-terminal"
+                || scenario == "cloud-files"
+            {
+                state.selected_coworker_id = "cw-cloud-fixture".into();
+                state.active_group_id = None;
+                state.right_panel_open = true;
+                state.right_panel_tab = match scenario.as_str() {
+                    "cloud-terminal" => BotPanelTab::Terminal,
+                    "cloud-files" => BotPanelTab::Files,
+                    _ => BotPanelTab::Screen,
+                };
+                if scenario == "cloud-screen" {
+                    state.right_panel_takeover = true;
+                }
+                state.create_conversation("cw-cloud-fixture", Some("Cloud Runner".into()))
+            } else {
+                state.selected_coworker_id = lead_id.clone();
+                state.active_group_id = None;
+                state.right_panel_open = true;
+                state.right_panel_tab = BotPanelTab::Screen;
+                state.selected_conversation_id.clone()
+            }
+        } else {
+            let group_res = state.create_bot_group(
+                "ACP Release Crew".into(),
+                vec![
+                    lead_id.clone(),
+                    "cw-coding-fixture".into(),
+                    "cw-cloud-fixture".into(),
+                ],
+            );
+            group_res
+                .ok()
+                .and_then(|g| g.active_conversation_id)
+                .unwrap_or_else(|| state.selected_conversation_id.clone())
+        };
+
         if std::env::var("EIGNA_BOTS_FIXTURE_PANEL").as_deref() == Ok("0") {
             state.right_panel_open = false;
         }
         state.selected_conversation_id = conv_id.clone();
-        state.route = Route::Chat;
+        if scenario == "badges-showcase" {
+            state.route = Route::Settings;
+            state.settings_tab = SettingsTab::General;
+        } else {
+            state.route = Route::Chat;
+        }
 
-        state.messages_by_conversation.insert(
-            conv_id.clone(),
-            vec![
-                ChatMessage {
-                    id: "fx-1".into(),
-                    role: "user".into(),
-                    content: "Audit the PQ envelope transport and verify the Cloud microVM workspace check.".into(),
-                    timestamp: "14:20".into(),
-                    engine_label: None,
-                    routing_receipt: None,
-                    reasoning_content: None,
-                    handoffs: Vec::new(),
-                    sender_bot_id: None,
-                    generated_media: None,
-                    attached_image_paths: Vec::new(),
-                    reply_to: None,
+        if scenario == "hover-unlimited" {
+            plan_badge_hovers.insert(
+                "sidebar-plan-badge".into(),
+                PlanBadgeHoverState {
+                    hovered: true,
+                    hover_x: 0.62,
+                    hover_y: 0.35,
+                    phase: 0.38,
                 },
-                ChatMessage {
-                    id: "fx-2".into(),
-                    role: "assistant".into(),
-                    content: "Delegating the PQ-TLS transport audit to Coding Bot and workspace microVM check to Cloud Runner live over ACP v1.".into(),
-                    timestamp: "14:20".into(),
-                    engine_label: Some("Eigna API · eigna-base".into()),
-                    routing_receipt: Some("ACP (eigna-pq-acp) -> Eigna PQ channel".into()),
-                    reasoning_content: None,
-                    handoffs: vec![
-                        BotHandoffEvent {
-                            id: "fx-h-1".into(),
-                            from_bot_id: lead_id.clone(),
-                            from_bot_name: lead_name.clone(),
-                            to_bot_id: Some("cw-coding-fixture".into()),
-                            to_name: "Coding Bot".into(),
-                            kind: HandoffKind::BotToBot,
-                            status: HandoffStatus::Completed,
-                            summary: "Verified monotonic seq=1..8 and X25519+ML-KEM-1024 envelope sealing.".into(),
-                            target_conversation_id: None,
-                            target_group_id: None,
-                            transport_label: Some("ACP · eigna://bot/cw-coding-fixture".into()),
-                            elapsed_ms: Some(318),
-                        },
-                        BotHandoffEvent {
-                            id: "fx-h-2".into(),
-                            from_bot_id: lead_id.clone(),
-                            from_bot_name: lead_name.clone(),
-                            to_bot_id: Some("cw-cloud-fixture".into()),
-                            to_name: "Cloud Runner".into(),
-                            kind: HandoffKind::BotToBot,
-                            status: HandoffStatus::Running,
-                            summary: "Running cargo test inside isolated Cloud microVM (/workspace)".into(),
-                            target_conversation_id: None,
-                            target_group_id: None,
-                            transport_label: Some("ACP · Cloud microVM · eigna://bot/cw-cloud-fixture".into()),
-                            elapsed_ms: None,
-                        },
-                        BotHandoffEvent {
-                            id: "fx-h-3".into(),
-                            from_bot_id: "cw-coding-fixture".into(),
-                            from_bot_name: "Coding Bot".into(),
-                            to_bot_id: Some(lead_id.clone()),
-                            to_name: lead_name.clone(),
-                            kind: HandoffKind::PolicyRefused,
-                            status: HandoffStatus::Refused,
-                            summary: "Blocked Bot-to-Bot ACP cycle: Eigna already participated in this delegation chain.".into(),
-                            target_conversation_id: None,
-                            target_group_id: None,
-                            transport_label: Some("ACP · Guard".into()),
-                            elapsed_ms: None,
-                        },
-                    ],
-                    sender_bot_id: Some(lead_id),
-                    generated_media: None,
-                    attached_image_paths: Vec::new(),
-                    reply_to: None,
+            );
+            plan_badge_hovers.insert(
+                "bot-panel-plan-badge".into(),
+                PlanBadgeHoverState {
+                    hovered: true,
+                    hover_x: 0.58,
+                    hover_y: 0.40,
+                    phase: 0.42,
                 },
-                ChatMessage {
-                    id: "fx-3".into(),
-                    role: "assistant".into(),
-                    content: "Confirmed `PqEnvelopeAcpTransport<EignaBotAcpTransport>` seals every JSON-RPC 2.0 frame with `X25519+ML-KEM-1024` and `Ed25519+ML-DSA-87`, enforces monotonic sequence numbers, and rejects replays fail-closed.".into(),
-                    timestamp: "14:20".into(),
-                    engine_label: Some("Eigna API · eigna-coding-v1".into()),
-                    routing_receipt: Some("ACP · eigna://bot/cw-coding-fixture · 318 ms".into()),
-                    reasoning_content: None,
-                    handoffs: Vec::new(),
-                    sender_bot_id: Some("cw-coding-fixture".into()),
-                    generated_media: None,
-                    attached_image_paths: Vec::new(),
-                    reply_to: None,
+            );
+        }
+
+        if scenario == "bot-narrow" {
+            state.warming_model_id = Some("acme-company-v3".into());
+            state.warming_fallback_notes.insert(
+                "fx-n-2".into(),
+                "Answered with Eigna Base while acme-company-v3 wakes up in the background. Switching back automatically once ready.".into(),
+            );
+            state.messages_by_conversation.insert(
+                conv_id.clone(),
+                vec![
+                    ChatMessage {
+                        id: "fx-n-1".into(),
+                        role: "user".into(),
+                        content: "Verify that a very long user prompt wraps cleanly inside the bubble with zero left-edge clipping when the right Devices panel is open and after switching models.".into(),
+                        timestamp: "15:10".into(),
+                        engine_label: None,
+                        routing_receipt: None,
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: None,
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                    ChatMessage {
+                        id: "fx-n-2".into(),
+                        role: "assistant".into(),
+                        content: "### Verified\nAll **hero headers** stay full-width with *zero overlap*, inline `SelectableMessageText` supports drag-to-select across multiple turns, and **Eigna Base** answered immediately while your company model warms in the background.".into(),
+                        timestamp: "15:10".into(),
+                        engine_label: Some("Eigna Base · acme-company-v3 waking".into()),
+                        routing_receipt: Some("ACP · eigna://".into()),
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: Some(lead_id.clone()),
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                ],
+            );
+            // Demonstrate multi-message drag selection highlight across User msg 0 -> Bot msg 1!
+            chat_selection.select_range(
+                &conv_id,
+                crate::chat_selection::ChatTextPos {
+                    msg_idx: 0,
+                    char_offset: 68,
                 },
-            ],
-        );
+                crate::chat_selection::ChatTextPos {
+                    msg_idx: 1,
+                    char_offset: 92,
+                },
+            );
+        } else {
+            state.messages_by_conversation.insert(
+                conv_id.clone(),
+                vec![
+                    ChatMessage {
+                        id: "fx-1".into(),
+                        role: "user".into(),
+                        content: "Audit the PQ envelope transport and verify the Cloud microVM workspace check across MacBook Pro and MacBook Air.".into(),
+                        timestamp: "14:20".into(),
+                        engine_label: None,
+                        routing_receipt: None,
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: None,
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                    ChatMessage {
+                        id: "fx-2".into(),
+                        role: "assistant".into(),
+                        content: "Delegating the **PQ-TLS transport audit** to *Coding Bot* and workspace microVM check to **Cloud Runner** live over `ACP v1`.".into(),
+                        timestamp: "14:20".into(),
+                        engine_label: Some("Eigna API · eigna-base".into()),
+                        routing_receipt: Some("ACP (eigna-pq-acp) -> Eigna PQ channel".into()),
+                        reasoning_content: None,
+                        handoffs: vec![
+                            BotHandoffEvent {
+                                id: "fx-h-1".into(),
+                                from_bot_id: lead_id.clone(),
+                                from_bot_name: lead_name.clone(),
+                                to_bot_id: Some("cw-coding-fixture".into()),
+                                to_name: "Coding Bot".into(),
+                                kind: HandoffKind::BotToBot,
+                                status: HandoffStatus::Completed,
+                                summary: "Verified monotonic seq=1..8 and X25519+ML-KEM-1024 envelope sealing.".into(),
+                                target_conversation_id: None,
+                                target_group_id: None,
+                                transport_label: Some("ACP · eigna://bot/cw-coding-fixture".into()),
+                                elapsed_ms: Some(318),
+                            },
+                            BotHandoffEvent {
+                                id: "fx-h-2".into(),
+                                from_bot_id: lead_id.clone(),
+                                from_bot_name: lead_name.clone(),
+                                to_bot_id: Some("cw-cloud-fixture".into()),
+                                to_name: "Cloud Runner".into(),
+                                kind: HandoffKind::BotToBot,
+                                status: HandoffStatus::Running,
+                                summary: "Running cargo test inside isolated Cloud microVM (/workspace)".into(),
+                                target_conversation_id: None,
+                                target_group_id: None,
+                                transport_label: Some("ACP · Cloud microVM · eigna://bot/cw-cloud-fixture".into()),
+                                elapsed_ms: None,
+                            },
+                        ],
+                        sender_bot_id: Some(lead_id),
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                    ChatMessage {
+                        id: "fx-3".into(),
+                        role: "assistant".into(),
+                        content: "Confirmed `PqEnvelopeAcpTransport<EignaBotAcpTransport>` seals every JSON-RPC 2.0 frame with **X25519+ML-KEM-1024** and **Ed25519+ML-DSA-87**, enforces monotonic sequence numbers, and rejects replays fail-closed.".into(),
+                        timestamp: "14:20".into(),
+                        engine_label: Some("Eigna API · eigna-coding-v1".into()),
+                        routing_receipt: Some("ACP · eigna://bot/cw-coding-fixture · 318 ms".into()),
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: Some("cw-coding-fixture".into()),
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                ],
+            );
+        }
 
         let root_focus = cx.focus_handle();
+        let vm_screen_focus = cx.focus_handle();
+        let chat_selection_focus = cx.focus_handle();
         let make_input = |id: &'static str, ph: &'static str, cx: &mut Context<Self>| {
             cx.new(|cx| TextInput::new(id, ph, cx).borderless(true).compact(true))
         };
@@ -778,6 +1155,28 @@ impl EignaBotsShell {
             settings_markets_mcp_input: make_input("fx-smcp", "MCP", cx),
             vm_ssh_host_input: make_input("fx-vm", "Host", cx),
             create_group_name_input: make_input("fx-grp", "Group", cx),
+            vm_url_input: cx.new(|cx| {
+                TextInput::new("fx-vm-url", "https://...", cx)
+                    .with_initial("https://app.eigna.ai/models")
+                    .borderless(true)
+                    .compact(true)
+                    .min_height(24.0)
+            }),
+            vm_terminal_input: cx.new(|cx| {
+                TextInput::new("fx-vm-term", "Run a command in /workspace...", cx)
+                    .borderless(true)
+                    .compact(true)
+                    .min_height(26.0)
+            }),
+            vm_screen_focus,
+            vm_screen_bounds: Rc::new(RefCell::new(None)),
+            vm_screens,
+            vm_files,
+            chat_selection,
+            chat_selection_focus,
+            chat_text_layouts: Rc::new(RefCell::new(Vec::new())),
+            plan_badge_hovers,
+            plan_badge_anim_running: false,
             inline_video_cache: InlineVideoFrameCache::default(),
             video_audio: crate::video_audio::VideoAudioController::new(),
             active_run_cancel: None,
@@ -788,6 +1187,9 @@ impl EignaBotsShell {
             update_download_cancel: None,
             update_download_run_id: 0,
             revealed_secret_run_id: 0,
+            vm_screen_poll_run_id: 0,
+            warming_poll_run_id: 0,
+            live_bot_sync_loop_started: false,
             _subscriptions: Vec::new(),
         }
     }
@@ -1772,6 +2174,16 @@ impl EignaBotsShell {
                             "{bot_name} isolated Cloud microVM is awake ({region})."
                         ));
                         shell.persist_state();
+                        if shell.state.right_panel_open
+                            && shell.state.right_panel_tab == BotPanelTab::Screen
+                        {
+                            shell.trigger_fetch_cloud_vm_screen(coworker_id.clone(), true, cx);
+                            shell.ensure_cloud_vm_screen_poll(coworker_id.clone(), cx);
+                        } else if shell.state.right_panel_open
+                            && shell.state.right_panel_tab == BotPanelTab::Files
+                        {
+                            shell.trigger_list_cloud_vm_files(coworker_id.clone(), None, cx);
+                        }
                     }
                     Err(err) => {
                         match &err {
@@ -2090,6 +2502,707 @@ impl EignaBotsShell {
                         cx.notify();
                     }
                 }
+            });
+        })
+        .detach();
+    }
+
+    /// Lightweight 4-second live cross-device continuity loop: pulls `/v1/bots/sync` while signed
+    /// in, fast-pathing to a zero-allocation no-op whenever the server revision matches local state,
+    /// and live-merging new messages, Bots, Groups, and Cloud VM state when another device writes.
+    pub fn start_live_bot_sync_loop(&mut self, cx: &mut Context<Self>) {
+        if self.live_bot_sync_loop_started {
+            return;
+        }
+        self.live_bot_sync_loop_started = true;
+
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(4))
+                .await;
+
+            let maybe_req = this
+                .update(cx, |shell, _cx| {
+                    if shell.state.syncing_bots || !shell.state.is_hq_approved() {
+                        return None;
+                    }
+                    let (org_id, email) = shell.bot_sync_identity()?;
+                    let auth = shell.cloud_gateway_auth();
+                    if !auth.has_credentials() {
+                        return None;
+                    }
+                    let gateway_url = resolve_eigna_gateway_url(Some(&shell.state.eigna_api_base));
+                    let known_rev = shell.state.bot_sync_revision;
+                    shell.state.syncing_bots = true;
+                    Some((gateway_url, auth, org_id, email, known_rev))
+                })
+                .ok()
+                .flatten();
+
+            let Some((gateway_url, auth, org_id, email, known_rev)) = maybe_req else {
+                // Stop gracefully if entity was dropped.
+                if this.upgrade().is_none() {
+                    break;
+                }
+                continue;
+            };
+
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    pull_bot_sync_if_newer(&gateway_url, &auth, &org_id, &email, known_rev)
+                })
+                .await;
+
+            let updated = this.update(cx, |shell, cx| {
+                shell.state.syncing_bots = false;
+                if let Ok(Some((new_rev, remote_snap))) = res {
+                    shell.state.bot_sync_revision = new_rev.max(shell.state.bot_sync_revision);
+                    shell.state.bot_sync_status = Some(format!("Live synced rev {new_rev}"));
+                    let report = merge_synced_bots_snapshot(&mut shell.state, &remote_snap);
+                    if report.any_local_state_change() || new_rev > known_rev {
+                        shell.persist_state();
+                        cx.notify();
+                    }
+                }
+            });
+            if updated.is_err() {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    // ── Metallic plan badge hover & zero-idle-CPU iridescence drift ──────────────────────────
+
+    pub fn plan_badge_hover_state(&self, id: &str) -> PlanBadgeHoverState {
+        self.plan_badge_hovers.get(id).copied().unwrap_or_default()
+    }
+
+    pub fn set_plan_badge_hovered(&mut self, id: &str, hovered: bool, cx: &mut Context<Self>) {
+        let entry = self.plan_badge_hovers.entry(id.to_string()).or_default();
+        if entry.hovered == hovered {
+            return;
+        }
+        entry.hovered = hovered;
+        if hovered {
+            self.ensure_plan_badge_hover_anim(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn update_plan_badge_pointer(
+        &mut self,
+        id: &str,
+        nx: f32,
+        ny: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let entry = self.plan_badge_hovers.entry(id.to_string()).or_default();
+        if !entry.hovered {
+            return;
+        }
+        if (entry.hover_x - nx).abs() > 0.008 || (entry.hover_y - ny).abs() > 0.008 {
+            entry.hover_x = nx;
+            entry.hover_y = ny;
+            cx.notify();
+        }
+    }
+
+    fn ensure_plan_badge_hover_anim(&mut self, cx: &mut Context<Self>) {
+        if self.plan_badge_anim_running {
+            return;
+        }
+        self.plan_badge_anim_running = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(33))
+                .await;
+            let keep_going = this
+                .update(cx, |shell, cx| {
+                    let mut any_hovered = false;
+                    for state in shell.plan_badge_hovers.values_mut() {
+                        if state.hovered {
+                            state.phase = (state.phase + 0.011).rem_euclid(1.0);
+                            any_hovered = true;
+                        }
+                    }
+                    if any_hovered {
+                        cx.notify();
+                    } else {
+                        shell.plan_badge_anim_running = false;
+                    }
+                    any_hovered
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    // ── Full-conversation text selection & clipboard shortcuts ───────────────────────────────
+
+    pub fn any_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        [
+            &self.search_input,
+            &self.chat_composer,
+            &self.home_composer,
+            &self.engine_endpoint_input,
+            &self.engine_key_input,
+            &self.forge_name_input,
+            &self.forge_role_input,
+            &self.forge_instructions_input,
+            &self.forge_api_key_input,
+            &self.routine_input,
+            &self.settings_user_input,
+            &self.settings_company_input,
+            &self.settings_eigna_url_input,
+            &self.settings_eigna_key_input,
+            &self.settings_markets_mcp_input,
+            &self.vm_ssh_host_input,
+            &self.create_group_name_input,
+            &self.vm_url_input,
+            &self.vm_terminal_input,
+        ]
+        .iter()
+        .any(|input| input.read(cx).is_focused(window))
+    }
+
+    fn active_conversation_speaker_messages(&self) -> Vec<(String, String)> {
+        let active_cw_name = self
+            .state
+            .coworker_by_id(&self.state.selected_coworker_id)
+            .map(|c| c.name.as_str())
+            .unwrap_or("Eigna");
+        self.state
+            .active_messages()
+            .iter()
+            .map(|msg| {
+                let safe = crate::turns::sanitize_markdown_links(&msg.content);
+                if msg.role == "user" {
+                    ("You".to_string(), safe)
+                } else {
+                    let speaker = msg
+                        .sender_bot_id
+                        .as_deref()
+                        .and_then(|sid| self.state.coworker_by_id(sid).map(|b| b.name.as_str()))
+                        .unwrap_or(active_cw_name)
+                        .to_string();
+                    (speaker, message_display_text(&safe, true))
+                }
+            })
+            .collect()
+    }
+
+    pub fn copy_active_chat_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let conv_id = self.state.selected_conversation_id.clone();
+        if !self.chat_selection.has_selection_for(&conv_id) {
+            return false;
+        }
+        let messages = self.active_conversation_speaker_messages();
+        let Some(selected) =
+            extract_selected_conversation_text(&messages, &self.chat_selection, &conv_id)
+        else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(selected.clone()));
+        let _ = copy_to_system_clipboard(&selected);
+        self.state.status_banner = Some("Copied selected text.".into());
+        cx.notify();
+        true
+    }
+
+    pub fn select_all_active_chat(&mut self, cx: &mut Context<Self>) -> bool {
+        let conv_id = self.state.selected_conversation_id.clone();
+        let messages = self.active_conversation_speaker_messages();
+        let Some((start, end)) = select_all_conversation_bounds(&messages) else {
+            return false;
+        };
+        self.chat_selection.select_range(&conv_id, start, end);
+        cx.notify();
+        true
+    }
+
+    // ── Background company model readiness polling (after transparent Eigna Base fallback) ──
+
+    pub fn start_warming_model_poll(&mut self, warming_model_id: String, cx: &mut Context<Self>) {
+        self.warming_poll_run_id = self.warming_poll_run_id.wrapping_add(1);
+        let run_id = self.warming_poll_run_id;
+
+        cx.spawn(async move |this, cx| {
+            // Poll every ~20s up to 30 attempts (10 min cap), stopping automatically once ready.
+            for _attempt in 0..30u32 {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(20))
+                    .await;
+
+                let maybe_req = this
+                    .update(cx, |shell, _cx| {
+                        if shell.warming_poll_run_id != run_id {
+                            return None;
+                        }
+                        if shell.state.warming_model_id.as_deref()
+                            != Some(warming_model_id.as_str())
+                        {
+                            return None;
+                        }
+                        let base_url = resolve_eigna_gateway_url(Some(&shell.state.eigna_api_base));
+                        let api_key = shell.secrets.eigna_key().map(str::to_string);
+                        let session_cookie =
+                            shell.secrets.eigna_session_cookie().map(str::to_string);
+                        let delegation_token =
+                            shell.secrets.eigna_delegation_token().map(str::to_string);
+                        if api_key.is_none() && session_cookie.is_none() {
+                            return None;
+                        }
+                        Some((base_url, api_key, session_cookie, delegation_token))
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some((base_url, api_key, session_cookie, delegation_token)) = maybe_req else {
+                    break;
+                };
+
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if let Some(cookie) = session_cookie.as_deref() {
+                            fetch_eigna_models_with_session(
+                                &base_url,
+                                cookie,
+                                delegation_token.as_deref(),
+                            )
+                        } else {
+                            let key = api_key.unwrap_or_default();
+                            sync_eigna_models(&base_url, &key).map(|m| (m, None))
+                        }
+                    })
+                    .await;
+
+                let is_done = this
+                    .update(cx, |shell, cx| {
+                        if shell.warming_poll_run_id != run_id {
+                            return true;
+                        }
+                        if let Ok((synced, new_delegation)) = res {
+                            if let Some(tok) = new_delegation {
+                                shell.secrets.set_eigna_delegation_token(Some(tok));
+                                shell.persist_secrets();
+                            }
+                            shell.state.apply_synced_eigna_models(synced);
+                            if shell.state.is_model_ready_in_catalog(&warming_model_id) {
+                                let name = shell.state.model_display_name(&warming_model_id);
+                                shell.state.warming_model_id = None;
+                                shell.state.status_banner = Some(format!(
+                                    "{name} is ready. Next turn will use it automatically."
+                                ));
+                                shell.persist_state();
+                                cx.notify();
+                                return true;
+                            }
+                        }
+                        false
+                    })
+                    .unwrap_or(true);
+
+                if is_done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    // ── Live Interactive Cloud MicroVM Screen, Input, Terminal & Files ───────────────────────
+
+    pub fn active_bot_id_for_panel(&self) -> String {
+        self.state
+            .conversations
+            .iter()
+            .find(|c| c.id == self.state.selected_conversation_id)
+            .map(|c| c.coworker_id.clone())
+            .unwrap_or_else(|| self.state.selected_coworker_id.clone())
+    }
+
+    fn apply_cloud_vm_screen_response(
+        &mut self,
+        bot_id: &str,
+        resp: CloudVmScreenResponse,
+        decoded: Option<Arc<RenderImage>>,
+        sync_url_input: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(vm) = resp.vm {
+            self.state.apply_single_cloud_vm(vm);
+        }
+        let next_url = resp.url.clone();
+        let entry = self.vm_screens.entry(bot_id.to_string()).or_default();
+        if let Some(frame) = decoded {
+            entry.frame = Some(frame);
+        }
+        if resp.width > 0 {
+            entry.width = resp.width;
+        }
+        if resp.height > 0 {
+            entry.height = resp.height;
+        }
+        if !resp.url.trim().is_empty() {
+            entry.url = resp.url;
+        }
+        entry.title = resp.title;
+        if !resp.cwd.trim().is_empty() {
+            entry.cwd = resp.cwd.clone();
+            self.state
+                .cloud_vm_terminals
+                .entry(bot_id.to_string())
+                .or_default()
+                .cwd = resp.cwd;
+        }
+        entry.has_browser = resp.has_browser;
+        entry.has_terminal = resp.has_terminal;
+        entry.loading = false;
+        entry.last_error = None;
+
+        if sync_url_input && !next_url.trim().is_empty() && self.active_bot_id_for_panel() == bot_id
+        {
+            self.vm_url_input
+                .update(cx, |input, cx| input.set_text(next_url, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_fetch_cloud_vm_screen(
+        &mut self,
+        bot_id: String,
+        sync_url_input: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            return;
+        }
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let entry = self.vm_screens.entry(bot_id.clone()).or_default();
+        if entry.loading {
+            return;
+        }
+        entry.loading = true;
+        cx.notify();
+
+        let bot_id_req = bot_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let screen = fetch_cloud_vm_screen(&gateway_url, &auth, &bot_id_req)?;
+                    let decoded = if screen.image_b64.trim().is_empty() {
+                        None
+                    } else {
+                        decode_screen_base64_to_render_image(&screen.image_b64).ok()
+                    };
+                    Ok::<_, CloudVmError>((screen, decoded))
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| match res {
+                Ok((screen, decoded)) => {
+                    let should_sync =
+                        sync_url_input || shell.vm_url_input.read(cx).text().trim().is_empty();
+                    shell.apply_cloud_vm_screen_response(&bot_id, screen, decoded, should_sync, cx);
+                }
+                Err(err) => {
+                    let entry = shell.vm_screens.entry(bot_id.clone()).or_default();
+                    entry.loading = false;
+                    entry.last_error = Some(err.to_string());
+                    if matches!(err, CloudVmError::Unauthorized) {
+                        shell.state.session_expired = true;
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Starts the ~1.5s auto-refresh loop ONLY while the `Screen` tab is open and `bot_id`'s
+    /// Cloud microVM is `Awake`. Exits immediately when switching tabs, closing panel, or pausing.
+    pub fn ensure_cloud_vm_screen_poll(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        self.vm_screen_poll_run_id = self.vm_screen_poll_run_id.wrapping_add(1);
+        let run_id = self.vm_screen_poll_run_id;
+
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1500))
+                .await;
+
+            let should_continue = this
+                .update(cx, |shell, cx| {
+                    if shell.vm_screen_poll_run_id != run_id {
+                        return false;
+                    }
+                    let visible = shell.state.route == Route::Chat
+                        && shell.state.right_panel_open
+                        && shell.state.right_panel_tab == BotPanelTab::Screen;
+                    if !visible || shell.active_bot_id_for_panel() != bot_id {
+                        return false;
+                    }
+                    let is_cloud = shell.state.coworker_runtime_mode(&bot_id)
+                        == SandboxRuntimeMode::EignaCloud;
+                    let is_awake =
+                        shell.state.coworker_cloud_status(&bot_id) == CloudVmPowerState::Awake;
+                    if !is_cloud || !is_awake {
+                        return false;
+                    }
+                    shell.trigger_fetch_cloud_vm_screen(bot_id.clone(), false, cx);
+                    true
+                })
+                .unwrap_or(false);
+
+            if !should_continue {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    pub fn trigger_send_cloud_vm_input(
+        &mut self,
+        bot_id: String,
+        payload: CloudVmInputPayload,
+        cx: &mut Context<Self>,
+    ) {
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            self.state.status_banner =
+                Some("Sign in with your Eigna account to control Cloud microVMs.".into());
+            cx.notify();
+            return;
+        }
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let is_nav = payload.action == "navigate" || payload.action == "open_browser";
+        let bot_id_req = bot_id.clone();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let screen = send_cloud_vm_input(&gateway_url, &auth, &bot_id_req, &payload)?;
+                    let decoded = if screen.image_b64.trim().is_empty() {
+                        None
+                    } else {
+                        decode_screen_base64_to_render_image(&screen.image_b64).ok()
+                    };
+                    Ok::<_, CloudVmError>((screen, decoded))
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| match res {
+                Ok((screen, decoded)) => {
+                    shell.apply_cloud_vm_screen_response(&bot_id, screen, decoded, is_nav, cx);
+                }
+                Err(err) => {
+                    if matches!(err, CloudVmError::Unauthorized) {
+                        shell.state.session_expired = true;
+                    }
+                    shell.state.status_banner = Some(err.to_string());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_navigate_cloud_vm_url(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        let raw = self.vm_url_input.read(cx).text().to_string();
+        let Some(url) = normalize_browser_url(&raw) else {
+            return;
+        };
+        self.vm_url_input
+            .update(cx, |input, cx| input.set_text(url.clone(), cx));
+        self.trigger_send_cloud_vm_input(bot_id, CloudVmInputPayload::navigate(url), cx);
+    }
+
+    pub fn trigger_run_cloud_vm_terminal_command(
+        &mut self,
+        bot_id: String,
+        command: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = command.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        if coworker_uses_cybersecurity_model(&self.state, &bot_id) {
+            self.state.status_banner = Some(CYBERSECURITY_CLOUD_BLOCKED_MSG.into());
+            cx.notify();
+            return;
+        }
+        if !self.state.cloud_quota.plan.allows_cloud() {
+            self.state.open_cloud_subscribe_modal();
+            cx.notify();
+            return;
+        }
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            self.state.status_banner =
+                Some("Sign in with your Eigna account to use the Cloud microVM terminal.".into());
+            cx.notify();
+            return;
+        }
+
+        let prompt_cwd = {
+            let sess = self
+                .state
+                .cloud_vm_terminals
+                .entry(bot_id.clone())
+                .or_default();
+            sess.record_command(&trimmed);
+            sess.running = true;
+            sess.cwd.clone()
+        };
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let bot_name = self
+            .state
+            .coworker_by_id(&bot_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Bot".into());
+        let (model_kind, model_id) = self.state.coworker_model_kind_and_id(&bot_id);
+        let need_wake = self.state.coworker_cloud_status(&bot_id) != CloudVmPowerState::Awake;
+        let bot_id_req = bot_id.clone();
+        let cmd_req = trimmed.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if need_wake {
+                        let vm = provision_cloud_vm(
+                            &gateway_url,
+                            &auth,
+                            &CreateCloudVmPayload {
+                                bot_id: bot_id_req.clone(),
+                                bot_name: Some(bot_name),
+                                idle_auto_pause_secs: None,
+                                model_kind,
+                                model_id,
+                            },
+                        )?;
+                        if vm.power_state != CloudVmRemotePowerState::Awake {
+                            let _ = wake_cloud_vm(&gateway_url, &auth, &bot_id_req)?;
+                        }
+                    }
+                    run_cloud_vm_terminal(
+                        &gateway_url,
+                        &auth,
+                        &bot_id_req,
+                        &cmd_req,
+                        Some(DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS),
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(term_res) => {
+                        if let Some(vm) = term_res.vm.clone() {
+                            shell.state.apply_single_cloud_vm(vm);
+                        }
+                        shell
+                            .state
+                            .cloud_vm_terminals
+                            .entry(bot_id.clone())
+                            .or_default()
+                            .push_result(prompt_cwd, trimmed, &term_res);
+                    }
+                    Err(err) => {
+                        let sess = shell
+                            .state
+                            .cloud_vm_terminals
+                            .entry(bot_id.clone())
+                            .or_default();
+                        sess.running = false;
+                        sess.entries.push(crate::state::CloudVmTerminalLogEntry {
+                            prompt_cwd,
+                            command: trimmed,
+                            stdout: String::new(),
+                            stderr: err.to_string(),
+                            exit_code: 1,
+                            duration_ms: 0,
+                        });
+                        if matches!(err, CloudVmError::Unauthorized) {
+                            shell.state.session_expired = true;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_list_cloud_vm_files(
+        &mut self,
+        bot_id: String,
+        path: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            return;
+        }
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let target_path = path.unwrap_or_else(|| {
+            self.vm_files
+                .get(&bot_id)
+                .map(|f| f.path.clone())
+                .filter(|p| !p.trim().is_empty())
+                .unwrap_or_else(|| "/workspace".to_string())
+        });
+        let entry = self.vm_files.entry(bot_id.clone()).or_default();
+        entry.loading = true;
+        entry.last_error = None;
+        cx.notify();
+
+        let bot_id_req = bot_id.clone();
+        let path_req = target_path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    list_cloud_vm_files(&gateway_url, &auth, &bot_id_req, Some(&path_req))
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(files_res) => {
+                        if let Some(vm) = files_res.vm {
+                            shell.state.apply_single_cloud_vm(vm);
+                        }
+                        let slot = shell.vm_files.entry(bot_id.clone()).or_default();
+                        slot.path = if files_res.path.trim().is_empty() {
+                            target_path
+                        } else {
+                            files_res.path
+                        };
+                        slot.entries = files_res.entries;
+                        slot.loading = false;
+                        slot.last_error = None;
+                    }
+                    Err(err) => {
+                        let slot = shell.vm_files.entry(bot_id.clone()).or_default();
+                        slot.loading = false;
+                        slot.last_error = Some(err.to_string());
+                        if matches!(err, CloudVmError::Unauthorized) {
+                            shell.state.session_expired = true;
+                        }
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -2955,6 +4068,7 @@ impl EignaBotsShell {
         self.state.engine_picker_open = false;
         self.state.composer_plus_menu_open = false;
         self.persist_state();
+        self.trigger_push_bots_sync(cx);
 
         let account = self
             .effective_engine_account_for_conversation(&conv_id)
@@ -3561,6 +4675,7 @@ impl EignaBotsShell {
                     routing_receipt,
                     pending_approval,
                     mut turn_handoffs,
+                    warming_fallback_note,
                     succeeded,
                 ) = match outcome {
                     Ok(res) => {
@@ -3568,7 +4683,18 @@ impl EignaBotsShell {
                             shell.secrets.set_eigna_delegation_token(None);
                             shell.persist_secrets();
                         }
-                        shell.state.warming_model_id = res.warming_model_id;
+                        let warming_id = res.warming_model_id.clone();
+                        let note = match (warming_id.as_deref(), res.warming_fallback_note) {
+                            (Some(wid), Some(_)) => {
+                                let display = shell.state.model_display_name(wid);
+                                Some(crate::executor::format_warming_fallback_note(&display))
+                            }
+                            (_, other) => other,
+                        };
+                        shell.state.warming_model_id = warming_id.clone();
+                        if let Some(wid) = warming_id {
+                            shell.start_warming_model_poll(wid, cx);
+                        }
                         (
                             res.reply,
                             res.reasoning_content,
@@ -3576,6 +4702,7 @@ impl EignaBotsShell {
                             res.routing_receipt,
                             res.pending_approval,
                             res.handoffs,
+                            note,
                             true,
                         )
                     }
@@ -3586,6 +4713,7 @@ impl EignaBotsShell {
                         None,
                         None,
                         Vec::new(),
+                        None,
                         false,
                     ),
                 };
@@ -3684,6 +4812,12 @@ impl EignaBotsShell {
                         cx,
                     );
                 }
+                if let Some(note) = warming_fallback_note {
+                    shell
+                        .state
+                        .warming_fallback_notes
+                        .insert(assistant_msg_id.clone(), note);
+                }
                 shell.state.push_message(&conv_id, assistant_msg);
                 if succeeded {
                     let root_policy = BotAcpDelegationPolicy::root(&active_bot_id_for_handoffs);
@@ -3695,12 +4829,9 @@ impl EignaBotsShell {
                             &content,
                             &root_policy,
                         );
-                    let should_sync_bots = directives_require_bots_sync(&directive_events);
+                    let _ = directives_require_bots_sync(&directive_events);
                     for ev in directive_events {
                         shell.state.attach_handoff_to_conversation(&conv_id, ev);
-                    }
-                    if should_sync_bots {
-                        shell.trigger_push_bots_sync(cx);
                     }
                     for plan in planned_delegations {
                         shell.dispatch_bot_to_bot_acp_delegation(
@@ -3711,6 +4842,7 @@ impl EignaBotsShell {
                         );
                     }
                 }
+                shell.trigger_push_bots_sync(cx);
 
                 let viewing_this_conv = shell.state.route == Route::Chat
                     && shell.state.selected_conversation_id == conv_id;
@@ -4251,13 +5383,11 @@ impl EignaBotsShell {
                                 &reply_text,
                                 &next_policy,
                             );
-                        let should_sync_bots = directives_require_bots_sync(&next_events);
+                        let _ = directives_require_bots_sync(&next_events);
                         for ev in next_events {
                             shell.state.attach_handoff_to_conversation(&conv_id_bg, ev);
                         }
-                        if should_sync_bots {
-                            shell.trigger_push_bots_sync(cx);
-                        }
+                        shell.trigger_push_bots_sync(cx);
                         for next_plan in next_plans {
                             shell.dispatch_bot_to_bot_acp_delegation(
                                 conv_id_bg.clone(),
@@ -6083,6 +7213,7 @@ impl EignaBotsShell {
             return;
         }
         let ks = &event.keystroke;
+        let cmd_or_ctrl = ks.modifiers.secondary() || ks.modifiers.control;
         if ks.modifiers.secondary() && ks.key.eq_ignore_ascii_case("k") {
             let search = self.search_input.clone();
             search.read(cx).focus(window);
@@ -6092,8 +7223,24 @@ impl EignaBotsShell {
         } else if ks.modifiers.secondary() && ks.key == "," {
             self.state.open_settings(SettingsTab::General);
             cx.notify();
+        } else if cmd_or_ctrl
+            && self.state.route == Route::Chat
+            && ((ks.key.eq_ignore_ascii_case("c") && self.copy_active_chat_selection(cx))
+                || (ks.key.eq_ignore_ascii_case("a")
+                    && !self.any_text_input_focused(window, cx)
+                    && self.select_all_active_chat(cx)))
+        {
+            cx.stop_propagation();
         } else if ks.key.eq_ignore_ascii_case("escape") {
-            let dismissed = self.state.close_all_popovers() || self.state.clear_pending_reply();
+            let mut dismissed = self.state.close_all_popovers() || self.state.clear_pending_reply();
+            if self
+                .chat_selection
+                .has_selection_for(&self.state.selected_conversation_id)
+                || self.chat_selection.dragging
+            {
+                self.chat_selection.clear();
+                dismissed = true;
+            }
             if dismissed {
                 cx.notify();
             }
@@ -6716,14 +7863,73 @@ impl Render for EignaBotsShell {
                                 .text_color(theme.soft)
                                 .child(preview_line),
                         )
-                        .child(
+                        .child({
+                            let placement = self.state.bot_device_placement(&cw.id);
+                            let host_tag = sidebar_bot_host_tag(&placement, cw.cloud_vm_state);
+                            let show_dot = host_tag.is_cloud || host_tag.is_peer;
+                            let dot_color = if host_tag.is_online {
+                                theme.ok_ink
+                            } else {
+                                theme.muted
+                            };
                             div()
                                 .w_full()
-                                .truncate()
-                                .text_size(px(10.5))
-                                .text_color(theme.muted)
-                                .child(active_model_label),
-                        ),
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.muted)
+                                        .child(active_model_label),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .max_w(px(86.0))
+                                        .px_1p5()
+                                        .py(px(0.5))
+                                        .rounded_full()
+                                        .bg(if host_tag.is_cloud && host_tag.is_online {
+                                            theme.ok_bg
+                                        } else {
+                                            theme.surface_2
+                                        })
+                                        .border_1()
+                                        .border_color(theme.hairline_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.5))
+                                        .when(show_dot, |tag| {
+                                            tag.child(
+                                                div()
+                                                    .size(px(4.5))
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .bg(dot_color),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(
+                                                    if host_tag.is_cloud && host_tag.is_online {
+                                                        theme.ok_ink
+                                                    } else {
+                                                        theme.muted
+                                                    },
+                                                )
+                                                .child(host_tag.label),
+                                        ),
+                                )
+                        }),
                 )
                 .child(
                     div()
@@ -6941,6 +8147,32 @@ impl Render for EignaBotsShell {
             .id("eigna-bots-shell-root")
             .track_focus(&self.root_focus)
             .on_key_down(cx.listener(Self::on_global_key_down))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
+                if !this.chat_selection.dragging {
+                    return;
+                }
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.chat_selection.end_drag();
+                    cx.notify();
+                    return;
+                }
+                let entries = this.chat_text_layouts.borrow().clone();
+                if let Some(pos) = hit_test_chat_text_position(&entries, ev.position, true) {
+                    if this.chat_selection.head != Some(pos) {
+                        this.chat_selection.update_drag(pos);
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &MouseUpEvent, _window, cx| {
+                    if this.chat_selection.dragging {
+                        this.chat_selection.end_drag();
+                        cx.notify();
+                    }
+                }),
+            )
             .font_family(self.state.ui_font.gpui_family())
             .relative()
             .flex()
@@ -6948,9 +8180,13 @@ impl Render for EignaBotsShell {
             .bg(theme.canvas)
             .text_color(theme.ink)
             // Quiet sidebar (surface_1) separated by a crisp 1px hairline right border
-            .child(
-                div()
-                    .w(px(280.0))
+            .when(
+                !(cfg!(debug_assertions)
+                    && std::env::var("EIGNA_BOTS_FIXTURE_SIDEBAR").as_deref() == Ok("0")),
+                |root_el| {
+                    root_el.child(
+                        div()
+                            .w(px(280.0))
                     .h_full()
                     .flex_shrink_0()
                     .flex()
@@ -7639,23 +8875,14 @@ impl Render for EignaBotsShell {
                                                             }),
                                                     )
                                                     .child({
-                                                        let plan_badge = active_cloud_plan_badge_label(
-                                                            self.state.cloud_quota.plan,
-                                                        );
+                                                        let active_plan =
+                                                            self.state.cloud_quota.plan;
+                                                        let show_plan_badge =
+                                                            active_cloud_plan_badge_label(
+                                                                active_plan,
+                                                            )
+                                                            .is_some();
                                                         let has_sub = profile_sub.is_some();
-                                                        let render_plan_pill = |badge: &'static str| {
-                                                            div()
-                                                                .id("sidebar-plan-badge")
-                                                                .flex_shrink_0()
-                                                                .px_1p5()
-                                                                .py(px(1.0))
-                                                                .rounded_full()
-                                                                .bg(theme.info_bg)
-                                                                .text_size(px(10.0))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(theme.info_ink)
-                                                                .child(badge)
-                                                        };
                                                         div()
                                                             .flex_1()
                                                             .min_w_0()
@@ -7679,18 +8906,21 @@ impl Render for EignaBotsShell {
                                                                             .text_color(theme.ink)
                                                                             .child(profile_title),
                                                                     )
-                                                                    .when(has_sub, |row| {
-                                                                        row.when_some(
-                                                                            plan_badge,
-                                                                            |el, badge| {
-                                                                                el.child(
-                                                                                    render_plan_pill(
-                                                                                        badge,
-                                                                                    ),
-                                                                                )
-                                                                            },
-                                                                        )
-                                                                    }),
+                                                                    .when(
+                                                                        has_sub && show_plan_badge,
+                                                                        |row| {
+                                                                            row.child(
+                                                                                render_plan_badge(
+                                                                                    "sidebar-plan-badge",
+                                                                                    active_plan,
+                                                                                    PlanBadgeSize::Compact,
+                                                                                    self,
+                                                                                    &theme,
+                                                                                    cx,
+                                                                                ),
+                                                                            )
+                                                                        },
+                                                                    ),
                                                             )
                                                             .when_some(profile_sub, |el, sub| {
                                                                 el.child(
@@ -7701,23 +8931,26 @@ impl Render for EignaBotsShell {
                                                                         .child(sub),
                                                                 )
                                                             })
-                                                            .when(!has_sub, |el| {
-                                                                el.when_some(
-                                                                    plan_badge,
-                                                                    |el, badge| {
-                                                                        el.child(
-                                                                            div()
-                                                                                .flex()
-                                                                                .items_center()
-                                                                                .child(
-                                                                                    render_plan_pill(
-                                                                                        badge,
-                                                                                    ),
+                                                            .when(
+                                                                !has_sub && show_plan_badge,
+                                                                |el| {
+                                                                    el.child(
+                                                                        div()
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .child(
+                                                                                render_plan_badge(
+                                                                                    "sidebar-plan-badge",
+                                                                                    active_plan,
+                                                                                    PlanBadgeSize::Compact,
+                                                                                    self,
+                                                                                    &theme,
+                                                                                    cx,
                                                                                 ),
-                                                                        )
-                                                                    },
-                                                                )
-                                                            })
+                                                                            ),
+                                                                    )
+                                                                },
+                                                            )
                                                     }),
                                             )
                                             .child(
@@ -7730,6 +8963,8 @@ impl Render for EignaBotsShell {
                                     })
                             }),
                     ),
+            )
+                },
             )
             // Main stage (canvas) with zero muddy shadows
             .child(

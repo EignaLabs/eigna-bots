@@ -11,9 +11,12 @@ use crate::api::{
 };
 use crate::pq_auth::{is_pq_api_key, sign_pq_request};
 use crate::pq_vault::install_pq_tls_provider;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use eigna_sandboxd::CloudVmPowerState;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const CLOUD_VMS_PATH: &str = "/v1/cloud-vms";
@@ -406,13 +409,32 @@ pub fn parse_delete_cloud_vm_response(raw: &str) -> Result<DeleteCloudVmResult, 
         .map_err(|e| CloudVmError::Other(format!("Invalid Cloud microVM delete response: {e}")))
 }
 
+/// Sanitizes raw kernel/hostname/runtime output from isolated Cloud microVMs so underlying
+/// infrastructure provider identifiers never appear in client-facing UI copy or logs.
+pub fn sanitize_cloud_vm_output(raw: &str) -> String {
+    let mut out = raw.to_string();
+    for (needle, replacement) in [
+        ("-fly-", "-eigna-"),
+        ("-fly", "-eigna"),
+        ("-FLY", "-eigna"),
+        (".fly.dev", ".eigna.cloud"),
+        ("fly.io", "eigna.cloud"),
+        ("flyio", "eigna"),
+    ] {
+        if out.contains(needle) {
+            out = out.replace(needle, replacement);
+        }
+    }
+    out
+}
+
 /// Formats bounded command output from an isolated Cloud microVM for Screen & Terminal panels.
 pub fn format_cloud_vm_exec_output(res: &ExecCloudVmResult) -> String {
     let mut parts: Vec<String> = Vec::new();
-    let stdout = res.stdout.trim_end();
-    let stderr = res.stderr.trim_end();
+    let stdout = sanitize_cloud_vm_output(res.stdout.trim_end());
+    let stderr = sanitize_cloud_vm_output(res.stderr.trim_end());
     if !stdout.is_empty() {
-        parts.push(stdout.to_string());
+        parts.push(stdout);
     }
     if !stderr.is_empty() {
         parts.push(format!("[stderr]\n{stderr}"));
@@ -749,6 +771,571 @@ pub fn ensure_awake_and_exec_cloud_vm(
         timeout_secs,
         &transport,
     )
+}
+
+/// Live framebuffer screenshot & desktop status returned by `GET /v1/cloud-vms/{bot_id}/screen`
+/// and `POST /v1/cloud-vms/{bot_id}/input`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CloudVmScreenResponse {
+    #[serde(default)]
+    pub image_b64: String,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub has_browser: bool,
+    #[serde(default)]
+    pub has_terminal: bool,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub vm: Option<CloudVmView>,
+}
+
+/// Interactive desktop input payload sent to `POST /v1/cloud-vms/{bot_id}/input`.
+///
+/// Matches `eigna-backend/crates/gateway/src/cloud_vms.rs::InputCloudVmRequest`
+/// (`#[serde(deny_unknown_fields)]`) byte-for-byte.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CloudVmInputPayload {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub button: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+impl CloudVmInputPayload {
+    pub fn navigate(url: impl Into<String>) -> Self {
+        Self {
+            action: "navigate".into(),
+            url: Some(url.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn open_browser() -> Self {
+        Self {
+            action: "open_browser".into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn open_terminal() -> Self {
+        Self {
+            action: "open_terminal".into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn click(x: i32, y: i32, double: bool) -> Self {
+        Self {
+            action: if double { "double_click" } else { "click" }.into(),
+            x: Some(x),
+            y: Some(y),
+            button: if double { None } else { Some(1) },
+            ..Default::default()
+        }
+    }
+
+    pub fn scroll(x: i32, y: i32, delta_y: i32) -> Self {
+        let clamped = delta_y.clamp(-100, 100);
+        let non_zero = if clamped == 0 {
+            if delta_y < 0 {
+                -1
+            } else {
+                1
+            }
+        } else {
+            clamped
+        };
+        Self {
+            action: "scroll".into(),
+            x: Some(x),
+            y: Some(y),
+            delta_y: Some(non_zero),
+            ..Default::default()
+        }
+    }
+
+    pub fn type_text(text: impl Into<String>) -> Self {
+        Self {
+            action: "type".into(),
+            text: Some(text.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn press_key(key: impl Into<String>) -> Self {
+        Self {
+            action: "key".into(),
+            key: Some(key.into()),
+            ..Default::default()
+        }
+    }
+}
+
+/// Interactive persistent shell request sent to `POST /v1/cloud-vms/{bot_id}/terminal`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CloudVmTerminalPayload {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u32>,
+}
+
+/// Interactive persistent shell result returned by `POST /v1/cloud-vms/{bot_id}/terminal`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CloudVmTerminalResponse {
+    #[serde(default)]
+    pub stdout: String,
+    #[serde(default)]
+    pub stderr: String,
+    #[serde(default)]
+    pub exit_code: i32,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub vm: Option<CloudVmView>,
+}
+
+/// One workspace directory entry returned by `GET /v1/cloud-vms/{bot_id}/files`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CloudVmFileEntry {
+    pub name: String,
+    #[serde(default)]
+    pub is_dir: bool,
+    #[serde(default)]
+    pub size: u64,
+}
+
+/// Directory listing returned by `GET /v1/cloud-vms/{bot_id}/files?path=...`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CloudVmFilesResponse {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub entries: Vec<CloudVmFileEntry>,
+    #[serde(default)]
+    pub vm: Option<CloudVmView>,
+}
+
+/// Percent-encodes a URL query component (RFC 3986 unreserved bytes pass through).
+pub fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        let unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/');
+        if unreserved {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+pub fn parse_cloud_vm_screen_response(raw: &str) -> Result<CloudVmScreenResponse, CloudVmError> {
+    let mut parsed: CloudVmScreenResponse = serde_json::from_str(raw)
+        .map_err(|e| CloudVmError::Other(format!("Invalid Cloud microVM screen response: {e}")))?;
+    parsed.title = sanitize_cloud_vm_output(&parsed.title);
+    parsed.cwd = sanitize_cloud_vm_output(&parsed.cwd);
+    Ok(parsed)
+}
+
+pub fn parse_cloud_vm_terminal_response(
+    raw: &str,
+) -> Result<CloudVmTerminalResponse, CloudVmError> {
+    let mut parsed: CloudVmTerminalResponse = serde_json::from_str(raw).map_err(|e| {
+        CloudVmError::Other(format!("Invalid Cloud microVM terminal response: {e}"))
+    })?;
+    parsed.stdout = sanitize_cloud_vm_output(&parsed.stdout);
+    parsed.stderr = sanitize_cloud_vm_output(&parsed.stderr);
+    parsed.cwd = sanitize_cloud_vm_output(&parsed.cwd);
+    Ok(parsed)
+}
+
+pub fn parse_cloud_vm_files_response(raw: &str) -> Result<CloudVmFilesResponse, CloudVmError> {
+    serde_json::from_str(raw)
+        .map_err(|e| CloudVmError::Other(format!("Invalid Cloud microVM files response: {e}")))
+}
+
+pub fn fetch_cloud_vm_screen_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+    transport: &dyn CloudHttpTransport,
+) -> Result<CloudVmScreenResponse, CloudVmError> {
+    if !valid_cloud_bot_id(bot_id) {
+        return Err(CloudVmError::InvalidRequest(format!(
+            "Invalid Bot ID for Cloud microVM screen: {bot_id}"
+        )));
+    }
+    let url = format!(
+        "{}{CLOUD_VMS_PATH}/{bot_id}/screen",
+        gateway_base(gateway_url)
+    );
+    let headers =
+        build_cloud_gateway_headers("GET", &url, &[], auth, false).map_err(CloudVmError::Other)?;
+    let resp = transport
+        .send(&CloudHttpRequest {
+            method: "GET",
+            url,
+            headers,
+            body: None,
+            timeout_secs: 20,
+        })
+        .map_err(CloudVmError::Other)?;
+    if (200..300).contains(&resp.status) {
+        parse_cloud_vm_screen_response(&resp.body)
+    } else {
+        Err(parse_cloud_vm_error(resp.status, &resp.body))
+    }
+}
+
+pub fn fetch_cloud_vm_screen(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+) -> Result<CloudVmScreenResponse, CloudVmError> {
+    let transport = ReqwestCloudTransport::new().map_err(CloudVmError::Other)?;
+    fetch_cloud_vm_screen_with_transport(gateway_url, auth, bot_id, &transport)
+}
+
+pub fn send_cloud_vm_input_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+    payload: &CloudVmInputPayload,
+    transport: &dyn CloudHttpTransport,
+) -> Result<CloudVmScreenResponse, CloudVmError> {
+    if !valid_cloud_bot_id(bot_id) {
+        return Err(CloudVmError::InvalidRequest(format!(
+            "Invalid Bot ID for Cloud microVM input: {bot_id}"
+        )));
+    }
+    if payload.action.trim().is_empty() {
+        return Err(CloudVmError::InvalidRequest(
+            "Cloud microVM input action must not be empty.".to_string(),
+        ));
+    }
+    let url = format!(
+        "{}{CLOUD_VMS_PATH}/{bot_id}/input",
+        gateway_base(gateway_url)
+    );
+    let body = serde_json::to_vec(payload)
+        .map_err(|e| CloudVmError::Other(format!("Failed serializing VM input payload: {e}")))?;
+    let headers = build_cloud_gateway_headers("POST", &url, &body, auth, true)
+        .map_err(CloudVmError::Other)?;
+    let resp = transport
+        .send(&CloudHttpRequest {
+            method: "POST",
+            url,
+            headers,
+            body: Some(body),
+            timeout_secs: 25,
+        })
+        .map_err(CloudVmError::Other)?;
+    if (200..300).contains(&resp.status) {
+        parse_cloud_vm_screen_response(&resp.body)
+    } else {
+        Err(parse_cloud_vm_error(resp.status, &resp.body))
+    }
+}
+
+pub fn send_cloud_vm_input(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+    payload: &CloudVmInputPayload,
+) -> Result<CloudVmScreenResponse, CloudVmError> {
+    let transport = ReqwestCloudTransport::new().map_err(CloudVmError::Other)?;
+    send_cloud_vm_input_with_transport(gateway_url, auth, bot_id, payload, &transport)
+}
+
+pub fn run_cloud_vm_terminal_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+    command: &str,
+    timeout_secs: Option<u32>,
+    transport: &dyn CloudHttpTransport,
+) -> Result<CloudVmTerminalResponse, CloudVmError> {
+    if !valid_cloud_bot_id(bot_id) {
+        return Err(CloudVmError::InvalidRequest(format!(
+            "Invalid Bot ID for Cloud microVM terminal: {bot_id}"
+        )));
+    }
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err(CloudVmError::InvalidRequest(
+            "Terminal command must not be empty.".to_string(),
+        ));
+    }
+    let payload = CloudVmTerminalPayload {
+        command: trimmed.to_string(),
+        timeout_secs: Some(timeout_secs.unwrap_or(DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS)),
+    };
+    let url = format!(
+        "{}{CLOUD_VMS_PATH}/{bot_id}/terminal",
+        gateway_base(gateway_url)
+    );
+    let body = serde_json::to_vec(&payload)
+        .map_err(|e| CloudVmError::Other(format!("Failed serializing terminal payload: {e}")))?;
+    let headers = build_cloud_gateway_headers("POST", &url, &body, auth, true)
+        .map_err(CloudVmError::Other)?;
+    let http_timeout = u64::from(payload.timeout_secs.unwrap_or(15)).saturating_add(15);
+    let resp = transport
+        .send(&CloudHttpRequest {
+            method: "POST",
+            url,
+            headers,
+            body: Some(body),
+            timeout_secs: http_timeout,
+        })
+        .map_err(CloudVmError::Other)?;
+    if (200..300).contains(&resp.status) {
+        parse_cloud_vm_terminal_response(&resp.body)
+    } else {
+        Err(parse_cloud_vm_error(resp.status, &resp.body))
+    }
+}
+
+pub fn run_cloud_vm_terminal(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+    command: &str,
+    timeout_secs: Option<u32>,
+) -> Result<CloudVmTerminalResponse, CloudVmError> {
+    let transport = ReqwestCloudTransport::new().map_err(CloudVmError::Other)?;
+    run_cloud_vm_terminal_with_transport(
+        gateway_url,
+        auth,
+        bot_id,
+        command,
+        timeout_secs,
+        &transport,
+    )
+}
+
+pub fn list_cloud_vm_files_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+    path: Option<&str>,
+    transport: &dyn CloudHttpTransport,
+) -> Result<CloudVmFilesResponse, CloudVmError> {
+    if !valid_cloud_bot_id(bot_id) {
+        return Err(CloudVmError::InvalidRequest(format!(
+            "Invalid Bot ID for Cloud microVM files: {bot_id}"
+        )));
+    }
+    let clean_path = path
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .unwrap_or("/workspace");
+    let url = format!(
+        "{}{CLOUD_VMS_PATH}/{bot_id}/files?path={}",
+        gateway_base(gateway_url),
+        encode_query_component(clean_path)
+    );
+    let headers =
+        build_cloud_gateway_headers("GET", &url, &[], auth, false).map_err(CloudVmError::Other)?;
+    let resp = transport
+        .send(&CloudHttpRequest {
+            method: "GET",
+            url,
+            headers,
+            body: None,
+            timeout_secs: 15,
+        })
+        .map_err(CloudVmError::Other)?;
+    if (200..300).contains(&resp.status) {
+        parse_cloud_vm_files_response(&resp.body)
+    } else {
+        Err(parse_cloud_vm_error(resp.status, &resp.body))
+    }
+}
+
+pub fn list_cloud_vm_files(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+    path: Option<&str>,
+) -> Result<CloudVmFilesResponse, CloudVmError> {
+    let transport = ReqwestCloudTransport::new().map_err(CloudVmError::Other)?;
+    list_cloud_vm_files_with_transport(gateway_url, auth, bot_id, path, &transport)
+}
+
+/// Scales a pointer position inside the rendered live viewport (`rendered_w x rendered_h`) into
+/// integer pixel coordinates `(0..vm_width, 0..vm_height)` inside the remote microVM framebuffer.
+pub fn scale_screen_pointer(
+    local_x: f32,
+    local_y: f32,
+    rendered_w: f32,
+    rendered_h: f32,
+    vm_width: u32,
+    vm_height: u32,
+) -> Option<(i32, i32)> {
+    if rendered_w <= 1.0 || rendered_h <= 1.0 || vm_width == 0 || vm_height == 0 {
+        return None;
+    }
+    let nx = (local_x / rendered_w).clamp(0.0, 1.0);
+    let ny = (local_y / rendered_h).clamp(0.0, 1.0);
+    let max_x = vm_width.saturating_sub(1) as f32;
+    let max_y = vm_height.saturating_sub(1) as f32;
+    Some(((nx * max_x).round() as i32, (ny * max_y).round() as i32))
+}
+
+/// Decodes a base64 JPEG/PNG screenshot from `/v1/cloud-vms/{bot_id}/screen` into a GPU-ready
+/// BGRA [`gpui::RenderImage`] for synchronous, flicker-free frame swaps.
+pub fn decode_screen_base64_to_render_image(
+    image_b64: &str,
+) -> Result<Arc<gpui::RenderImage>, String> {
+    let trimmed = image_b64.trim();
+    if trimmed.is_empty() {
+        return Err("Empty microVM screen image payload.".into());
+    }
+    let payload = trimmed
+        .split_once(";base64,")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let bytes = B64
+        .decode(payload)
+        .map_err(|e| format!("Invalid base64 screen frame: {e}"))?;
+    let mut rgba = image::load_from_memory(&bytes)
+        .map_err(|e| format!("Failed decoding microVM screen frame: {e}"))?
+        .into_rgba8();
+    // GPUI RenderImage expects BGRA pixel order (gpui-0.2.2/src/assets.rs).
+    for px in rgba.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    Ok(Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
+        rgba,
+    )])))
+}
+
+/// Normalizes a typed URL bar string into a navigable `https://` URL.
+pub fn normalize_browser_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("about:")
+    {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("https://{trimmed}"))
+    }
+}
+
+/// Maps a GPUI keydown stroke while `Take over` is active into a microVM `/input` action,
+/// emitting only keys strictly accepted by the gateway's `ALLOWED_INPUT_KEYS` allowlist.
+pub fn map_gpui_key_to_vm_input(
+    key: &str,
+    key_char: Option<&str>,
+    ctrl: bool,
+    platform: bool,
+) -> Option<CloudVmInputPayload> {
+    if ctrl || platform {
+        let lower = key.to_ascii_lowercase();
+        if matches!(lower.as_str(), "c" | "l" | "r" | "a" | "v") {
+            return Some(CloudVmInputPayload::press_key(format!("ctrl+{lower}")));
+        }
+        return None;
+    }
+    match key.to_ascii_lowercase().as_str() {
+        "enter" | "return" => Some(CloudVmInputPayload::press_key("Return")),
+        "backspace" => Some(CloudVmInputPayload::press_key("BackSpace")),
+        "escape" => Some(CloudVmInputPayload::press_key("Escape")),
+        "tab" => Some(CloudVmInputPayload::press_key("Tab")),
+        "up" => Some(CloudVmInputPayload::press_key("Up")),
+        "down" => Some(CloudVmInputPayload::press_key("Down")),
+        "left" => Some(CloudVmInputPayload::press_key("Left")),
+        "right" => Some(CloudVmInputPayload::press_key("Right")),
+        "home" => Some(CloudVmInputPayload::press_key("Home")),
+        "end" => Some(CloudVmInputPayload::press_key("End")),
+        "pageup" => Some(CloudVmInputPayload::press_key("Page_Up")),
+        "pagedown" => Some(CloudVmInputPayload::press_key("Page_Down")),
+        "f5" => Some(CloudVmInputPayload::press_key("F5")),
+        "space" => Some(CloudVmInputPayload::press_key("space")),
+        _ => {
+            let text = key_char?;
+            let printable: String = text.chars().filter(|c| !c.is_control()).collect();
+            if printable.is_empty() {
+                None
+            } else {
+                Some(CloudVmInputPayload::type_text(printable))
+            }
+        }
+    }
+}
+
+/// Returns the parent directory path within `/workspace` (clamped at `/workspace` to match gateway rules).
+pub fn parent_vm_path(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" || trimmed == "/workspace" {
+        return "/workspace".to_string();
+    }
+    match trimmed.rfind('/') {
+        Some(0) | None => "/workspace".to_string(),
+        Some(idx) => {
+            let candidate = &trimmed[..idx];
+            if candidate.starts_with("/workspace") {
+                candidate.to_string()
+            } else {
+                "/workspace".to_string()
+            }
+        }
+    }
+}
+
+/// Joins a microVM directory path and child entry name cleanly.
+pub fn join_vm_path(base: &str, name: &str) -> String {
+    let clean_name = name.trim().trim_matches('/');
+    let clean_base = base.trim().trim_end_matches('/');
+    if clean_name.is_empty() {
+        return if clean_base.is_empty() {
+            "/".to_string()
+        } else {
+            clean_base.to_string()
+        };
+    }
+    if clean_base.is_empty() || clean_base == "/" {
+        format!("/{clean_name}")
+    } else {
+        format!("{clean_base}/{clean_name}")
+    }
+}
+
+/// Formats byte counts cleanly for the Cloud microVM Files browser.
+pub fn format_vm_file_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1191,5 +1778,229 @@ mod tests {
             Some("ls -la /workspace")
         );
         assert!(parse_explicit_cloud_vm_slash_command("hello world").is_none());
+    }
+
+    #[test]
+    fn live_screen_input_terminal_and_files_endpoints_work_offline_and_sanitize_providers() {
+        // Generate a real 2x2 PNG in memory to verify full base64 -> BGRA RenderImage decoding.
+        let mut png_bytes: Vec<u8> = Vec::new();
+        let img_buf = image::RgbaImage::from_pixel(2, 2, image::Rgba([0x5E, 0xA8, 0xFF, 0xFF]));
+        img_buf
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let img_b64 = B64.encode(&png_bytes);
+
+        let screen_json = serde_json::json!({
+            "image_b64": img_b64,
+            "width": 1280,
+            "height": 720,
+            "url": "https://eigna.ai",
+            "title": "Eigna Workspace (6.12.47-fly)",
+            "has_browser": true,
+            "has_terminal": true,
+            "cwd": "/workspace",
+            "vm": {
+                "vm_id": "vm_live_1",
+                "bot_id": "cw-cloud-1",
+                "region": "eu",
+                "runtime": "eigna-microvm",
+                "power_state": "awake",
+                "idle_auto_pause_secs": 300,
+                "last_activity_at": "2026-12-07T15:00:00Z",
+                "created_at": "2026-12-07T14:55:00Z",
+                "updated_at": "2026-12-07T15:00:00Z"
+            }
+        })
+        .to_string();
+
+        let input_json = serde_json::json!({
+            "image_b64": img_b64,
+            "width": 1280,
+            "height": 720,
+            "url": "https://docs.eigna.ai",
+            "title": "Eigna Docs",
+            "has_browser": true,
+            "has_terminal": false,
+            "cwd": "/workspace"
+        })
+        .to_string();
+
+        let term_json = serde_json::json!({
+            "stdout": "Linux vm-1 6.12.47-fly #1 SMP\n",
+            "stderr": "",
+            "exit_code": 0,
+            "cwd": "/workspace/app",
+            "duration_ms": 48
+        })
+        .to_string();
+
+        let files_json = serde_json::json!({
+            "path": "/workspace/src",
+            "entries": [
+                { "name": "main.rs", "is_dir": false, "size": 2048 },
+                { "name": "nested", "is_dir": true, "size": 0 }
+            ]
+        })
+        .to_string();
+
+        let transport = RecordedMockTransport::new(vec![
+            CloudHttpResponse {
+                status: 200,
+                body: screen_json,
+            },
+            CloudHttpResponse {
+                status: 200,
+                body: input_json,
+            },
+            CloudHttpResponse {
+                status: 200,
+                body: term_json,
+            },
+            CloudHttpResponse {
+                status: 200,
+                body: files_json,
+            },
+        ]);
+
+        let screen = fetch_cloud_vm_screen_with_transport(
+            "https://api.eigna.ai",
+            &cookie_auth(),
+            "cw-cloud-1",
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(screen.width, 1280);
+        assert_eq!(screen.height, 720);
+        assert_eq!(screen.url, "https://eigna.ai");
+        assert!(!screen.title.contains("-fly"));
+        assert!(screen.title.contains("-eigna"));
+        assert!(screen.has_browser);
+        let decoded = decode_screen_base64_to_render_image(&screen.image_b64).unwrap();
+        assert_eq!(
+            decoded.size(0),
+            gpui::size(gpui::DevicePixels(2), gpui::DevicePixels(2))
+        );
+
+        let after_nav = send_cloud_vm_input_with_transport(
+            "https://api.eigna.ai",
+            &cookie_auth(),
+            "cw-cloud-1",
+            &CloudVmInputPayload::navigate("https://docs.eigna.ai"),
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(after_nav.url, "https://docs.eigna.ai");
+
+        let term = run_cloud_vm_terminal_with_transport(
+            "https://api.eigna.ai",
+            &cookie_auth(),
+            "cw-cloud-1",
+            "uname -a",
+            Some(15),
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(term.exit_code, 0);
+        assert_eq!(term.cwd, "/workspace/app");
+        assert!(!term.stdout.contains("-fly"));
+        assert!(term.stdout.contains("-eigna"));
+
+        let files = list_cloud_vm_files_with_transport(
+            "https://api.eigna.ai",
+            &cookie_auth(),
+            "cw-cloud-1",
+            Some("/workspace/src"),
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(files.path, "/workspace/src");
+        assert_eq!(files.entries.len(), 2);
+        assert_eq!(files.entries[0].name, "main.rs");
+        assert!(files.entries[1].is_dir);
+
+        let reqs = transport.recorded_requests();
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(
+            reqs[0].url,
+            "https://api.eigna.ai/v1/cloud-vms/cw-cloud-1/screen"
+        );
+        assert_eq!(
+            reqs[1].url,
+            "https://api.eigna.ai/v1/cloud-vms/cw-cloud-1/input"
+        );
+        assert_eq!(
+            reqs[2].url,
+            "https://api.eigna.ai/v1/cloud-vms/cw-cloud-1/terminal"
+        );
+        assert_eq!(
+            reqs[3].url,
+            "https://api.eigna.ai/v1/cloud-vms/cw-cloud-1/files?path=/workspace/src"
+        );
+    }
+
+    #[test]
+    fn screen_pointer_scaling_key_mapping_and_path_helpers_behave_cleanly() {
+        assert_eq!(
+            scale_screen_pointer(180.0, 100.0, 360.0, 200.0, 1280, 720),
+            Some((640, 360))
+        );
+        assert_eq!(
+            scale_screen_pointer(-5.0, 300.0, 360.0, 200.0, 1280, 720),
+            Some((0, 719))
+        );
+        assert_eq!(
+            scale_screen_pointer(10.0, 10.0, 0.0, 200.0, 1280, 720),
+            None
+        );
+
+        assert_eq!(
+            normalize_browser_url("eigna.ai/docs").as_deref(),
+            Some("https://eigna.ai/docs")
+        );
+        assert_eq!(
+            normalize_browser_url("https://api.eigna.ai").as_deref(),
+            Some("https://api.eigna.ai")
+        );
+        assert_eq!(normalize_browser_url("   "), None);
+
+        assert_eq!(
+            map_gpui_key_to_vm_input("enter", None, false, false),
+            Some(CloudVmInputPayload::press_key("Return"))
+        );
+        assert_eq!(
+            map_gpui_key_to_vm_input("backspace", None, false, false),
+            Some(CloudVmInputPayload::press_key("BackSpace"))
+        );
+        assert_eq!(
+            map_gpui_key_to_vm_input("a", Some("a"), false, false),
+            Some(CloudVmInputPayload::type_text("a"))
+        );
+
+        assert_eq!(parent_vm_path("/workspace/src/views"), "/workspace/src");
+        assert_eq!(parent_vm_path("/workspace"), "/workspace");
+        assert_eq!(parent_vm_path("/"), "/workspace");
+        assert_eq!(CloudVmInputPayload::click(100, 200, false).button, Some(1));
+        assert_eq!(CloudVmInputPayload::click(100, 200, true).button, None);
+        assert_eq!(
+            CloudVmInputPayload::scroll(100, 200, 500).delta_y,
+            Some(100)
+        );
+        assert_eq!(join_vm_path("/workspace", "src"), "/workspace/src");
+        assert_eq!(join_vm_path("/", "workspace"), "/workspace");
+        assert_eq!(format_vm_file_size(512), "512 B");
+        assert_eq!(format_vm_file_size(2048), "2.0 KB");
+        assert_eq!(format_vm_file_size(3 * 1024 * 1024), "3.0 MB");
+
+        let sanitized = format_cloud_vm_exec_output(&ExecCloudVmResult {
+            exit_code: 0,
+            stdout: "Linux 6.12.47-fly on fly.io".into(),
+            stderr: String::new(),
+            duration_ms: 12,
+        });
+        assert!(!sanitized.contains("-fly"));
+        assert!(!sanitized.contains("fly.io"));
     }
 }

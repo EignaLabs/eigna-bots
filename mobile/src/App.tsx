@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AppState as RNAppState,
   Modal,
   Platform,
   Pressable,
@@ -33,6 +34,8 @@ import {
   applyBucketSyncIds,
   applyCoworkerPreferences,
   applyCurrentDevice,
+  applySingleCloudVmView,
+  applySyncedCloudVms,
   applySyncedDevices,
   applySyncedEignaModels,
   AppRoute,
@@ -42,6 +45,7 @@ import {
   cloudSubscribeUrl,
   conversationUsesEignaModel,
   CoWorkerModelChoice,
+  coworkerUsesCybersecurityModel,
   createBotFromSpawnProposal,
   createBotGroup,
   createDefaultCloudQuota,
@@ -78,6 +82,29 @@ import {
   toggleGroupPin,
   toggleSpawnProposalChoice,
 } from "./lib/appState";
+import {
+  BOT_SYNC_LIVE_POLL_INTERVAL_MS,
+  mergeSyncedSnapshotIntoAppState,
+  pullAndReconcileBotSync,
+  pullBotSyncIfNewer,
+  pushBotSyncWithRetry,
+  snapshotFromAppState,
+} from "./lib/botSync";
+import {
+  CloudVmApiError,
+  CloudVmInputPayload,
+  CloudVmModelGuard,
+  CloudVmScreenSnapshot,
+  CloudVmTerminalResult,
+  CYBERSECURITY_CLOUD_BLOCKED_MSG,
+  fetchCloudVmScreen,
+  listCloudVms,
+  pauseCloudVm,
+  provisionCloudVm,
+  runCloudVmTerminal,
+  sendCloudVmInput,
+  wakeCloudVm,
+} from "./lib/cloudVms";
 import {
   buildDeviceHeartbeatPayload,
   fetchWorkspaceDevices,
@@ -329,10 +356,18 @@ const AppShell: React.FC<{
 }> = ({ state, setState }) => {
   const { theme, toggleMode } = useTheme();
   const store = useMemo(() => createSecureStorage(), []);
+  const stateRef = useRef<AppState>(state);
+  stateRef.current = state;
+  const botSyncInFlightRef = useRef(false);
+  const appActiveRef = useRef(true);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pollRunRef = useRef(0);
   const qaScene = readLocalVisualQaScene();
   const [chatPickerOpen, setChatPickerOpen] = useState(qaScene === "chat-picker");
+  const [cloudVmSheetOpen, setCloudVmSheetOpen] = useState(false);
+  const [busyCloudBotIds, setBusyCloudBotIds] = useState<
+    Record<string, "waking" | "pausing">
+  >({});
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [createGroupName, setCreateGroupName] = useState("");
   const [createGroupMemberIds, setCreateGroupMemberIds] = useState<string[]>([]);
@@ -344,6 +379,382 @@ const AppShell: React.FC<{
     string | null
   >(null);
   const [refreshingCloudPlan, setRefreshingCloudPlan] = useState(false);
+
+  const cloudAuthFor = (cur: AppState = stateRef.current) => ({
+    sessionCookie: cur.sessionCookie,
+    apiKey: cur.apiKey,
+  });
+
+  const modelGuardForBot = (
+    cur: AppState,
+    botId: string
+  ): CloudVmModelGuard => {
+    const cw = cur.coworkers.find((c) => c.id === botId);
+    if (!cw) return {};
+    let modelId: string | null = null;
+    if (cw.modelChoice.kind === "eigna") {
+      modelId = cw.modelChoice.modelId;
+    } else if (cw.modelChoice.kind === "harness") {
+      modelId = cw.modelChoice.modelId ?? null;
+    } else if (cw.modelChoice.kind === "auto") {
+      modelId = cur.selectedModelId ?? null;
+    }
+    const matched = modelId ? cur.models.find((m) => m.id === modelId) : undefined;
+    return {
+      model_kind: matched?.packKind ?? matched?.kind ?? null,
+      model_id: modelId,
+    };
+  };
+
+  const syncCloudVmsNow = async (opts?: {
+    silent?: boolean;
+    stateOverride?: AppState;
+  }) => {
+    if (qaScene) return;
+    const cur = opts?.stateOverride ?? stateRef.current;
+    const auth = cloudAuthFor(cur);
+    if (!cur.hqApproved || (!auth.sessionCookie && !auth.apiKey)) return;
+    try {
+      const vms = await listCloudVms(cur.gatewayUrl, auth);
+      setState((prev) => applySyncedCloudVms(prev, vms));
+    } catch (err) {
+      if (opts?.silent) return;
+      if (err instanceof CloudVmApiError && (err.status === 402 || err.status === 503)) {
+        return;
+      }
+    }
+  };
+
+  const pushBotSyncNow = async (nextStateOverride?: AppState) => {
+    if (qaScene) return;
+    const cur = nextStateOverride ?? stateRef.current;
+    const auth = cloudAuthFor(cur);
+    const orgId = cur.account?.orgId?.trim() ?? "";
+    const email = cur.account?.email?.trim() ?? "";
+    if (!cur.hqApproved || !orgId || !email || (!auth.sessionCookie && !auth.apiKey)) {
+      return;
+    }
+    try {
+      const snap = snapshotFromAppState(cur);
+      const saved = await pushBotSyncWithRetry(
+        cur.gatewayUrl,
+        auth,
+        orgId,
+        email,
+        cur.currentDevice.deviceId,
+        snap,
+        cur.botSyncRevision
+      );
+      setState((prev) => {
+        const merged = mergeSyncedSnapshotIntoAppState(prev, saved.snapshot);
+        saveCoworkerPreferences(store, merged.nextState.coworkers).catch(() => {});
+        return {
+          ...merged.nextState,
+          botSyncRevision: Math.max(prev.botSyncRevision, saved.revision),
+          lastBotSyncAt: new Date().toISOString(),
+        };
+      });
+    } catch {
+      // Offline edits stay safe locally and reconcile automatically on the next sync tick.
+    }
+  };
+
+  const syncBotsAndCloudNow = async (opts?: {
+    manual?: boolean;
+    lightweightPoll?: boolean;
+    stateOverride?: AppState;
+  }) => {
+    if (qaScene || botSyncInFlightRef.current) return;
+    const cur = opts?.stateOverride ?? stateRef.current;
+    const auth = cloudAuthFor(cur);
+    const orgId = cur.account?.orgId?.trim() ?? "";
+    const email = cur.account?.email?.trim() ?? "";
+    if (!cur.hqApproved || !orgId || !email || (!auth.sessionCookie && !auth.apiKey)) {
+      return;
+    }
+    botSyncInFlightRef.current = true;
+    if (opts?.manual) {
+      setState((prev) => ({
+        ...prev,
+        syncingBots: true,
+        statusBanner: "Syncing encrypted Bots, chats, and Cloud VMs...",
+      }));
+    }
+    try {
+      if (opts?.lightweightPoll && cur.botSyncRevision > 0) {
+        const newer = await pullBotSyncIfNewer(
+          cur.gatewayUrl,
+          auth,
+          orgId,
+          email,
+          cur.botSyncRevision
+        );
+        if (newer) {
+          setState((prev) => {
+            const merged = mergeSyncedSnapshotIntoAppState(prev, newer.snapshot);
+            saveCoworkerPreferences(store, merged.nextState.coworkers).catch(() => {});
+            return {
+              ...merged.nextState,
+              botSyncRevision: Math.max(prev.botSyncRevision, newer.revision),
+              lastBotSyncAt: new Date().toISOString(),
+            };
+          });
+        }
+        const hasCloudBots = stateRef.current.coworkers.some(
+          (c) => c.runtimeMode === "eigna_cloud"
+        );
+        if (hasCloudBots || stateRef.current.cloudQuota.plan !== "free_local") {
+          await syncCloudVmsNow({ silent: true });
+        }
+        return;
+      }
+
+      const localSnap = snapshotFromAppState(cur);
+      const outcome = await pullAndReconcileBotSync(
+        cur.gatewayUrl,
+        auth,
+        orgId,
+        email,
+        cur.currentDevice.deviceId,
+        localSnap
+      );
+      if (outcome.remoteSnapshot) {
+        const snapToMerge = outcome.remoteSnapshot;
+        setState((prev) => {
+          const merged = mergeSyncedSnapshotIntoAppState(prev, snapToMerge);
+          saveCoworkerPreferences(store, merged.nextState.coworkers).catch(() => {});
+          return {
+            ...merged.nextState,
+            botSyncRevision: Math.max(prev.botSyncRevision, outcome.revision),
+            syncingBots: false,
+            lastBotSyncAt: new Date().toISOString(),
+            statusBanner: opts?.manual
+              ? `Synced ${merged.nextState.coworkers.length} Bots across devices (rev ${outcome.revision}).`
+              : prev.statusBanner,
+          };
+        });
+      } else {
+        setState((prev) => ({
+          ...prev,
+          botSyncRevision: Math.max(prev.botSyncRevision, outcome.revision),
+          syncingBots: false,
+          lastBotSyncAt: new Date().toISOString(),
+        }));
+      }
+      await syncCloudVmsNow({ silent: !opts?.manual });
+    } catch (err) {
+      if (opts?.manual) {
+        setState((prev) => ({
+          ...prev,
+          syncingBots: false,
+          statusBanner:
+            err instanceof Error
+              ? `Sync paused (${err.message}).`
+              : "Could not sync right now.",
+        }));
+      }
+    } finally {
+      botSyncInFlightRef.current = false;
+      if (opts?.manual) {
+        setState((prev) => (prev.syncingBots ? { ...prev, syncingBots: false } : prev));
+      }
+    }
+  };
+
+  const setCloudBotBusy = (botId: string, action: "waking" | "pausing" | null) => {
+    setBusyCloudBotIds((prev) => {
+      if (action === null) {
+        const next = { ...prev };
+        delete next[botId];
+        return next;
+      }
+      return { ...prev, [botId]: action };
+    });
+  };
+
+  const handleWakeCloudVm = async (botId: string) => {
+    const cur = stateRef.current;
+    const bot = cur.coworkers.find((c) => c.id === botId);
+    if (!bot) return;
+    if (coworkerUsesCybersecurityModel(cur, botId)) {
+      setState((prev) => ({ ...prev, statusBanner: CYBERSECURITY_CLOUD_BLOCKED_MSG }));
+      throw new Error(CYBERSECURITY_CLOUD_BLOCKED_MSG);
+    }
+    const auth = cloudAuthFor(cur);
+    const guard = modelGuardForBot(cur, botId);
+    setCloudBotBusy(botId, "waking");
+    try {
+      let vm;
+      try {
+        vm = await wakeCloudVm(cur.gatewayUrl, auth, botId, fetch, guard);
+      } catch (err) {
+        if (err instanceof CloudVmApiError && err.status === 404) {
+          vm = await provisionCloudVm(cur.gatewayUrl, auth, {
+            bot_id: botId,
+            bot_name: bot.name,
+            model_kind: guard.model_kind ?? undefined,
+            model_id: guard.model_id ?? undefined,
+          });
+        } else {
+          throw err;
+        }
+      }
+      let nextForSync: AppState | null = null;
+      setState((prev) => {
+        const updated = {
+          ...applySingleCloudVmView(prev, vm),
+          statusBanner: `${bot.name} Cloud VM is awake.`,
+        };
+        nextForSync = updated;
+        return updated;
+      });
+      if (nextForSync) {
+        void pushBotSyncNow(nextForSync);
+      }
+    } catch (err) {
+      if (err instanceof CloudVmApiError && err.status === 402) {
+        openCloudSubscribeModal();
+      }
+      const message =
+        err instanceof Error ? err.message : "Could not wake Cloud VM.";
+      setState((prev) => ({ ...prev, statusBanner: message }));
+      throw err;
+    } finally {
+      setCloudBotBusy(botId, null);
+    }
+  };
+
+  const handlePauseCloudVm = async (botId: string) => {
+    const cur = stateRef.current;
+    const bot = cur.coworkers.find((c) => c.id === botId);
+    if (!bot) return;
+    if (coworkerUsesCybersecurityModel(cur, botId)) {
+      setState((prev) => ({ ...prev, statusBanner: CYBERSECURITY_CLOUD_BLOCKED_MSG }));
+      return;
+    }
+    const auth = cloudAuthFor(cur);
+    const guard = modelGuardForBot(cur, botId);
+    setCloudBotBusy(botId, "pausing");
+    try {
+      const vm = await pauseCloudVm(cur.gatewayUrl, auth, botId, fetch, guard);
+      let nextForSync: AppState | null = null;
+      setState((prev) => {
+        const updated = {
+          ...applySingleCloudVmView(prev, vm),
+          statusBanner: `${bot.name} Cloud VM paused.`,
+        };
+        nextForSync = updated;
+        return updated;
+      });
+      if (nextForSync) {
+        void pushBotSyncNow(nextForSync);
+      }
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : "Could not pause Cloud VM.";
+      setState((prev) => ({ ...prev, statusBanner: message }));
+    } finally {
+      setCloudBotBusy(botId, null);
+    }
+  };
+
+  const handleFetchCloudVmScreen = async (
+    botId: string
+  ): Promise<CloudVmScreenSnapshot> => {
+    const cur = stateRef.current;
+    if (coworkerUsesCybersecurityModel(cur, botId)) {
+      throw new Error(CYBERSECURITY_CLOUD_BLOCKED_MSG);
+    }
+    const snap = await fetchCloudVmScreen(
+      cur.gatewayUrl,
+      cloudAuthFor(cur),
+      botId,
+      fetch,
+      modelGuardForBot(cur, botId)
+    );
+    setState((prev) => applySingleCloudVmView(prev, snap.vm));
+    return snap;
+  };
+
+  const handleSendCloudVmInput = async (
+    botId: string,
+    payload: CloudVmInputPayload
+  ): Promise<CloudVmScreenSnapshot> => {
+    const cur = stateRef.current;
+    if (coworkerUsesCybersecurityModel(cur, botId)) {
+      throw new Error(CYBERSECURITY_CLOUD_BLOCKED_MSG);
+    }
+    const guard = modelGuardForBot(cur, botId);
+    const snap = await sendCloudVmInput(
+      cur.gatewayUrl,
+      cloudAuthFor(cur),
+      botId,
+      {
+        ...payload,
+        ...(guard.model_kind ? { model_kind: guard.model_kind } : {}),
+        ...(guard.model_id ? { model_id: guard.model_id } : {}),
+      }
+    );
+    setState((prev) => applySingleCloudVmView(prev, snap.vm));
+    return snap;
+  };
+
+  const handleRunCloudVmTerminal = async (
+    botId: string,
+    command: string
+  ): Promise<CloudVmTerminalResult> => {
+    const cur = stateRef.current;
+    if (coworkerUsesCybersecurityModel(cur, botId)) {
+      throw new Error(CYBERSECURITY_CLOUD_BLOCKED_MSG);
+    }
+    const guard = modelGuardForBot(cur, botId);
+    const res = await runCloudVmTerminal(cur.gatewayUrl, cloudAuthFor(cur), botId, {
+      command,
+      ...(guard.model_kind ? { model_kind: guard.model_kind } : {}),
+      ...(guard.model_id ? { model_id: guard.model_id } : {}),
+    });
+    setState((prev) => applySingleCloudVmView(prev, res.vm));
+    return res;
+  };
+
+  // Live 5-second cross-device encrypted Bot, Group & Message poll while foregrounded.
+  useEffect(() => {
+    if (qaScene) return;
+    const rnSub = RNAppState.addEventListener("change", (nextStatus) => {
+      const wasActive = appActiveRef.current;
+      appActiveRef.current = nextStatus === "active";
+      if (!wasActive && appActiveRef.current) {
+        void syncBotsAndCloudNow({ manual: false, lightweightPoll: true });
+      }
+    });
+    const onWebVis = () => {
+      if (typeof document !== "undefined") {
+        appActiveRef.current = document.visibilityState === "visible";
+        if (appActiveRef.current) {
+          void syncBotsAndCloudNow({ manual: false, lightweightPoll: true });
+        }
+      }
+    };
+    if (typeof document !== "undefined") {
+      appActiveRef.current = document.visibilityState !== "hidden";
+      document.addEventListener("visibilitychange", onWebVis);
+    }
+    const timer = setInterval(() => {
+      if (!appActiveRef.current) return;
+      const cur = stateRef.current;
+      if (!cur.hqApproved || !cur.account?.orgId || (!cur.sessionCookie && !cur.apiKey)) {
+        return;
+      }
+      void syncBotsAndCloudNow({ manual: false, lightweightPoll: true });
+    }, BOT_SYNC_LIVE_POLL_INTERVAL_MS);
+    return () => {
+      rnSub.remove();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onWebVis);
+      }
+      clearInterval(timer);
+    };
+  }, [qaScene]);
 
   const openCloudSubscribeModal = () => {
     setSelectedCloudPlan("pro_cloud");
@@ -362,6 +773,8 @@ const AppShell: React.FC<{
     mode: SandboxRuntimeMode
   ) => {
     let shouldOpenSubscribe = false;
+    let shouldProvisionCloud = false;
+    let nextForSync: AppState | null = null;
     setState((prev) => {
       const res = setCoworkerRuntimeMode(prev, coworkerId, mode);
       if (
@@ -371,10 +784,27 @@ const AppShell: React.FC<{
       ) {
         shouldOpenSubscribe = true;
       }
+      if (res.allowed) {
+        nextForSync = res.nextState;
+        if (mode === "eigna_cloud") {
+          shouldProvisionCloud = true;
+        }
+      }
       return res.nextState;
     });
     if (shouldOpenSubscribe) {
       openCloudSubscribeModal();
+      return;
+    }
+    if (nextForSync) {
+      void pushBotSyncNow(nextForSync);
+    }
+    if (shouldProvisionCloud) {
+      const cur = nextForSync ?? stateRef.current;
+      const auth = cloudAuthFor(cur);
+      if (auth.sessionCookie || auth.apiKey) {
+        void handleWakeCloudVm(coworkerId).catch(() => {});
+      }
     }
   };
 
@@ -475,17 +905,23 @@ const AppShell: React.FC<{
       setCreateGroupError(res.error ?? "Could not create group.");
       return;
     }
-    const createdGroupId = res.group.id;
+    const nextGroupName = createGroupName;
+    const nextMembers = [...createGroupMemberIds];
     setCreateGroupOpen(false);
     setCreateGroupName("");
     setCreateGroupMemberIds([]);
     setCreateGroupError(null);
+    let nextForSync: AppState | null = null;
     setState((prev) => {
-      const created = createBotGroup(prev, createGroupName, createGroupMemberIds);
+      const created = createBotGroup(prev, nextGroupName, nextMembers);
       if (created.error || !created.group) return prev;
-      return openBotGroup(created.nextState, created.group.id);
+      const opened = openBotGroup(created.nextState, created.group.id);
+      nextForSync = opened;
+      return opened;
     });
-    void createdGroupId;
+    if (nextForSync) {
+      void pushBotSyncNow(nextForSync);
+    }
   };
 
   const handleOpenHandoffTarget = (event: BotHandoffEvent) => {
@@ -566,19 +1002,32 @@ const AppShell: React.FC<{
             gate.sessionCookie
           );
           if (!mounted) return;
+          let launchSyncState: AppState | null = null;
           setState((prev) => {
             const mergedAccount =
               account.companyId == null && prev.account?.companyId
                 ? { ...account, companyId: prev.account.companyId }
                 : account;
-            return syncCloudPlanFromSession(
+            const next = syncCloudPlanFromSession(
               { ...prev, account: mergedAccount },
               cloudPlan
             ).nextState;
+            launchSyncState = next;
+            return next;
           });
+          if (launchSyncState) {
+            void syncBotsAndCloudNow({ manual: false, stateOverride: launchSyncState });
+          }
         } catch {
           // Offline startup stays quiet and keeps cached entitlement.
         }
+      } else if (gate.state === "approved" && storedKey) {
+        void syncBotsAndCloudNow({ manual: false });
+      }
+      if (gate.state === "approved" && (gate.sessionCookie || storedKey)) {
+        setTimeout(() => {
+          void handleSyncDevices(false);
+        }, 0);
       }
     })();
     return () => {
@@ -629,14 +1078,15 @@ const AppShell: React.FC<{
   const providerSecretsRef = useRef<Record<string, string>>({});
 
   const handleSyncDevices = async (manual = false) => {
+    const cur = stateRef.current;
     setState((prev) => ({
       ...prev,
       syncingDevices: true,
       statusBanner: manual ? "Syncing workspace devices..." : prev.statusBanner,
     }));
     const auth = {
-      sessionCookie: state.sessionCookie,
-      apiKey: state.apiKey,
+      sessionCookie: cur.sessionCookie,
+      apiKey: cur.apiKey,
     };
     if (!auth.sessionCookie && !auth.apiKey) {
       setState((prev) => ({
@@ -650,12 +1100,12 @@ const AppShell: React.FC<{
       return;
     }
     try {
-      const hb = buildDeviceHeartbeatPayload(state.currentDevice);
-      await sendDeviceHeartbeat(state.gatewayUrl, auth, hb).catch(() => null);
+      const hb = buildDeviceHeartbeatPayload(cur.currentDevice);
+      await sendDeviceHeartbeat(cur.gatewayUrl, auth, hb).catch(() => null);
       const devices = await fetchWorkspaceDevices(
-        state.gatewayUrl,
+        cur.gatewayUrl,
         auth,
-        state.currentDevice
+        cur.currentDevice
       );
       const online = devices.filter((d) => d.online || d.isCurrentDevice).length;
       const summary = `Synced ${devices.length} workspace devices (${online} online).`;
@@ -663,6 +1113,7 @@ const AppShell: React.FC<{
         ...applySyncedDevices(prev, devices, summary),
         statusBanner: manual ? summary : prev.statusBanner,
       }));
+      void syncBotsAndCloudNow({ manual });
     } catch {
       setState((prev) => ({
         ...prev,
@@ -691,11 +1142,16 @@ const AppShell: React.FC<{
     coworkerId: string,
     deviceId: string | null
   ) => {
+    let nextForSync: AppState | null = null;
     setState((prev) => {
       const next = setCoworkerHostDevice(prev, coworkerId, deviceId);
       saveCoworkerPreferences(store, next.coworkers).catch(() => {});
+      nextForSync = next;
       return next;
     });
+    if (nextForSync) {
+      void pushBotSyncNow(nextForSync);
+    }
   };
 
   const handleConnectProvider = async (
@@ -932,22 +1388,32 @@ const AppShell: React.FC<{
               }
             }
             if (pollRunRef.current !== runId) return;
-            setState((prev) =>
-              syncCloudPlanFromSession(
+            let signedInState: AppState | null = null;
+            setState((prev) => {
+              const next = syncCloudPlanFromSession(
                 {
                   ...prev,
                   hqApproved: true,
                   offlineCachedEntitlement: false,
                   account: syncedAccount,
                   sessionCookie: gate.sessionCookie,
+                  botSyncRevision: 0,
                   signInState: { kind: "idle" },
                   route: "home",
                   statusBanner: `Signed in as ${syncedAccount.email}.`,
                 },
                 syncedPlan
-              ).nextState
-            );
+              ).nextState;
+              signedInState = next;
+              return next;
+            });
             handleSyncModels(state.gatewayUrl, gate.sessionCookie, state.apiKey);
+            if (signedInState) {
+              void syncBotsAndCloudNow({ manual: false, stateOverride: signedInState });
+            }
+            setTimeout(() => {
+              void handleSyncDevices(false);
+            }, 0);
           } else if (gate.state === "denied") {
             stopPolling();
             setState((prev) => ({
@@ -990,6 +1456,7 @@ const AppShell: React.FC<{
 
   const handleSignOut = async () => {
     stopPolling();
+    setCloudVmSheetOpen(false);
     await clearApprovedEntitlement(store);
     setState((prev) => ({
       ...prev,
@@ -999,6 +1466,8 @@ const AppShell: React.FC<{
       sessionCookie: null,
       cloudQuota: createDefaultCloudQuota("free_local"),
       models: [],
+      botSyncRevision: 0,
+      cloudVmsByBotId: {},
       drawerOpen: false,
       companySwitcherOpen: false,
       signInState: { kind: "idle" },
@@ -1040,19 +1509,30 @@ const AppShell: React.FC<{
       );
       const nextCookie = res.rotatedSessionCookie ?? state.sessionCookie;
       await sealApprovedEntitlement(store, res.account, nextCookie);
-      setState((prev) =>
-        syncCloudPlanFromSession(
+      let switchedState: AppState | null = null;
+      setState((prev) => {
+        const next = syncCloudPlanFromSession(
           {
             ...prev,
             account: res.account,
             sessionCookie: nextCookie,
+            botSyncRevision: 0,
+            cloudVmsByBotId: {},
             companySwitcherOpen: false,
             statusBanner: `Switched workspace to ${res.account.orgName}.`,
           },
           res.cloudPlan
-        ).nextState
-      );
+        ).nextState;
+        switchedState = next;
+        return next;
+      });
       handleSyncModels(state.gatewayUrl, nextCookie, state.apiKey);
+      if (switchedState) {
+        void syncBotsAndCloudNow({ manual: false, stateOverride: switchedState });
+      }
+      setTimeout(() => {
+        void handleSyncDevices(false);
+      }, 0);
     } catch (err) {
       setState((prev) => ({
         ...prev,
@@ -1196,11 +1676,13 @@ const AppShell: React.FC<{
       ? effectiveMediaMode(activeCaps, options?.mediaMode ?? "video")
       : null;
 
+    let stateAfterUserMsg: AppState | null = null;
     setState((prev) => {
       const withMsg = appendMessageToConversation(prev, convId, userMsg);
       const withProposal = spawnProposal
         ? recordSpawnProposal(withMsg, spawnProposal)
         : withMsg;
+      stateAfterUserMsg = withProposal;
       return {
         ...withProposal,
         thinking: true,
@@ -1224,6 +1706,18 @@ const AppShell: React.FC<{
           : null,
       };
     });
+    if (stateAfterUserMsg) {
+      void pushBotSyncNow(stateAfterUserMsg);
+    }
+    if (
+      cw.runtimeMode === "eigna_cloud" &&
+      cw.cloudVmState !== "awake" &&
+      state.cloudQuota.plan !== "free_local" &&
+      !coworkerUsesCybersecurityModel(state, cw.id) &&
+      (state.sessionCookie || state.apiKey)
+    ) {
+      void handleWakeCloudVm(cw.id).catch(() => {});
+    }
 
     if (resolvedMediaMode) {
       try {
@@ -1280,12 +1774,20 @@ const AppShell: React.FC<{
             modelId: asset.modelId,
           },
         };
-        setState((prev) => ({
-          ...appendMessageToConversation(prev, convId, assistantMsg),
-          thinking: false,
-          mediaGenProgress: null,
-          activeMediaGen: null,
-        }));
+        let stateAfterMediaReply: AppState | null = null;
+        setState((prev) => {
+          const next = {
+            ...appendMessageToConversation(prev, convId, assistantMsg),
+            thinking: false,
+            mediaGenProgress: null,
+            activeMediaGen: null,
+          };
+          stateAfterMediaReply = next;
+          return next;
+        });
+        if (stateAfterMediaReply) {
+          void pushBotSyncNow(stateAfterMediaReply);
+        }
       } catch (err) {
         const errMsg =
           err instanceof Error ? err.message : "Could not generate media.";
@@ -1347,6 +1849,7 @@ const AppShell: React.FC<{
         }
       );
 
+      let stateAfterReply: AppState | null = null;
       setState((prev) => {
         const nextObs = capturedObs
           ? [...prev.learningObservations, capturedObs]
@@ -1354,7 +1857,7 @@ const AppShell: React.FC<{
         if (capturedObs) {
           saveLearningObservations(store, nextObs).catch(() => {});
         }
-        return {
+        const next = {
           ...appendMessageToConversation(prev, convId, assistantMsg),
           learningObservations: nextObs,
           thinking: false,
@@ -1362,7 +1865,12 @@ const AppShell: React.FC<{
           activeMediaGen: null,
           warmingModelId: result.modelWarming ? result.modelId : null,
         };
+        stateAfterReply = next;
+        return next;
       });
+      if (stateAfterReply) {
+        void pushBotSyncNow(stateAfterReply);
+      }
 
       if (capturedObs && (state.sessionCookie || state.apiKey)) {
         void handleSyncLearningBucket([
@@ -1415,6 +1923,7 @@ const AppShell: React.FC<{
     coworkerId: string,
     choice: CoWorkerModelChoice
   ) => {
+    let nextForSync: AppState | null = null;
     setState((prev) => {
       const nextCoworkers = prev.coworkers.map((c) =>
         c.id === coworkerId ? { ...c, modelChoice: choice } : c
@@ -1431,12 +1940,17 @@ const AppShell: React.FC<{
             : choice.kind === "markets_mcp"
               ? "Markets MCP"
               : "Auto";
-      return {
+      const next = {
         ...prev,
         coworkers: nextCoworkers,
         statusBanner: `Using ${chosenName}.`,
       };
+      nextForSync = next;
+      return next;
     });
+    if (nextForSync) {
+      void pushBotSyncNow(nextForSync);
+    }
   };
 
   const handleSelectConversationModelChoice = (
@@ -1469,19 +1983,29 @@ const AppShell: React.FC<{
     coworkerId: string,
     effort: ReasoningEffort
   ) => {
+    let nextForSync: AppState | null = null;
     setState((prev) => {
       const next = setCoworkerReasoningEffort(prev, coworkerId, effort);
       saveCoworkerPreferences(store, next.coworkers).catch(() => {});
+      nextForSync = next;
       return next;
     });
+    if (nextForSync) {
+      void pushBotSyncNow(nextForSync);
+    }
   };
 
   const handleSelectSpeedTier = (coworkerId: string, tier: SpeedTier) => {
+    let nextForSync: AppState | null = null;
     setState((prev) => {
       const next = setCoworkerSpeedTier(prev, coworkerId, tier);
       saveCoworkerPreferences(store, next.coworkers).catch(() => {});
+      nextForSync = next;
       return next;
     });
+    if (nextForSync) {
+      void pushBotSyncNow(nextForSync);
+    }
   };
 
   const handleCreateRoutine = (draft: RoutineDraft) => {
@@ -1803,11 +2327,18 @@ const AppShell: React.FC<{
             }}
             onCreateBotFromProposal={(proposalId) => {
               let pendingReq: SpecialistModelCreationRequest | null = null;
+              let nextForSync: AppState | null = null;
               setState((prev) => {
                 const res = createBotFromSpawnProposal(prev, proposalId);
                 pendingReq = res.specialistRequest;
+                if (res.coworker) {
+                  nextForSync = res.nextState;
+                }
                 return res.nextState;
               });
+              if (nextForSync) {
+                void pushBotSyncNow(nextForSync);
+              }
               if (pendingReq) {
                 void dispatchSpecialistModelCreation(pendingReq);
               }
@@ -1835,6 +2366,15 @@ const AppShell: React.FC<{
             }}
             onOpenHandoffTarget={handleOpenHandoffTarget}
             onOpenCreateGroup={(preselectId) => openCreateGroupModal(preselectId)}
+            cloudVmSheetOpen={cloudVmSheetOpen}
+            onOpenCloudVmSheet={() => setCloudVmSheetOpen(true)}
+            onCloseCloudVmSheet={() => setCloudVmSheetOpen(false)}
+            busyCloudBotIds={busyCloudBotIds}
+            onWakeCloudVm={handleWakeCloudVm}
+            onPauseCloudVm={handlePauseCloudVm}
+            onFetchCloudVmScreen={handleFetchCloudVmScreen}
+            onSendCloudVmInput={handleSendCloudVmInput}
+            onRunCloudVmTerminal={handleRunCloudVmTerminal}
           />
         ) : null}
 
@@ -1851,6 +2391,20 @@ const AppShell: React.FC<{
             onDismissCloudNotice={() =>
               setState((prev) => ({ ...prev, cloudUpgradeNotice: null }))
             }
+            onWakeCloudVm={(botId) => {
+              void handleWakeCloudVm(botId).catch(() => {});
+            }}
+            onPauseCloudVm={(botId) => {
+              void handlePauseCloudVm(botId);
+            }}
+            onOpenCloudVm={(botId) => {
+              handleOpenCoworker(botId);
+              setCloudVmSheetOpen(true);
+            }}
+            onSyncNow={() => {
+              void handleSyncDevices(true);
+            }}
+            busyCloudBotIds={busyCloudBotIds}
           />
         ) : null}
 
@@ -1859,6 +2413,7 @@ const AppShell: React.FC<{
             state={state}
             onCreateCoworker={(input) => {
               let pendingReq: SpecialistModelCreationRequest | null = null;
+              let nextForSync: AppState | null = null;
               setState((prev) => {
                 let workingState = prev;
                 let effectiveChoice = input.modelChoice;
@@ -1896,8 +2451,12 @@ const AppShell: React.FC<{
                     orgId: prev.account?.orgId ?? "local-workspace",
                   };
                 }
+                nextForSync = created.nextState;
                 return created.nextState;
               });
+              if (nextForSync) {
+                void pushBotSyncNow(nextForSync);
+              }
               if (pendingReq) {
                 void dispatchSpecialistModelCreation(pendingReq);
               }
@@ -2219,12 +2778,28 @@ const AppShell: React.FC<{
         onSelectGroup={(groupId) =>
           setState((prev) => openBotGroup(prev, groupId))
         }
-        onToggleBotPin={(botId) =>
-          setState((prev) => toggleBotPin(prev, botId))
-        }
-        onToggleGroupPin={(groupId) =>
-          setState((prev) => toggleGroupPin(prev, groupId))
-        }
+        onToggleBotPin={(botId) => {
+          let nextForSync: AppState | null = null;
+          setState((prev) => {
+            const next = toggleBotPin(prev, botId);
+            nextForSync = next;
+            return next;
+          });
+          if (nextForSync) {
+            void pushBotSyncNow(nextForSync);
+          }
+        }}
+        onToggleGroupPin={(groupId) => {
+          let nextForSync: AppState | null = null;
+          setState((prev) => {
+            const next = toggleGroupPin(prev, groupId);
+            nextForSync = next;
+            return next;
+          });
+          if (nextForSync) {
+            void pushBotSyncNow(nextForSync);
+          }
+        }}
         onOpenCreateGroup={() => openCreateGroupModal()}
         onSearchChange={(q) =>
           setState((prev) => ({ ...prev, searchQuery: q }))

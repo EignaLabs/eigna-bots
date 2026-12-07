@@ -15,8 +15,10 @@ import {
   TRAINING_METHOD_OWN_WEIGHTS,
 } from "./botSpawner";
 import {
+  CloudVmView,
   CYBERSECURITY_CLOUD_BLOCKED_MSG,
   isForbiddenCloudVmModel,
+  mapRemoteVmPowerState,
 } from "./cloudVms";
 import type { LearningObservation } from "./crossHarnessLearning";
 import { updateObservationFeedback } from "./crossHarnessLearning";
@@ -460,6 +462,12 @@ export interface AppState {
   lastDeviceSyncDetail: string | null;
   groups: BotGroup[];
   activeGroupId: string | null;
+  botSyncRevision: number;
+  syncingBots: boolean;
+  lastBotSyncAt: string | null;
+  deletedBotIds: string[];
+  deletedGroupIds: string[];
+  cloudVmsByBotId: Record<string, CloudVmView>;
 }
 
 export function createInitialAppState(): AppState {
@@ -529,6 +537,12 @@ export function createInitialAppState(): AppState {
     lastDeviceSyncDetail: null,
     groups: [],
     activeGroupId: null,
+    botSyncRevision: 0,
+    syncingBots: false,
+    lastBotSyncAt: null,
+    deletedBotIds: [],
+    deletedGroupIds: [],
+    cloudVmsByBotId: {},
   };
 }
 
@@ -1243,6 +1257,145 @@ export function coworkerCloudStatusChip(
   return { state: "sleeping", label: "Cloud · Sleeping" };
 }
 
+/**
+ * Formats the live runtime placement badge across Bots list and Chat header:
+ * Cloud VM Awake, Cloud VM Asleep, Upgrade for Cloud, peer device name, or This device.
+ */
+export function botPlacementDisplayLabel(
+  state: AppState,
+  coworkerId: string
+): {
+  label: string;
+  online: boolean;
+  isCloudVm: boolean;
+  cloudState: CloudVmPowerState;
+  isCurrentDevice: boolean;
+} {
+  const placement = botDevicePlacement(state, coworkerId);
+  const chip = coworkerCloudStatusChip(state, coworkerId);
+  if (placement.isCloudVm) {
+    if (chip.state === "upgrade_required") {
+      return {
+        label: "Upgrade for Cloud",
+        online: false,
+        isCloudVm: true,
+        cloudState: "upgrade_required",
+        isCurrentDevice: false,
+      };
+    }
+    const isAwake = chip.state === "awake";
+    return {
+      label: isAwake ? "Cloud VM · Awake" : "Cloud VM · Asleep",
+      online: isAwake,
+      isCloudVm: true,
+      cloudState: isAwake ? "awake" : "sleeping",
+      isCurrentDevice: false,
+    };
+  }
+  if (placement.isCurrentDevice) {
+    return {
+      label: "This device",
+      online: true,
+      isCloudVm: false,
+      cloudState: "local_only",
+      isCurrentDevice: true,
+    };
+  }
+  return {
+    label: placement.label,
+    online: placement.online,
+    isCloudVm: false,
+    cloudState: "local_only",
+    isCurrentDevice: false,
+  };
+}
+
+/**
+ * Applies live `/v1/cloud-vms` status rows onto `AppState`, updating per-Bot power states
+ * (`awake` / `sleeping`) and active Cloud VM quota counters cleanly.
+ */
+export function applySyncedCloudVms(
+  state: AppState,
+  vms: readonly CloudVmView[]
+): AppState {
+  const nextMap: Record<string, CloudVmView> = {};
+  for (const vm of vms) {
+    if (vm.bot_id) {
+      nextMap[vm.bot_id] = vm;
+    }
+  }
+  const nextCoworkers: CoWorker[] = state.coworkers.map((cw) => {
+    const liveVm = nextMap[cw.id];
+    if (liveVm) {
+      const nextPower = mapRemoteVmPowerState(liveVm.power_state);
+      if (cw.runtimeMode === "eigna_cloud") {
+        return cw.cloudVmState === nextPower ? cw : { ...cw, cloudVmState: nextPower };
+      }
+      return cw;
+    }
+    if (cw.runtimeMode === "eigna_cloud" && cw.cloudVmState === "awake") {
+      return { ...cw, cloudVmState: "sleeping" };
+    }
+    return cw;
+  });
+  const savedCloudBots = nextCoworkers.filter(
+    (c) => c.runtimeMode === "eigna_cloud"
+  ).length;
+  const activeCloudVms = nextCoworkers.filter(
+    (c) => c.runtimeMode === "eigna_cloud" && c.cloudVmState === "awake"
+  ).length;
+  return {
+    ...state,
+    coworkers: nextCoworkers,
+    cloudVmsByBotId: nextMap,
+    cloudQuota: {
+      ...state.cloudQuota,
+      savedCloudBots,
+      activeCloudVms,
+    },
+  };
+}
+
+/**
+ * Applies a single updated `CloudVmView` (after wake, pause, provision, screen, or terminal)
+ * directly onto `AppState`.
+ */
+export function applySingleCloudVmView(
+  state: AppState,
+  vm: CloudVmView
+): AppState {
+  const nextPower = mapRemoteVmPowerState(vm.power_state);
+  const nextMap: Record<string, CloudVmView> = {
+    ...state.cloudVmsByBotId,
+    [vm.bot_id]: vm,
+  };
+  const nextCoworkers: CoWorker[] = state.coworkers.map((cw) =>
+    cw.id === vm.bot_id
+      ? {
+          ...cw,
+          runtimeMode: "eigna_cloud",
+          cloudVmState: nextPower,
+        }
+      : cw
+  );
+  const savedCloudBots = nextCoworkers.filter(
+    (c) => c.runtimeMode === "eigna_cloud"
+  ).length;
+  const activeCloudVms = nextCoworkers.filter(
+    (c) => c.runtimeMode === "eigna_cloud" && c.cloudVmState === "awake"
+  ).length;
+  return {
+    ...state,
+    coworkers: nextCoworkers,
+    cloudVmsByBotId: nextMap,
+    cloudQuota: {
+      ...state.cloudQuota,
+      savedCloudBots,
+      activeCloudVms,
+    },
+  };
+}
+
 export function coworkerUsesCybersecurityModel(
   state: AppState,
   coworkerId: string
@@ -1885,9 +2038,13 @@ export function toggleGroupPin(state: AppState, groupId: string): AppState {
 }
 
 export function deleteBotGroup(state: AppState, groupId: string): AppState {
+  const nextDeleted = state.deletedGroupIds.includes(groupId)
+    ? state.deletedGroupIds
+    : [...state.deletedGroupIds, groupId];
   return {
     ...state,
     groups: state.groups.filter((g) => g.id !== groupId),
+    deletedGroupIds: nextDeleted,
     activeGroupId: state.activeGroupId === groupId ? null : state.activeGroupId,
   };
 }

@@ -1,0 +1,1088 @@
+//! Full-conversation drag-to-select, inline Markdown rendering, and clipboard formatting
+//! for Eigna Bots chat threads.
+//!
+//! Renders user and Bot messages with native GPUI `WrappedLine` shaping so inline Markdown
+//! (`**bold**`, `*italic*`, `` `code` ``, and `#` headings) and multi-message text selection
+//! share the exact same glyph layout without offset drift or overflow.
+
+use crate::theme::ui_mono_font_family;
+use gpui::{
+    font as gpui_font, point, px, relative, size, App, AvailableSpace, Bounds, ContentMask,
+    Element, ElementId, Font, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId,
+    Pixels, Point, SharedString, Style, TextAlign, TextRun, Window, WrappedLine,
+};
+use std::cell::RefCell;
+use std::ops::Range;
+use std::rc::Rc;
+
+/// Inline style classification for parsed chat message runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineStyle {
+    Plain,
+    Bold,
+    Italic,
+    Code,
+}
+
+/// Contiguous UTF-8 byte span inside [`ParsedMarkdownText::display_text`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledSpan {
+    pub byte_range: Range<usize>,
+    pub style: InlineStyle,
+}
+
+/// Rendered display text (with Markdown syntax markers stripped) paired with contiguous spans.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedMarkdownText {
+    pub display_text: String,
+    pub spans: Vec<StyledSpan>,
+}
+
+/// Parses inline Markdown (`**bold**`, `*italic*`, `` `code` ``, and ATX `#` headings) into
+/// clean visible text and contiguous byte style spans.
+///
+/// Unclosed delimiters remain literal so math expressions (`2 * 3 = 6`) or partial code
+/// snippets never drop characters.
+pub fn parse_inline_markdown(raw: &str) -> ParsedMarkdownText {
+    let mut display = String::with_capacity(raw.len());
+    let mut spans: Vec<StyledSpan> = Vec::new();
+
+    let push_span =
+        |display: &mut String, spans: &mut Vec<StyledSpan>, text: &str, style: InlineStyle| {
+            if text.is_empty() {
+                return;
+            }
+            let start = display.len();
+            display.push_str(text);
+            let end = display.len();
+            if let Some(last) = spans.last_mut() {
+                if last.style == style && last.byte_range.end == start {
+                    last.byte_range.end = end;
+                    return;
+                }
+            }
+            spans.push(StyledSpan {
+                byte_range: start..end,
+                style,
+            });
+        };
+
+    let lines: Vec<&str> = raw.split('\n').collect();
+    for (line_idx, line) in lines.iter().enumerate() {
+        if line_idx > 0 {
+            push_span(&mut display, &mut spans, "\n", InlineStyle::Plain);
+        }
+
+        // Strip leading ATX headings (`# ` through `###### `) and render the line bold.
+        let trimmed_start = line.trim_start_matches(' ');
+        let hash_count = trimmed_start.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hash_count) && trimmed_start.as_bytes().get(hash_count) == Some(&b' ')
+        {
+            let heading_body = trimmed_start[hash_count + 1..].trim();
+            if !heading_body.is_empty() {
+                parse_line_inline(
+                    heading_body,
+                    InlineStyle::Bold,
+                    &mut display,
+                    &mut spans,
+                    &push_span,
+                );
+                continue;
+            }
+        }
+
+        parse_line_inline(
+            line,
+            InlineStyle::Plain,
+            &mut display,
+            &mut spans,
+            &push_span,
+        );
+    }
+
+    ParsedMarkdownText {
+        display_text: display,
+        spans,
+    }
+}
+
+fn parse_line_inline<F>(
+    line: &str,
+    default_style: InlineStyle,
+    display: &mut String,
+    spans: &mut Vec<StyledSpan>,
+    push_span: &F,
+) where
+    F: Fn(&mut String, &mut Vec<StyledSpan>, &str, InlineStyle),
+{
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut plain_start = 0usize;
+
+    let flush_plain =
+        |from: usize, to: usize, display: &mut String, spans: &mut Vec<StyledSpan>| {
+            if to > from {
+                push_span(display, spans, &line[from..to], default_style);
+            }
+        };
+
+    while i < len {
+        // Inline code: `...`
+        if bytes[i] == b'`' {
+            if let Some(rel_end) = line[i + 1..].find('`') {
+                let code_content = &line[i + 1..i + 1 + rel_end];
+                if !code_content.is_empty() {
+                    flush_plain(plain_start, i, display, spans);
+                    push_span(display, spans, code_content, InlineStyle::Code);
+                    i = i + 1 + rel_end + 1;
+                    plain_start = i;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // Bold: **...**
+        if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'*' {
+            let after_open = i + 2;
+            if let Some(rel_end) = line[after_open..].find("**") {
+                let inner = &line[after_open..after_open + rel_end];
+                if !inner.is_empty() && !inner.starts_with(' ') && !inner.ends_with(' ') {
+                    flush_plain(plain_start, i, display, spans);
+                    // Preserve nested inline code inside bold if present.
+                    if inner.contains('`') {
+                        parse_line_inline(inner, InlineStyle::Bold, display, spans, push_span);
+                    } else {
+                        push_span(display, spans, inner, InlineStyle::Bold);
+                    }
+                    i = after_open + rel_end + 2;
+                    plain_start = i;
+                    continue;
+                }
+            }
+            i += 2;
+            continue;
+        }
+
+        // Italic: *...* (skip bullet markers like "* item" or spaces adjacent to *)
+        if bytes[i] == b'*' {
+            let after_open = i + 1;
+            let starts_valid =
+                after_open < len && bytes[after_open] != b' ' && bytes[after_open] != b'*';
+            if starts_valid {
+                if let Some(rel_end) = find_closing_single_asterisk(&line[after_open..]) {
+                    let inner = &line[after_open..after_open + rel_end];
+                    if !inner.is_empty() && !inner.ends_with(' ') {
+                        flush_plain(plain_start, i, display, spans);
+                        let style = if default_style == InlineStyle::Bold {
+                            InlineStyle::Bold
+                        } else {
+                            InlineStyle::Italic
+                        };
+                        push_span(display, spans, inner, style);
+                        i = after_open + rel_end + 1;
+                        plain_start = i;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        // Advance safely by full UTF-8 char width.
+        let ch_len = line[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        i += ch_len;
+    }
+
+    flush_plain(plain_start, len, display, spans);
+}
+
+fn find_closing_single_asterisk(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'*' {
+            let prev_star = i > 0 && bytes[i - 1] == b'*';
+            let next_star = i + 1 < bytes.len() && bytes[i + 1] == b'*';
+            if !prev_star && !next_star {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Converts a plain string into a single [`ParsedMarkdownText`] span (used for literal user bubbles).
+pub fn plain_markdown_text(raw: &str) -> ParsedMarkdownText {
+    let spans = if raw.is_empty() {
+        Vec::new()
+    } else {
+        vec![StyledSpan {
+            byte_range: 0..raw.len(),
+            style: InlineStyle::Plain,
+        }]
+    };
+    ParsedMarkdownText {
+        display_text: raw.to_string(),
+        spans,
+    }
+}
+
+/// Returns the visible display text rendered for a message (`parse_markdown = true` for Bot turns).
+pub fn message_display_text(raw: &str, parse_markdown: bool) -> String {
+    if parse_markdown {
+        parse_inline_markdown(raw).display_text
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Character position inside a conversation's message list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ChatTextPos {
+    pub msg_idx: usize,
+    pub char_offset: usize,
+}
+
+/// Active drag or keyboard text selection across one or more chat messages.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatSelectionState {
+    pub conversation_id: String,
+    pub anchor: Option<ChatTextPos>,
+    pub head: Option<ChatTextPos>,
+    pub dragging: bool,
+}
+
+impl ChatSelectionState {
+    pub fn clear(&mut self) {
+        self.anchor = None;
+        self.head = None;
+        self.dragging = false;
+    }
+
+    pub fn start_drag(&mut self, conv_id: &str, pos: ChatTextPos) {
+        self.conversation_id = conv_id.to_string();
+        self.anchor = Some(pos);
+        self.head = Some(pos);
+        self.dragging = true;
+    }
+
+    pub fn update_drag(&mut self, pos: ChatTextPos) {
+        if self.dragging {
+            self.head = Some(pos);
+        }
+    }
+
+    pub fn end_drag(&mut self) {
+        self.dragging = false;
+        if self.anchor == self.head {
+            self.anchor = None;
+            self.head = None;
+        }
+    }
+
+    pub fn select_range(&mut self, conv_id: &str, start: ChatTextPos, end: ChatTextPos) {
+        self.conversation_id = conv_id.to_string();
+        self.anchor = Some(start);
+        self.head = Some(end);
+        self.dragging = false;
+    }
+
+    /// Returns normalized `(start, end)` with `start < end` when a non-empty selection is active.
+    pub fn normalized_range_for(&self, conv_id: &str) -> Option<(ChatTextPos, ChatTextPos)> {
+        if self.conversation_id != conv_id {
+            return None;
+        }
+        let a = self.anchor?;
+        let b = self.head?;
+        if a == b {
+            return None;
+        }
+        if a < b {
+            Some((a, b))
+        } else {
+            Some((b, a))
+        }
+    }
+
+    pub fn has_selection_for(&self, conv_id: &str) -> bool {
+        self.normalized_range_for(conv_id).is_some()
+    }
+
+    /// Returns `(start_char, end_char)` selected inside `msg_idx`, clamped to `msg_char_len`.
+    pub fn char_range_for_message(
+        &self,
+        conv_id: &str,
+        msg_idx: usize,
+        msg_char_len: usize,
+    ) -> Option<(usize, usize)> {
+        let (start, end) = self.normalized_range_for(conv_id)?;
+        if msg_idx < start.msg_idx || msg_idx > end.msg_idx || msg_char_len == 0 {
+            return None;
+        }
+        let lo = if msg_idx == start.msg_idx {
+            start.char_offset.min(msg_char_len)
+        } else {
+            0
+        };
+        let hi = if msg_idx == end.msg_idx {
+            end.char_offset.min(msg_char_len)
+        } else {
+            msg_char_len
+        };
+        (hi > lo).then_some((lo, hi))
+    }
+}
+
+/// Converts a character offset into a valid UTF-8 byte offset within `text`.
+pub fn char_offset_to_byte_offset(text: &str, char_offset: usize) -> usize {
+    if char_offset == 0 {
+        return 0;
+    }
+    text.char_indices()
+        .nth(char_offset)
+        .map(|(byte_idx, _)| byte_idx)
+        .unwrap_or(text.len())
+}
+
+/// Converts a UTF-8 byte offset (even if unaligned) into a character offset within `text`.
+pub fn byte_offset_to_char_offset(text: &str, byte_offset: usize) -> usize {
+    let mut clamped = byte_offset.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    text[..clamped].chars().count()
+}
+
+/// Finds `(start_char, end_char)` of the word surrounding `char_offset` for double-click selection.
+pub fn word_char_bounds(text: &str, char_offset: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let idx = char_offset.min(chars.len().saturating_sub(1));
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    if is_word(chars[idx]) {
+        let mut start = idx;
+        while start > 0 && is_word(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = idx + 1;
+        while end < chars.len() && is_word(chars[end]) {
+            end += 1;
+        }
+        (start, end)
+    } else if chars[idx].is_whitespace() {
+        let mut start = idx;
+        while start > 0 && chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        let mut end = idx + 1;
+        while end < chars.len() && chars[end].is_whitespace() {
+            end += 1;
+        }
+        (start, end)
+    } else {
+        (idx, idx + 1)
+    }
+}
+
+/// Extracts exact selected text across one or multiple messages.
+///
+/// - Single-message selection returns the exact selected substring.
+/// - Multi-message selection formats cleanly as `<Speaker>:\n<selected text>` separated by `\n\n`.
+pub fn extract_selected_conversation_text(
+    messages: &[(String, String)],
+    selection: &ChatSelectionState,
+    conv_id: &str,
+) -> Option<String> {
+    let (start, end) = selection.normalized_range_for(conv_id)?;
+    if messages.is_empty() || start.msg_idx >= messages.len() {
+        return None;
+    }
+    let last_idx = end.msg_idx.min(messages.len() - 1);
+
+    if start.msg_idx == last_idx {
+        let text = &messages[start.msg_idx].1;
+        let char_len = text.chars().count();
+        let lo = char_offset_to_byte_offset(text, start.char_offset.min(char_len));
+        let hi = char_offset_to_byte_offset(text, end.char_offset.min(char_len));
+        if hi <= lo {
+            return None;
+        }
+        return Some(text[lo..hi].to_string());
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    for (idx, (speaker, text)) in messages
+        .iter()
+        .enumerate()
+        .take(last_idx + 1)
+        .skip(start.msg_idx)
+    {
+        let char_len = text.chars().count();
+        let lo_ch = if idx == start.msg_idx {
+            start.char_offset.min(char_len)
+        } else {
+            0
+        };
+        let hi_ch = if idx == last_idx {
+            end.char_offset.min(char_len)
+        } else {
+            char_len
+        };
+        let lo = char_offset_to_byte_offset(text, lo_ch);
+        let hi = char_offset_to_byte_offset(text, hi_ch);
+        if hi > lo {
+            sections.push(format!("{speaker}:\n{}", &text[lo..hi]));
+        }
+    }
+
+    if sections.is_empty() {
+        None
+    } else {
+        Some(sections.join("\n\n"))
+    }
+}
+
+/// Formats an entire conversation thread cleanly for 1-click `Copy chat`.
+pub fn format_full_conversation_text(messages: &[(String, String)]) -> String {
+    messages
+        .iter()
+        .filter(|(_, text)| !text.trim().is_empty())
+        .map(|(speaker, text)| format!("{speaker}:\n{text}"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Computes a full-conversation selection `(0, 0) .. (last_idx, last_char_len)`.
+pub fn select_all_conversation_bounds(
+    messages: &[(String, String)],
+) -> Option<(ChatTextPos, ChatTextPos)> {
+    let first_non_empty = messages.iter().position(|(_, t)| !t.is_empty())?;
+    let last_non_empty = messages.iter().rposition(|(_, t)| !t.is_empty())?;
+    let end_chars = messages[last_non_empty].1.chars().count();
+    Some((
+        ChatTextPos {
+            msg_idx: first_non_empty,
+            char_offset: 0,
+        },
+        ChatTextPos {
+            msg_idx: last_non_empty,
+            char_offset: end_chars,
+        },
+    ))
+}
+
+/// Cached GPUI shaped line geometry for one rendered chat message body.
+#[derive(Clone)]
+pub struct MessageTextLayoutEntry {
+    pub msg_idx: usize,
+    pub display_text: String,
+    pub lines: Vec<WrappedLine>,
+    pub line_height: Pixels,
+    pub bounds: Bounds<Pixels>,
+}
+
+impl MessageTextLayoutEntry {
+    pub fn char_len(&self) -> usize {
+        self.display_text.chars().count()
+    }
+
+    fn byte_offset_for_window_position(&self, window_position: Point<Pixels>) -> usize {
+        let clamped_x = window_position
+            .x
+            .clamp(self.bounds.left(), self.bounds.right());
+        let position = point(clamped_x, window_position.y);
+        if position.y < self.bounds.top() {
+            return 0;
+        }
+        let mut line_origin = self.bounds.origin;
+        let mut line_start_ix = 0usize;
+        for line in &self.lines {
+            let line_bottom = line_origin.y + line.size(self.line_height).height;
+            if position.y > line_bottom {
+                line_origin.y = line_bottom;
+                line_start_ix += line.len() + 1;
+            } else {
+                let local = position - line_origin;
+                let ix_within_line = match line.closest_index_for_position(local, self.line_height)
+                {
+                    Ok(ix) | Err(ix) => ix,
+                };
+                return (line_start_ix + ix_within_line).min(self.display_text.len());
+            }
+        }
+        self.display_text.len()
+    }
+}
+
+/// Shared layout registry cleared on each render and populated during `prepaint`.
+pub type ChatTextLayoutRegistry = Rc<RefCell<Vec<MessageTextLayoutEntry>>>;
+
+/// Hit-tests a window pointer coordinate against all painted chat message layouts.
+///
+/// When `allow_nearest_gap` is `true` (active drag), pointer coordinates in vertical gaps
+/// or horizontal margins snap cleanly to the nearest message boundary so dragging across
+/// multiple messages stays fluid.
+pub fn hit_test_chat_text_position(
+    entries: &[MessageTextLayoutEntry],
+    window_position: Point<Pixels>,
+    allow_nearest_gap: bool,
+) -> Option<ChatTextPos> {
+    if entries.is_empty() {
+        return None;
+    }
+
+    // 1. Exact containment hit first.
+    for entry in entries {
+        if entry.bounds.contains(&window_position) {
+            let byte_off = entry.byte_offset_for_window_position(window_position);
+            return Some(ChatTextPos {
+                msg_idx: entry.msg_idx,
+                char_offset: byte_offset_to_char_offset(&entry.display_text, byte_off),
+            });
+        }
+    }
+
+    if !allow_nearest_gap {
+        return None;
+    }
+
+    // 2. Active drag outside exact bounds: sort by top coordinate and snap smoothly.
+    let mut ordered: Vec<&MessageTextLayoutEntry> = entries.iter().collect();
+    ordered.sort_by(|a, b| {
+        f32::from(a.bounds.top())
+            .total_cmp(&f32::from(b.bounds.top()))
+            .then_with(|| a.msg_idx.cmp(&b.msg_idx))
+    });
+
+    if let Some(first) = ordered.first() {
+        if window_position.y < first.bounds.top() {
+            return Some(ChatTextPos {
+                msg_idx: first.msg_idx,
+                char_offset: 0,
+            });
+        }
+    }
+
+    for (idx, entry) in ordered.iter().enumerate() {
+        // Vertically aligned with this message (cursor is in left/right margin).
+        if window_position.y >= entry.bounds.top() && window_position.y <= entry.bounds.bottom() {
+            let byte_off = if window_position.x < entry.bounds.left() {
+                // Clamp to left edge of that visual line.
+                entry.byte_offset_for_window_position(point(entry.bounds.left(), window_position.y))
+            } else {
+                entry
+                    .byte_offset_for_window_position(point(entry.bounds.right(), window_position.y))
+            };
+            return Some(ChatTextPos {
+                msg_idx: entry.msg_idx,
+                char_offset: byte_offset_to_char_offset(&entry.display_text, byte_off),
+            });
+        }
+
+        // In the vertical gap between `entry` and `next`.
+        if let Some(next) = ordered.get(idx + 1) {
+            if window_position.y > entry.bounds.bottom() && window_position.y < next.bounds.top() {
+                let dist_prev = f32::from(window_position.y - entry.bounds.bottom());
+                let dist_next = f32::from(next.bounds.top() - window_position.y);
+                return if dist_prev <= dist_next {
+                    Some(ChatTextPos {
+                        msg_idx: entry.msg_idx,
+                        char_offset: entry.char_len(),
+                    })
+                } else {
+                    Some(ChatTextPos {
+                        msg_idx: next.msg_idx,
+                        char_offset: 0,
+                    })
+                };
+            }
+        }
+    }
+
+    ordered.last().map(|last| ChatTextPos {
+        msg_idx: last.msg_idx,
+        char_offset: last.char_len(),
+    })
+}
+
+/// Builds GPUI [`TextRun`] slices intersecting Markdown spans with an optional byte selection range.
+fn build_styled_runs(
+    parsed: &ParsedMarkdownText,
+    selection_bytes: Option<Range<usize>>,
+    base_font: &Font,
+    text_color: Hsla,
+    code_color: Hsla,
+    code_bg: Hsla,
+    selection_bg: Hsla,
+) -> Vec<TextRun> {
+    let mono_font = gpui_font(ui_mono_font_family());
+    let bold_font = base_font.clone().bold();
+    let italic_font = base_font.clone().italic();
+
+    let make_run = |len: usize, style: InlineStyle, selected: bool| -> TextRun {
+        let (font, color, bg) = match style {
+            InlineStyle::Plain => (
+                base_font.clone(),
+                text_color,
+                if selected { Some(selection_bg) } else { None },
+            ),
+            InlineStyle::Bold => (
+                bold_font.clone(),
+                text_color,
+                if selected { Some(selection_bg) } else { None },
+            ),
+            InlineStyle::Italic => (
+                italic_font.clone(),
+                text_color,
+                if selected { Some(selection_bg) } else { None },
+            ),
+            InlineStyle::Code => (
+                mono_font.clone(),
+                code_color,
+                if selected {
+                    Some(selection_bg)
+                } else {
+                    Some(code_bg)
+                },
+            ),
+        };
+        TextRun {
+            len,
+            font,
+            color,
+            background_color: bg,
+            underline: None,
+            strikethrough: None,
+        }
+    };
+
+    if parsed.display_text.is_empty() {
+        return Vec::new();
+    }
+
+    let mut runs: Vec<TextRun> = Vec::with_capacity(parsed.spans.len() + 2);
+    for span in &parsed.spans {
+        let r = &span.byte_range;
+        if r.start >= r.end {
+            continue;
+        }
+        if let Some(ref sel) = selection_bytes {
+            let ov_start = r.start.max(sel.start);
+            let ov_end = r.end.min(sel.end);
+            if ov_start < ov_end {
+                if ov_start > r.start {
+                    runs.push(make_run(ov_start - r.start, span.style, false));
+                }
+                runs.push(make_run(ov_end - ov_start, span.style, true));
+                if r.end > ov_end {
+                    runs.push(make_run(r.end - ov_end, span.style, false));
+                }
+                continue;
+            }
+        }
+        runs.push(make_run(r.end - r.start, span.style, false));
+    }
+    runs
+}
+
+pub struct SelectableTextLayout {
+    lines: Vec<WrappedLine>,
+    line_height: Pixels,
+    wrap_width: Option<Pixels>,
+}
+
+/// Custom GPUI text element rendering selectable, wrappable chat message text with inline Markdown.
+pub struct SelectableMessageText {
+    msg_idx: usize,
+    parsed: ParsedMarkdownText,
+    shrink_to_fit: bool,
+    selection_bytes: Option<Range<usize>>,
+    text_color: Hsla,
+    code_color: Hsla,
+    code_bg: Hsla,
+    selection_bg: Hsla,
+    layout_registry: ChatTextLayoutRegistry,
+}
+
+impl SelectableMessageText {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        msg_idx: usize,
+        raw_text: &str,
+        parse_markdown: bool,
+        shrink_to_fit: bool,
+        selection_chars: Option<(usize, usize)>,
+        text_color: Hsla,
+        code_color: Hsla,
+        code_bg: Hsla,
+        selection_bg: Hsla,
+        layout_registry: ChatTextLayoutRegistry,
+    ) -> Self {
+        let parsed = if parse_markdown {
+            parse_inline_markdown(raw_text)
+        } else {
+            plain_markdown_text(raw_text)
+        };
+        let selection_bytes = selection_chars.and_then(|(lo_ch, hi_ch)| {
+            let lo = char_offset_to_byte_offset(&parsed.display_text, lo_ch);
+            let hi = char_offset_to_byte_offset(&parsed.display_text, hi_ch);
+            (hi > lo).then_some(lo..hi)
+        });
+        Self {
+            msg_idx,
+            parsed,
+            shrink_to_fit,
+            selection_bytes,
+            text_color,
+            code_color,
+            code_bg,
+            selection_bg,
+            layout_registry,
+        }
+    }
+}
+
+impl IntoElement for SelectableMessageText {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for SelectableMessageText {
+    type RequestLayoutState = Rc<RefCell<Option<SelectableTextLayout>>>;
+    type PrepaintState = Option<SelectableTextLayout>;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let text_style = window.text_style();
+        let font_size = text_style.font_size.to_pixels(window.rem_size());
+        let line_height = text_style
+            .line_height
+            .to_pixels(font_size.into(), window.rem_size());
+        let base_font = text_style.font();
+
+        let mut style = Style::default();
+        if !self.shrink_to_fit {
+            style.size.width = relative(1.0).into();
+        }
+        style.min_size.width = px(0.0).into();
+        style.max_size.width = relative(1.0).into();
+
+        let display_shared = SharedString::from(self.parsed.display_text.clone());
+        let runs = build_styled_runs(
+            &self.parsed,
+            self.selection_bytes.clone(),
+            &base_font,
+            self.text_color,
+            self.code_color,
+            self.code_bg,
+            self.selection_bg,
+        );
+        let shrink_to_fit = self.shrink_to_fit;
+        let slot: Rc<RefCell<Option<SelectableTextLayout>>> = Rc::new(RefCell::new(None));
+        let slot_for_measure = slot.clone();
+
+        let layout_id = window.request_measured_layout(
+            style,
+            move |known_dimensions, available_space, window, _cx| {
+                let container_width = known_dimensions.width.or(match available_space.width {
+                    AvailableSpace::Definite(w) => Some(w),
+                    _ => None,
+                });
+                let wrap_width = container_width.map(|w| w.max(px(16.0)));
+
+                let lines = window
+                    .text_system()
+                    .shape_text(display_shared.clone(), font_size, &runs, wrap_width, None)
+                    .map(|small| small.into_vec())
+                    .unwrap_or_default();
+
+                let mut total_height = px(0.0);
+                let mut max_line_width = px(0.0);
+                for line in &lines {
+                    let sz = line.size(line_height);
+                    total_height += sz.height;
+                    if sz.width > max_line_width {
+                        max_line_width = sz.width;
+                    }
+                }
+                let measured_height = total_height.max(line_height);
+                // Add 1px safety epsilon for shrink-to-fit bubbles so the last glyph never re-wraps.
+                let natural_w = if max_line_width > px(0.0) {
+                    max_line_width + px(1.0)
+                } else {
+                    px(0.0)
+                };
+                let measured_width = if shrink_to_fit {
+                    container_width
+                        .map(|cw| natural_w.min(cw))
+                        .unwrap_or(natural_w)
+                } else {
+                    container_width.unwrap_or(natural_w)
+                };
+
+                *slot_for_measure.borrow_mut() = Some(SelectableTextLayout {
+                    lines,
+                    line_height,
+                    wrap_width,
+                });
+
+                size(measured_width, measured_height)
+            },
+        );
+
+        (layout_id, slot)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        layout_slot: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+        let mut layout = layout_slot.borrow_mut().take()?;
+
+        // Re-shape strictly to final painted bounds if Taffy passed a looser width during measure.
+        if bounds.size.width > px(0.0) {
+            let needs_reshape = match layout.wrap_width {
+                None => true,
+                Some(prev) => (f32::from(prev) - f32::from(bounds.size.width)).abs() > 1.5,
+            };
+            if needs_reshape && !self.shrink_to_fit {
+                let text_style = window.text_style();
+                let font_size = text_style.font_size.to_pixels(window.rem_size());
+                let base_font = text_style.font();
+                let runs = build_styled_runs(
+                    &self.parsed,
+                    self.selection_bytes.clone(),
+                    &base_font,
+                    self.text_color,
+                    self.code_color,
+                    self.code_bg,
+                    self.selection_bg,
+                );
+                let target_wrap = Some(bounds.size.width.max(px(16.0)));
+                if let Ok(lines) = window.text_system().shape_text(
+                    SharedString::from(self.parsed.display_text.clone()),
+                    font_size,
+                    &runs,
+                    target_wrap,
+                    None,
+                ) {
+                    layout.lines = lines.into_vec();
+                    layout.wrap_width = target_wrap;
+                }
+            }
+        }
+
+        self.layout_registry
+            .borrow_mut()
+            .push(MessageTextLayoutEntry {
+                msg_idx: self.msg_idx,
+                display_text: self.parsed.display_text.clone(),
+                lines: layout.lines.clone(),
+                line_height: layout.line_height,
+                bounds,
+            });
+
+        Some(layout)
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _layout_slot: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let Some(layout) = prepaint.take() else {
+            return;
+        };
+
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            let mut line_origin = bounds.origin;
+            for line in &layout.lines {
+                let _ = line.paint_background(
+                    line_origin,
+                    layout.line_height,
+                    TextAlign::Left,
+                    Some(bounds),
+                    window,
+                    cx,
+                );
+                let _ = line.paint(
+                    line_origin,
+                    layout.line_height,
+                    TextAlign::Left,
+                    Some(bounds),
+                    window,
+                    cx,
+                );
+                line_origin.y += line.size(layout.line_height).height;
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_messages() -> Vec<(String, String)> {
+        vec![
+            (
+                "You".into(),
+                "Hola, ¿cómo va el deploy de producción? 🚀".into(),
+            ),
+            (
+                "Eigna".into(),
+                "Todo verde: API live en api.eigna.ai con latencia de 42 ms.".into(),
+            ),
+            ("You".into(), "Perfecto, gracias!".into()),
+        ]
+    }
+
+    #[test]
+    fn extract_selected_conversation_text_handles_single_message_and_reverse_drag() {
+        let msgs = sample_messages();
+        let mut sel = ChatSelectionState::default();
+
+        // Forward single-message selection including Spanish accent & emoji.
+        sel.select_range(
+            "c1",
+            ChatTextPos {
+                msg_idx: 0,
+                char_offset: 6,
+            },
+            ChatTextPos {
+                msg_idx: 0,
+                char_offset: 15,
+            },
+        );
+        assert_eq!(
+            extract_selected_conversation_text(&msgs, &sel, "c1").as_deref(),
+            Some("¿cómo va ")
+        );
+
+        // Reverse drag (head < anchor) yields identical substring.
+        sel.select_range(
+            "c1",
+            ChatTextPos {
+                msg_idx: 0,
+                char_offset: 15,
+            },
+            ChatTextPos {
+                msg_idx: 0,
+                char_offset: 6,
+            },
+        );
+        assert_eq!(
+            extract_selected_conversation_text(&msgs, &sel, "c1").as_deref(),
+            Some("¿cómo va ")
+        );
+    }
+
+    #[test]
+    fn extract_selected_conversation_text_handles_multi_message_spans_and_select_all() {
+        let msgs = sample_messages();
+        let mut sel = ChatSelectionState::default();
+
+        // Drag across all 3 messages from '?' of msg 0 to middle of msg 2.
+        sel.select_range(
+            "c1",
+            ChatTextPos {
+                msg_idx: 0,
+                char_offset: 38,
+            },
+            ChatTextPos {
+                msg_idx: 2,
+                char_offset: 8,
+            },
+        );
+        assert_eq!(
+            extract_selected_conversation_text(&msgs, &sel, "c1").as_deref(),
+            Some(
+                "You:\n? 🚀\n\nEigna:\nTodo verde: API live en api.eigna.ai con latencia de 42 ms.\n\nYou:\nPerfecto"
+            )
+        );
+
+        // Select all spans first char of msg 0 through last char of msg 2.
+        let (all_start, all_end) = select_all_conversation_bounds(&msgs).unwrap();
+        sel.select_range("c1", all_start, all_end);
+        let all_text = extract_selected_conversation_text(&msgs, &sel, "c1").unwrap();
+        assert_eq!(all_text, format_full_conversation_text(&msgs));
+
+        // Empty or mismatched conversation returns None.
+        assert_eq!(extract_selected_conversation_text(&msgs, &sel, "c2"), None);
+        sel.clear();
+        assert_eq!(extract_selected_conversation_text(&msgs, &sel, "c1"), None);
+    }
+
+    #[test]
+    fn word_char_bounds_selects_unicode_and_identifier_words() {
+        let text = "Check `pq_vault` en producción!";
+        // Offset 8 is inside "pq_vault".
+        let (lo, hi) = word_char_bounds(text, 8);
+        let slice: String = text.chars().skip(lo).take(hi - lo).collect();
+        assert_eq!(slice, "pq_vault");
+
+        // Offset 24 is inside "producción".
+        let (lo2, hi2) = word_char_bounds(text, 24);
+        let slice2: String = text.chars().skip(lo2).take(hi2 - lo2).collect();
+        assert_eq!(slice2, "producción");
+    }
+
+    #[test]
+    fn inline_markdown_parses_bold_italic_code_and_headings_without_dropping_literals() {
+        let raw =
+            "### Status\nUse **Eigna Base** with *zero* downtime via `eigna-pq-acp`.\n2 * 3 = 6";
+        let parsed = parse_inline_markdown(raw);
+        assert_eq!(
+            parsed.display_text,
+            "Status\nUse Eigna Base with zero downtime via eigna-pq-acp.\n2 * 3 = 6"
+        );
+        assert!(parsed.spans.iter().any(|s| s.style == InlineStyle::Bold
+            && &parsed.display_text[s.byte_range.clone()] == "Status"));
+        assert!(parsed.spans.iter().any(|s| s.style == InlineStyle::Bold
+            && &parsed.display_text[s.byte_range.clone()] == "Eigna Base"));
+        assert!(parsed.spans.iter().any(|s| s.style == InlineStyle::Italic
+            && &parsed.display_text[s.byte_range.clone()] == "zero"));
+        assert!(parsed.spans.iter().any(|s| s.style == InlineStyle::Code
+            && &parsed.display_text[s.byte_range.clone()] == "eigna-pq-acp"));
+        // Verify contiguous full coverage.
+        let mut cursor = 0usize;
+        for span in &parsed.spans {
+            assert_eq!(span.byte_range.start, cursor);
+            cursor = span.byte_range.end;
+        }
+        assert_eq!(cursor, parsed.display_text.len());
+    }
+}

@@ -428,6 +428,154 @@ pub struct ActiveMediaGeneration {
     pub model_label: String,
 }
 
+/// Single executed command record inside an interactive Cloud microVM terminal session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudVmTerminalLogEntry {
+    pub prompt_cwd: String,
+    pub command: String,
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+}
+
+/// Transient interactive terminal session state for a Bot's isolated Cloud microVM.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloudVmTerminalSession {
+    pub cwd: String,
+    pub entries: Vec<CloudVmTerminalLogEntry>,
+    pub history: Vec<String>,
+    pub history_cursor: Option<usize>,
+    pub running: bool,
+}
+
+impl Default for CloudVmTerminalSession {
+    fn default() -> Self {
+        Self {
+            cwd: "/workspace".to_string(),
+            entries: Vec::new(),
+            history: Vec::new(),
+            history_cursor: None,
+            running: false,
+        }
+    }
+}
+
+impl CloudVmTerminalSession {
+    pub fn record_command(&mut self, command: &str) {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.history.last().map(String::as_str) != Some(trimmed) {
+            self.history.push(trimmed.to_string());
+            if self.history.len() > 64 {
+                self.history.remove(0);
+            }
+        }
+        self.history_cursor = None;
+    }
+
+    pub fn navigate_history(&mut self, up: bool) -> Option<String> {
+        if self.history.is_empty() {
+            return None;
+        }
+        if up {
+            let next = match self.history_cursor {
+                None => self.history.len().saturating_sub(1),
+                Some(idx) => idx.saturating_sub(1),
+            };
+            self.history_cursor = Some(next);
+            self.history.get(next).cloned()
+        } else {
+            match self.history_cursor {
+                None => None,
+                Some(idx) if idx + 1 >= self.history.len() => {
+                    self.history_cursor = None;
+                    Some(String::new())
+                }
+                Some(idx) => {
+                    let next = idx + 1;
+                    self.history_cursor = Some(next);
+                    self.history.get(next).cloned()
+                }
+            }
+        }
+    }
+
+    pub fn push_result(
+        &mut self,
+        prompt_cwd: String,
+        command: String,
+        res: &crate::cloud_vms::CloudVmTerminalResponse,
+    ) {
+        if !res.cwd.trim().is_empty() {
+            self.cwd = res.cwd.trim().to_string();
+        }
+        self.entries.push(CloudVmTerminalLogEntry {
+            prompt_cwd,
+            command,
+            stdout: res.stdout.clone(),
+            stderr: res.stderr.clone(),
+            exit_code: res.exit_code,
+            duration_ms: res.duration_ms,
+        });
+        if self.entries.len() > 40 {
+            self.entries.remove(0);
+        }
+        self.running = false;
+    }
+
+    pub fn clear_output(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Compact host placement tag displayed on each Bot row in the left sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarBotHostTag {
+    pub label: String,
+    pub is_cloud: bool,
+    pub is_peer: bool,
+    pub is_online: bool,
+}
+
+/// Derives the compact sidebar host tag (`Cloud VM` with awake/asleep dot, peer device short name
+/// like `MacBook Air`, or `Local`) from a Bot's resolved device placement.
+pub fn sidebar_bot_host_tag(
+    placement: &BotDevicePlacement,
+    cloud_state: CloudVmPowerState,
+) -> SidebarBotHostTag {
+    if placement.is_cloud_vm {
+        SidebarBotHostTag {
+            label: "Cloud VM".to_string(),
+            is_cloud: true,
+            is_peer: false,
+            is_online: cloud_state == CloudVmPowerState::Awake,
+        }
+    } else if !placement.is_current_device {
+        let short = placement.label.trim();
+        let label = if short.is_empty() {
+            "Peer device".to_string()
+        } else {
+            short.to_string()
+        };
+        SidebarBotHostTag {
+            label,
+            is_cloud: false,
+            is_peer: true,
+            is_online: placement.online,
+        }
+    } else {
+        SidebarBotHostTag {
+            label: "Local".to_string(),
+            is_cloud: false,
+            is_peer: false,
+            is_online: true,
+        }
+    }
+}
+
 /// Metadata for the file currently staged in the Chat/Home composer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachedFileMeta {
@@ -532,6 +680,8 @@ pub struct AppState {
     // v0.4.0 workspace approval gate, model warming fallback, org switcher, and reusable Shared VM
     pub hq_entitlement_verified: bool,
     pub warming_model_id: Option<String>,
+    pub warming_fallback_notes: HashMap<String, String>,
+    pub cloud_vm_terminals: HashMap<String, CloudVmTerminalSession>,
     pub company_switcher_open: bool,
     pub shared_vm_config: SharedVmConfig,
     pub shared_vm_status: SharedVmStatus,
@@ -735,6 +885,8 @@ impl AppState {
             settings_tab: SettingsTab::General,
             hq_entitlement_verified: false,
             warming_model_id: None,
+            warming_fallback_notes: HashMap::new(),
+            cloud_vm_terminals: HashMap::new(),
             company_switcher_open: false,
             shared_vm_config: SharedVmConfig::default(),
             shared_vm_status: SharedVmStatus::default(),
@@ -4830,6 +4982,38 @@ impl AppState {
         }
     }
 
+    /// Returns a human-friendly name for an Eigna model ID from the synced catalog.
+    pub fn model_display_name(&self, model_id: &str) -> String {
+        self.models
+            .iter()
+            .find(|m| m.id == model_id)
+            .map(|m| m.name.trim())
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| model_id.to_string())
+    }
+
+    /// Returns `true` when `model_id` is reported `ready` (not warming/asleep) in the synced catalog.
+    pub fn is_model_ready_in_catalog(&self, model_id: &str) -> bool {
+        let Some(model) = self.models.iter().find(|m| m.id == model_id) else {
+            return false;
+        };
+        let status = model.status.trim().to_ascii_lowercase();
+        let serving = model
+            .serving_state
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let readiness = model
+            .readiness
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        status == "ready"
+            && !matches!(serving.as_str(), "warming" | "asleep" | "starting" | "busy")
+            && !matches!(readiness.as_str(), "warming" | "not_ready")
+    }
+
     /// Lists all local Bots hosted on `device_id` (Bots with `host_device_id: None` belong to `current_device`).
     pub fn bots_hosted_on_device(&self, device_id: &str) -> Vec<&CoWorker> {
         let is_local = device_id == self.current_device.device_id;
@@ -8113,5 +8297,72 @@ mod tests {
             cycle_events[0].transport_label.as_deref(),
             Some("ACP · Guard")
         );
+    }
+
+    #[test]
+    fn sidebar_bot_host_tag_and_terminal_history_work_cleanly() {
+        let cloud_tag = sidebar_bot_host_tag(
+            &BotDevicePlacement {
+                label: "Eigna Cloud".into(),
+                device_id: None,
+                online: true,
+                is_cloud_vm: true,
+                is_current_device: false,
+                transport: crate::devices::DeviceTransport::PqGatewayRelay,
+            },
+            CloudVmPowerState::Awake,
+        );
+        assert_eq!(cloud_tag.label, "Cloud VM");
+        assert!(cloud_tag.is_cloud && cloud_tag.is_online);
+
+        let sleeping_cloud = sidebar_bot_host_tag(
+            &BotDevicePlacement {
+                label: "Eigna Cloud".into(),
+                device_id: None,
+                online: false,
+                is_cloud_vm: true,
+                is_current_device: false,
+                transport: crate::devices::DeviceTransport::PqGatewayRelay,
+            },
+            CloudVmPowerState::Sleeping,
+        );
+        assert_eq!(sleeping_cloud.label, "Cloud VM");
+        assert!(sleeping_cloud.is_cloud && !sleeping_cloud.is_online);
+
+        let peer_tag = sidebar_bot_host_tag(
+            &BotDevicePlacement {
+                label: "MacBook Air".into(),
+                device_id: Some("dev-air".into()),
+                online: true,
+                is_cloud_vm: false,
+                is_current_device: false,
+                transport: crate::devices::DeviceTransport::IrohP2p,
+            },
+            CloudVmPowerState::LocalOnly,
+        );
+        assert_eq!(peer_tag.label, "MacBook Air");
+        assert!(peer_tag.is_peer && peer_tag.is_online);
+
+        let local_tag = sidebar_bot_host_tag(
+            &BotDevicePlacement {
+                label: "MacBook Pro".into(),
+                device_id: Some("dev-pro".into()),
+                online: true,
+                is_cloud_vm: false,
+                is_current_device: true,
+                transport: crate::devices::DeviceTransport::Local,
+            },
+            CloudVmPowerState::LocalOnly,
+        );
+        assert_eq!(local_tag.label, "Local");
+        assert!(!local_tag.is_cloud && !local_tag.is_peer);
+
+        let mut term = CloudVmTerminalSession::default();
+        term.record_command("ls -la");
+        term.record_command("git status");
+        assert_eq!(term.navigate_history(true).as_deref(), Some("git status"));
+        assert_eq!(term.navigate_history(true).as_deref(), Some("ls -la"));
+        assert_eq!(term.navigate_history(false).as_deref(), Some("git status"));
+        assert_eq!(term.navigate_history(false).as_deref(), Some(""));
     }
 }

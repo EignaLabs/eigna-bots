@@ -4,16 +4,27 @@ import {
   CYBERSECURITY_CLOUD_BLOCKED_MSG,
   deleteCloudVm,
   execCloudVm,
+  fetchCloudVmScreen,
   isForbiddenCloudVmModel,
+  listCloudVmFiles,
   listCloudVms,
   pauseCloudVm,
   provisionCloudVm,
+  runCloudVmTerminal,
+  sanitizeCloudVmProviderOutput,
+  sendCloudVmInput,
   wakeCloudVm,
 } from "../src/lib/cloudVms";
 import {
+  applySingleCloudVmView,
+  applySyncedCloudVms,
   applySyncedCloudPlan,
+  applySyncedDevices,
+  botPlacementDisplayLabel,
   coworkerUsesCybersecurityModel,
+  createForgedCoworker,
   createInitialAppState,
+  setCoworkerHostDevice,
   setCoworkerRuntimeMode,
 } from "../src/lib/appState";
 
@@ -259,5 +270,292 @@ describe("cloudVms client & fail-closed cybersecurity guard", () => {
     expect(
       allowed.nextState.coworkers.find((c) => c.id === "cw-general")?.runtimeMode
     ).toBe("eigna_cloud");
+  });
+
+  it("handles /screen, /input, /terminal, and /files with provider sanitization and fail-closed cyber guard", async () => {
+    const sampleVm = {
+      vm_id: "vm-99",
+      bot_id: "cw-video",
+      region: "eu",
+      runtime: "isolated_microvm",
+      power_state: "awake",
+      idle_auto_pause_secs: 300,
+      last_activity_at: "2026-12-07T15:00:00Z",
+      created_at: "2026-12-07T14:55:00Z",
+      updated_at: "2026-12-07T15:00:00Z",
+    };
+    const calls: Array<{ method: string; url: string; body?: string }> = [];
+    const responses: Response[] = [
+      // GET /screen
+      mockJsonResponse(200, {
+        image_b64: "AQIDBA==",
+        width: 1280,
+        height: 800,
+        url: "https://eigna.ai",
+        title: "Eigna Studio",
+        has_browser: true,
+        has_terminal: true,
+        cwd: "/workspace",
+        vm: sampleVm,
+      }),
+      // POST /input navigate
+      mockJsonResponse(200, {
+        image_b64: "BQYHCA==",
+        width: 1280,
+        height: 800,
+        url: "https://app.eigna.ai",
+        title: "Eigna Control Plane",
+        has_browser: true,
+        has_terminal: true,
+        cwd: "/workspace",
+        vm: sampleVm,
+      }),
+      // POST /input click
+      mockJsonResponse(200, {
+        image_b64: "CQoLDA==",
+        width: 1280,
+        height: 800,
+        url: "https://app.eigna.ai",
+        title: "Eigna Control Plane",
+        has_browser: true,
+        has_terminal: true,
+        cwd: "/workspace",
+        vm: sampleVm,
+      }),
+      // POST /terminal with kernel suffix `-fly` that MUST be scrubbed
+      mockJsonResponse(200, {
+        stdout: "Linux bot-vm 6.12.41-fly #1 SMP x86_64 GNU/Linux\n",
+        stderr: "warning: host api.machines.dev unreachable",
+        exit_code: 0,
+        cwd: "/workspace",
+        duration_ms: 42,
+        vm: sampleVm,
+      }),
+      // GET /files?path=src%2Fapp
+      mockJsonResponse(200, {
+        path: "/workspace/src/app",
+        entries: [
+          { name: "main.py", is_dir: false, size: 1024 },
+          { name: "assets", is_dir: true, size: 0 },
+        ],
+        vm: sampleVm,
+      }),
+    ];
+
+    const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        method: init?.method ?? "GET",
+        url: String(input),
+        body: typeof init?.body === "string" ? init.body : undefined,
+      });
+      return responses.shift()!;
+    }) as typeof fetch;
+
+    const auth = { sessionCookie: "eigna_session=test" };
+
+    const screen = await fetchCloudVmScreen(
+      "https://api.eigna.ai",
+      auth,
+      "cw-video",
+      fakeFetch
+    );
+    expect(screen.width).toBe(1280);
+    expect(screen.height).toBe(800);
+    expect(screen.image_b64).toBe("AQIDBA==");
+    expect(screen.has_browser).toBe(true);
+
+    const nav = await sendCloudVmInput(
+      "https://api.eigna.ai",
+      auth,
+      "cw-video",
+      { action: "navigate", url: "https://app.eigna.ai" },
+      fakeFetch
+    );
+    expect(nav.url).toBe("https://app.eigna.ai");
+
+    const clicked = await sendCloudVmInput(
+      "https://api.eigna.ai",
+      auth,
+      "cw-video",
+      { action: "click", x: 320.4, y: 210.6, button: 1 },
+      fakeFetch
+    );
+    expect(clicked.image_b64).toBe("CQoLDA==");
+    expect(JSON.parse(calls[2].body!)).toEqual({
+      action: "click",
+      x: 320,
+      y: 211,
+      button: 1,
+    });
+
+    const term = await runCloudVmTerminal(
+      "https://api.eigna.ai",
+      auth,
+      "cw-video",
+      "uname -a",
+      fakeFetch
+    );
+    expect(term.exit_code).toBe(0);
+    expect(term.stdout).toContain("6.12.41-eigna");
+    expect(term.stdout.toLowerCase()).not.toContain("-fly");
+    expect(term.stderr.toLowerCase()).not.toContain("machines.dev");
+
+    const files = await listCloudVmFiles(
+      "https://api.eigna.ai",
+      auth,
+      "cw-video",
+      "src/app",
+      fakeFetch
+    );
+    expect(files.path).toBe("/workspace/src/app");
+    expect(files.entries).toHaveLength(2);
+
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+      "GET https://api.eigna.ai/v1/cloud-vms/cw-video/screen",
+      "POST https://api.eigna.ai/v1/cloud-vms/cw-video/input",
+      "POST https://api.eigna.ai/v1/cloud-vms/cw-video/input",
+      "POST https://api.eigna.ai/v1/cloud-vms/cw-video/terminal",
+      "GET https://api.eigna.ai/v1/cloud-vms/cw-video/files?path=src%2Fapp",
+    ]);
+
+    // Direct sanitizer test
+    expect(sanitizeCloudVmProviderOutput("kernel-6.12-FLY on app.fly.dev")).toBe(
+      "kernel-6.12-eigna on cloud.eigna.internal"
+    );
+
+    // Path traversal rejected locally with zero network call
+    let blockedCalls = 0;
+    const neverFetch = (async () => {
+      blockedCalls += 1;
+      return mockJsonResponse(200, {});
+    }) as typeof fetch;
+
+    await expect(
+      listCloudVmFiles("https://api.eigna.ai", auth, "cw-video", "../etc", neverFetch)
+    ).rejects.toMatchObject({ status: 400, code: "invalid_request" });
+
+    // Cybersecurity fail-closed on screen, input, terminal, files with ZERO network calls
+    await expect(
+      fetchCloudVmScreen("https://api.eigna.ai", auth, "cw-cybersecurity-1", neverFetch)
+    ).rejects.toMatchObject({ status: 403, code: "cloud_vm_forbidden_for_model_kind" });
+    await expect(
+      sendCloudVmInput(
+        "https://api.eigna.ai",
+        auth,
+        "cw-bot",
+        { action: "click", x: 10, y: 10, model_kind: "cybersecurity" },
+        neverFetch
+      )
+    ).rejects.toMatchObject({ status: 403, code: "cloud_vm_forbidden_for_model_kind" });
+    await expect(
+      runCloudVmTerminal(
+        "https://api.eigna.ai",
+        auth,
+        "cw-bot",
+        { command: "ls", model_id: "eigna-cybersecurity-v1" },
+        neverFetch
+      )
+    ).rejects.toMatchObject({ status: 403, code: "cloud_vm_forbidden_for_model_kind" });
+    await expect(
+      listCloudVmFiles(
+        "https://api.eigna.ai",
+        auth,
+        "cw-bot",
+        "",
+        neverFetch,
+        { model_kind: "cybersecurity" }
+      )
+    ).rejects.toMatchObject({ status: 403, code: "cloud_vm_forbidden_for_model_kind" });
+    expect(blockedCalls).toBe(0);
+  });
+
+  it("syncs live /v1/cloud-vms power states and renders exact placement labels across Mobile", () => {
+    let state = applySyncedCloudPlan(createInitialAppState(), "pro_cloud").nextState;
+    const forged = createForgedCoworker(state, {
+      name: "Cloud Analyst",
+      role: "Research",
+      instructions: "Analyze reports.",
+      outfitId: "b05",
+      modelChoice: { kind: "eigna", modelId: "eigna-base" },
+    });
+    state = setCoworkerRuntimeMode(
+      forged.nextState,
+      forged.coworker.id,
+      "eigna_cloud"
+    ).nextState;
+
+    // Default sleeping cloud VM label
+    expect(botPlacementDisplayLabel(state, forged.coworker.id)).toMatchObject({
+      label: "Cloud VM · Asleep",
+      online: false,
+      isCloudVm: true,
+      cloudState: "sleeping",
+    });
+
+    // Live /v1/cloud-vms poll wakes it to Cloud VM · Awake
+    state = applySyncedCloudVms(state, [
+      {
+        vm_id: "vm-100",
+        bot_id: forged.coworker.id,
+        region: "eu",
+        runtime: "isolated_microvm",
+        power_state: "awake",
+        idle_auto_pause_secs: 300,
+        last_activity_at: "2026-12-07T15:10:00Z",
+        created_at: "2026-12-07T15:00:00Z",
+        updated_at: "2026-12-07T15:10:00Z",
+      },
+    ]);
+    expect(botPlacementDisplayLabel(state, forged.coworker.id)).toMatchObject({
+      label: "Cloud VM · Awake",
+      online: true,
+      isCloudVm: true,
+      cloudState: "awake",
+    });
+    expect(state.cloudQuota.activeCloudVms).toBe(1);
+
+    // Pause updates single VM cleanly back to Asleep
+    state = applySingleCloudVmView(state, {
+      vm_id: "vm-100",
+      bot_id: forged.coworker.id,
+      region: "eu",
+      runtime: "isolated_microvm",
+      power_state: "sleeping",
+      idle_auto_pause_secs: 300,
+      last_activity_at: "2026-12-07T15:15:00Z",
+      created_at: "2026-12-07T15:00:00Z",
+      updated_at: "2026-12-07T15:15:00Z",
+    });
+    expect(botPlacementDisplayLabel(state, forged.coworker.id).label).toBe(
+      "Cloud VM · Asleep"
+    );
+
+    // Local & peer Mac device placement labels
+    expect(botPlacementDisplayLabel(state, "cw-general").label).toBe("This device");
+    state = applySyncedDevices(state, [
+      {
+        deviceId: "dev-macbook-air",
+        hostname: "Omars-MacBook-Air.local",
+        displayName: "Omars MacBook Air",
+        os: "macos",
+        arch: "arm64",
+        deviceKind: "mac",
+        irohNodeId: "a".repeat(64),
+        tailscaleIp: "100.80.1.5",
+        lanIp: null,
+        pqPubkeyFingerprint: "fp-mba",
+        hostedBotIds: ["cw-general"],
+        online: true,
+        lastSeenAt: "Now",
+        isCurrentDevice: false,
+      },
+    ]);
+    state = setCoworkerHostDevice(state, "cw-general", "dev-macbook-air");
+    expect(botPlacementDisplayLabel(state, "cw-general")).toMatchObject({
+      label: "Omars MacBook Air",
+      online: true,
+      isCloudVm: false,
+      isCurrentDevice: false,
+    });
   });
 });

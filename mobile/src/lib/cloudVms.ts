@@ -3,6 +3,9 @@ import { EIGNA_ORIGIN_HEADER } from "./gatewayApi";
 
 export const CLOUD_VMS_PATH = "/v1/cloud-vms";
 export const DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS = 15;
+export const DEFAULT_CLOUD_VM_TERMINAL_TIMEOUT_SECS = 20;
+export const CLOUD_VM_SCREEN_WIDTH = 1280;
+export const CLOUD_VM_SCREEN_HEIGHT = 800;
 export const CYBERSECURITY_CLOUD_BLOCKED_MSG =
   "Cybersecurity models run locally or on a dedicated GPU only (Cloud microVMs disabled for safety).";
 
@@ -33,11 +36,79 @@ export interface CreateCloudVmPayload {
   model_id?: string;
 }
 
+export interface CloudVmModelGuard {
+  model_kind?: string | null;
+  model_id?: string | null;
+}
+
 export interface ExecCloudVmResult {
   exit_code: number;
   stdout: string;
   stderr: string;
   duration_ms: number;
+}
+
+export interface CloudVmScreenSnapshot {
+  image_b64: string;
+  width: number;
+  height: number;
+  url: string;
+  title: string;
+  has_browser: boolean;
+  has_terminal: boolean;
+  cwd: string;
+  vm: CloudVmView;
+}
+
+export type CloudVmInputAction =
+  | "navigate"
+  | "click"
+  | "double_click"
+  | "type"
+  | "key"
+  | "scroll"
+  | "open_browser"
+  | "open_terminal";
+
+export interface CloudVmInputPayload {
+  action: CloudVmInputAction;
+  url?: string;
+  x?: number;
+  y?: number;
+  button?: number;
+  text?: string;
+  key?: string;
+  delta_y?: number;
+  model_kind?: string;
+  model_id?: string;
+}
+
+export interface CloudVmTerminalPayload {
+  command: string;
+  timeout_secs?: number;
+  model_kind?: string;
+  model_id?: string;
+}
+
+export interface CloudVmTerminalResult {
+  stdout: string;
+  stderr: string;
+  exit_code: number;
+  cwd: string;
+  duration_ms: number;
+  vm: CloudVmView;
+}
+
+export interface CloudVmFileEntry {
+  name: string;
+  is_dir: boolean;
+  size: number;
+}
+
+export interface CloudVmFilesResult {
+  path: string;
+  entries: CloudVmFileEntry[];
+  vm: CloudVmView;
 }
 
 export interface DeleteCloudVmResult {
@@ -100,6 +171,72 @@ export function validCloudBotId(value: string): boolean {
   );
 }
 
+/**
+ * Scrubs internal VM infrastructure provider markers (`-fly` kernel suffixes and provider hostnames)
+ * so no underlying infrastructure brand leaks into Mobile UI, terminal output, or errors.
+ */
+export function sanitizeCloudVmProviderOutput(raw: string): string {
+  if (!raw) return raw;
+  return raw
+    .replace(/-fly(?![a-z0-9])/gi, "-eigna")
+    .replace(/\b(?:api\.)?machines\.dev\b/gi, "cloud.eigna.internal")
+    .replace(/\b(?:[a-z0-9-]+\.)?fly\.(?:io|dev)\b/gi, "cloud.eigna.internal")
+    .replace(/\bflyio\b/gi, "eigna");
+}
+
+export function mapRemoteVmPowerState(
+  state: CloudVmRemotePowerState
+): "awake" | "sleeping" {
+  return state === "awake" || state === "provisioning" ? "awake" : "sleeping";
+}
+
+function assertPermittedCloudVmTarget(
+  botId: string,
+  guard?: CloudVmModelGuard | null
+): void {
+  if (!validCloudBotId(botId)) {
+    throw new CloudVmApiError(400, "invalid_request", `Invalid Bot ID: ${botId}`);
+  }
+  if (
+    isForbiddenCloudVmModel(null, botId) ||
+    isForbiddenCloudVmModel(guard?.model_kind, guard?.model_id)
+  ) {
+    throw new CloudVmApiError(
+      403,
+      "cloud_vm_forbidden_for_model_kind",
+      CYBERSECURITY_CLOUD_BLOCKED_MSG
+    );
+  }
+}
+
+function sanitizeVmView(vm: CloudVmView): CloudVmView {
+  return {
+    ...vm,
+    region: sanitizeCloudVmProviderOutput(vm.region ?? "eu"),
+    runtime: sanitizeCloudVmProviderOutput(vm.runtime ?? "isolated_microvm"),
+  };
+}
+
+function sanitizeScreenSnapshot(raw: CloudVmScreenSnapshot): CloudVmScreenSnapshot {
+  return {
+    image_b64: raw.image_b64 ?? "",
+    width:
+      typeof raw.width === "number" && Number.isFinite(raw.width) && raw.width > 0
+        ? raw.width
+        : CLOUD_VM_SCREEN_WIDTH,
+    height:
+      typeof raw.height === "number" && Number.isFinite(raw.height) && raw.height > 0
+        ? raw.height
+        : CLOUD_VM_SCREEN_HEIGHT,
+    url: sanitizeCloudVmProviderOutput(raw.url ?? ""),
+    title: sanitizeCloudVmProviderOutput(raw.title ?? ""),
+    has_browser: Boolean(raw.has_browser),
+    has_terminal: Boolean(raw.has_terminal),
+    cwd: sanitizeCloudVmProviderOutput(raw.cwd ?? "/workspace"),
+    vm: sanitizeVmView(raw.vm),
+  };
+}
+
 function gatewayBase(gatewayUrl: string): string {
   const trimmed = gatewayUrl.trim().replace(/\/+$/, "");
   return trimmed.endsWith("/v1") ? trimmed.slice(0, -3) : trimmed;
@@ -135,7 +272,7 @@ async function parseError(resp: Response): Promise<CloudVmApiError> {
       error?: { code?: string; message?: string };
     };
     code = (parsed?.error?.code ?? "").trim().toLowerCase();
-    message = (parsed?.error?.message ?? "").trim();
+    message = sanitizeCloudVmProviderOutput((parsed?.error?.message ?? "").trim());
   } catch {
     // Ignore non-JSON error body
   }
@@ -181,7 +318,7 @@ export async function listCloudVms(
     throw await parseError(resp);
   }
   const body = (await resp.json()) as { data?: CloudVmView[] };
-  return Array.isArray(body?.data) ? body.data : [];
+  return Array.isArray(body?.data) ? body.data.map(sanitizeVmView) : [];
 }
 
 export async function provisionCloudVm(
@@ -190,16 +327,10 @@ export async function provisionCloudVm(
   payload: CreateCloudVmPayload,
   fetchFn: typeof fetch = fetch
 ): Promise<CloudVmView> {
-  if (!validCloudBotId(payload.bot_id)) {
-    throw new CloudVmApiError(400, "invalid_request", `Invalid Bot ID: ${payload.bot_id}`);
-  }
-  if (isForbiddenCloudVmModel(payload.model_kind, payload.model_id)) {
-    throw new CloudVmApiError(
-      403,
-      "cloud_vm_forbidden_for_model_kind",
-      CYBERSECURITY_CLOUD_BLOCKED_MSG
-    );
-  }
+  assertPermittedCloudVmTarget(payload.bot_id, {
+    model_kind: payload.model_kind,
+    model_id: payload.model_id,
+  });
   const url = `${gatewayBase(gatewayUrl)}${CLOUD_VMS_PATH}`;
   const resp = await fetchFn(url, {
     method: "POST",
@@ -209,18 +340,17 @@ export async function provisionCloudVm(
   if (!resp.ok) {
     throw await parseError(resp);
   }
-  return (await resp.json()) as CloudVmView;
+  return sanitizeVmView((await resp.json()) as CloudVmView);
 }
 
 export async function wakeCloudVm(
   gatewayUrl: string,
   auth: CloudVmAuth,
   botId: string,
-  fetchFn: typeof fetch = fetch
+  fetchFn: typeof fetch = fetch,
+  modelGuard?: CloudVmModelGuard
 ): Promise<CloudVmView> {
-  if (!validCloudBotId(botId)) {
-    throw new CloudVmApiError(400, "invalid_request", `Invalid Bot ID: ${botId}`);
-  }
+  assertPermittedCloudVmTarget(botId, modelGuard);
   const url = `${gatewayBase(gatewayUrl)}${CLOUD_VMS_PATH}/${botId}/wake`;
   const resp = await fetchFn(url, {
     method: "POST",
@@ -229,18 +359,17 @@ export async function wakeCloudVm(
   if (!resp.ok) {
     throw await parseError(resp);
   }
-  return (await resp.json()) as CloudVmView;
+  return sanitizeVmView((await resp.json()) as CloudVmView);
 }
 
 export async function pauseCloudVm(
   gatewayUrl: string,
   auth: CloudVmAuth,
   botId: string,
-  fetchFn: typeof fetch = fetch
+  fetchFn: typeof fetch = fetch,
+  modelGuard?: CloudVmModelGuard
 ): Promise<CloudVmView> {
-  if (!validCloudBotId(botId)) {
-    throw new CloudVmApiError(400, "invalid_request", `Invalid Bot ID: ${botId}`);
-  }
+  assertPermittedCloudVmTarget(botId, modelGuard);
   const url = `${gatewayBase(gatewayUrl)}${CLOUD_VMS_PATH}/${botId}/pause`;
   const resp = await fetchFn(url, {
     method: "POST",
@@ -249,7 +378,7 @@ export async function pauseCloudVm(
   if (!resp.ok) {
     throw await parseError(resp);
   }
-  return (await resp.json()) as CloudVmView;
+  return sanitizeVmView((await resp.json()) as CloudVmView);
 }
 
 export async function execCloudVm(
@@ -258,11 +387,10 @@ export async function execCloudVm(
   botId: string,
   command: string[],
   timeoutSecs: number = DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS,
-  fetchFn: typeof fetch = fetch
+  fetchFn: typeof fetch = fetch,
+  modelGuard?: CloudVmModelGuard
 ): Promise<ExecCloudVmResult> {
-  if (!validCloudBotId(botId)) {
-    throw new CloudVmApiError(400, "invalid_request", `Invalid Bot ID: ${botId}`);
-  }
+  assertPermittedCloudVmTarget(botId, modelGuard);
   const url = `${gatewayBase(gatewayUrl)}${CLOUD_VMS_PATH}/${botId}/exec`;
   const resp = await fetchFn(url, {
     method: "POST",
@@ -272,7 +400,152 @@ export async function execCloudVm(
   if (!resp.ok) {
     throw await parseError(resp);
   }
-  return (await resp.json()) as ExecCloudVmResult;
+  const raw = (await resp.json()) as ExecCloudVmResult;
+  return {
+    ...raw,
+    stdout: sanitizeCloudVmProviderOutput(raw.stdout ?? ""),
+    stderr: sanitizeCloudVmProviderOutput(raw.stderr ?? ""),
+  };
+}
+
+export async function fetchCloudVmScreen(
+  gatewayUrl: string,
+  auth: CloudVmAuth,
+  botId: string,
+  fetchFn: typeof fetch = fetch,
+  modelGuard?: CloudVmModelGuard
+): Promise<CloudVmScreenSnapshot> {
+  assertPermittedCloudVmTarget(botId, modelGuard);
+  const url = `${gatewayBase(gatewayUrl)}${CLOUD_VMS_PATH}/${botId}/screen`;
+  const resp = await fetchFn(url, {
+    method: "GET",
+    headers: buildHeaders(auth, false),
+  });
+  if (!resp.ok) {
+    throw await parseError(resp);
+  }
+  return sanitizeScreenSnapshot((await resp.json()) as CloudVmScreenSnapshot);
+}
+
+export async function sendCloudVmInput(
+  gatewayUrl: string,
+  auth: CloudVmAuth,
+  botId: string,
+  payload: CloudVmInputPayload,
+  fetchFn: typeof fetch = fetch
+): Promise<CloudVmScreenSnapshot> {
+  assertPermittedCloudVmTarget(botId, {
+    model_kind: payload.model_kind,
+    model_id: payload.model_id,
+  });
+  // Strictly allowlist fields to satisfy backend #[serde(deny_unknown_fields)].
+  const wire: CloudVmInputPayload = { action: payload.action };
+  if (payload.url !== undefined) wire.url = payload.url.trim();
+  if (payload.x !== undefined) wire.x = Math.round(payload.x);
+  if (payload.y !== undefined) wire.y = Math.round(payload.y);
+  if (payload.button !== undefined) wire.button = payload.button;
+  if (payload.text !== undefined) wire.text = payload.text;
+  if (payload.key !== undefined) wire.key = payload.key;
+  if (payload.delta_y !== undefined) wire.delta_y = Math.round(payload.delta_y);
+  if (payload.model_kind !== undefined) wire.model_kind = payload.model_kind;
+  if (payload.model_id !== undefined) wire.model_id = payload.model_id;
+
+  const url = `${gatewayBase(gatewayUrl)}${CLOUD_VMS_PATH}/${botId}/input`;
+  const resp = await fetchFn(url, {
+    method: "POST",
+    headers: buildHeaders(auth, true),
+    body: JSON.stringify(wire),
+  });
+  if (!resp.ok) {
+    throw await parseError(resp);
+  }
+  return sanitizeScreenSnapshot((await resp.json()) as CloudVmScreenSnapshot);
+}
+
+export async function runCloudVmTerminal(
+  gatewayUrl: string,
+  auth: CloudVmAuth,
+  botId: string,
+  commandOrPayload: string | CloudVmTerminalPayload,
+  fetchFn: typeof fetch = fetch
+): Promise<CloudVmTerminalResult> {
+  const payload: CloudVmTerminalPayload =
+    typeof commandOrPayload === "string"
+      ? { command: commandOrPayload }
+      : commandOrPayload;
+  assertPermittedCloudVmTarget(botId, {
+    model_kind: payload.model_kind,
+    model_id: payload.model_id,
+  });
+  const cleanCommand = payload.command.trim();
+  if (!cleanCommand || cleanCommand.includes("\0")) {
+    throw new CloudVmApiError(400, "invalid_request", "Terminal command cannot be empty.");
+  }
+  const wire: CloudVmTerminalPayload = {
+    command: cleanCommand,
+    timeout_secs: payload.timeout_secs ?? DEFAULT_CLOUD_VM_TERMINAL_TIMEOUT_SECS,
+  };
+  if (payload.model_kind !== undefined) wire.model_kind = payload.model_kind;
+  if (payload.model_id !== undefined) wire.model_id = payload.model_id;
+
+  const url = `${gatewayBase(gatewayUrl)}${CLOUD_VMS_PATH}/${botId}/terminal`;
+  const resp = await fetchFn(url, {
+    method: "POST",
+    headers: buildHeaders(auth, true),
+    body: JSON.stringify(wire),
+  });
+  if (!resp.ok) {
+    throw await parseError(resp);
+  }
+  const raw = (await resp.json()) as CloudVmTerminalResult;
+  return {
+    stdout: sanitizeCloudVmProviderOutput(raw.stdout ?? ""),
+    stderr: sanitizeCloudVmProviderOutput(raw.stderr ?? ""),
+    exit_code: typeof raw.exit_code === "number" ? raw.exit_code : 0,
+    cwd: sanitizeCloudVmProviderOutput(raw.cwd ?? "/workspace"),
+    duration_ms: typeof raw.duration_ms === "number" ? raw.duration_ms : 0,
+    vm: sanitizeVmView(raw.vm),
+  };
+}
+
+export async function listCloudVmFiles(
+  gatewayUrl: string,
+  auth: CloudVmAuth,
+  botId: string,
+  subpath?: string,
+  fetchFn: typeof fetch = fetch,
+  modelGuard?: CloudVmModelGuard
+): Promise<CloudVmFilesResult> {
+  assertPermittedCloudVmTarget(botId, modelGuard);
+  const trimmedPath = (subpath ?? "").trim();
+  if (
+    trimmedPath.includes("..") ||
+    trimmedPath.includes("\0") ||
+    trimmedPath.includes("\\")
+  ) {
+    throw new CloudVmApiError(400, "invalid_request", "Invalid workspace path.");
+  }
+  const query = trimmedPath ? `?path=${encodeURIComponent(trimmedPath)}` : "";
+  const url = `${gatewayBase(gatewayUrl)}${CLOUD_VMS_PATH}/${botId}/files${query}`;
+  const resp = await fetchFn(url, {
+    method: "GET",
+    headers: buildHeaders(auth, false),
+  });
+  if (!resp.ok) {
+    throw await parseError(resp);
+  }
+  const raw = (await resp.json()) as CloudVmFilesResult;
+  return {
+    path: sanitizeCloudVmProviderOutput(raw.path ?? "/workspace"),
+    entries: Array.isArray(raw.entries)
+      ? raw.entries.map((entry) => ({
+          name: sanitizeCloudVmProviderOutput(entry.name ?? ""),
+          is_dir: Boolean(entry.is_dir),
+          size: typeof entry.size === "number" ? entry.size : 0,
+        }))
+      : [],
+    vm: sanitizeVmView(raw.vm),
+  };
 }
 
 export async function deleteCloudVm(

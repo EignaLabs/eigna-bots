@@ -15,7 +15,15 @@ use crate::storage::default_config_dir;
 use crate::theme::{EignaBotsTheme, ThemeMode, UiFontFamily};
 use crate::updater::{UpdateState, CURRENT_APP_VERSION};
 use crate::views::{
-    computer, devices, engines::render_harnesses_section, imports, plugins, shell::EignaBotsShell,
+    computer, devices,
+    engines::render_harnesses_section,
+    imports,
+    plan_badge::{
+        render_metallic_badge_static, render_plan_badge, spec_for_material, MetallicMaterial,
+        PlanBadgeHoverState, PlanBadgeSize,
+    },
+    plugins,
+    shell::EignaBotsShell,
 };
 use crate::zk_data::{ZK_SELF_CUSTODY_SUMMARY, ZK_WALLET_PASSKEY_NOTE};
 #[cfg(target_os = "macos")]
@@ -1076,21 +1084,17 @@ pub fn render_settings_with_tab(
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .when_some(
-                            active_cloud_plan_badge_label(state.cloud_quota.plan),
-                            |el, plan_badge| {
-                                el.child(
-                                    div()
-                                        .id("settings-account-plan-badge")
-                                        .px_2p5()
-                                        .py(px(2.0))
-                                        .rounded_full()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .bg(theme.info_bg)
-                                        .text_color(theme.info_ink)
-                                        .child(plan_badge),
-                                )
+                        .when(
+                            active_cloud_plan_badge_label(state.cloud_quota.plan).is_some(),
+                            |el| {
+                                el.child(render_plan_badge(
+                                    "settings-account-plan-badge",
+                                    state.cloud_quota.plan,
+                                    PlanBadgeSize::Regular,
+                                    shell,
+                                    theme,
+                                    cx,
+                                ))
                             },
                         )
                         .child(
@@ -1847,7 +1851,7 @@ pub fn render_settings_with_tab(
                                     .child("Run Bots free on this computer or in isolated Eigna Cloud VMs."),
                             ),
                     )
-                    .child(
+                    .child(if hard_cutoff {
                         div()
                             .px_2p5()
                             .py(px(2.0))
@@ -1856,8 +1860,32 @@ pub fn render_settings_with_tab(
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(plan_badge_ink)
-                            .child(plan_badge_text),
-                    ),
+                            .child(plan_badge_text)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(render_plan_badge(
+                                "settings-cloud-plan-badge",
+                                quota.plan,
+                                PlanBadgeSize::Regular,
+                                shell,
+                                theme,
+                                cx,
+                            ))
+                            .when(quota.plan != CloudPlanTier::Unlimited, |row| {
+                                row.child(
+                                    div()
+                                        .font_family(crate::theme::ui_mono_font_family())
+                                        .text_xs()
+                                        .text_color(theme.muted)
+                                        .child(quota.plan.price_label()),
+                                )
+                            })
+                            .into_any_element()
+                    }),
             )
             .child(
                 div()
@@ -1879,6 +1907,81 @@ pub fn render_settings_with_tab(
                     ))
                     .child(cloud_spec_tile("Credits", quota.credits_summary()))
                     .child(cloud_spec_tile("Auto-pause", quota.auto_pause_summary())),
+            )
+            .when(
+                cfg!(debug_assertions)
+                    && std::env::var("EIGNA_BOTS_FIXTURE_SCENARIO").as_deref()
+                        == Ok("badges-showcase"),
+                |card| {
+                    let rest = PlanBadgeHoverState::default();
+                    let hovered = PlanBadgeHoverState {
+                        hovered: true,
+                        hover_x: 0.62,
+                        hover_y: 0.35,
+                        phase: 0.42,
+                    };
+                    let materials = [
+                        (MetallicMaterial::MatteSlate, "Free"),
+                        (MetallicMaterial::BrushedGraphite, "Starter"),
+                        (MetallicMaterial::BrushedSilverTitanium, "Pro"),
+                        (MetallicMaterial::AnodizedCobalt, "Team"),
+                        (MetallicMaterial::AnodizedRoyalViolet, "Enterprise"),
+                        (MetallicMaterial::IridescentObsidianPlatinum, "Unlimited"),
+                    ];
+                    card.child(
+                        div()
+                            .w_full()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(theme.canvas)
+                            .border_1()
+                            .border_color(theme.line)
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted)
+                                    .child("Metallic Tier Ladder (Rest vs Hover)"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2p5()
+                                    .children(materials.into_iter().enumerate().map(
+                                        |(idx, (mat, lbl))| {
+                                            render_metallic_badge_static(
+                                                format!("badge-showcase-rest-{idx}"),
+                                                spec_for_material(mat, lbl, theme.mode),
+                                                PlanBadgeSize::Regular,
+                                                rest,
+                                            )
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2p5()
+                                    .children(materials.into_iter().enumerate().map(
+                                        |(idx, (mat, lbl))| {
+                                            render_metallic_badge_static(
+                                                format!("badge-showcase-hover-{idx}"),
+                                                spec_for_material(mat, lbl, theme.mode),
+                                                PlanBadgeSize::Regular,
+                                                hovered,
+                                            )
+                                        },
+                                    )),
+                            ),
+                    )
+                },
             )
             .when(is_free || hard_cutoff, |el| {
                 el.child(

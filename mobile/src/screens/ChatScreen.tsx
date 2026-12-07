@@ -14,6 +14,7 @@ import {
   View,
 } from "react-native";
 import { Avatar } from "../components/Avatar";
+import { CloudVmSheet } from "../components/CloudVmSheet";
 import { Composer } from "../components/Composer";
 import { HarnessBrandIcon } from "../components/HarnessBrandIcon";
 import { ModelPickerSheet } from "../components/ModelPickerSheet";
@@ -21,7 +22,7 @@ import { avatarMetaFor } from "../data/avatars";
 import {
   ActiveMediaGeneration,
   AppState,
-  botDevicePlacement,
+  botPlacementDisplayLabel,
   BotHandoffEvent,
   buildReplyQuote,
   compactReceiptLabel,
@@ -39,8 +40,12 @@ import {
   ReplyQuote,
   skeletonStatusLabel,
 } from "../lib/appState";
+import {
+  CloudVmInputPayload,
+  CloudVmScreenSnapshot,
+  CloudVmTerminalResult,
+} from "../lib/cloudVms";
 import { resolveActiveModelId, resolveEffortEngineKind } from "../lib/effortBar";
-import { deviceTransportShortLabel } from "../lib/devices";
 import {
   effectiveSpawnDecision,
   spawnDecisionBadgeLabel,
@@ -103,6 +108,21 @@ interface ChatScreenProps {
   ) => void;
   onOpenHandoffTarget?: (event: BotHandoffEvent) => void;
   onOpenCreateGroup?: (preselectBotId?: string) => void;
+  cloudVmSheetOpen?: boolean;
+  onOpenCloudVmSheet?: () => void;
+  onCloseCloudVmSheet?: () => void;
+  busyCloudBotIds?: Record<string, "waking" | "pausing">;
+  onWakeCloudVm?: (botId: string) => Promise<void>;
+  onPauseCloudVm?: (botId: string) => Promise<void>;
+  onFetchCloudVmScreen?: (botId: string) => Promise<CloudVmScreenSnapshot>;
+  onSendCloudVmInput?: (
+    botId: string,
+    payload: CloudVmInputPayload
+  ) => Promise<CloudVmScreenSnapshot>;
+  onRunCloudVmTerminal?: (
+    botId: string,
+    command: string
+  ) => Promise<CloudVmTerminalResult>;
 }
 
 export const ChatScreen: React.FC<ChatScreenProps> = ({
@@ -126,6 +146,15 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   onSetLearningFeedback,
   onOpenHandoffTarget,
   onOpenCreateGroup,
+  cloudVmSheetOpen,
+  onOpenCloudVmSheet,
+  onCloseCloudVmSheet,
+  busyCloudBotIds,
+  onWakeCloudVm,
+  onPauseCloudVm,
+  onFetchCloudVmScreen,
+  onSendCloudVmInput,
+  onRunCloudVmTerminal,
 }) => {
   const { theme } = useTheme();
   const [draft, setDraft] = useState("");
@@ -223,11 +252,31 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     capabilitiesForModel(activeEngineKind, activeModelId, {
       eignaBusiness: matchedEignaModel?.business ?? matchedEignaModel?.kind ?? null,
     });
-  const activePlacement = botDevicePlacement(state, activeCw.id);
-  const activeDeviceLabel =
-    activePlacement.isCloudVm || activePlacement.isCurrentDevice
-      ? activePlacement.label
-      : `${activePlacement.label} · ${deviceTransportShortLabel(activePlacement.transport)}`;
+  const [localVmSheetOpen, setLocalVmSheetOpen] = useState(false);
+  const effectiveVmSheetOpen =
+    cloudVmSheetOpen !== undefined ? cloudVmSheetOpen : localVmSheetOpen;
+  const openVmSheet = () => {
+    if (onOpenCloudVmSheet) {
+      onOpenCloudVmSheet();
+    } else {
+      setLocalVmSheetOpen(true);
+    }
+  };
+  const closeVmSheet = () => {
+    if (onCloseCloudVmSheet) {
+      onCloseCloudVmSheet();
+    } else {
+      setLocalVmSheetOpen(false);
+    }
+  };
+
+  const activePlacementBadge = botPlacementDisplayLabel(state, activeCw.id);
+  const canOpenCloudVm =
+    activePlacementBadge.isCloudVm &&
+    activePlacementBadge.cloudState !== "upgrade_required" &&
+    Boolean(onFetchCloudVmScreen && onSendCloudVmInput && onRunCloudVmTerminal);
+  const activeCloudBusy = busyCloudBotIds?.[activeCw.id] ?? null;
+  const activeCloudVmView = state.cloudVmsByBotId[activeCw.id] ?? null;
 
   const activeMediaMode = effectiveMediaMode(activeCapabilities, mediaMode);
 
@@ -889,11 +938,21 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                   </View>
                 ) : null}
                 <Pressable
-                  onPress={onOpenDevices}
+                  onPress={() => {
+                    if (canOpenCloudVm) {
+                      openVmSheet();
+                    } else {
+                      onOpenDevices?.();
+                    }
+                  }}
                   style={[
                     styles.routingPill,
                     {
-                      backgroundColor: theme.sunk,
+                      backgroundColor: activePlacementBadge.isCloudVm
+                        ? activePlacementBadge.online
+                          ? theme.infoBg
+                          : theme.sunk
+                        : theme.sunk,
                       borderColor: theme.line,
                       flexDirection: "row",
                       alignItems: "center",
@@ -906,15 +965,81 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                       width: 6,
                       height: 6,
                       borderRadius: 999,
-                      backgroundColor: activePlacement.online
+                      backgroundColor: activePlacementBadge.online
                         ? theme.okInk
                         : theme.muted,
                     }}
                   />
-                  <Text style={[styles.routingPillText, { color: theme.soft }]}>
-                    {activeDeviceLabel}
+                  <Text
+                    style={[
+                      styles.routingPillText,
+                      {
+                        color:
+                          activePlacementBadge.isCloudVm &&
+                          activePlacementBadge.online
+                            ? theme.infoInk
+                            : theme.soft,
+                      },
+                    ]}
+                  >
+                    {activePlacementBadge.label}
                   </Text>
                 </Pressable>
+                {canOpenCloudVm ? (
+                  <>
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={activeCloudBusy !== null}
+                      onPress={() => {
+                        if (activePlacementBadge.cloudState === "awake") {
+                          void onPauseCloudVm?.(activeCw.id);
+                        } else {
+                          void onWakeCloudVm?.(activeCw.id);
+                        }
+                      }}
+                      style={[
+                        styles.routingPill,
+                        {
+                          backgroundColor: theme.surface2,
+                          borderColor: theme.lineStrong,
+                          opacity: activeCloudBusy ? 0.6 : 1,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[styles.routingPillText, { color: theme.ink }]}
+                      >
+                        {activeCloudBusy === "waking"
+                          ? "Waking..."
+                          : activeCloudBusy === "pausing"
+                            ? "Pausing..."
+                            : activePlacementBadge.cloudState === "awake"
+                              ? "Pause"
+                              : "Wake"}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={openVmSheet}
+                      style={[
+                        styles.routingPill,
+                        {
+                          backgroundColor: theme.accent,
+                          borderColor: theme.accent,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.routingPillText,
+                          { color: theme.accentInk },
+                        ]}
+                      >
+                        VM
+                      </Text>
+                    </Pressable>
+                  </>
+                ) : null}
               </View>
               <Text style={[styles.introSummary, { color: theme.soft }]}>
                 {activeCw.summary}
@@ -1659,6 +1784,30 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         }
         onOpenHarnesses={onOpenHarnesses}
       />
+
+      {canOpenCloudVm &&
+      onFetchCloudVmScreen &&
+      onSendCloudVmInput &&
+      onRunCloudVmTerminal ? (
+        <CloudVmSheet
+          visible={effectiveVmSheetOpen}
+          botId={activeCw.id}
+          botName={activeCw.name}
+          isAwake={activePlacementBadge.cloudState === "awake"}
+          vmView={activeCloudVmView}
+          busyAction={activeCloudBusy}
+          onClose={closeVmSheet}
+          onWake={async () => {
+            await onWakeCloudVm?.(activeCw.id);
+          }}
+          onPause={async () => {
+            await onPauseCloudVm?.(activeCw.id);
+          }}
+          onFetchScreen={() => onFetchCloudVmScreen(activeCw.id)}
+          onSendInput={(payload) => onSendCloudVmInput(activeCw.id, payload)}
+          onRunTerminal={(command) => onRunCloudVmTerminal(activeCw.id, command)}
+        />
+      ) : null}
     </KeyboardAvoidingView>
   );
 };

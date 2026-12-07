@@ -1,11 +1,13 @@
-//! Zero-Knowledge Encrypted Cross-Device Bot & Group Sync (`/v1/bots/sync`).
+//! Zero-Knowledge Encrypted Cross-Device Bot, Group & Live Conversation Sync (`/v1/bots/sync`).
 //!
-//! Encrypts sanitized workspace Bots, Groups, non-secret Eigna model bindings, and scrubbed
-//! conversation titles/summaries client-side into binary AEAD ciphertext (`EGS1 || nonce || ct`)
-//! before touching `https://api.eigna.ai`. Never uploads API keys, session cookies, vault
-//! secrets, raw message histories, or local filesystem paths.
+//! Encrypts sanitized workspace Bots, Groups, non-secret Eigna model bindings, conversation
+//! headers, and bounded scrubbed conversation messages client-side into binary AEAD ciphertext
+//! (`EGS1 || nonce || ct`) before touching `https://api.eigna.ai`. Never uploads API keys,
+//! session cookies, vault secrets, raw local media binaries, or local filesystem paths.
 
-use crate::api::{BotGroup, CoWorker, ConversationSummary};
+use crate::api::{
+    BotGroup, BotHandoffEvent, ChatMessage, CoWorker, ConversationSummary, ReplyQuote,
+};
 use crate::cloud_vms::{
     build_cloud_gateway_headers, CloudGatewayAuth, CloudHttpRequest, CloudHttpTransport,
     ReqwestCloudTransport,
@@ -18,7 +20,8 @@ use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const BOT_SYNC_PATH: &str = "/v1/bots/sync";
@@ -27,6 +30,14 @@ pub const BOT_SYNC_MAGIC: &[u8; 4] = b"EGS1";
 pub const BOT_SYNC_NONCE_LEN: usize = 12;
 pub const BOT_SYNC_KDF_SALT: &[u8] = b"eigna.bots.sync.v1.aead";
 pub const BOT_SYNC_MAX_CONFLICT_RETRIES: usize = 2;
+/// Maximum active conversations carrying full synced message histories per snapshot.
+pub const BOT_SYNC_MAX_CONVERSATIONS_WITH_MESSAGES: usize = 32;
+/// Maximum recent messages synced per conversation (keeps snapshot well under the 4 MiB ceiling).
+pub const BOT_SYNC_MAX_MESSAGES_PER_CONVERSATION: usize = 80;
+/// Per-message content character bound for encrypted sync payloads.
+const BOT_SYNC_MAX_MESSAGE_CONTENT_CHARS: usize = 16_000;
+/// Per-message thinking trace character bound for encrypted sync payloads.
+const BOT_SYNC_MAX_THINKING_CHARS: usize = 4_000;
 
 struct Aes256KeyLen;
 
@@ -36,7 +47,7 @@ impl KeyType for Aes256KeyLen {
     }
 }
 
-/// Sanitized conversation header synced across devices (zero raw messages, secrets, or local paths).
+/// Sanitized conversation header synced across devices.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncedConversationSummary {
@@ -51,7 +62,111 @@ pub struct SyncedConversationSummary {
     pub group_id: Option<String>,
 }
 
-/// Strictly sanitized cross-device Bot & Group snapshot sealed in AES-256-GCM before upload.
+/// Sanitized, zero-local-path chat message synced inside client-encrypted `EGS1` snapshots.
+///
+/// Omits raw multi-MB local file bytes/paths (`generated_media`, `attached_image_paths`) so
+/// media binaries remain device-local while full text conversations, replies, and ACP handoffs
+/// synchronize cleanly across MacBook Pro, MacBook Air, and Mobile.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncedChatMessage {
+    pub id: String,
+    pub role: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub timestamp: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_receipt: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "engineLabel"
+    )]
+    pub engine_badge: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "reasoningContent"
+    )]
+    pub thinking_trace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<ReplyQuote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoffs: Vec<BotHandoffEvent>,
+}
+
+impl SyncedChatMessage {
+    pub fn from_chat_message(msg: &ChatMessage) -> Self {
+        Self {
+            id: msg.id.clone(),
+            role: msg.role.clone(),
+            content: scrub_local_paths_preserving_lines(
+                &msg.content,
+                BOT_SYNC_MAX_MESSAGE_CONTENT_CHARS,
+            ),
+            timestamp: msg.timestamp.clone(),
+            sender_bot_id: msg.sender_bot_id.clone(),
+            routing_receipt: msg
+                .routing_receipt
+                .as_deref()
+                .map(|r| scrub_local_paths(r, 240)),
+            engine_badge: msg
+                .engine_label
+                .as_deref()
+                .map(|e| scrub_local_paths(e, 160)),
+            thinking_trace: msg
+                .reasoning_content
+                .as_deref()
+                .map(|t| scrub_local_paths_preserving_lines(t, BOT_SYNC_MAX_THINKING_CHARS)),
+            reply_to: msg.reply_to.as_ref().map(|q| ReplyQuote {
+                message_id: q.message_id.clone(),
+                sender_label: q.sender_label.clone(),
+                preview: scrub_local_paths(&q.preview, 160),
+            }),
+            handoffs: msg
+                .handoffs
+                .iter()
+                .map(|h| {
+                    let mut clean = h.clone();
+                    clean.summary = scrub_local_paths(&h.summary, 280);
+                    clean
+                })
+                .collect(),
+        }
+    }
+
+    pub fn to_chat_message(&self) -> ChatMessage {
+        ChatMessage {
+            id: self.id.clone(),
+            role: self.role.clone(),
+            content: self.content.clone(),
+            timestamp: self.timestamp.clone(),
+            engine_label: self.engine_badge.clone(),
+            routing_receipt: self.routing_receipt.clone(),
+            reasoning_content: self.thinking_trace.clone(),
+            handoffs: self.handoffs.clone(),
+            sender_bot_id: self.sender_bot_id.clone(),
+            generated_media: None,
+            attached_image_paths: Vec::new(),
+            reply_to: self.reply_to.clone(),
+        }
+    }
+
+    /// Richness score used to choose the more complete copy when both devices hold the same ID.
+    fn richness_score(&self) -> usize {
+        self.content.len()
+            + self.handoffs.len() * 64
+            + self.thinking_trace.as_ref().map_or(0, String::len)
+            + usize::from(self.routing_receipt.is_some()) * 8
+    }
+}
+
+/// Strictly sanitized cross-device Bot, Group & Conversation snapshot sealed in AES-256-GCM.
+///
+/// 100% backwards-compatible with `v0.11.0`/`v0.12.0` snapshots lacking `messages_by_conversation`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct BotSyncSnapshot {
@@ -70,6 +185,8 @@ pub struct BotSyncSnapshot {
     pub deleted_bot_ids: Vec<String>,
     #[serde(default)]
     pub deleted_group_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub messages_by_conversation: BTreeMap<String, Vec<SyncedChatMessage>>,
 }
 
 fn current_epoch_secs() -> u64 {
@@ -79,20 +196,25 @@ fn current_epoch_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Scrubs local disk paths (`/...`, `~/...`, `C:\...`) and caps length before syncing previews.
+fn is_local_fs_token(tok: &str) -> bool {
+    let trimmed = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '"' | '\'' | '`'));
+    let is_unix_path = trimmed.starts_with("/Users/")
+        || trimmed.starts_with("/home/")
+        || trimmed.starts_with("/var/")
+        || trimmed.starts_with("/tmp/")
+        || trimmed.starts_with("~/");
+    let is_win_path = trimmed.len() >= 3
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && matches!(trimmed.as_bytes()[2], b'\\' | b'/');
+    is_unix_path || is_win_path
+}
+
+/// Scrubs local disk paths (`/...`, `~/...`, `C:\...`) and caps length before syncing single-line fields.
 fn scrub_local_paths(raw: &str, max_chars: usize) -> String {
     let mut tokens: Vec<&str> = Vec::new();
     for tok in raw.split_whitespace() {
-        let is_unix_path = tok.starts_with("/Users/")
-            || tok.starts_with("/home/")
-            || tok.starts_with("/var/")
-            || tok.starts_with("/tmp/")
-            || tok.starts_with("~/");
-        let is_win_path = tok.len() >= 3
-            && tok.as_bytes()[0].is_ascii_alphabetic()
-            && tok.as_bytes()[1] == b':'
-            && matches!(tok.as_bytes()[2], b'\\' | b'/');
-        if is_unix_path || is_win_path {
+        if is_local_fs_token(tok) {
             tokens.push("[local-file]");
         } else {
             tokens.push(tok);
@@ -105,6 +227,119 @@ fn scrub_local_paths(raw: &str, max_chars: usize) -> String {
     } else {
         joined
     }
+}
+
+/// Scrubs local disk paths line-by-line while preserving newlines and Markdown structure.
+fn scrub_local_paths_preserving_lines(raw: &str, max_chars: usize) -> String {
+    let mut out_lines: Vec<String> = Vec::new();
+    for line in raw.split('\n') {
+        if line.is_empty() {
+            out_lines.push(String::new());
+            continue;
+        }
+        let mut rebuilt = String::with_capacity(line.len());
+        let mut first = true;
+        for part in line.split(' ') {
+            if !first {
+                rebuilt.push(' ');
+            }
+            first = false;
+            if is_local_fs_token(part) {
+                rebuilt.push_str("[local-file]");
+            } else {
+                rebuilt.push_str(part);
+            }
+        }
+        out_lines.push(rebuilt);
+    }
+    let joined = out_lines.join("\n");
+    if joined.chars().count() > max_chars {
+        let head: String = joined.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{head}…")
+    } else {
+        joined
+    }
+}
+
+/// Deterministic short suffix for resolving rare legacy ID collisions across concurrent devices.
+fn deterministic_collision_suffix(msg: &SyncedChatMessage) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(msg.role.as_bytes());
+    hasher.update(b":");
+    hasher.update(msg.content.as_bytes());
+    hasher.update(b":");
+    hasher.update(msg.timestamp.as_bytes());
+    let digest = hasher.finalize();
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
+}
+
+/// Returns `true` when two messages with the same ID represent the same logical message
+/// (same role and equal or prefix-updated content) rather than two unrelated concurrent turns.
+fn is_same_logical_message(a: &SyncedChatMessage, b: &SyncedChatMessage) -> bool {
+    if a.role != b.role {
+        return false;
+    }
+    if a.content == b.content {
+        return true;
+    }
+    let a_trim = a.content.trim();
+    let b_trim = b.content.trim();
+    a_trim.is_empty()
+        || b_trim.is_empty()
+        || a_trim.starts_with(b_trim)
+        || b_trim.starts_with(a_trim)
+}
+
+/// Deterministically merges two per-conversation synced message lists without losing messages
+/// written concurrently on separate devices, capped to [`BOT_SYNC_MAX_MESSAGES_PER_CONVERSATION`].
+fn merge_synced_message_lists(
+    primary: &[SyncedChatMessage],
+    secondary: &[SyncedChatMessage],
+    prefer_primary_on_conflict: bool,
+) -> Vec<SyncedChatMessage> {
+    let mut merged: Vec<SyncedChatMessage> = primary.to_vec();
+    let mut id_to_idx: HashMap<String, usize> = merged
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.id.clone(), i))
+        .collect();
+
+    for incoming in secondary {
+        if let Some(&idx) = id_to_idx.get(&incoming.id) {
+            let existing = &merged[idx];
+            if is_same_logical_message(existing, incoming) {
+                let incoming_richer = incoming.richness_score() > existing.richness_score();
+                let incoming_wins = incoming_richer
+                    || (!prefer_primary_on_conflict
+                        && incoming.richness_score() == existing.richness_score()
+                        && existing != incoming);
+                if incoming_wins {
+                    merged[idx] = incoming.clone();
+                }
+            } else {
+                // Concurrent devices reused the same sequential ID for distinct messages: preserve both.
+                let mut distinct = incoming.clone();
+                let suffix = deterministic_collision_suffix(incoming);
+                distinct.id = format!("{}-sync-{suffix}", incoming.id);
+                if !id_to_idx.contains_key(&distinct.id) {
+                    id_to_idx.insert(distinct.id.clone(), merged.len());
+                    merged.push(distinct);
+                }
+            }
+        } else {
+            id_to_idx.insert(incoming.id.clone(), merged.len());
+            merged.push(incoming.clone());
+        }
+    }
+
+    if merged.len() > BOT_SYNC_MAX_MESSAGES_PER_CONVERSATION {
+        let drop_count = merged.len() - BOT_SYNC_MAX_MESSAGES_PER_CONVERSATION;
+        merged.drain(0..drop_count);
+    }
+    merged
 }
 
 fn sanitize_synced_binding(binding: &AgentEngineBinding) -> Option<AgentEngineBinding> {
@@ -154,7 +389,7 @@ impl BotSyncSnapshot {
             .iter()
             .filter_map(sanitize_synced_binding)
             .collect();
-        let conversations = state
+        let conversations: Vec<SyncedConversationSummary> = state
             .conversations
             .iter()
             .take(64)
@@ -179,6 +414,30 @@ impl BotSyncSnapshot {
         deleted_group_ids.sort();
         deleted_group_ids.dedup();
 
+        // Capture latest bounded, scrubbed message histories for up to 32 active conversations.
+        let mut messages_by_conversation: BTreeMap<String, Vec<SyncedChatMessage>> =
+            BTreeMap::new();
+        for conv in conversations
+            .iter()
+            .take(BOT_SYNC_MAX_CONVERSATIONS_WITH_MESSAGES)
+        {
+            if let Some(msgs) = state.messages_by_conversation.get(&conv.id) {
+                if msgs.is_empty() {
+                    continue;
+                }
+                let start = msgs
+                    .len()
+                    .saturating_sub(BOT_SYNC_MAX_MESSAGES_PER_CONVERSATION);
+                let synced: Vec<SyncedChatMessage> = msgs[start..]
+                    .iter()
+                    .map(SyncedChatMessage::from_chat_message)
+                    .collect();
+                if !synced.is_empty() {
+                    messages_by_conversation.insert(conv.id.clone(), synced);
+                }
+            }
+        }
+
         Self {
             schema_version: BOT_SYNC_SCHEMA_V1.to_string(),
             exported_at_epoch: current_epoch_secs(),
@@ -188,6 +447,7 @@ impl BotSyncSnapshot {
             conversations,
             deleted_bot_ids,
             deleted_group_ids,
+            messages_by_conversation,
         }
     }
 
@@ -196,8 +456,10 @@ impl BotSyncSnapshot {
         self.coworkers == other.coworkers
             && self.groups == other.groups
             && self.coworker_engine_bindings == other.coworker_engine_bindings
+            && self.conversations == other.conversations
             && self.deleted_bot_ids == other.deleted_bot_ids
             && self.deleted_group_ids == other.deleted_group_ids
+            && self.messages_by_conversation == other.messages_by_conversation
     }
 }
 
@@ -241,12 +503,13 @@ pub fn derive_bot_sync_key(org_id: &str, email: &str) -> Result<[u8; 32], String
     Ok(key)
 }
 
-/// Seals `snapshot` into base64-encoded binary AEAD ciphertext
-/// (`b"EGS1" || nonce[12] || aes_256_gcm_ciphertext_with_tag`).
-pub fn seal_bot_sync_snapshot(
+/// Seals `snapshot` using an explicit 12-byte nonce (used by production CSPRNG sealing and
+/// deterministic `EGS1` cross-platform golden vector tests shared with Mobile).
+pub fn seal_bot_sync_snapshot_with_nonce(
     org_id: &str,
     email: &str,
     snapshot: &BotSyncSnapshot,
+    nonce_bytes: [u8; BOT_SYNC_NONCE_LEN],
 ) -> Result<String, String> {
     let (org_norm, email_norm) = normalize_sync_identity(org_id, email)?;
     let key_bytes = derive_bot_sync_key(&org_norm, &email_norm)?;
@@ -254,11 +517,6 @@ pub fn seal_bot_sync_snapshot(
 
     let mut plaintext = serde_json::to_vec(snapshot)
         .map_err(|e| format!("Failed serializing bot sync snapshot: {e}"))?;
-
-    let rng = SystemRandom::new();
-    let mut nonce_bytes = [0u8; BOT_SYNC_NONCE_LEN];
-    rng.fill(&mut nonce_bytes)
-        .map_err(|_| "OS CSPRNG failed generating bot sync nonce.".to_string())?;
 
     let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes)
         .map_err(|_| "Failed initializing AES-256-GCM key.".to_string())?;
@@ -272,6 +530,20 @@ pub fn seal_bot_sync_snapshot(
     wire.extend_from_slice(&nonce_bytes);
     wire.extend_from_slice(&plaintext);
     Ok(B64.encode(wire))
+}
+
+/// Seals `snapshot` into base64-encoded binary AEAD ciphertext
+/// (`b"EGS1" || nonce[12] || aes_256_gcm_ciphertext_with_tag`).
+pub fn seal_bot_sync_snapshot(
+    org_id: &str,
+    email: &str,
+    snapshot: &BotSyncSnapshot,
+) -> Result<String, String> {
+    let rng = SystemRandom::new();
+    let mut nonce_bytes = [0u8; BOT_SYNC_NONCE_LEN];
+    rng.fill(&mut nonce_bytes)
+        .map_err(|_| "OS CSPRNG failed generating bot sync nonce.".to_string())?;
+    seal_bot_sync_snapshot_with_nonce(org_id, email, snapshot, nonce_bytes)
 }
 
 /// Decrypts and authenticates a base64-encoded `EGS1` bot sync ciphertext blob.
@@ -319,6 +591,8 @@ pub struct BotSyncMergeReport {
     pub added_groups: usize,
     pub updated_groups: usize,
     pub removed_groups: usize,
+    pub added_messages: usize,
+    pub updated_messages: usize,
     pub local_has_extra_changes: bool,
 }
 
@@ -330,6 +604,8 @@ impl BotSyncMergeReport {
             || self.added_groups > 0
             || self.updated_groups > 0
             || self.removed_groups > 0
+            || self.added_messages > 0
+            || self.updated_messages > 0
     }
 }
 
@@ -433,12 +709,8 @@ pub fn merge_bot_sync_snapshots(
     }
 
     let mut merged_convs: Vec<SyncedConversationSummary> = Vec::new();
-    let mut conv_ids: HashSet<String> = HashSet::new();
-    for c in primary
-        .conversations
-        .iter()
-        .chain(secondary.conversations.iter())
-    {
+    let mut conv_index: HashMap<String, usize> = HashMap::new();
+    for c in &primary.conversations {
         if deleted_bots.contains(&c.coworker_id) {
             continue;
         }
@@ -447,11 +719,66 @@ pub fn merge_bot_sync_snapshots(
                 continue;
             }
         }
-        if conv_ids.insert(c.id.clone()) {
+        if !conv_index.contains_key(&c.id) && merged_convs.len() < 64 {
+            conv_index.insert(c.id.clone(), merged_convs.len());
             merged_convs.push(c.clone());
         }
-        if merged_convs.len() >= 64 {
+    }
+    for c in &secondary.conversations {
+        if deleted_bots.contains(&c.coworker_id) {
+            continue;
+        }
+        if let Some(ref gid) = c.group_id {
+            if deleted_groups.contains(gid) {
+                continue;
+            }
+        }
+        if let Some(&idx) = conv_index.get(&c.id) {
+            if !prefer_primary_on_conflict {
+                merged_convs[idx] = c.clone();
+            }
+        } else if merged_convs.len() < 64 {
+            conv_index.insert(c.id.clone(), merged_convs.len());
+            merged_convs.push(c.clone());
+        }
+    }
+
+    // Union-merge per-conversation messages cleanly across devices (zero dropped turns).
+    let active_conv_ids: HashSet<&str> = merged_convs
+        .iter()
+        .take(BOT_SYNC_MAX_CONVERSATIONS_WITH_MESSAGES)
+        .map(|c| c.id.as_str())
+        .collect();
+    let mut all_msg_conv_ids: Vec<String> = primary
+        .messages_by_conversation
+        .keys()
+        .chain(secondary.messages_by_conversation.keys())
+        .cloned()
+        .collect();
+    all_msg_conv_ids.sort();
+    all_msg_conv_ids.dedup();
+
+    let mut merged_messages: BTreeMap<String, Vec<SyncedChatMessage>> = BTreeMap::new();
+    for conv_id in all_msg_conv_ids {
+        if !active_conv_ids.is_empty() && !active_conv_ids.contains(conv_id.as_str()) {
+            continue;
+        }
+        if merged_messages.len() >= BOT_SYNC_MAX_CONVERSATIONS_WITH_MESSAGES {
             break;
+        }
+        let left = primary
+            .messages_by_conversation
+            .get(&conv_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let right = secondary
+            .messages_by_conversation
+            .get(&conv_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let combined = merge_synced_message_lists(left, right, prefer_primary_on_conflict);
+        if !combined.is_empty() {
+            merged_messages.insert(conv_id, combined);
         }
     }
 
@@ -469,6 +796,7 @@ pub fn merge_bot_sync_snapshots(
         conversations: merged_convs,
         deleted_bot_ids: del_bots_vec,
         deleted_group_ids: del_groups_vec,
+        messages_by_conversation: merged_messages,
     }
 }
 
@@ -578,6 +906,13 @@ pub fn merge_synced_bots_snapshot(
             if local_cw.runtime_mode != remote_cw.runtime_mode {
                 local_cw.runtime_mode = remote_cw.runtime_mode;
                 local_cw.cloud_vm_state = remote_cw.cloud_vm_state;
+                changed = true;
+            } else if local_cw.cloud_vm_state != remote_cw.cloud_vm_state {
+                local_cw.cloud_vm_state = remote_cw.cloud_vm_state;
+                changed = true;
+            }
+            if local_cw.host_device_id != remote_cw.host_device_id {
+                local_cw.host_device_id = remote_cw.host_device_id.clone();
                 changed = true;
             }
             if local_cw.pinned != remote_cw.pinned {
@@ -691,6 +1026,132 @@ pub fn merge_synced_bots_snapshot(
             }
         } else {
             state.coworker_engine_bindings.push(clean);
+        }
+    }
+
+    // Union-merge remote conversations so threads created on another device appear immediately.
+    for rc in &remote.conversations {
+        if local_deleted_bots.contains(&rc.coworker_id)
+            || remote_deleted_bots.contains(rc.coworker_id.as_str())
+        {
+            continue;
+        }
+        if let Some(ref gid) = rc.group_id {
+            if local_deleted_groups.contains(gid) || remote_deleted_groups.contains(gid.as_str()) {
+                continue;
+            }
+        }
+        if !state.coworkers.iter().any(|c| c.id == rc.coworker_id) {
+            continue;
+        }
+        if let Some(existing) = state.conversations.iter_mut().find(|c| c.id == rc.id) {
+            if existing.title == "New conversation" && rc.title != "New conversation" {
+                existing.title = rc.title.clone();
+            }
+            if !rc.preview.trim().is_empty()
+                && (existing.preview.trim().is_empty()
+                    || existing.preview == "Synced across your devices.")
+            {
+                existing.preview = rc.preview.clone();
+            }
+        } else {
+            state.conversations.push(ConversationSummary {
+                id: rc.id.clone(),
+                title: rc.title.clone(),
+                coworker_id: rc.coworker_id.clone(),
+                preview: rc.preview.clone(),
+                updated_at: rc.updated_at.clone(),
+                has_unread: false,
+                engine_account_id: None,
+                model_override: None,
+                group_id: rc.group_id.clone(),
+            });
+            state
+                .messages_by_conversation
+                .entry(rc.id.clone())
+                .or_default();
+        }
+    }
+
+    // Deterministically merge live encrypted messages per conversation without dropping local turns.
+    for (conv_id, remote_msgs) in &remote.messages_by_conversation {
+        if remote_msgs.is_empty() {
+            continue;
+        }
+        if let Some(rc) = remote.conversations.iter().find(|c| &c.id == conv_id) {
+            if local_deleted_bots.contains(&rc.coworker_id)
+                || remote_deleted_bots.contains(rc.coworker_id.as_str())
+            {
+                continue;
+            }
+            if let Some(ref gid) = rc.group_id {
+                if local_deleted_groups.contains(gid)
+                    || remote_deleted_groups.contains(gid.as_str())
+                {
+                    continue;
+                }
+            }
+        }
+
+        let local_list = state
+            .messages_by_conversation
+            .entry(conv_id.clone())
+            .or_default();
+
+        let mut local_id_to_idx: HashMap<String, usize> = local_list
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.id.clone(), i))
+            .collect();
+
+        let mut conv_changed = false;
+        for incoming in remote_msgs {
+            if let Some(&idx) = local_id_to_idx.get(&incoming.id) {
+                let local_as_synced = SyncedChatMessage::from_chat_message(&local_list[idx]);
+                if is_same_logical_message(&local_as_synced, incoming) {
+                    if incoming.richness_score() > local_as_synced.richness_score() {
+                        // Preserve any device-local generated media or attachment paths.
+                        let preserved_media = local_list[idx].generated_media.clone();
+                        let preserved_imgs = local_list[idx].attached_image_paths.clone();
+                        let mut updated = incoming.to_chat_message();
+                        updated.generated_media = preserved_media;
+                        updated.attached_image_paths = preserved_imgs;
+                        local_list[idx] = updated;
+                        report.updated_messages += 1;
+                        conv_changed = true;
+                    }
+                } else {
+                    let mut distinct = incoming.to_chat_message();
+                    let suffix = deterministic_collision_suffix(incoming);
+                    distinct.id = format!("{}-sync-{suffix}", incoming.id);
+                    if !local_id_to_idx.contains_key(&distinct.id) {
+                        local_id_to_idx.insert(distinct.id.clone(), local_list.len());
+                        local_list.push(distinct);
+                        report.added_messages += 1;
+                        conv_changed = true;
+                    }
+                }
+            } else {
+                local_id_to_idx.insert(incoming.id.clone(), local_list.len());
+                local_list.push(incoming.to_chat_message());
+                report.added_messages += 1;
+                conv_changed = true;
+            }
+        }
+
+        if conv_changed {
+            if let Some(last_msg) = local_list.last() {
+                let snippet = scrub_local_paths(&last_msg.content, 100);
+                if let Some(conv) = state.conversations.iter_mut().find(|c| &c.id == conv_id) {
+                    if !snippet.is_empty() {
+                        conv.preview = snippet;
+                    }
+                    conv.updated_at = last_msg.timestamp.clone();
+                    if state.selected_conversation_id != *conv_id {
+                        conv.has_unread = true;
+                    }
+                }
+            }
         }
     }
 
@@ -1010,6 +1471,46 @@ pub fn push_bot_sync_with_retry(
     )
 }
 
+/// Fast-path live poll for cross-device continuity: returns `Ok(None)` immediately when the
+/// server revision matches `known_revision` (zero decryption / zero allocation when idle).
+pub fn pull_bot_sync_if_newer_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    org_id: &str,
+    email: &str,
+    known_revision: i64,
+    transport: &dyn CloudHttpTransport,
+) -> Result<Option<(i64, BotSyncSnapshot)>, String> {
+    let fetched = get_bot_sync_with_transport(gateway_url, auth, transport)?;
+    if !fetched.exists || fetched.revision <= known_revision {
+        return Ok(None);
+    }
+    let ct = fetched
+        .ciphertext_b64
+        .as_deref()
+        .ok_or_else(|| "Server reported bot sync exists without ciphertext_b64.".to_string())?;
+    let remote_snap = open_bot_sync_snapshot(org_id, email, ct)?;
+    Ok(Some((fetched.revision, remote_snap)))
+}
+
+pub fn pull_bot_sync_if_newer(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    org_id: &str,
+    email: &str,
+    known_revision: i64,
+) -> Result<Option<(i64, BotSyncSnapshot)>, String> {
+    let transport = ReqwestCloudTransport::new()?;
+    pull_bot_sync_if_newer_with_transport(
+        gateway_url,
+        auth,
+        org_id,
+        email,
+        known_revision,
+        &transport,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1261,5 +1762,390 @@ mod tests {
                 .unwrap();
         assert!(opened2.coworkers.iter().any(|c| c.id == "cw-forged-1"));
         assert!(opened2.coworkers.iter().any(|c| c.id == "cw-forged-2"));
+    }
+
+    #[test]
+    fn live_message_sync_reproduces_macbook_air_conversation_and_placement_on_macbook_pro() {
+        // MacBook Air sends a prompt and receives an assistant turn with local path scrubbed,
+        // plus configures a Cloud VM Bot and a peer-hosted Bot.
+        let mut mba = AppState::bootstrap();
+        let mut cloud_bot = sample_video_maker_bot();
+        cloud_bot.cloud_vm_state = CloudVmPowerState::Awake;
+        mba.coworkers.push(cloud_bot);
+        mba.coworkers.push(CoWorker {
+            id: "cw-peer-1".into(),
+            name: "Air Research".into(),
+            role: "Field Notes".into(),
+            status: "idle".into(),
+            responsibilities: vec!["Draft specs".into()],
+            ownerless: false,
+            outfit_id: Some("b03".into()),
+            system_prompt: None,
+            model_id: Some("eigna-base".into()),
+            harness_id: None,
+            reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
+            runtime_mode: SandboxRuntimeMode::LocalFree,
+            cloud_vm_state: CloudVmPowerState::LocalOnly,
+            host_device_id: Some("dev-macbook-air".into()),
+            is_orchestrator: false,
+            pinned: true,
+        });
+        let group_res = mba
+            .create_bot_group(
+                "Release Ops".into(),
+                vec!["cw-general".into(), "cw-forged-1".into()],
+            )
+            .unwrap();
+        let shared_conv_id = group_res.active_conversation_id.unwrap();
+        mba.push_message(
+            &shared_conv_id,
+            ChatMessage {
+                id: "m-air-1".into(),
+                role: "user".into(),
+                content: "Review /Users/omar/secret/draft.md\nand prepare launch notes.".into(),
+                timestamp: "15:01".into(),
+                engine_label: None,
+                routing_receipt: None,
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
+                attached_image_paths: vec!["/Users/omar/Desktop/shot.png".into()],
+                reply_to: None,
+            },
+        );
+        mba.push_message(
+            &shared_conv_id,
+            ChatMessage {
+                id: "m-air-2".into(),
+                role: "assistant".into(),
+                content: "Launch notes drafted cleanly with zero leaks.".into(),
+                timestamp: "15:02".into(),
+                engine_label: Some("Eigna Base".into()),
+                routing_receipt: Some("ACP · eigna://".into()),
+                reasoning_content: Some("Checked release checklist.".into()),
+                handoffs: Vec::new(),
+                sender_bot_id: Some("cw-forged-1".into()),
+                generated_media: None,
+                attached_image_paths: Vec::new(),
+                reply_to: None,
+            },
+        );
+
+        let mba_snap = BotSyncSnapshot::from_state(&mba);
+        let auth = CloudGatewayAuth {
+            session_cookie: Some("eigna_session=test".into()),
+            api_key: None,
+            delegation_token: None,
+        };
+
+        // 1. MacBook Air PUTs encrypted snapshot (rev 1).
+        let put_transport = RecordedMockTransport::new(vec![CloudHttpResponse {
+            status: 200,
+            body: serde_json::json!({
+                "object": "eigna.bots.sync",
+                "exists": true,
+                "revision": 1,
+                "schema_version": "eigna_bots_sync_v1",
+                "ciphertext_sha256": "1111",
+                "updated_by_device_id": "dev-mba",
+                "updated_at": "2026-12-07T15:02:00Z"
+            })
+            .to_string(),
+        }]);
+        let (rev, _) = push_bot_sync_with_retry_transport(
+            "https://api.eigna.ai",
+            &auth,
+            "org-eigna-1",
+            "alex@example.com",
+            Some("dev-mba"),
+            &mba_snap,
+            0,
+            &put_transport,
+        )
+        .unwrap();
+        assert_eq!(rev, 1);
+        let put_payload: PutBotSyncPayload =
+            serde_json::from_slice(put_transport.recorded_requests()[0].body.as_ref().unwrap())
+                .unwrap();
+
+        // 2. MacBook Pro GETs encrypted snapshot at rev 1 (skipping if already at rev 1).
+        let get_transport = RecordedMockTransport::new(vec![
+            CloudHttpResponse {
+                status: 200,
+                body: serde_json::json!({
+                    "object": "eigna.bots.sync",
+                    "exists": true,
+                    "revision": 1,
+                    "schema_version": "eigna_bots_sync_v1",
+                    "ciphertext_b64": put_payload.ciphertext_b64,
+                })
+                .to_string(),
+            },
+            CloudHttpResponse {
+                status: 200,
+                body: serde_json::json!({
+                    "object": "eigna.bots.sync",
+                    "exists": true,
+                    "revision": 1,
+                    "schema_version": "eigna_bots_sync_v1",
+                    "ciphertext_b64": put_payload.ciphertext_b64,
+                })
+                .to_string(),
+            },
+        ]);
+
+        let pulled = pull_bot_sync_if_newer_with_transport(
+            "https://api.eigna.ai",
+            &auth,
+            "org-eigna-1",
+            "alex@example.com",
+            0,
+            &get_transport,
+        )
+        .unwrap()
+        .expect("should pull newer rev 1");
+        assert_eq!(pulled.0, 1);
+
+        // Same revision fast-paths cleanly to Ok(None).
+        assert_eq!(
+            pull_bot_sync_if_newer_with_transport(
+                "https://api.eigna.ai",
+                &auth,
+                "org-eigna-1",
+                "alex@example.com",
+                1,
+                &get_transport,
+            )
+            .unwrap(),
+            None
+        );
+
+        let mut mbp = AppState::bootstrap();
+        let report = merge_synced_bots_snapshot(&mut mbp, &pulled.1);
+        assert_eq!(report.added_bots, 2);
+        assert_eq!(report.added_groups, 1);
+        assert_eq!(report.added_messages, 2);
+        assert!(report.any_local_state_change());
+
+        // Host placement preserved across devices (`Cloud VM · Awake` + peer `dev-macbook-air`).
+        assert_eq!(
+            mbp.coworker_by_id("cw-forged-1").unwrap().cloud_vm_state,
+            CloudVmPowerState::Awake
+        );
+        assert_eq!(
+            mbp.coworker_by_id("cw-peer-1")
+                .unwrap()
+                .host_device_id
+                .as_deref(),
+            Some("dev-macbook-air")
+        );
+
+        // Messages match identically with local paths scrubbed and newlines preserved.
+        let mbp_msgs = mbp.messages_for(&shared_conv_id);
+        assert_eq!(mbp_msgs.len(), 2);
+        assert_eq!(
+            mbp_msgs[0].content,
+            "Review [local-file]\nand prepare launch notes."
+        );
+        assert!(mbp_msgs[0].attached_image_paths.is_empty());
+        assert_eq!(
+            mbp_msgs[1].content,
+            "Launch notes drafted cleanly with zero leaks."
+        );
+        assert_eq!(mbp_msgs[1].engine_label.as_deref(), Some("Eigna Base"));
+        assert_eq!(
+            mbp_msgs[1].reasoning_content.as_deref(),
+            Some("Checked release checklist.")
+        );
+    }
+
+    #[test]
+    fn concurrent_messages_from_two_devices_merge_with_zero_loss_on_409_conflict() {
+        let mut dev_a = AppState::bootstrap();
+        let conv_id = dev_a.selected_conversation_id.clone();
+        dev_a.push_message(
+            &conv_id,
+            ChatMessage {
+                id: "m-1".into(),
+                role: "user".into(),
+                content: "Message from MacBook Pro".into(),
+                timestamp: "15:10".into(),
+                engine_label: None,
+                routing_receipt: None,
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
+                attached_image_paths: Vec::new(),
+                reply_to: None,
+            },
+        );
+        let server_snap = BotSyncSnapshot::from_state(&dev_a);
+        let server_ct =
+            seal_bot_sync_snapshot("org-eigna-1", "alex@example.com", &server_snap).unwrap();
+
+        let mut dev_b = AppState::bootstrap();
+        dev_b.push_message(
+            &conv_id,
+            ChatMessage {
+                id: "m-1".into(), // Same sequential ID written concurrently on MacBook Air!
+                role: "user".into(),
+                content: "Message from MacBook Air".into(),
+                timestamp: "15:10".into(),
+                engine_label: None,
+                routing_receipt: None,
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
+                attached_image_paths: Vec::new(),
+                reply_to: None,
+            },
+        );
+        let dev_b_snap = BotSyncSnapshot::from_state(&dev_b);
+
+        let transport = RecordedMockTransport::new(vec![
+            CloudHttpResponse {
+                status: 409,
+                body: serde_json::json!({
+                    "exists": true,
+                    "revision": 4,
+                    "ciphertext_b64": server_ct
+                })
+                .to_string(),
+            },
+            CloudHttpResponse {
+                status: 200,
+                body: serde_json::json!({
+                    "revision": 5,
+                    "schema_version": "eigna_bots_sync_v1"
+                })
+                .to_string(),
+            },
+        ]);
+        let auth = CloudGatewayAuth {
+            session_cookie: Some("eigna_session=test".into()),
+            api_key: None,
+            delegation_token: None,
+        };
+
+        let (new_rev, merged_snap) = push_bot_sync_with_retry_transport(
+            "https://api.eigna.ai",
+            &auth,
+            "org-eigna-1",
+            "alex@example.com",
+            Some("dev-mba"),
+            &dev_b_snap,
+            3,
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(new_rev, 5);
+        let merged_msgs = merged_snap.messages_by_conversation.get(&conv_id).unwrap();
+        assert_eq!(merged_msgs.len(), 2);
+        assert!(merged_msgs
+            .iter()
+            .any(|m| m.content == "Message from MacBook Pro"));
+        assert!(merged_msgs
+            .iter()
+            .any(|m| m.content == "Message from MacBook Air"));
+    }
+
+    #[test]
+    fn legacy_v0_11_v0_12_snapshot_without_messages_field_opens_cleanly() {
+        let legacy_json = serde_json::json!({
+            "schemaVersion": "eigna_bots_sync_v1",
+            "exportedAtEpoch": 1765000000u64,
+            "coworkers": [],
+            "groups": [],
+            "coworkerEngineBindings": [],
+            "conversations": [],
+            "deletedBotIds": [],
+            "deletedGroupIds": []
+        });
+        let snap: BotSyncSnapshot = serde_json::from_value(legacy_json).unwrap();
+        assert!(snap.messages_by_conversation.is_empty());
+
+        let ct = seal_bot_sync_snapshot("org-eigna-1", "alex@example.com", &snap).unwrap();
+        let opened = open_bot_sync_snapshot("org-eigna-1", "alex@example.com", &ct).unwrap();
+        assert!(opened.messages_by_conversation.is_empty());
+    }
+
+    #[test]
+    fn egs1_deterministic_golden_vector_matches_mobile_kdf_and_aead_contract() {
+        // Fixed identity + fixed 12-byte nonce golden vector for cross-platform parity with Mobile.
+        let key = derive_bot_sync_key("org-eigna-1", "alex@example.com").unwrap();
+        let key_hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            key_hex,
+            "b4ea6c4ca006a1201a43fbadc4af270e49d163891b10871e8947a1ec6877924f"
+        );
+        // Case-insensitive identity normalization produces byte-identical HKDF-SHA384 key.
+        assert_eq!(
+            derive_bot_sync_key("ORG-EIGNA-1", "Alex@Example.COM").unwrap(),
+            key
+        );
+
+        let mut msgs = BTreeMap::new();
+        msgs.insert(
+            "conv-1".to_string(),
+            vec![SyncedChatMessage {
+                id: "m-golden-1".into(),
+                role: "user".into(),
+                content: "Hello across devices".into(),
+                timestamp: "12:00".into(),
+                sender_bot_id: None,
+                routing_receipt: None,
+                engine_badge: None,
+                thinking_trace: None,
+                reply_to: None,
+                handoffs: Vec::new(),
+            }],
+        );
+        let golden_snap = BotSyncSnapshot {
+            schema_version: BOT_SYNC_SCHEMA_V1.to_string(),
+            exported_at_epoch: 1_765_100_000,
+            coworkers: Vec::new(),
+            groups: Vec::new(),
+            coworker_engine_bindings: Vec::new(),
+            conversations: vec![SyncedConversationSummary {
+                id: "conv-1".into(),
+                title: "Eigna".into(),
+                coworker_id: "cw-general".into(),
+                preview: "Hello across devices".into(),
+                updated_at: "12:00".into(),
+                group_id: None,
+            }],
+            deleted_bot_ids: Vec::new(),
+            deleted_group_ids: Vec::new(),
+            messages_by_conversation: msgs,
+        };
+        let fixed_nonce = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+        ];
+        let wire_b64 = seal_bot_sync_snapshot_with_nonce(
+            "org-eigna-1",
+            "alex@example.com",
+            &golden_snap,
+            fixed_nonce,
+        )
+        .unwrap();
+        // Deterministic re-sealing produces identical base64 ciphertext.
+        let wire_b64_repeat = seal_bot_sync_snapshot_with_nonce(
+            "ORG-EIGNA-1",
+            "Alex@Example.com",
+            &golden_snap,
+            fixed_nonce,
+        )
+        .unwrap();
+        assert_eq!(wire_b64, wire_b64_repeat);
+        let raw = B64.decode(&wire_b64).unwrap();
+        assert_eq!(&raw[0..4], b"EGS1");
+        assert_eq!(&raw[4..16], &fixed_nonce);
+        let reopened =
+            open_bot_sync_snapshot("org-eigna-1", "alex@example.com", &wire_b64).unwrap();
+        assert_eq!(reopened, golden_snap);
     }
 }

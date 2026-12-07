@@ -15,6 +15,8 @@ pub enum TextInputEvent {
     Changed(String),
     Submit(String),
     ImagePasted(ClipboardImagePayload),
+    HistoryUp,
+    HistoryDown,
     Blur,
 }
 
@@ -22,6 +24,8 @@ pub enum TextInputEvent {
 pub enum TextKeyOutcome {
     Changed,
     Submitted(String),
+    HistoryUp,
+    HistoryDown,
     Blurred,
     Copy(String),
     RequestPaste,
@@ -321,6 +325,8 @@ impl TextInputState {
                 self.move_right(true);
                 TextKeyOutcome::Changed
             }
+            "up" if !self.multiline => TextKeyOutcome::HistoryUp,
+            "down" if !self.multiline => TextKeyOutcome::HistoryDown,
             "tab" => TextKeyOutcome::Ignored,
             _ => {
                 if let Some(ch) = key_char {
@@ -520,6 +526,7 @@ impl Element for TextInputBody {
         let mut style = Style::default();
         style.size.width = relative(1.0).into();
         style.min_size.width = px(0.0).into();
+        style.flex_grow = 1.0;
 
         let text = self.text.clone();
         let multiline = self.multiline;
@@ -641,7 +648,7 @@ impl Element for TextInputBody {
             layout.position_for_index(self.cursor_byte)
         };
 
-        layout.scroll_x = if self.multiline || self.is_placeholder {
+        layout.scroll_x = if self.multiline || self.is_placeholder || !self.is_focused {
             px(0.0)
         } else {
             px(single_line_scroll_offset(
@@ -826,6 +833,10 @@ impl TextInput {
         self.focus_handle.focus(window);
     }
 
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
+    }
+
     fn hit_test_display_byte(&self, position: Point<Pixels>) -> Option<usize> {
         self.last_layout
             .borrow()
@@ -861,6 +872,16 @@ impl TextInput {
             TextKeyOutcome::Submitted(val) => {
                 cx.stop_propagation();
                 cx.emit(TextInputEvent::Submit(val));
+                cx.notify();
+            }
+            TextKeyOutcome::HistoryUp => {
+                cx.stop_propagation();
+                cx.emit(TextInputEvent::HistoryUp);
+                cx.notify();
+            }
+            TextKeyOutcome::HistoryDown => {
+                cx.stop_propagation();
+                cx.emit(TextInputEvent::HistoryDown);
                 cx.notify();
             }
             TextKeyOutcome::Blurred => {

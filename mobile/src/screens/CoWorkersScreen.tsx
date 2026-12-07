@@ -4,13 +4,11 @@ import { Avatar } from "../components/Avatar";
 import { HarnessAvatarBadge } from "../components/HarnessBrandIcon";
 import {
   AppState,
-  botDevicePlacement,
-  coworkerCloudStatusChip,
+  botPlacementDisplayLabel,
   effectiveModelLabelForCoworker,
   resolvedHarnessKindForCoworker,
   SandboxRuntimeMode,
 } from "../lib/appState";
-import { deviceTransportShortLabel } from "../lib/devices";
 import { FONTS, RADII } from "../theme/tokens";
 import { useTheme } from "../theme/ThemeContext";
 
@@ -22,6 +20,11 @@ interface CoWorkersScreenProps {
   onOpenCloudSubscribe: () => void;
   onOpenDevices: () => void;
   onDismissCloudNotice: () => void;
+  onWakeCloudVm?: (coworkerId: string) => void;
+  onPauseCloudVm?: (coworkerId: string) => void;
+  onOpenCloudVm?: (coworkerId: string) => void;
+  onSyncNow?: () => void;
+  busyCloudBotIds?: Record<string, "waking" | "pausing">;
 }
 
 export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
@@ -32,6 +35,11 @@ export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
   onOpenCloudSubscribe,
   onOpenDevices,
   onDismissCloudNotice,
+  onWakeCloudVm,
+  onPauseCloudVm,
+  onOpenCloudVm,
+  onSyncNow,
+  busyCloudBotIds,
 }) => {
   const { theme } = useTheme();
 
@@ -43,14 +51,30 @@ export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
     >
       <View style={styles.headerRow}>
         <Text style={[styles.title, { color: theme.ink }]}>Bots</Text>
-        <Pressable
-          onPress={onOpenForge}
-          style={[styles.primaryPill, { backgroundColor: theme.accent }]}
-        >
-          <Text style={[styles.primaryPillText, { color: theme.accentInk }]}>
-            + New Bot
-          </Text>
-        </Pressable>
+        <View style={styles.headerActions}>
+          {onSyncNow ? (
+            <Pressable
+              accessibilityRole="button"
+              onPress={onSyncNow}
+              style={[
+                styles.syncPill,
+                { backgroundColor: theme.surface2, borderColor: theme.line },
+              ]}
+            >
+              <Text style={[styles.syncPillText, { color: theme.soft }]}>
+                {state.syncingBots ? "Syncing..." : "Sync"}
+              </Text>
+            </Pressable>
+          ) : null}
+          <Pressable
+            onPress={onOpenForge}
+            style={[styles.primaryPill, { backgroundColor: theme.accent }]}
+          >
+            <Text style={[styles.primaryPillText, { color: theme.accentInk }]}>
+              + New Bot
+            </Text>
+          </Pressable>
+        </View>
       </View>
 
       {state.cloudUpgradeNotice ? (
@@ -94,23 +118,21 @@ export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
         ]}
       >
         {state.coworkers.map((cw, idx) => {
-          const status = coworkerCloudStatusChip(state, cw.id);
-          const placement = botDevicePlacement(state, cw.id);
-          const chipColors = placement.isCloudVm
-            ? status.state === "awake"
+          const badge = botPlacementDisplayLabel(state, cw.id);
+          const chipColors = badge.isCloudVm
+            ? badge.cloudState === "awake"
               ? { bg: theme.infoBg, ink: theme.infoInk }
-              : status.state === "upgrade_required"
+              : badge.cloudState === "upgrade_required"
                 ? { bg: theme.warnBg, ink: theme.warnInk }
                 : { bg: theme.sunk, ink: theme.muted }
-            : placement.online
+            : badge.online
               ? { bg: theme.okBg, ink: theme.okInk }
               : { bg: theme.sunk, ink: theme.muted };
-          const deviceLabel =
-            placement.isCloudVm || placement.isCurrentDevice
-              ? placement.label
-              : `${placement.label} · ${deviceTransportShortLabel(placement.transport)}`;
           const isLocal = cw.runtimeMode === "local_free";
           const isCloud = cw.runtimeMode === "eigna_cloud";
+          const canControlCloudVm =
+            isCloud && badge.cloudState !== "upgrade_required";
+          const busyAction = busyCloudBotIds?.[cw.id] ?? null;
 
           return (
             <Pressable
@@ -154,7 +176,11 @@ export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
                   <Pressable
                     onPress={(ev) => {
                       ev.stopPropagation();
-                      onOpenDevices();
+                      if (canControlCloudVm && onOpenCloudVm) {
+                        onOpenCloudVm(cw.id);
+                      } else {
+                        onOpenDevices();
+                      }
                     }}
                     style={[
                       styles.statusPill,
@@ -171,7 +197,7 @@ export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
                         width: 6,
                         height: 6,
                         borderRadius: 999,
-                        backgroundColor: placement.online
+                        backgroundColor: badge.online
                           ? theme.okInk
                           : theme.muted,
                       }}
@@ -180,7 +206,7 @@ export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
                       numberOfLines={1}
                       style={[styles.enginePillText, { color: chipColors.ink }]}
                     >
-                      {deviceLabel}
+                      {badge.label}
                     </Text>
                   </Pressable>
                 </View>
@@ -235,6 +261,66 @@ export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
                       Eigna Cloud · Isolated VM
                     </Text>
                   </Pressable>
+                  {canControlCloudVm && (onWakeCloudVm || onPauseCloudVm) ? (
+                    <Pressable
+                      disabled={busyAction !== null}
+                      onPress={(ev) => {
+                        ev.stopPropagation();
+                        if (badge.cloudState === "awake") {
+                          onPauseCloudVm?.(cw.id);
+                        } else {
+                          onWakeCloudVm?.(cw.id);
+                        }
+                      }}
+                      style={[
+                        styles.runtimePill,
+                        {
+                          backgroundColor: theme.infoBg,
+                          borderColor: theme.infoInk,
+                          opacity: busyAction ? 0.6 : 1,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.runtimePillText,
+                          { color: theme.infoInk },
+                        ]}
+                      >
+                        {busyAction === "waking"
+                          ? "Waking..."
+                          : busyAction === "pausing"
+                            ? "Pausing..."
+                            : badge.cloudState === "awake"
+                              ? "Pause VM"
+                              : "Wake VM"}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  {canControlCloudVm && onOpenCloudVm ? (
+                    <Pressable
+                      onPress={(ev) => {
+                        ev.stopPropagation();
+                        onOpenCloudVm(cw.id);
+                      }}
+                      style={[
+                        styles.runtimePill,
+                        {
+                          backgroundColor: theme.surface2,
+                          borderColor: theme.lineStrong,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.runtimePillText,
+                          { color: theme.ink },
+                        ]}
+                      >
+                        Screen & Terminal
+                      </Text>
+                    </Pressable>
+                  ) : null}
                 </View>
               </View>
               <Text style={[styles.chevron, { color: theme.muted }]}>›</Text>
@@ -264,6 +350,21 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
     gap: 12,
+  },
+  headerActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  syncPill: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  syncPillText: {
+    fontFamily: FONTS.medium,
+    fontSize: 12.5,
   },
   title: {
     fontFamily: FONTS.bold,
