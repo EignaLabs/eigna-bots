@@ -219,10 +219,23 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               <Text style={[styles.cardTitle, { color: theme.ink }]}>
                 Account
               </Text>
-              <View style={[styles.pillBadge, { backgroundColor: theme.okBg }]}>
-                <Text style={[styles.pillBadgeText, { color: theme.okInk }]}>
-                  {state.account ? "Signed in" : "Locked"}
-                </Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                {state.cloudQuota.plan !== "free_local" ? (
+                  <View
+                    style={[styles.pillBadge, { backgroundColor: theme.infoBg }]}
+                  >
+                    <Text
+                      style={[styles.pillBadgeText, { color: theme.infoInk }]}
+                    >
+                      {cloudPlanMeta(state.cloudQuota.plan).displayName}
+                    </Text>
+                  </View>
+                ) : null}
+                <View style={[styles.pillBadge, { backgroundColor: theme.okBg }]}>
+                  <Text style={[styles.pillBadgeText, { color: theme.okInk }]}>
+                    {state.account ? "Signed in" : "Locked"}
+                  </Text>
+                </View>
               </View>
             </View>
 
@@ -383,6 +396,120 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               </Pressable>
             </View>
           </View>
+
+          {/* Cloud & credits card */}
+          {(() => {
+            const quota = state.cloudQuota;
+            const meta = cloudPlanMeta(quota.plan);
+            const isFree = quota.plan === "free_local";
+            const creditsFormatted = `$${(Math.max(0, quota.creditBalanceCents) / 100).toFixed(2)}`;
+            const hoursText =
+              meta.includedVmHoursPerMonth === null
+                ? "Dedicated pool"
+                : meta.includedVmHoursPerMonth === 0
+                  ? "0 h"
+                  : `${(
+                      Math.max(
+                        0,
+                        meta.includedVmHoursPerMonth * 60 -
+                          quota.vmMinutesUsedThisMonth
+                      ) / 60
+                    ).toFixed(1)} / ${meta.includedVmHoursPerMonth} h`;
+            return (
+              <View
+                style={[
+                  styles.card,
+                  { backgroundColor: theme.surface, borderColor: theme.line },
+                ]}
+              >
+                <View style={styles.cardHeader}>
+                  <Text style={[styles.cardTitle, { color: theme.ink }]}>
+                    Cloud & credits
+                  </Text>
+                  <View
+                    style={[
+                      styles.pillBadge,
+                      {
+                        backgroundColor: isFree ? theme.okBg : theme.infoBg,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.pillBadgeText,
+                        { color: isFree ? theme.okInk : theme.infoInk },
+                      ]}
+                    >
+                      {meta.displayName} · {meta.priceLabel}
+                    </Text>
+                  </View>
+                </View>
+
+                <View style={styles.specsList}>
+                  <SpecRow
+                    label="Saved cloud bots"
+                    value={
+                      meta.maxSavedCloudBots === null
+                        ? `${quota.savedCloudBots} / Pool quota`
+                        : `${quota.savedCloudBots} / ${meta.maxSavedCloudBots}`
+                    }
+                  />
+                  <SpecRow
+                    label="Active VMs"
+                    value={`${quota.activeCloudVms} / ${meta.maxActiveCloudVms}`}
+                  />
+                  <SpecRow label="VM hours left" value={hoursText} />
+                  <SpecRow label="Credits" value={creditsFormatted} />
+                  <SpecRow
+                    label="Auto-pause"
+                    value={
+                      meta.idleAutoPauseMinutes > 0
+                        ? `${meta.idleAutoPauseMinutes} min idle`
+                        : "Local only"
+                    }
+                  />
+                </View>
+
+                {isFree ? (
+                  <View
+                    style={[
+                      styles.accountBanner,
+                      {
+                        backgroundColor: theme.warnBg,
+                        borderColor: theme.warnInk,
+                      },
+                    ]}
+                  >
+                    <View style={styles.accountInfo}>
+                      <Text
+                        style={[styles.accountSub, { color: theme.warnInk }]}
+                      >
+                        Local Bots stay free and unlimited. Upgrade to Pro Cloud
+                        ($29/mo) for 15 isolated cloud VMs with 5 min idle
+                        auto-pause.
+                      </Text>
+                    </View>
+                    <Pressable
+                      onPress={onOpenCloudSubscribe}
+                      style={[
+                        styles.primaryPill,
+                        { backgroundColor: theme.accent },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.primaryPillText,
+                          { color: theme.accentInk },
+                        ]}
+                      >
+                        Subscribe
+                      </Text>
+                    </Pressable>
+                  </View>
+                ) : null}
+              </View>
+            );
+          })()}
 
           {/* Privacy card (Auto routing + cross-harness learning) */}
           <View
@@ -966,120 +1093,6 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               </Text>
             </Pressable>
           </View>
-
-          {/* Cloud & credits card */}
-          {(() => {
-            const quota = state.cloudQuota;
-            const meta = cloudPlanMeta(quota.plan);
-            const isFree = quota.plan === "free_local";
-            const creditsFormatted = `$${(Math.max(0, quota.creditBalanceCents) / 100).toFixed(2)}`;
-            const hoursText =
-              meta.includedVmHoursPerMonth === null
-                ? "Dedicated pool"
-                : meta.includedVmHoursPerMonth === 0
-                  ? "0 h"
-                  : `${(
-                      Math.max(
-                        0,
-                        meta.includedVmHoursPerMonth * 60 -
-                          quota.vmMinutesUsedThisMonth
-                      ) / 60
-                    ).toFixed(1)} / ${meta.includedVmHoursPerMonth} h`;
-            return (
-              <View
-                style={[
-                  styles.card,
-                  { backgroundColor: theme.surface, borderColor: theme.line },
-                ]}
-              >
-                <View style={styles.cardHeader}>
-                  <Text style={[styles.cardTitle, { color: theme.ink }]}>
-                    Cloud & credits
-                  </Text>
-                  <View
-                    style={[
-                      styles.pillBadge,
-                      {
-                        backgroundColor: isFree ? theme.okBg : theme.infoBg,
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        styles.pillBadgeText,
-                        { color: isFree ? theme.okInk : theme.infoInk },
-                      ]}
-                    >
-                      {meta.displayName} · {meta.priceLabel}
-                    </Text>
-                  </View>
-                </View>
-
-                <View style={styles.specsList}>
-                  <SpecRow
-                    label="Saved cloud bots"
-                    value={
-                      meta.maxSavedCloudBots === null
-                        ? `${quota.savedCloudBots} / Pool quota`
-                        : `${quota.savedCloudBots} / ${meta.maxSavedCloudBots}`
-                    }
-                  />
-                  <SpecRow
-                    label="Active VMs"
-                    value={`${quota.activeCloudVms} / ${meta.maxActiveCloudVms}`}
-                  />
-                  <SpecRow label="VM hours left" value={hoursText} />
-                  <SpecRow label="Credits" value={creditsFormatted} />
-                  <SpecRow
-                    label="Auto-pause"
-                    value={
-                      meta.idleAutoPauseMinutes > 0
-                        ? `${meta.idleAutoPauseMinutes} min idle`
-                        : "Local only"
-                    }
-                  />
-                </View>
-
-                {isFree ? (
-                  <View
-                    style={[
-                      styles.accountBanner,
-                      {
-                        backgroundColor: theme.warnBg,
-                        borderColor: theme.warnInk,
-                      },
-                    ]}
-                  >
-                    <View style={styles.accountInfo}>
-                      <Text
-                        style={[styles.accountSub, { color: theme.warnInk }]}
-                      >
-                        Local Bots stay free and unlimited. Upgrade to Pro Cloud
-                        ($29/mo) for 15 isolated cloud VMs with 5 min idle
-                        auto-pause.
-                      </Text>
-                    </View>
-                    <Pressable
-                      onPress={onOpenCloudSubscribe}
-                      style={[
-                        styles.primaryPill,
-                        { backgroundColor: theme.accent },
-                      ]}
-                    >
-                      <Text
-                        style={[
-                          styles.primaryPillText,
-                          { color: theme.accentInk },
-                        ]}
-                      >
-                        Subscribe
-                      </Text>
-                    </Pressable>
-                  </View>
-                ) : null}
-              </View>
-            );
-          })()}
 
           {/* Security & Vault card */}
           <View

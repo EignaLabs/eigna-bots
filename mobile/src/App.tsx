@@ -825,12 +825,27 @@ const AppShell: React.FC<{
       return;
     }
     try {
-      const models = await fetchEignaModels(gw, {
-        sessionCookie: cookie,
-        apiKey: key,
-      });
+      const [sessionRes, models] = await Promise.all([
+        cookie ? fetchEignaSessionWithPlan(gw, cookie).catch(() => null) : Promise.resolve(null),
+        fetchEignaModels(gw, {
+          sessionCookie: cookie,
+          apiKey: key,
+        }),
+      ]);
       setState((prev) => {
-        const { nextState, migratedCount } = applySyncedEignaModels(prev, models);
+        const withSession = sessionRes
+          ? syncCloudPlanFromSession(
+              {
+                ...prev,
+                account: {
+                  ...sessionRes.account,
+                  companyId: sessionRes.account.companyId ?? prev.account?.companyId ?? null,
+                },
+              },
+              sessionRes.cloudPlan
+            ).nextState
+          : prev;
+        const { nextState, migratedCount } = applySyncedEignaModels(withSession, models);
         if (migratedCount > 0) {
           saveCoworkerPreferences(store, nextState.coworkers).catch(() => {});
         }

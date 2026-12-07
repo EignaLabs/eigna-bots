@@ -7,7 +7,9 @@ use crate::permissions::{
     open_system_settings, prompt_accessibility_access, reveal_app_in_finder, PermissionKind,
     PermissionStatus,
 };
-use crate::state::{CloudPlanTier, EignaSignInState, Route, SettingsTab};
+use crate::state::{
+    active_cloud_plan_badge_label, CloudPlanTier, EignaSignInState, Route, SettingsTab,
+};
 #[cfg(not(target_os = "macos"))]
 use crate::storage::default_config_dir;
 use crate::theme::{EignaBotsTheme, ThemeMode, UiFontFamily};
@@ -1071,14 +1073,37 @@ pub fn render_settings_with_tab(
                 )
                 .child(
                     div()
-                        .px_2p5()
-                        .py(px(2.0))
-                        .rounded_full()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .bg(eigna_badge_bg)
-                        .text_color(eigna_badge_ink)
-                        .child(eigna_badge_label),
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .when_some(
+                            active_cloud_plan_badge_label(state.cloud_quota.plan),
+                            |el, plan_badge| {
+                                el.child(
+                                    div()
+                                        .id("settings-account-plan-badge")
+                                        .px_2p5()
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .bg(theme.info_bg)
+                                        .text_color(theme.info_ink)
+                                        .child(plan_badge),
+                                )
+                            },
+                        )
+                        .child(
+                            div()
+                                .px_2p5()
+                                .py(px(2.0))
+                                .rounded_full()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .bg(eigna_badge_bg)
+                                .text_color(eigna_badge_ink)
+                                .child(eigna_badge_label),
+                        ),
                 ),
         )
         .child(eigna_account_banner)
@@ -2078,11 +2103,11 @@ pub fn render_settings_with_tab(
             .flex_col()
             .gap_4()
             .child(account_and_eigna_card)
+            .child(cloud_credits_card)
             .child(privacy_card)
             .child(appearance_card)
             .child(updates_card)
             .child(render_harnesses_section(shell, theme, cx))
-            .child(cloud_credits_card)
             .child(pq_security_card)
             .child(permissions_card)
             .into_any_element(),

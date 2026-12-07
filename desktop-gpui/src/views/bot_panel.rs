@@ -2,7 +2,7 @@ use crate::api::{BotGroup, CoWorker, GeneratedMediaKind, HandoffStatus};
 use crate::avatar::derive_coworker_bot_dna;
 use crate::engines::VideoAspectPreset;
 use crate::permissions::open_target;
-use crate::state::{AppState, BotPanelTab, SandboxRuntimeMode};
+use crate::state::{active_cloud_plan_badge_label, AppState, BotPanelTab, SandboxRuntimeMode};
 use crate::storage::bot_workspace_dir;
 use crate::theme::{ui_mono_font_family, EignaBotsTheme};
 use crate::turns::{extract_sent_files, server_carries_turn};
@@ -1932,6 +1932,23 @@ pub fn render_bot_right_panel(
                                     el.child(div().size(px(5.5)).rounded_full().bg(status_ink))
                                 })
                                 .child(status_label),
+                        )
+                        .when_some(
+                            active_cloud_plan_badge_label(state.cloud_quota.plan),
+                            |el, plan_badge| {
+                                el.child(
+                                    div()
+                                        .id("bot-panel-plan-badge")
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(theme.info_bg)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.info_ink)
+                                        .child(plan_badge),
+                                )
+                            },
                         ),
                 )
                 .child(

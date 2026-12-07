@@ -60,6 +60,15 @@ pub fn cloud_subscribe_url(plan: CloudPlanTier) -> String {
     format!("{EIGNA_CLOUD_BILLING_URL}?plan={plan_slug}&source=eigna-bots")
 }
 
+/// Returns the compact display pill label for any active paid or unlimited cloud plan
+/// (`Pro Cloud`, `Team`, `Enterprise`, `Unlimited`), or `None` on `FreeLocal`.
+pub fn active_cloud_plan_badge_label(plan: CloudPlanTier) -> Option<&'static str> {
+    match plan {
+        CloudPlanTier::FreeLocal => None,
+        other => Some(other.display_name()),
+    }
+}
+
 fn common_prefix_len_ascii_ci(a: &str, b: &str) -> usize {
     a.chars()
         .zip(b.chars())
@@ -841,8 +850,27 @@ impl AppState {
         changed
     }
 
+    /// Applies an authoritative refreshed Eigna session + optional `cloud_plan` response,
+    /// preserving any previously known `company_id` when omitted. Returns `(account_changed, plan_changed)`.
+    pub fn apply_synced_eigna_session(
+        &mut self,
+        mut account: EignaAccount,
+        maybe_plan: Option<CloudPlanTier>,
+    ) -> (bool, bool) {
+        if account.company_id.is_none() {
+            account.company_id = self
+                .eigna_account
+                .as_ref()
+                .and_then(|prev| prev.company_id.clone());
+        }
+        let account_changed = self.eigna_account.as_ref() != Some(&account);
+        self.eigna_account = Some(account);
+        let plan_changed = self.sync_cloud_plan_from_session(maybe_plan);
+        (account_changed, plan_changed)
+    }
+
     /// Returns `true` when the workspace holds an active Eigna Cloud subscription
-    /// (`Pro Cloud`, `Team`, or `Enterprise`).
+    /// (`Pro Cloud`, `Team`, `Enterprise`, or `Unlimited`).
     pub fn has_active_cloud_subscription(&self) -> bool {
         self.cloud_quota.plan.allows_cloud()
     }
@@ -7227,6 +7255,73 @@ mod tests {
         assert_eq!(
             state.coworker_selected_model_id(&video_bot_id),
             Some("studio-video-v2.1")
+        );
+    }
+
+    #[test]
+    fn active_cloud_plan_badge_label_shows_paid_and_unlimited_tiers_and_hides_free_local() {
+        assert_eq!(
+            active_cloud_plan_badge_label(CloudPlanTier::FreeLocal),
+            None
+        );
+        assert_eq!(
+            active_cloud_plan_badge_label(CloudPlanTier::ProCloud),
+            Some("Pro Cloud")
+        );
+        assert_eq!(
+            active_cloud_plan_badge_label(CloudPlanTier::TeamPower),
+            Some("Team")
+        );
+        assert_eq!(
+            active_cloud_plan_badge_label(CloudPlanTier::EnterpriseSwiss),
+            Some("Enterprise")
+        );
+        assert_eq!(
+            active_cloud_plan_badge_label(CloudPlanTier::Unlimited),
+            Some("Unlimited")
+        );
+    }
+
+    #[test]
+    fn apply_synced_eigna_session_refreshes_unlimited_plan_and_preserves_company_id() {
+        let mut state = AppState::bootstrap();
+        state.eigna_account = Some(EignaAccount {
+            user_id: "usr-1".into(),
+            email: "alex@example.com".into(),
+            name: Some("Alex".into()),
+            org_id: "org-1".into(),
+            org_slug: "eigna".into(),
+            org_name: "Eigna".into(),
+            role: "owner".into(),
+            approved: true,
+            company_id: Some("comp-99".into()),
+            memberships: Vec::new(),
+        });
+        assert_eq!(state.cloud_quota.plan, CloudPlanTier::FreeLocal);
+
+        let refreshed = EignaAccount {
+            user_id: "usr-1".into(),
+            email: "alex@example.com".into(),
+            name: Some("Alex".into()),
+            org_id: "org-1".into(),
+            org_slug: "eigna".into(),
+            org_name: "Eigna".into(),
+            role: "owner".into(),
+            approved: true,
+            company_id: None,
+            memberships: Vec::new(),
+        };
+        let (acc_changed, plan_changed) =
+            state.apply_synced_eigna_session(refreshed, Some(CloudPlanTier::Unlimited));
+        assert!(!acc_changed);
+        assert!(plan_changed);
+        assert_eq!(state.cloud_quota.plan, CloudPlanTier::Unlimited);
+        assert_eq!(
+            state
+                .eigna_account
+                .as_ref()
+                .and_then(|a| a.company_id.as_deref()),
+            Some("comp-99")
         );
     }
 }

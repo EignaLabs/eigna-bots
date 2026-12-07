@@ -2744,10 +2744,11 @@ fn render_asset_generation_skeleton(
 fn render_generated_media_card(
     msg_id: &str,
     asset: &GeneratedMediaAsset,
-    state: &AppState,
+    shell: &EignaBotsShell,
     theme: &EignaBotsTheme,
     cx: &mut Context<EignaBotsShell>,
 ) -> AnyElement {
+    let state = &shell.state;
     let badge_text = generated_media_badge_label(asset);
     let model_label = asset.model_id.clone();
     let path_open = asset.path.clone();
@@ -2928,32 +2929,34 @@ fn render_generated_media_card(
             .into_any_element();
     }
 
-    // Video inline preview card with poster frame + click-to-play frame strip + native Audio/Save/Finder actions.
+    // Video inline preview card with pre-decoded synchronous BGRA GPU frames + native Audio/Save/Finder actions.
     let (vid_w, vid_h) = inline_video_card_dimensions_px(&asset.size);
-    let has_frames = !preview_frames.is_empty();
-    let frame_count = preview_frames.len();
+    let cached_frame_count = shell.cached_inline_video_frame_count(msg_id);
     let is_extracting = state.extracting_video_msg_id.as_deref() == Some(msg_id);
-    let is_playing = has_frames && state.playing_video_msg_id.as_deref() == Some(msg_id);
-    let active_frame_idx = if is_playing && frame_count > 0 {
-        state.playing_video_frame_idx % frame_count
+    let is_playing =
+        cached_frame_count > 0 && state.playing_video_msg_id.as_deref() == Some(msg_id);
+    let active_frame_idx = if is_playing {
+        state.playing_video_frame_idx % cached_frame_count
     } else {
         0
     };
-    let display_image_path: Option<String> = if is_playing {
-        preview_frames
-            .get(active_frame_idx)
-            .cloned()
-            .or(poster_path)
+    let active_render_frame = if is_playing {
+        shell.cached_inline_video_frame(msg_id, active_frame_idx)
     } else {
-        poster_path
+        None
     };
+    let cached_poster = shell.cached_inline_video_poster(msg_id);
     let msg_id_card = msg_id.to_string();
     let msg_id_btn = msg_id.to_string();
     let path_card_play = asset.path.clone();
     let path_btn_play = asset.path.clone();
+    let frames_card_play = preview_frames.clone();
+    let frames_btn_play = preview_frames;
+    let poster_card_play = poster_path.clone();
+    let poster_btn_play = poster_path.clone();
     let path_save = asset.path.clone();
-    let play_progress_w = if is_playing && frame_count > 0 {
-        let ratio = (active_frame_idx + 1) as f32 / frame_count as f32;
+    let play_progress_w = if is_playing && cached_frame_count > 0 {
+        let ratio = (active_frame_idx + 1) as f32 / cached_frame_count as f32;
         ((vid_w - 24.0).max(60.0) * ratio).clamp(8.0, (vid_w - 24.0).max(60.0))
     } else {
         0.0
@@ -2976,13 +2979,24 @@ fn render_generated_media_card(
             this.play_or_extract_inline_video(
                 msg_id_card.clone(),
                 path_card_play.clone(),
-                frame_count,
+                frames_card_play.clone(),
+                poster_card_play.clone(),
                 cx,
             );
         }))
-        // Poster thumbnail or active animated frame
-        .child(if let Some(frame_path) = display_image_path {
-            img(std::path::PathBuf::from(frame_path))
+        // Synchronous pre-decoded BGRA RenderImage when playing (zero flicker), or cached/disk poster when paused
+        .child(if let Some(render_frame) = active_render_frame {
+            img(render_frame)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        } else if let Some(poster_img) = cached_poster {
+            img(poster_img)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        } else if let Some(poster_file) = poster_path {
+            img(std::path::PathBuf::from(poster_file))
                 .size_full()
                 .object_fit(ObjectFit::Cover)
                 .into_any_element()
@@ -3038,7 +3052,7 @@ fn render_generated_media_card(
                         .child(model_label),
                 ),
         )
-        // Center play overlay when paused
+        // Center play overlay when paused (or subtle Preparing pill over poster while extracting)
         .when(!is_playing, |el| {
             el.child(
                 div()
@@ -3047,7 +3061,20 @@ fn render_generated_media_card(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(
+                    .child(if is_extracting {
+                        div()
+                            .px_3()
+                            .py_1p5()
+                            .rounded_full()
+                            .bg(gpui::rgba(0x0d0e10cc))
+                            .border_1()
+                            .border_color(gpui::rgba(0xffffff44))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(gpui::rgb(0xffffff))
+                            .child("Preparing...")
+                            .into_any_element()
+                    } else {
                         div()
                             .size(px(48.0))
                             .rounded_full()
@@ -3063,8 +3090,9 @@ fn render_generated_media_card(
                                     .size(px(20.0))
                                     .ml(px(2.0))
                                     .text_color(gpui::rgb(0xffffff)),
-                            ),
-                    ),
+                            )
+                            .into_any_element()
+                    }),
             )
         })
         // Bottom scrub progress & pause badge while playing inline
@@ -3157,7 +3185,8 @@ fn render_generated_media_card(
                             this.play_or_extract_inline_video(
                                 msg_id_btn.clone(),
                                 path_btn_play.clone(),
-                                frame_count,
+                                frames_btn_play.clone(),
+                                poster_btn_play.clone(),
                                 cx,
                             );
                         }))
@@ -3779,7 +3808,7 @@ pub fn render_chat(
                     })
                     .when_some(msg.generated_media.as_ref(), |el, asset| {
                         el.child(render_generated_media_card(
-                            &msg.id, asset, state, theme, cx,
+                            &msg.id, asset, shell, theme, cx,
                         ))
                     })
                     .when(!file_chips.is_empty(), |el| {
@@ -5073,7 +5102,9 @@ pub fn render_chat(
             .collect();
 
         div()
+            .flex_1()
             .min_w_0()
+            .overflow_hidden()
             .flex()
             .items_center()
             .flex_wrap()
@@ -5149,10 +5180,12 @@ pub fn render_chat(
             .into_any_element()
     } else {
         div()
+            .flex_1()
             .min_w_0()
+            .overflow_hidden()
             .flex()
             .items_center()
-            .gap_2p5()
+            .gap_2()
             .child(
                 div()
                     .id("chat-top-face")
@@ -5180,6 +5213,7 @@ pub fn render_chat(
             )
             .child(
                 div()
+                    .min_w_0()
                     .truncate()
                     .text_size(px(14.0))
                     .font_weight(FontWeight::MEDIUM)
@@ -5203,7 +5237,9 @@ pub fn render_chat(
             .child(
                 div()
                     .id("chat-host-device-pill")
-                    .flex_shrink_0()
+                    .min_w_0()
+                    .max_w(px(144.0))
+                    .overflow_hidden()
                     .px_2()
                     .py(px(2.0))
                     .rounded_full()
@@ -5222,8 +5258,14 @@ pub fn render_chat(
                         this.state.open_right_panel(BotPanelTab::Screen);
                         cx.notify();
                     }))
-                    .child(div().size(px(6.0)).rounded_full().bg(chat_device_dot))
-                    .child(chat_device_label),
+                    .child(
+                        div()
+                            .size(px(6.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(chat_device_dot),
+                    )
+                    .child(div().min_w_0().truncate().child(chat_device_label)),
             )
             .when(is_carrying_turn, |el| {
                 el.child(
@@ -5274,20 +5316,23 @@ pub fn render_chat(
         .child(
             div()
                 .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .flex_shrink_0()
-                .px_5()
+                .px_4()
                 .py_2p5()
                 .border_b_1()
                 .border_color(theme.hairline_subtle)
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap_3()
+                .gap_2()
                 .child(header_left)
                 // Top-right [icon] <Model Name> · <Effort> ⌄ pill + Right Panel Toggle button
                 .child(
                     div()
                         .flex_shrink_0()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap_2()
@@ -5295,8 +5340,10 @@ pub fn render_chat(
                             div()
                                 .id("chat-engine-selector-pill")
                                 .h(px(30.0))
-                                .px_3()
+                                .min_w_0()
+                                .px_2p5()
                                 .rounded_full()
+                                .overflow_hidden()
                                 .cursor_pointer()
                                 .bg(if state.engine_picker_open {
                                     theme.surface_3
@@ -5325,7 +5372,8 @@ pub fn render_chat(
                                 .child(div().flex_shrink_0().child(header_pill_icon))
                                 .child(
                                     div()
-                                        .max_w(px(190.0))
+                                        .min_w_0()
+                                        .max_w(px(150.0))
                                         .truncate()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)

@@ -3372,8 +3372,12 @@ fn run_media_helper_bounded(bin: &std::path::Path, args: &[&str], timeout_secs: 
     }
 }
 
-/// Built-in macOS JXA `AVFoundation` extractor that writes `poster.jpg` (<=720px) and 16 evenly
-/// spaced JPEG preview frames (`f01.jpg`..`f16.jpg`, <=480px wide) without `ffmpeg` or `qlmanage`.
+/// Minimum frame count required to treat an extracted video preview strip as smooth 10 fps
+/// playback; legacy 16-frame strips upgrade automatically when the source MP4 exists.
+pub const MIN_SMOOTH_VIDEO_FRAME_COUNT: usize = 20;
+
+/// Built-in macOS JXA `AVFoundation` extractor that writes `poster.jpg` (<=720px) and up to 36
+/// evenly spaced smooth JPEG preview frames (`f01.jpg`..`f36.jpg`, <=420x746) without `ffmpeg`.
 #[cfg(all(target_os = "macos", not(test)))]
 const MACOS_AVFOUNDATION_EXTRACT_JXA: &str = r#"
 ObjC.import("Foundation");
@@ -3407,8 +3411,8 @@ function run(argv) {
 
   var gen = AVAssetImageGenerator.assetImageGeneratorWithAsset(asset);
   gen.appliesPreferredTrackTransform = true;
-  gen.requestedTimeToleranceBefore = $.CMTimeMakeWithSeconds(0.15, 600);
-  gen.requestedTimeToleranceAfter = $.CMTimeMakeWithSeconds(0.15, 600);
+  gen.requestedTimeToleranceBefore = $.CMTimeMakeWithSeconds(0.02, 600);
+  gen.requestedTimeToleranceAfter = $.CMTimeMakeWithSeconds(0.02, 600);
 
   gen.maximumSize = $.CGSizeMake(720, 1280);
   var posterSec = Math.min(0.2, totalSecs * 0.2);
@@ -3421,15 +3425,15 @@ function run(argv) {
     writeJpeg(cgPoster, posterPath, 0.85);
   }
 
-  gen.maximumSize = $.CGSizeMake(480, 854);
-  var count = 16;
-  var span = Math.max(totalSecs - 0.05, 0.01);
+  gen.maximumSize = $.CGSizeMake(420, 746);
+  var count = Math.min(36, Math.max(18, Math.round(totalSecs * 10)));
+  var span = Math.max(totalSecs - 0.04, 0.01);
   for (var i = 0; i < count; i++) {
     var sec = (count > 1) ? (span * i / (count - 1)) : 0.0;
     var cgFrame = gen.copyCGImageAtTimeActualTimeError($.CMTimeMakeWithSeconds(sec, 600), null, errRef);
     if (cgFrame && !(cgFrame.isNil && cgFrame.isNil())) {
       var num = (i + 1 < 10 ? "0" : "") + (i + 1);
-      writeJpeg(cgFrame, framesDir + "/f" + num + ".jpg", 0.72);
+      writeJpeg(cgFrame, framesDir + "/f" + num + ".jpg", 0.78);
     }
   }
   return "ok";
@@ -3437,46 +3441,38 @@ function run(argv) {
 "#;
 
 /// Best-effort, strictly non-fatal extraction of a high-res JPEG poster thumbnail and
-/// lightweight 12-16 frame preview strip for inline playback inside GPUI chat cards.
+/// smooth 10 fps preview frame strip (up to 36 frames) for inline playback inside GPUI chat cards.
 pub fn extract_video_preview_assets(mp4_path: &std::path::Path) -> (Option<String>, Vec<String>) {
     let poster_path = video_poster_path_for_mp4(mp4_path);
     let frames_dir = video_frames_dir_for_mp4(mp4_path);
 
     #[cfg(not(test))]
     {
-        let mp4_str = mp4_path.to_string_lossy().to_string();
-        let poster_str = poster_path.to_string_lossy().to_string();
+        let existing_frames = collect_extracted_video_frames(&frames_dir);
+        let has_poster = poster_path.metadata().map(|m| m.len() > 0).unwrap_or(false);
+        let needs_extract = mp4_path.exists()
+            && (existing_frames.len() < MIN_SMOOTH_VIDEO_FRAME_COUNT || !has_poster);
 
-        if let Some(ffmpeg) = crate::local_detect::resolve_command_path("ffmpeg") {
-            let ok_seek = run_media_helper_bounded(
-                &ffmpeg,
-                &[
-                    "-y",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-ss",
-                    "0.1",
-                    "-i",
-                    &mp4_str,
-                    "-frames:v",
-                    "1",
-                    "-q:v",
-                    "3",
-                    &poster_str,
-                ],
-                10,
-            );
-            let poster_ready =
-                ok_seek && poster_path.metadata().map(|m| m.len() > 0).unwrap_or(false);
-            if !poster_ready {
-                let _ = run_media_helper_bounded(
+        if needs_extract {
+            let mp4_str = mp4_path.to_string_lossy().to_string();
+            let poster_str = poster_path.to_string_lossy().to_string();
+            // Clear stale legacy frame caches (<20 frames) before writing a fresh strip.
+            if existing_frames.len() < MIN_SMOOTH_VIDEO_FRAME_COUNT && frames_dir.is_dir() {
+                for stale in &existing_frames {
+                    let _ = std::fs::remove_file(stale);
+                }
+            }
+
+            if let Some(ffmpeg) = crate::local_detect::resolve_command_path("ffmpeg") {
+                let ok_seek = run_media_helper_bounded(
                     &ffmpeg,
                     &[
                         "-y",
                         "-hide_banner",
                         "-loglevel",
                         "error",
+                        "-ss",
+                        "0.1",
                         "-i",
                         &mp4_str,
                         "-frames:v",
@@ -3487,47 +3483,68 @@ pub fn extract_video_preview_assets(mp4_path: &std::path::Path) -> (Option<Strin
                     ],
                     10,
                 );
-            }
-            if std::fs::create_dir_all(&frames_dir).is_ok() {
-                let frame_pattern = frames_dir.join("f%02d.jpg").to_string_lossy().to_string();
-                let _ = run_media_helper_bounded(
-                    &ffmpeg,
-                    &[
-                        "-y",
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-i",
-                        &mp4_str,
-                        "-vf",
-                        "fps=5,scale='min(480,iw)':-2",
-                        "-frames:v",
-                        "16",
-                        "-q:v",
-                        "5",
-                        &frame_pattern,
-                    ],
-                    15,
-                );
-            }
-        } else {
-            #[cfg(target_os = "macos")]
-            {
-                if std::fs::create_dir_all(&frames_dir).is_ok() {
-                    let frames_dir_str = frames_dir.to_string_lossy().to_string();
+                let poster_ready =
+                    ok_seek && poster_path.metadata().map(|m| m.len() > 0).unwrap_or(false);
+                if !poster_ready {
                     let _ = run_media_helper_bounded(
-                        std::path::Path::new("/usr/bin/osascript"),
+                        &ffmpeg,
                         &[
-                            "-l",
-                            "JavaScript",
-                            "-e",
-                            MACOS_AVFOUNDATION_EXTRACT_JXA,
+                            "-y",
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-i",
                             &mp4_str,
+                            "-frames:v",
+                            "1",
+                            "-q:v",
+                            "3",
                             &poster_str,
-                            &frames_dir_str,
+                        ],
+                        10,
+                    );
+                }
+                if std::fs::create_dir_all(&frames_dir).is_ok() {
+                    let frame_pattern = frames_dir.join("f%02d.jpg").to_string_lossy().to_string();
+                    let _ = run_media_helper_bounded(
+                        &ffmpeg,
+                        &[
+                            "-y",
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-i",
+                            &mp4_str,
+                            "-vf",
+                            "fps=10,scale='min(420,iw)':-2",
+                            "-frames:v",
+                            "36",
+                            "-q:v",
+                            "4",
+                            &frame_pattern,
                         ],
                         20,
                     );
+                }
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    if std::fs::create_dir_all(&frames_dir).is_ok() {
+                        let frames_dir_str = frames_dir.to_string_lossy().to_string();
+                        let _ = run_media_helper_bounded(
+                            std::path::Path::new("/usr/bin/osascript"),
+                            &[
+                                "-l",
+                                "JavaScript",
+                                "-e",
+                                MACOS_AVFOUNDATION_EXTRACT_JXA,
+                                &mp4_str,
+                                &poster_str,
+                                &frames_dir_str,
+                            ],
+                            25,
+                        );
+                    }
                 }
             }
         }
@@ -3540,6 +3557,34 @@ pub fn extract_video_preview_assets(mp4_path: &std::path::Path) -> (Option<Strin
         frames.first().cloned()
     };
     (poster, frames)
+}
+
+/// Decodes an on-disk image into a BGRA `gpui::RenderImage` for synchronous, zero-flicker GPU
+/// rendering via `ImageSource::Render`.
+pub fn decode_image_to_bgra_render_image(
+    path: &std::path::Path,
+) -> Result<std::sync::Arc<gpui::RenderImage>, String> {
+    let img = image::open(path)
+        .map_err(|err| format!("Failed decoding image {}: {err}", path.display()))?;
+    let mut bgra = img.into_rgba8();
+    // GPUI RenderImage expects BGRA pixel order (gpui-0.2.2/src/assets.rs).
+    for px in bgra.pixels_mut() {
+        px.0.swap(0, 2);
+    }
+    Ok(std::sync::Arc::new(gpui::RenderImage::new(vec![
+        image::Frame::new(bgra),
+    ])))
+}
+
+/// Decodes a sequence of extracted video frame paths into pre-decoded BGRA `gpui::RenderImage`
+/// textures so inline playback swaps frames synchronously with zero blank frames.
+pub fn decode_video_frames_to_render_images(
+    paths: &[String],
+) -> Vec<std::sync::Arc<gpui::RenderImage>> {
+    paths
+        .iter()
+        .filter_map(|p| decode_image_to_bgra_render_image(std::path::Path::new(p)).ok())
+        .collect()
 }
 
 fn save_generated_png(workspace_dir: &std::path::Path, b64_json: &str) -> Result<PathBuf, String> {
@@ -6069,6 +6114,59 @@ mod tests {
             sent_img["reference_image_b64"].as_str(),
             Some(prepared.reference_image_b64.as_str())
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn decode_image_to_bgra_render_image_swaps_red_and_blue_channels_and_rejects_missing_paths() {
+        let tmp = std::env::temp_dir().join(format!(
+            "eigna-bgra-decode-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let red_path = tmp.join("red.png");
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([255, 0, 0, 255]),
+        ))
+        .save(&red_path)
+        .unwrap();
+
+        let blue_path = tmp.join("blue.png");
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([0, 0, 255, 255]),
+        ))
+        .save(&blue_path)
+        .unwrap();
+
+        let red_render = decode_image_to_bgra_render_image(&red_path).unwrap();
+        let red_bytes = red_render.as_bytes(0).unwrap();
+        assert_eq!(red_bytes.len(), 2 * 2 * 4);
+        assert_eq!(&red_bytes[0..4], &[0, 0, 255, 255]);
+
+        let blue_render = decode_image_to_bgra_render_image(&blue_path).unwrap();
+        let blue_bytes = blue_render.as_bytes(0).unwrap();
+        assert_eq!(&blue_bytes[0..4], &[255, 0, 0, 255]);
+
+        let missing = tmp.join("does-not-exist.png");
+        assert!(decode_image_to_bgra_render_image(&missing).is_err());
+
+        let batch = decode_video_frames_to_render_images(&[
+            red_path.to_string_lossy().to_string(),
+            missing.to_string_lossy().to_string(),
+            blue_path.to_string_lossy().to_string(),
+        ]);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(&batch[0].as_bytes(0).unwrap()[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&batch[1].as_bytes(0).unwrap()[0..4], &[255, 0, 0, 255]);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

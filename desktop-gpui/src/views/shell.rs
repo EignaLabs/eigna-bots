@@ -43,9 +43,9 @@ use crate::permissions::{prompt_accessibility_access, PermissionKind, Permission
 use crate::pq_vault::PqVaultIdentity;
 use crate::router::{route_turn, RouteRequest};
 use crate::state::{
-    asset_skeleton_kind_for, cloud_subscribe_url, initials_for_name, sidebar_profile_lines,
-    ActiveMediaGeneration, AppState, AssetSkeletonKind, CloudPlanTier, CloudVmPowerState,
-    EignaSignInState, QuotaError, Route, SandboxRuntimeMode, SettingsTab,
+    active_cloud_plan_badge_label, asset_skeleton_kind_for, cloud_subscribe_url, initials_for_name,
+    sidebar_profile_lines, ActiveMediaGeneration, AppState, AssetSkeletonKind, CloudPlanTier,
+    CloudVmPowerState, EignaSignInState, QuotaError, Route, SandboxRuntimeMode, SettingsTab,
 };
 use crate::storage::{
     default_config_dir, export_encrypted_backup, issue_and_store_hq_entitlement,
@@ -73,12 +73,61 @@ use crate::zk_data::{
 use base64::Engine as _;
 use gpui::{
     div, img, prelude::*, px, rgba, svg, AnyElement, ClipboardItem, Context, Entity, FocusHandle,
-    Focusable, FontWeight, IntoElement, KeyDownEvent, ObjectFit, PathPromptOptions, Render, Rgba,
-    SharedString, Subscription, Window,
+    Focusable, FontWeight, IntoElement, KeyDownEvent, ObjectFit, PathPromptOptions, Render,
+    RenderImage, Rgba, SharedString, Subscription, Window,
 };
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+const MAX_CACHED_INLINE_VIDEOS: usize = 3;
+const MAX_CACHED_VIDEO_POSTERS: usize = 12;
+
+/// Bounded in-memory LRU cache of pre-decoded BGRA `RenderImage` frames and posters so inline
+/// video playback paints synchronously on every tick with zero blank flash frames.
+#[derive(Default)]
+pub(crate) struct InlineVideoFrameCache {
+    frames: HashMap<String, Vec<Arc<RenderImage>>>,
+    frame_order: VecDeque<String>,
+    posters: HashMap<String, Arc<RenderImage>>,
+    poster_order: VecDeque<String>,
+}
+
+impl InlineVideoFrameCache {
+    pub(crate) fn get_frames(&self, msg_id: &str) -> Option<&[Arc<RenderImage>]> {
+        self.frames.get(msg_id).map(Vec::as_slice)
+    }
+
+    pub(crate) fn insert_frames(&mut self, msg_id: String, frames: Vec<Arc<RenderImage>>) {
+        if frames.is_empty() {
+            return;
+        }
+        self.frame_order.retain(|id| id != &msg_id);
+        self.frame_order.push_back(msg_id.clone());
+        self.frames.insert(msg_id, frames);
+        while self.frame_order.len() > MAX_CACHED_INLINE_VIDEOS {
+            if let Some(evicted) = self.frame_order.pop_front() {
+                self.frames.remove(&evicted);
+            }
+        }
+    }
+
+    pub(crate) fn get_poster(&self, msg_id: &str) -> Option<Arc<RenderImage>> {
+        self.posters.get(msg_id).cloned()
+    }
+
+    pub(crate) fn insert_poster(&mut self, msg_id: String, poster: Arc<RenderImage>) {
+        self.poster_order.retain(|id| id != &msg_id);
+        self.poster_order.push_back(msg_id.clone());
+        self.posters.insert(msg_id, poster);
+        while self.poster_order.len() > MAX_CACHED_VIDEO_POSTERS {
+            if let Some(evicted) = self.poster_order.pop_front() {
+                self.posters.remove(&evicted);
+            }
+        }
+    }
+}
 
 pub struct EignaBotsShell {
     pub state: AppState,
@@ -102,6 +151,8 @@ pub struct EignaBotsShell {
     pub settings_markets_mcp_input: Entity<TextInput>,
     pub vm_ssh_host_input: Entity<TextInput>,
     pub create_group_name_input: Entity<TextInput>,
+    // Pre-decoded BGRA GPU frame cache for zero-flicker inline video playback
+    pub(crate) inline_video_cache: InlineVideoFrameCache,
     // Active execution, auto-updater & browser sign-in cancellation tracking
     active_run_cancel: Option<Arc<AtomicBool>>,
     active_run_id: u64,
@@ -472,6 +523,7 @@ impl EignaBotsShell {
             settings_markets_mcp_input,
             vm_ssh_host_input,
             create_group_name_input,
+            inline_video_cache: InlineVideoFrameCache::default(),
             active_run_cancel: None,
             active_run_id: 0,
             sign_in_cancel: None,
@@ -1415,19 +1467,11 @@ impl EignaBotsShell {
             let _ = this.update(cx, |shell, cx| {
                 let mut changed = false;
 
-                if let Some(Ok((mut account, maybe_plan))) = session_res {
-                    if account.company_id.is_none() {
-                        account.company_id = shell
-                            .state
-                            .eigna_account
-                            .as_ref()
-                            .and_then(|prev| prev.company_id.clone());
-                    }
+                if let Some(Ok((account, maybe_plan))) = session_res {
                     let email = account.email.clone();
                     let org = account.org_name.clone();
-                    let account_changed = shell.state.eigna_account.as_ref() != Some(&account);
-                    shell.state.eigna_account = Some(account);
-                    let plan_changed = shell.state.sync_cloud_plan_from_session(maybe_plan);
+                    let (account_changed, plan_changed) =
+                        shell.state.apply_synced_eigna_session(account, maybe_plan);
                     if plan_changed {
                         let active_plan = shell.state.cloud_quota.plan;
                         shell.state.record_event(format!(
@@ -3770,46 +3814,121 @@ impl EignaBotsShell {
         .detach();
     }
 
+    pub fn cached_inline_video_frame(
+        &self,
+        msg_id: &str,
+        frame_idx: usize,
+    ) -> Option<Arc<RenderImage>> {
+        let frames = self.inline_video_cache.get_frames(msg_id)?;
+        if frames.is_empty() {
+            return None;
+        }
+        frames.get(frame_idx % frames.len()).cloned()
+    }
+
+    pub fn cached_inline_video_frame_count(&self, msg_id: &str) -> usize {
+        self.inline_video_cache
+            .get_frames(msg_id)
+            .map(|f| f.len())
+            .unwrap_or(0)
+    }
+
+    pub fn cached_inline_video_poster(&self, msg_id: &str) -> Option<Arc<RenderImage>> {
+        self.inline_video_cache.get_poster(msg_id)
+    }
+
     pub fn play_or_extract_inline_video(
         &mut self,
         msg_id: String,
         mp4_path: String,
-        existing_frame_count: usize,
+        existing_frame_paths: Vec<String>,
+        existing_poster_path: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if existing_frame_count > 0 {
-            self.toggle_inline_video_playback(msg_id, existing_frame_count, cx);
+        if self.state.playing_video_msg_id.as_deref() == Some(msg_id.as_str()) {
+            self.state.stop_inline_video_playback();
+            cx.notify();
             return;
+        }
+        if let Some(cached) = self.inline_video_cache.get_frames(&msg_id) {
+            if !cached.is_empty() {
+                let count = cached.len();
+                self.start_inline_video_playback(msg_id, count, cx);
+                return;
+            }
         }
         if self.state.extracting_video_msg_id.as_deref() == Some(msg_id.as_str()) {
             return;
         }
         self.state.extracting_video_msg_id = Some(msg_id.clone());
-        self.state.status_banner = Some("Preparing inline video preview...".into());
+        self.state.status_banner = Some("Preparing smooth video preview...".into());
         cx.notify();
 
         let mp4_path_bg = mp4_path.clone();
         cx.spawn(async move |this, cx| {
-            let (poster, frames) = cx
+            let (extracted_poster, extracted_frames, decoded_poster, decoded_frames) = cx
                 .background_executor()
                 .spawn(async move {
-                    crate::executor::extract_video_preview_assets(std::path::Path::new(
-                        &mp4_path_bg,
-                    ))
+                    let reuse_existing = existing_frame_paths.len()
+                        >= crate::executor::MIN_SMOOTH_VIDEO_FRAME_COUNT
+                        && existing_frame_paths
+                            .iter()
+                            .all(|p| std::path::Path::new(p).is_file());
+                    let (poster_path, frame_paths, did_extract) = if reuse_existing {
+                        (existing_poster_path, existing_frame_paths, false)
+                    } else {
+                        let (poster, frames) = crate::executor::extract_video_preview_assets(
+                            std::path::Path::new(&mp4_path_bg),
+                        );
+                        if !frames.is_empty() {
+                            (poster, frames, true)
+                        } else {
+                            (existing_poster_path, existing_frame_paths, false)
+                        }
+                    };
+                    let decoded_frames =
+                        crate::executor::decode_video_frames_to_render_images(&frame_paths);
+                    let decoded_poster = poster_path
+                        .as_deref()
+                        .and_then(|p| {
+                            crate::executor::decode_image_to_bgra_render_image(
+                                std::path::Path::new(p),
+                            )
+                            .ok()
+                        })
+                        .or_else(|| decoded_frames.first().cloned());
+                    (
+                        if did_extract { poster_path } else { None },
+                        if did_extract { Some(frame_paths) } else { None },
+                        decoded_poster,
+                        decoded_frames,
+                    )
                 })
                 .await;
             this.update(cx, |shell, cx| {
                 if shell.state.extracting_video_msg_id.as_deref() == Some(msg_id.as_str()) {
                     shell.state.extracting_video_msg_id = None;
                 }
-                if !frames.is_empty() {
-                    let count = frames.len();
+                if let Some(poster_img) = decoded_poster {
                     shell
-                        .state
-                        .update_generated_video_preview(&msg_id, poster, frames);
+                        .inline_video_cache
+                        .insert_poster(msg_id.clone(), poster_img);
+                }
+                if !decoded_frames.is_empty() {
+                    let count = decoded_frames.len();
+                    shell
+                        .inline_video_cache
+                        .insert_frames(msg_id.clone(), decoded_frames);
+                    if let Some(frame_paths) = extracted_frames {
+                        shell.state.update_generated_video_preview(
+                            &msg_id,
+                            extracted_poster,
+                            frame_paths,
+                        );
+                        shell.persist_state();
+                    }
                     shell.state.status_banner = None;
-                    shell.persist_state();
-                    shell.toggle_inline_video_playback(msg_id, count, cx);
+                    shell.start_inline_video_playback(msg_id, count, cx);
                 } else {
                     shell.state.status_banner = None;
                     if let Err(err) = crate::permissions::open_target(&mp4_path) {
@@ -3823,18 +3942,13 @@ impl EignaBotsShell {
         .detach();
     }
 
-    pub fn toggle_inline_video_playback(
+    pub fn start_inline_video_playback(
         &mut self,
         msg_id: String,
         frame_count: usize,
         cx: &mut Context<Self>,
     ) {
         if frame_count == 0 {
-            return;
-        }
-        if self.state.playing_video_msg_id.as_deref() == Some(msg_id.as_str()) {
-            self.state.stop_inline_video_playback();
-            cx.notify();
             return;
         }
         self.state.playing_video_seq = self.state.playing_video_seq.wrapping_add(1);
@@ -3845,9 +3959,7 @@ impl EignaBotsShell {
 
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
-                .spawn(async move {
-                    std::thread::sleep(std::time::Duration::from_millis(180));
-                })
+                .timer(std::time::Duration::from_millis(95))
                 .await;
             let keep = this
                 .update(cx, |shell, cx| {
@@ -4461,26 +4573,45 @@ impl EignaBotsShell {
             return;
         }
 
-        self.state.status_banner = Some("Syncing models…".into());
+        self.state.status_banner = Some("Syncing workspace & models…".into());
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let res = cx
+            let (session_res, res) = cx
                 .background_executor()
                 .spawn(async move {
-                    if let Some(cookie) = session_cookie {
+                    let session_res = session_cookie
+                        .as_deref()
+                        .map(|cookie| fetch_eigna_session_with_plan(&base_url, cookie));
+                    let models_res = if let Some(cookie) = session_cookie.as_deref() {
                         fetch_eigna_models_with_session(
                             &base_url,
-                            &cookie,
+                            cookie,
                             delegation_token.as_deref(),
                         )
                     } else {
                         let key = api_key.unwrap_or_default();
                         sync_eigna_models(&base_url, &key).map(|m| (m, None))
-                    }
+                    };
+                    (session_res, models_res)
                 })
                 .await;
             this.update(cx, |shell, cx| {
+                let mut session_synced = false;
+                if let Some(Ok((account, maybe_plan))) = session_res {
+                    let email = account.email.clone();
+                    let org = account.org_name.clone();
+                    let (_, plan_changed) =
+                        shell.state.apply_synced_eigna_session(account, maybe_plan);
+                    if plan_changed {
+                        let active_plan = shell.state.cloud_quota.plan;
+                        shell.state.record_event(format!(
+                            "Synced {} cloud plan for {email} ({org})",
+                            active_plan.display_name()
+                        ));
+                    }
+                    session_synced = true;
+                }
                 match res {
                     Ok((synced, new_delegation)) => {
                         let count = synced.len();
@@ -4490,16 +4621,22 @@ impl EignaBotsShell {
                         }
                         let migrated = shell.state.apply_synced_eigna_models(synced);
                         shell.persist_state();
+                        let plan_suffix = active_cloud_plan_badge_label(shell.state.cloud_quota.plan)
+                            .map(|label| format!(" ({label} plan)"))
+                            .unwrap_or_default();
                         shell.state.status_banner = Some(if migrated > 0 {
                             format!(
-                                "Connected to Eigna, synced {count} models, and updated {migrated} upgraded model pin{}.",
+                                "Connected to Eigna{plan_suffix}, synced {count} models, and updated {migrated} upgraded model pin{}.",
                                 if migrated == 1 { "" } else { "s" }
                             )
                         } else {
-                            format!("Connected to Eigna and synced {count} models.")
+                            format!("Connected to Eigna{plan_suffix} and synced {count} models.")
                         });
                     }
                     Err(err) => {
+                        if session_synced {
+                            shell.persist_state();
+                        }
                         shell.state.status_banner = Some(err);
                     }
                 }
@@ -6122,19 +6259,59 @@ impl Render for EignaBotsShell {
                                                                 )
                                                             }),
                                                     )
-                                                    .child(
+                                                    .child({
+                                                        let plan_badge = active_cloud_plan_badge_label(
+                                                            self.state.cloud_quota.plan,
+                                                        );
+                                                        let has_sub = profile_sub.is_some();
+                                                        let render_plan_pill = |badge: &'static str| {
+                                                            div()
+                                                                .id("sidebar-plan-badge")
+                                                                .flex_shrink_0()
+                                                                .px_1p5()
+                                                                .py(px(1.0))
+                                                                .rounded_full()
+                                                                .bg(theme.info_bg)
+                                                                .text_size(px(10.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(theme.info_ink)
+                                                                .child(badge)
+                                                        };
                                                         div()
                                                             .flex_1()
                                                             .min_w_0()
                                                             .flex()
                                                             .flex_col()
+                                                            .gap(px(2.0))
                                                             .child(
                                                                 div()
-                                                                    .truncate()
-                                                                    .text_xs()
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .text_color(theme.ink)
-                                                                    .child(profile_title),
+                                                                    .min_w_0()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_1p5()
+                                                                    .child(
+                                                                        div()
+                                                                            .min_w_0()
+                                                                            .truncate()
+                                                                            .text_xs()
+                                                                            .font_weight(
+                                                                                FontWeight::MEDIUM,
+                                                                            )
+                                                                            .text_color(theme.ink)
+                                                                            .child(profile_title),
+                                                                    )
+                                                                    .when(has_sub, |row| {
+                                                                        row.when_some(
+                                                                            plan_badge,
+                                                                            |el, badge| {
+                                                                                el.child(
+                                                                                    render_plan_pill(
+                                                                                        badge,
+                                                                                    ),
+                                                                                )
+                                                                            },
+                                                                        )
+                                                                    }),
                                                             )
                                                             .when_some(profile_sub, |el, sub| {
                                                                 el.child(
@@ -6144,8 +6321,25 @@ impl Render for EignaBotsShell {
                                                                         .text_color(theme.muted)
                                                                         .child(sub),
                                                                 )
-                                                            }),
-                                                    ),
+                                                            })
+                                                            .when(!has_sub, |el| {
+                                                                el.when_some(
+                                                                    plan_badge,
+                                                                    |el, badge| {
+                                                                        el.child(
+                                                                            div()
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .child(
+                                                                                    render_plan_pill(
+                                                                                        badge,
+                                                                                    ),
+                                                                                ),
+                                                                        )
+                                                                    },
+                                                                )
+                                                            })
+                                                    }),
                                             )
                                             .child(
                                                 div()
@@ -8313,5 +8507,38 @@ mod tests {
         assert!(magic_err.contains("Unsupported reference video format"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_video_frame_cache_enforces_bounded_lru_caps_for_videos_and_posters() {
+        fn dummy_frame(b: u8) -> Arc<RenderImage> {
+            let buf = image::RgbaImage::from_pixel(1, 1, image::Rgba([b, 0, 0, 255]));
+            Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
+        }
+
+        let mut cache = InlineVideoFrameCache::default();
+        cache.insert_frames("v1".into(), vec![dummy_frame(1)]);
+        cache.insert_frames("v2".into(), vec![dummy_frame(2)]);
+        cache.insert_frames("v3".into(), vec![dummy_frame(3)]);
+        assert_eq!(cache.frames.len(), MAX_CACHED_INLINE_VIDEOS);
+
+        // Refreshing v1 moves it to the back so v2 becomes oldest and gets evicted on v4.
+        cache.insert_frames("v1".into(), vec![dummy_frame(11), dummy_frame(12)]);
+        cache.insert_frames("v4".into(), vec![dummy_frame(4)]);
+        assert_eq!(cache.frames.len(), MAX_CACHED_INLINE_VIDEOS);
+        assert!(cache.get_frames("v2").is_none());
+        assert_eq!(cache.get_frames("v1").unwrap().len(), 2);
+        assert!(cache.get_frames("v3").is_some());
+        assert!(cache.get_frames("v4").is_some());
+
+        // Posters cap cleanly at MAX_CACHED_VIDEO_POSTERS.
+        for i in 0..(MAX_CACHED_VIDEO_POSTERS + 3) {
+            cache.insert_poster(format!("p{i}"), dummy_frame(i as u8));
+        }
+        assert_eq!(cache.posters.len(), MAX_CACHED_VIDEO_POSTERS);
+        assert!(cache.get_poster("p0").is_none());
+        assert!(cache.get_poster("p2").is_none());
+        assert!(cache.get_poster("p3").is_some());
+        assert!(cache.get_poster("p14").is_some());
     }
 }
