@@ -7647,9 +7647,13 @@ mod tests {
         let hero_end = prod_src[hero_start..]
             .find("Thread messages")
             .expect("thread messages anchor must exist");
-        let hero_section = &prod_src[hero_start..hero_start + hero_end];
-        let guarded_rows = hero_section
-            .matches(".w_full()\n                                .min_w_0()\n                                .flex_shrink_0()\n                                .flex()\n                                .items_center()\n                                .gap_4()")
+        let hero_section = prod_src[hero_start..hero_start + hero_end].replace("\r\n", "\n");
+        let compact_hero: String = hero_section
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let guarded_rows = compact_hero
+            .matches(".w_full().min_w_0().flex_shrink_0().flex().items_center().gap_4()")
             .count();
         assert_eq!(
             guarded_rows, 2,
