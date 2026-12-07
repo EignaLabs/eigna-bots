@@ -1224,8 +1224,8 @@ pub fn decode_screen_base64_to_render_image(
         .map_err(|e| format!("Failed decoding microVM screen frame: {e}"))?
         .into_rgba8();
     // GPUI RenderImage expects BGRA pixel order (gpui-0.2.2/src/assets.rs).
-    for px in rgba.chunks_exact_mut(4) {
-        px.swap(0, 2);
+    for px in rgba.pixels_mut() {
+        px.0.swap(0, 2);
     }
     Ok(Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
         rgba,

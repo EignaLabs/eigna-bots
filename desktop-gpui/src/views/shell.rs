@@ -839,8 +839,8 @@ impl EignaBotsShell {
                 }
             }
             // Convert RGBA -> BGRA for GPUI RenderImage
-            for px_c in img_buf.chunks_exact_mut(4) {
-                px_c.swap(0, 2);
+            for px_c in img_buf.pixels_mut() {
+                px_c.0.swap(0, 2);
             }
             Arc::new(RenderImage::new(vec![image::Frame::new(img_buf)]))
         };
