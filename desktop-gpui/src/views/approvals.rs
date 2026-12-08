@@ -1,4 +1,4 @@
-use crate::avatar::derive_coworker_bot_dna;
+use crate::avatar::{derive_coworker_bot_dna, image_for_coworker};
 use crate::state::AppState;
 use crate::theme::EignaBotsTheme;
 use crate::views::shell::EignaBotsShell;
@@ -64,6 +64,9 @@ pub fn render_approvals(
                 &item.coworker_id,
                 cw.and_then(|c| c.outfit_id.as_deref()),
             );
+            let bot_img = cw
+                .map(|c| image_for_coworker(&state.company, c))
+                .unwrap_or_else(|| bot.image());
             let coworker_name = cw
                 .map(|c| c.name.clone())
                 .unwrap_or_else(|| item.coworker_id.clone());
@@ -130,7 +133,7 @@ pub fn render_approvals(
                                             })
                                         })
                                         .child(
-                                            img(bot.image())
+                                            img(bot_img)
                                                 .size_full()
                                                 .rounded_full()
                                                 .object_fit(ObjectFit::Cover),

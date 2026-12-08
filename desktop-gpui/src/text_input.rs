@@ -823,6 +823,17 @@ impl TextInput {
         cx.notify();
     }
 
+    pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
+        if self.state.masked != masked {
+            self.state.masked = masked;
+            cx.notify();
+        }
+    }
+
+    pub fn is_masked(&self) -> bool {
+        self.state.masked
+    }
+
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.state.clear();
         cx.emit(TextInputEvent::Changed(String::new()));
@@ -934,7 +945,10 @@ impl Render for TextInput {
             .try_global::<ThemeMode>()
             .copied()
             .unwrap_or(ThemeMode::Light);
-        let theme = EignaBotsTheme::for_mode(mode);
+        let brand = cx
+            .try_global::<crate::theme::ActiveBrandTheme>()
+            .and_then(|b| b.0.as_ref());
+        let theme = EignaBotsTheme::for_mode_and_brand(mode, brand);
         let is_focused = self.focus_handle.is_focused(window);
         let is_empty = self.state.text.is_empty();
         let (display_text, cursor_byte) = if is_empty {

@@ -1,3 +1,4 @@
+use crate::api::BrandThemePalette;
 use crate::engines::EngineKind;
 use gpui::{rgb, rgba, App, AssetSource, Global, Rgba, SharedString};
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,18 @@ const ICON_VOLUME_X_SVG: &[u8] = include_bytes!("../assets/icons/volume-x.svg");
 const ICON_AUDIO_LINES_SVG: &[u8] = include_bytes!("../assets/icons/audio-lines.svg");
 const ICON_MIC_SVG: &[u8] = include_bytes!("../assets/icons/mic.svg");
 const ICON_PAPERCLIP_SVG: &[u8] = include_bytes!("../assets/icons/paperclip.svg");
+const ICON_PENCIL_SVG: &[u8] = include_bytes!("../assets/icons/pencil.svg");
+const ICON_MAXIMIZE_2_SVG: &[u8] = include_bytes!("../assets/icons/maximize-2.svg");
+const ICON_MINIMIZE_2_SVG: &[u8] = include_bytes!("../assets/icons/minimize-2.svg");
+const ICON_KEY_ROUND_SVG: &[u8] = include_bytes!("../assets/icons/key-round.svg");
+const ICON_EYE_SVG: &[u8] = include_bytes!("../assets/icons/eye.svg");
+const ICON_EYE_OFF_SVG: &[u8] = include_bytes!("../assets/icons/eye-off.svg");
+const ICON_SPARKLES_SVG: &[u8] = include_bytes!("../assets/icons/sparkles.svg");
+const ICON_CHEVRON_LEFT_SVG: &[u8] = include_bytes!("../assets/icons/chevron-left.svg");
+const ICON_CHEVRON_RIGHT_SVG: &[u8] = include_bytes!("../assets/icons/chevron-right.svg");
+const ICON_CHEVRON_DOWN_SVG: &[u8] = include_bytes!("../assets/icons/chevron-down.svg");
+const ICON_CHEVRON_UP_SVG: &[u8] = include_bytes!("../assets/icons/chevron-up.svg");
+const ICON_TRASH_2_SVG: &[u8] = include_bytes!("../assets/icons/trash-2.svg");
 const ICON_EIGNA_MARK_SVG: &[u8] = include_bytes!("../assets/icons/eigna-mark.svg");
 const ICON_EIGNA_VOICE_0_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voice-0.svg");
 const ICON_EIGNA_VOICE_1_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voice-1.svg");
@@ -78,7 +91,7 @@ pub const EIGNA_VOICE_FRAME_PATHS: [&str; 8] = [
 ];
 
 /// Embedded vector SVG icons served to GPUI `svg().path(...)` without filesystem dependencies.
-pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 37] = [
+pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 49] = [
     ("icons/settings.svg", ICON_SETTINGS_SVG),
     ("icons/laptop.svg", ICON_LAPTOP_SVG),
     ("icons/refresh-cw.svg", ICON_REFRESH_CW_SVG),
@@ -107,6 +120,18 @@ pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 37] = [
     ("icons/audio-lines.svg", ICON_AUDIO_LINES_SVG),
     ("icons/mic.svg", ICON_MIC_SVG),
     ("icons/paperclip.svg", ICON_PAPERCLIP_SVG),
+    ("icons/pencil.svg", ICON_PENCIL_SVG),
+    ("icons/maximize-2.svg", ICON_MAXIMIZE_2_SVG),
+    ("icons/minimize-2.svg", ICON_MINIMIZE_2_SVG),
+    ("icons/key-round.svg", ICON_KEY_ROUND_SVG),
+    ("icons/eye.svg", ICON_EYE_SVG),
+    ("icons/eye-off.svg", ICON_EYE_OFF_SVG),
+    ("icons/sparkles.svg", ICON_SPARKLES_SVG),
+    ("icons/chevron-left.svg", ICON_CHEVRON_LEFT_SVG),
+    ("icons/chevron-right.svg", ICON_CHEVRON_RIGHT_SVG),
+    ("icons/chevron-down.svg", ICON_CHEVRON_DOWN_SVG),
+    ("icons/chevron-up.svg", ICON_CHEVRON_UP_SVG),
+    ("icons/trash-2.svg", ICON_TRASH_2_SVG),
     ("icons/eigna-mark.svg", ICON_EIGNA_MARK_SVG),
     ("icons/eigna-voice-0.svg", ICON_EIGNA_VOICE_0_SVG),
     ("icons/eigna-voice-1.svg", ICON_EIGNA_VOICE_1_SVG),
@@ -232,6 +257,115 @@ pub enum ThemeMode {
 
 impl Global for ThemeMode {}
 
+/// Active organization brand palette mirrored into GPUI global context so reusable widgets
+/// (including [`crate::text_input::TextInput`]) stay automatically synchronized with org theming.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveBrandTheme(pub Option<BrandThemePalette>);
+
+impl Global for ActiveBrandTheme {}
+
+/// Parses `#RRGGBB` or `RRGGBB` into `(r, g, b)` bytes.
+pub fn parse_hex_rgb(hex: &str) -> Option<(u8, u8, u8)> {
+    let raw = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if raw.len() != 6 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&raw[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&raw[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&raw[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+pub fn rgb_u8_to_u32(r: u8, g: u8, b: u8) -> u32 {
+    ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
+
+pub fn rgba_from_u8(r: u8, g: u8, b: u8) -> Rgba {
+    rgb(rgb_u8_to_u32(r, g, b))
+}
+
+fn srgb_channel_to_linear(channel: u8) -> f64 {
+    let c = channel as f64 / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// WCAG 2.1 relative luminance in `[0.0, 1.0]`.
+pub fn relative_luminance(rgb_color: (u8, u8, u8)) -> f64 {
+    0.2126 * srgb_channel_to_linear(rgb_color.0)
+        + 0.7152 * srgb_channel_to_linear(rgb_color.1)
+        + 0.0722 * srgb_channel_to_linear(rgb_color.2)
+}
+
+/// WCAG 2.1 contrast ratio in `[1.0, 21.0]`.
+pub fn wcag_contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Picks `#050505` or `#FFFFFF` ink for `bg` maximizing WCAG contrast (`>= 4.5:1` always holds).
+pub fn best_contrast_ink(bg: (u8, u8, u8)) -> (u8, u8, u8) {
+    let dark_ink = (0x05, 0x05, 0x05);
+    let light_ink = (0xFF, 0xFF, 0xFF);
+    if wcag_contrast_ratio(bg, dark_ink) >= wcag_contrast_ratio(bg, light_ink) {
+        dark_ink
+    } else {
+        light_ink
+    }
+}
+
+fn mix_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f64) -> (u8, u8, u8) {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |ca: u8, cb: u8| -> u8 {
+        ((ca as f64) * (1.0 - t) + (cb as f64) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    (mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+}
+
+fn scale_rgb_to_dark_canvas(primary: (u8, u8, u8)) -> (u8, u8, u8) {
+    let lum = relative_luminance(primary);
+    if lum <= 0.035 {
+        // Already deep obsidian/brand dark (e.g. Edel #041914, BSNS #050505): preserve signature tone.
+        mix_rgb(primary, (0x07, 0x09, 0x0B), 0.12)
+    } else {
+        // Clamp bright/medium brand primaries into a dark, rich tinted charcoal canvas.
+        let target_scale = (0.018 / lum).sqrt().clamp(0.12, 0.42);
+        let scaled = (
+            ((primary.0 as f64) * target_scale).round().clamp(4.0, 38.0) as u8,
+            ((primary.1 as f64) * target_scale).round().clamp(4.0, 38.0) as u8,
+            ((primary.2 as f64) * target_scale).round().clamp(4.0, 38.0) as u8,
+        );
+        mix_rgb((0x0B, 0x0D, 0x10), scaled, 0.65)
+    }
+}
+
+fn ensure_dark_mode_accent(accent: (u8, u8, u8)) -> (u8, u8, u8) {
+    let lum = relative_luminance(accent);
+    if lum >= 0.20 {
+        accent
+    } else {
+        // Gently brighten overly dark accent colors so buttons & active highlights stay crisp on dark surfaces.
+        mix_rgb(accent, (0xF2, 0xF5, 0xF8), 0.55)
+    }
+}
+
+fn ensure_light_mode_primary(primary: (u8, u8, u8)) -> (u8, u8, u8) {
+    let lum = relative_luminance(primary);
+    if lum <= 0.35 {
+        primary
+    } else {
+        // Deepen overly bright primaries on light canvases so primary CTAs keep strong contrast.
+        mix_rgb(primary, (0x0D, 0x0E, 0x10), 0.62)
+    }
+}
+
 impl ThemeMode {
     pub fn toggle(self) -> Self {
         match self {
@@ -338,9 +472,106 @@ pub fn load_brand_fonts(cx: &App) {
 
 impl EignaBotsTheme {
     pub fn for_mode(mode: ThemeMode) -> Self {
-        match mode {
+        Self::for_mode_and_brand(mode, None)
+    }
+
+    /// Resolves the active theme for `mode`, applying an organization's live brand palette
+    /// (`primary`, `accent`, `bg`) with luminance-clamped surfaces and guaranteed WCAG AA
+    /// (`>= 4.5:1`) contrast on buttons and text.
+    pub fn for_mode_and_brand(mode: ThemeMode, brand: Option<&BrandThemePalette>) -> Self {
+        let base = match mode {
             ThemeMode::Light => Self::light(),
             ThemeMode::Dark => Self::dark(),
+        };
+        let Some(palette) = brand else {
+            return base;
+        };
+        let (Some(primary_rgb), Some(accent_rgb), Some(bg_rgb)) = (
+            parse_hex_rgb(&palette.primary),
+            parse_hex_rgb(&palette.accent),
+            parse_hex_rgb(&palette.bg),
+        ) else {
+            return base;
+        };
+
+        match mode {
+            ThemeMode::Dark => {
+                let c0 = scale_rgb_to_dark_canvas(primary_rgb);
+                let c1 = mix_rgb(c0, (0xFF, 0xFF, 0xFF), 0.032);
+                let c2 = mix_rgb(c0, (0xFF, 0xFF, 0xFF), 0.068);
+                let c3 = mix_rgb(c0, (0xFF, 0xFF, 0xFF), 0.112);
+
+                let accent_fill = ensure_dark_mode_accent(accent_rgb);
+                let accent_ink_rgb = best_contrast_ink(accent_fill);
+                let info_bg_rgb = mix_rgb(c2, accent_fill, 0.18);
+                let info_ink_rgb = if wcag_contrast_ratio(info_bg_rgb, accent_fill) >= 4.5 {
+                    accent_fill
+                } else {
+                    mix_rgb(accent_fill, (0xFF, 0xFF, 0xFF), 0.55)
+                };
+
+                let canvas = rgba_from_u8(c0.0, c0.1, c0.2);
+                let surface_1 = rgba_from_u8(c1.0, c1.1, c1.2);
+                let surface_2 = rgba_from_u8(c2.0, c2.1, c2.2);
+                let surface_3 = rgba_from_u8(c3.0, c3.1, c3.2);
+
+                Self {
+                    canvas,
+                    surface_1,
+                    surface_2,
+                    surface_3,
+                    rail: surface_1,
+                    surface: surface_2,
+                    raised: surface_2,
+                    sunk: surface_3,
+                    accent: rgba_from_u8(accent_fill.0, accent_fill.1, accent_fill.2),
+                    accent_ink: rgba_from_u8(accent_ink_rgb.0, accent_ink_rgb.1, accent_ink_rgb.2),
+                    info_bg: rgba_from_u8(info_bg_rgb.0, info_bg_rgb.1, info_bg_rgb.2),
+                    info_ink: rgba_from_u8(info_ink_rgb.0, info_ink_rgb.1, info_ink_rgb.2),
+                    ..base
+                }
+            }
+            ThemeMode::Light => {
+                let c0 = if relative_luminance(bg_rgb) >= 0.82 {
+                    bg_rgb
+                } else {
+                    mix_rgb((0xFF, 0xFF, 0xFF), bg_rgb, 0.16)
+                };
+                let tint_anchor = mix_rgb(primary_rgb, (0x6B, 0x70, 0x79), 0.55);
+                let c1 = mix_rgb(c0, tint_anchor, 0.04);
+                let c2 = mix_rgb(c0, tint_anchor, 0.075);
+                let c3 = mix_rgb(c0, tint_anchor, 0.12);
+
+                let cta_fill = ensure_light_mode_primary(primary_rgb);
+                let cta_ink = best_contrast_ink(cta_fill);
+                let info_bg_rgb = mix_rgb(c0, accent_rgb, 0.28);
+                let info_ink_rgb = if wcag_contrast_ratio(info_bg_rgb, cta_fill) >= 4.5 {
+                    cta_fill
+                } else {
+                    best_contrast_ink(info_bg_rgb)
+                };
+
+                let canvas = rgba_from_u8(c0.0, c0.1, c0.2);
+                let surface_1 = rgba_from_u8(c1.0, c1.1, c1.2);
+                let surface_2 = rgba_from_u8(c2.0, c2.1, c2.2);
+                let surface_3 = rgba_from_u8(c3.0, c3.1, c3.2);
+
+                Self {
+                    canvas,
+                    surface_1,
+                    surface_2,
+                    surface_3,
+                    rail: surface_1,
+                    surface: surface_2,
+                    raised: canvas,
+                    sunk: surface_3,
+                    accent: rgba_from_u8(cta_fill.0, cta_fill.1, cta_fill.2),
+                    accent_ink: rgba_from_u8(cta_ink.0, cta_ink.1, cta_ink.2),
+                    info_bg: rgba_from_u8(info_bg_rgb.0, info_bg_rgb.1, info_bg_rgb.2),
+                    info_ink: rgba_from_u8(info_ink_rgb.0, info_ink_rgb.1, info_ink_rgb.2),
+                    ..base
+                }
+            }
         }
     }
 
@@ -944,6 +1175,18 @@ mod tests {
             "icons/audio-lines.svg",
             "icons/mic.svg",
             "icons/paperclip.svg",
+            "icons/pencil.svg",
+            "icons/maximize-2.svg",
+            "icons/minimize-2.svg",
+            "icons/key-round.svg",
+            "icons/eye.svg",
+            "icons/eye-off.svg",
+            "icons/sparkles.svg",
+            "icons/chevron-left.svg",
+            "icons/chevron-right.svg",
+            "icons/chevron-down.svg",
+            "icons/chevron-up.svg",
+            "icons/trash-2.svg",
         ];
 
         for path in expected_paths {
@@ -1012,5 +1255,69 @@ mod tests {
         assert!(assets.load("icons/does-not-exist.svg").unwrap().is_none());
         let listed = assets.list("icons").unwrap();
         assert_eq!(listed.len(), expected_paths.len() + eigna_svg_paths.len());
+    }
+
+    #[test]
+    fn org_brand_theme_derives_edel_and_bsns_dark_and_light_with_wcag_aa_contrast() {
+        let rgba_to_u8 = |c: Rgba| -> (u8, u8, u8) {
+            (
+                (c.r * 255.0).round() as u8,
+                (c.g * 255.0).round() as u8,
+                (c.b * 255.0).round() as u8,
+            )
+        };
+
+        let edel = BrandThemePalette {
+            primary: "#041914".into(),
+            accent: "#a8fad1".into(),
+            bg: "#ffffff".into(),
+        };
+        let bsns = BrandThemePalette {
+            primary: "#050505".into(),
+            accent: "#dfe3e6".into(),
+            bg: "#f5f6f7".into(),
+        };
+        let bright = BrandThemePalette {
+            primary: "#2563eb".into(),
+            accent: "#0b1120".into(),
+            bg: "#101828".into(),
+        };
+
+        for palette in [&edel, &bsns, &bright] {
+            for mode in [ThemeMode::Dark, ThemeMode::Light] {
+                let t = EignaBotsTheme::for_mode_and_brand(mode, Some(palette));
+                let cta_ratio = wcag_contrast_ratio(rgba_to_u8(t.accent), rgba_to_u8(t.accent_ink));
+                assert!(
+                    cta_ratio >= 4.5,
+                    "CTA contrast {cta_ratio:.2} must meet WCAG AA >= 4.5 for {palette:?} in {mode:?}"
+                );
+                let text_ratio = wcag_contrast_ratio(rgba_to_u8(t.canvas), rgba_to_u8(t.ink));
+                assert!(
+                    text_ratio >= 7.0,
+                    "Canvas ink contrast {text_ratio:.2} must stay >= 7.0 for {palette:?} in {mode:?}"
+                );
+            }
+        }
+
+        // Edel dark mode preserves signature deep forest-obsidian tint + mint accent (#a8fad1).
+        let edel_dark = EignaBotsTheme::for_mode_and_brand(ThemeMode::Dark, Some(&edel));
+        let edel_canvas = rgba_to_u8(edel_dark.canvas);
+        assert!(edel_canvas.1 > edel_canvas.0 && edel_canvas.1 >= edel_canvas.2);
+        assert_eq!(rgba_to_u8(edel_dark.accent), (0xa8, 0xfa, 0xd1));
+        assert_eq!(rgba_to_u8(edel_dark.accent_ink), (0x05, 0x05, 0x05));
+
+        // Edel light mode uses crisp white canvas and #041914 primary buttons with white ink.
+        let edel_light = EignaBotsTheme::for_mode_and_brand(ThemeMode::Light, Some(&edel));
+        assert_eq!(rgba_to_u8(edel_light.canvas), (0xff, 0xff, 0xff));
+        assert_eq!(rgba_to_u8(edel_light.accent), (0x04, 0x19, 0x14));
+        assert_eq!(rgba_to_u8(edel_light.accent_ink), (0xff, 0xff, 0xff));
+
+        // BSNS dark mode uses Swiss silver accent (#dfe3e6) with dark ink, light uses #f5f6f7 canvas.
+        let bsns_dark = EignaBotsTheme::for_mode_and_brand(ThemeMode::Dark, Some(&bsns));
+        assert_eq!(rgba_to_u8(bsns_dark.accent), (0xdf, 0xe3, 0xe6));
+        assert_eq!(rgba_to_u8(bsns_dark.accent_ink), (0x05, 0x05, 0x05));
+        let bsns_light = EignaBotsTheme::for_mode_and_brand(ThemeMode::Light, Some(&bsns));
+        assert_eq!(rgba_to_u8(bsns_light.canvas), (0xf5, 0xf6, 0xf7));
+        assert_eq!(rgba_to_u8(bsns_light.accent), (0x05, 0x05, 0x05));
     }
 }

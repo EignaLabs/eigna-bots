@@ -5,6 +5,7 @@ import { useTheme } from "../theme/ThemeContext";
 
 interface AvatarProps {
   outfitId?: string | null;
+  customAvatarB64?: string | null;
   size?: number;
   rounded?: "full" | "card";
   ringColor?: string;
@@ -12,6 +13,7 @@ interface AvatarProps {
 
 export const Avatar: React.FC<AvatarProps> = ({
   outfitId,
+  customAvatarB64,
   size = 44,
   rounded = "full",
   ringColor,
@@ -19,6 +21,14 @@ export const Avatar: React.FC<AvatarProps> = ({
   const { theme } = useTheme();
   const id = resolveAvatarId(outfitId);
   const borderRadius = rounded === "full" ? size / 2 : Math.round(size * 0.24);
+  const trimmedCustom = customAvatarB64?.trim() || "";
+  const imageSource = trimmedCustom
+    ? {
+        uri: trimmedCustom.startsWith("data:")
+          ? trimmedCustom
+          : `data:image/png;base64,${trimmedCustom}`,
+      }
+    : AVATAR_IMAGES[id];
 
   return (
     <View
@@ -35,7 +45,7 @@ export const Avatar: React.FC<AvatarProps> = ({
       ]}
     >
       <Image
-        source={AVATAR_IMAGES[id]}
+        source={imageSource}
         style={{ width: size, height: size, borderRadius }}
         resizeMode="cover"
       />

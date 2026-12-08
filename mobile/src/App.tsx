@@ -2260,6 +2260,7 @@ const AppShell: React.FC<{
             ? `${activeGroup.memberBotIds.length} bots`
             : undefined,
           avatarOutfitId: activeCw.outfitId,
+          avatarCustomB64: activeCw.customAvatarB64 ?? null,
           rightAction: undefined,
           rightNode: chatModelEffortPill,
         };
@@ -2268,6 +2269,7 @@ const AppShell: React.FC<{
           title: "Eigna Bots",
           subtitle: state.account?.orgName,
           avatarOutfitId: null,
+          avatarCustomB64: null,
           rightAction: {
             label: theme.mode === "light" ? "Light" : "Dark",
             onPress: toggleMode,
@@ -2285,6 +2287,7 @@ const AppShell: React.FC<{
           title: "Eigna Bots",
           subtitle: state.account?.orgName,
           avatarOutfitId: null,
+          avatarCustomB64: null,
           rightAction: {
             label: theme.mode === "light" ? "Light" : "Dark",
             onPress: toggleMode,
@@ -2301,6 +2304,7 @@ const AppShell: React.FC<{
         title={topBarMeta.title}
         subtitle={topBarMeta.subtitle}
         avatarOutfitId={topBarMeta.avatarOutfitId}
+        avatarCustomB64={topBarMeta.avatarCustomB64}
         attentionDot={attentionDot}
         onOpenDrawer={() =>
           setState((prev) => ({ ...prev, drawerOpen: true }))
@@ -3042,7 +3046,11 @@ const AppShell: React.FC<{
                         },
                       ]}
                     >
-                      <Avatar outfitId={bot.outfitId} size={28} />
+                      <Avatar
+                        outfitId={bot.outfitId}
+                        customAvatarB64={bot.customAvatarB64}
+                        size={28}
+                      />
                       <View style={styles.groupBotInfo}>
                         <Text
                           numberOfLines={1}

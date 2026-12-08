@@ -1,3 +1,4 @@
+use crate::api::BrandThemePalette;
 use crate::cross_harness_learning::{accepted_observation_count, queued_for_next_version_count};
 #[cfg(not(target_os = "macos"))]
 use crate::permissions::open_config_directory;
@@ -12,10 +13,13 @@ use crate::state::{
 };
 #[cfg(not(target_os = "macos"))]
 use crate::storage::default_config_dir;
-use crate::theme::{EignaBotsTheme, ThemeMode, UiFontFamily};
+use crate::theme::{
+    best_contrast_ink, parse_hex_rgb, rgba_from_u8, wcag_contrast_ratio, EignaBotsTheme, ThemeMode,
+    UiFontFamily,
+};
 use crate::updater::{UpdateState, CURRENT_APP_VERSION};
 use crate::views::{
-    computer, devices,
+    bot_panel, computer, devices,
     engines::render_harnesses_section,
     imports,
     plan_badge::{
@@ -26,9 +30,7 @@ use crate::views::{
     shell::EignaBotsShell,
 };
 use crate::zk_data::{ZK_SELF_CUSTODY_SUMMARY, ZK_WALLET_PASSKEY_NOTE};
-#[cfg(target_os = "macos")]
-use gpui::Rgba;
-use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
+use gpui::{div, prelude::*, px, svg, AnyElement, Context, FontWeight, Rgba, SharedString};
 
 #[cfg(target_os = "macos")]
 fn status_badge_colors(status: PermissionStatus, theme: &EignaBotsTheme) -> (Rgba, Rgba) {
@@ -1743,6 +1745,11 @@ pub fn render_settings_with_tab(
                     }
                     this.state.route = Route::Settings;
                     this.state.settings_tab = tab;
+                    if tab == SettingsTab::Vault {
+                        this.sync_vault_row_inputs(cx);
+                    } else if tab == SettingsTab::Theming {
+                        this.sync_theming_inputs(cx);
+                    }
                     cx.notify();
                 }))
                 .child(label)
@@ -1769,6 +1776,18 @@ pub fn render_settings_with_tab(
             "settings-tab-plugins",
             "Plugins".into(),
             SettingsTab::Plugins,
+            cx,
+        ))
+        .child(tab_button(
+            "settings-tab-vault",
+            "Vault".into(),
+            SettingsTab::Vault,
+            cx,
+        ))
+        .child(tab_button(
+            "settings-tab-theming",
+            "Theming".into(),
+            SettingsTab::Theming,
             cx,
         ))
         .child(tab_button(
@@ -2249,6 +2268,20 @@ pub fn render_settings_with_tab(
         }
         SettingsTab::Devices => devices::render_devices(shell, theme, cx),
         SettingsTab::Plugins => plugins::render_plugins(shell, theme, cx),
+        SettingsTab::Vault => div()
+            .p_5()
+            .rounded_xl()
+            .bg(theme.surface_1)
+            .border_1()
+            .border_color(theme.line)
+            .child(bot_panel::render_user_vault_panel(
+                shell,
+                theme,
+                "settings-vault",
+                cx,
+            ))
+            .into_any_element(),
+        SettingsTab::Theming => render_theming_tab(shell, theme, cx),
         SettingsTab::SharedVm => computer::render_computer(shell, theme, cx),
         SettingsTab::Imports => imports::render_imports(&shell.state, theme, cx),
     };
@@ -2282,6 +2315,722 @@ pub fn render_settings_with_tab(
                         .child(tab_bar),
                 )
                 .child(tab_body),
+        )
+        .into_any_element()
+}
+
+fn rgba_to_u8(c: Rgba) -> (u8, u8, u8) {
+    (
+        (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+    )
+}
+
+fn render_theming_tab(
+    shell: &EignaBotsShell,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let state = &shell.state;
+    let is_light = state.theme_mode == ThemeMode::Light;
+    let is_dark = state.theme_mode == ThemeMode::Dark;
+    let has_session_cookie = shell.secrets.eigna_session_cookie().is_some();
+    let has_live_org_theme = state.org_brand_theme.is_some();
+    let use_brand = state.use_org_brand_theme;
+    let org_name = if state.company.trim().is_empty() {
+        "Workspace".to_string()
+    } else {
+        state.company.clone()
+    };
+
+    let primary_rgb = parse_hex_rgb(&state.theming_draft.primary);
+    let accent_rgb = parse_hex_rgb(&state.theming_draft.accent);
+    let bg_rgb = parse_hex_rgb(&state.theming_draft.bg);
+    let all_valid = primary_rgb.is_some() && accent_rgb.is_some() && bg_rgb.is_some();
+
+    let live_palette = if all_valid {
+        Some(BrandThemePalette {
+            primary: state.theming_draft.primary.clone(),
+            accent: state.theming_draft.accent.clone(),
+            bg: state.theming_draft.bg.clone(),
+        })
+    } else {
+        state.org_brand_theme.clone()
+    };
+    let preview_theme = EignaBotsTheme::for_mode_and_brand(
+        state.theme_mode,
+        if use_brand {
+            live_palette.as_ref()
+        } else {
+            None
+        },
+    );
+
+    let cta_ratio = wcag_contrast_ratio(
+        rgba_to_u8(preview_theme.accent),
+        rgba_to_u8(preview_theme.accent_ink),
+    );
+    let text_ratio = wcag_contrast_ratio(
+        rgba_to_u8(preview_theme.canvas),
+        rgba_to_u8(preview_theme.ink),
+    );
+    let wcag_pass = cta_ratio >= 4.5 && text_ratio >= 4.5;
+
+    let swatch_tile = |label: &'static str, hex: &str, parsed: Option<(u8, u8, u8)>| {
+        let fill = parsed
+            .map(|(r, g, b)| rgba_from_u8(r, g, b))
+            .unwrap_or(theme.surface_3);
+        let ink = parsed
+            .map(|rgb| {
+                let (r, g, b) = best_contrast_ink(rgb);
+                rgba_from_u8(r, g, b)
+            })
+            .unwrap_or(theme.muted);
+        div()
+            .flex_1()
+            .min_w(px(140.0))
+            .h(px(56.0))
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .bg(fill)
+            .border_1()
+            .border_color(theme.line_strong)
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ink)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .font_family(crate::theme::ui_mono_font_family())
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ink)
+                    .child(hex.to_string()),
+            )
+    };
+
+    let hex_input_col =
+        |label: &'static str,
+         hint: &'static str,
+         parsed: Option<(u8, u8, u8)>,
+         input: gpui::Entity<crate::text_input::TextInput>| {
+            let swatch = parsed
+                .map(|(r, g, b)| rgba_from_u8(r, g, b))
+                .unwrap_or(theme.danger_bg);
+            div()
+                .flex_1()
+                .min_w(px(180.0))
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(if parsed.is_some() {
+                                    theme.muted
+                                } else {
+                                    theme.danger_ink
+                                })
+                                .child(if parsed.is_some() {
+                                    hint
+                                } else {
+                                    "Use #RRGGBB"
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .size(px(30.0))
+                                .flex_shrink_0()
+                                .rounded_md()
+                                .bg(swatch)
+                                .border_1()
+                                .border_color(if parsed.is_some() {
+                                    theme.line_strong
+                                } else {
+                                    theme.danger_ink
+                                }),
+                        )
+                        .child(div().flex_1().min_w_0().child(input)),
+                )
+        };
+
+    let (status_label, status_bg, status_ink) = if state.theming_loading {
+        ("Syncing…", theme.info_bg, theme.info_ink)
+    } else if has_live_org_theme {
+        ("Live org theme", theme.ok_bg, theme.ok_ink)
+    } else {
+        ("Default Eigna theme", theme.sunk, theme.soft)
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        // Header + appearance controls card
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3p5()
+                .p_5()
+                .rounded_xl()
+                .bg(theme.surface_1)
+                .border_1()
+                .border_color(theme.line)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink)
+                                        .child("Theming"),
+                                )
+                                .child(
+                                    div()
+                                        .px_2p5()
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(theme.surface_2)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .child(org_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .px_2p5()
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(status_bg)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(status_ink)
+                                        .child(status_label),
+                                ),
+                        )
+                        .when(has_session_cookie, |el| {
+                            el.child(
+                                div()
+                                    .id("theming-refresh-btn")
+                                    .px_3()
+                                    .py(px(5.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.surface_2)
+                                    .border_1()
+                                    .border_color(theme.line_strong)
+                                    .hover(|s| s.bg(theme.surface_3))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.ink)
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.trigger_fetch_org_brand_theme(cx);
+                                    }))
+                                    .child(if state.theming_loading {
+                                        "Syncing…"
+                                    } else {
+                                        "Refresh"
+                                    }),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .line_height(px(18.0))
+                        .text_color(theme.soft)
+                        .child("Match Eigna Bots to your organization's brand palette. Changes save directly to your workspace and stay in sync with app.eigna.ai."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_3()
+                        .pt_2p5()
+                        .border_t_1()
+                        .border_color(theme.hairline_subtle)
+                        // Light / Dark appearance toggle
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.soft)
+                                        .child("Appearance"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .p(px(2.0))
+                                        .rounded_full()
+                                        .bg(theme.surface_2)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .child(
+                                            div()
+                                                .id("theming-mode-light")
+                                                .px_3()
+                                                .py(px(4.0))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(if is_light {
+                                                    theme.accent
+                                                } else {
+                                                    theme.surface_2
+                                                })
+                                                .text_color(if is_light {
+                                                    theme.accent_ink
+                                                } else {
+                                                    theme.soft
+                                                })
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.set_theme_mode(ThemeMode::Light, cx);
+                                                }))
+                                                .child("Light"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("theming-mode-dark")
+                                                .px_3()
+                                                .py(px(4.0))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(if is_dark {
+                                                    theme.accent
+                                                } else {
+                                                    theme.surface_2
+                                                })
+                                                .text_color(if is_dark {
+                                                    theme.accent_ink
+                                                } else {
+                                                    theme.soft
+                                                })
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.set_theme_mode(ThemeMode::Dark, cx);
+                                                }))
+                                                .child("Dark"),
+                                        ),
+                                ),
+                        )
+                        // Apply company brand theme toggle
+                        .child(
+                            div()
+                                .id("theming-toggle-brand")
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py(px(5.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if use_brand {
+                                    theme.info_bg
+                                } else {
+                                    theme.surface_2
+                                })
+                                .border_1()
+                                .border_color(if use_brand {
+                                    theme.info_ink
+                                } else {
+                                    theme.line
+                                })
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.state.use_org_brand_theme =
+                                        !this.state.use_org_brand_theme;
+                                    this.sync_brand_theme_global(cx);
+                                    this.persist_state();
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .size(px(8.0))
+                                        .rounded_full()
+                                        .bg(if use_brand {
+                                            theme.info_ink
+                                        } else {
+                                            theme.muted
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if use_brand {
+                                            theme.info_ink
+                                        } else {
+                                            theme.soft
+                                        })
+                                        .child(if use_brand {
+                                            "Apply company brand theme · On"
+                                        } else {
+                                            "Apply company brand theme · Off"
+                                        }),
+                                ),
+                        ),
+                ),
+        )
+        // Brand palette editor + live preview card
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .p_5()
+                .rounded_xl()
+                .bg(theme.surface_1)
+                .border_1()
+                .border_color(theme.line)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(14.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child("Brand palette"),
+                        )
+                        .child(
+                            div()
+                                .px_2p5()
+                                .py(px(2.5))
+                                .rounded_full()
+                                .bg(if wcag_pass {
+                                    theme.ok_bg
+                                } else {
+                                    theme.warn_bg
+                                })
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if wcag_pass {
+                                    theme.ok_ink
+                                } else {
+                                    theme.warn_ink
+                                })
+                                .child(format!(
+                                    "WCAG {} · CTA {:.1}:1 · Text {:.1}:1",
+                                    if wcag_pass { "AA" } else { "Check" },
+                                    cta_ratio,
+                                    text_ratio
+                                )),
+                        ),
+                )
+                // 3-color live swatch preview strip
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2p5()
+                        .child(swatch_tile(
+                            "Primary",
+                            &state.theming_draft.primary,
+                            primary_rgb,
+                        ))
+                        .child(swatch_tile(
+                            "Accent",
+                            &state.theming_draft.accent,
+                            accent_rgb,
+                        ))
+                        .child(swatch_tile(
+                            "Background",
+                            &state.theming_draft.bg,
+                            bg_rgb,
+                        )),
+                )
+                // Mini live UI preview card
+                .child(
+                    div()
+                        .p_3p5()
+                        .rounded_xl()
+                        .bg(preview_theme.canvas)
+                        .border_1()
+                        .border_color(preview_theme.line_strong)
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .size(px(22.0))
+                                                .rounded_full()
+                                                .bg(preview_theme.accent)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    svg()
+                                                        .path("icons/sparkles.svg")
+                                                        .size(px(12.0))
+                                                        .text_color(preview_theme.accent_ink),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(preview_theme.ink)
+                                                .child(format!("{org_name} · Live preview")),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.5))
+                                                .rounded_full()
+                                                .bg(preview_theme.info_bg)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(preview_theme.info_ink)
+                                                .child("Active Bot"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px_3()
+                                        .py(px(4.5))
+                                        .rounded_full()
+                                        .bg(preview_theme.accent)
+                                        .text_color(preview_theme.accent_ink)
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Create Bot"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded_lg()
+                                .bg(preview_theme.surface_1)
+                                .border_1()
+                                .border_color(preview_theme.line)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(preview_theme.soft)
+                                        .child("Surfaces, borders, active chips, and primary actions adapt with automatic AA text contrast."),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_md()
+                                        .bg(preview_theme.surface_2)
+                                        .border_1()
+                                        .border_color(preview_theme.line_strong)
+                                        .font_family(crate::theme::ui_mono_font_family())
+                                        .text_size(px(10.5))
+                                        .text_color(preview_theme.ink)
+                                        .child(if is_dark { "Dark" } else { "Light" }),
+                                ),
+                        ),
+                )
+                // 3 editable #RRGGBB hex inputs
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(hex_input_col(
+                            "Primary",
+                            "Brand surface tint",
+                            primary_rgb,
+                            shell.theming_primary_input.clone(),
+                        ))
+                        .child(hex_input_col(
+                            "Accent",
+                            "Actions & focus",
+                            accent_rgb,
+                            shell.theming_accent_input.clone(),
+                        ))
+                        .child(hex_input_col(
+                            "Background",
+                            "Light mode canvas",
+                            bg_rgb,
+                            shell.theming_bg_input.clone(),
+                        )),
+                )
+                // Status / error banners
+                .when_some(state.theming_error.clone(), |el, err| {
+                    el.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(theme.danger_bg)
+                            .border_1()
+                            .border_color(theme.danger_ink)
+                            .text_xs()
+                            .text_color(theme.danger_ink)
+                            .child(err),
+                    )
+                })
+                .when_some(state.theming_notice.clone(), |el, msg| {
+                    el.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(theme.ok_bg)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.ok_ink)
+                            .child(msg),
+                    )
+                })
+                // Footer actions
+                .child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.hairline_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.muted)
+                                .child(if has_session_cookie {
+                                    "Workspace admins can save or reset the organization theme."
+                                } else {
+                                    "Sign in to Eigna to save or sync organization theming."
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("theming-reset-default")
+                                        .px_3p5()
+                                        .py(px(6.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.surface_2)
+                                        .border_1()
+                                        .border_color(theme.line_strong)
+                                        .hover(|s| s.bg(theme.surface_3))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.trigger_reset_org_brand_theme(cx);
+                                        }))
+                                        .child("Reset to Eigna default"),
+                                )
+                                .child(
+                                    div()
+                                        .id("theming-save-btn")
+                                        .px_4()
+                                        .py(px(6.0))
+                                        .rounded_full()
+                                        .when(
+                                            all_valid && !state.theming_saving,
+                                            |b| b.cursor_pointer(),
+                                        )
+                                        .bg(if all_valid && !state.theming_saving {
+                                            theme.accent
+                                        } else {
+                                            theme.surface_2
+                                        })
+                                        .text_color(if all_valid && !state.theming_saving {
+                                            theme.accent_ink
+                                        } else {
+                                            theme.muted
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            if all_valid && !this.state.theming_saving {
+                                                this.trigger_save_org_brand_theme(cx);
+                                            }
+                                        }))
+                                        .child(if state.theming_saving {
+                                            "Saving…"
+                                        } else {
+                                            "Save theme"
+                                        }),
+                                ),
+                        ),
+                ),
         )
         .into_any_element()
 }

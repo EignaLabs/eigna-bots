@@ -5,9 +5,10 @@
 //! optional remote SSH Docker host (for example an owned DGX Spark workstation).
 
 use crate::local_detect::{enriched_path_env, resolve_command_path};
-use crate::storage::default_config_dir;
+use crate::storage::{bot_workspace_dir, default_config_dir, validate_vault_secret_key};
 use eigna_protocol::EignaUri;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -253,16 +254,38 @@ pub fn build_wake_create_args(workspaces_host_dir: Option<&str>, image: &str) ->
 /// Builds the Docker/Podman arguments to execute a command inside a Bot's workspace
 /// on the shared container.
 pub fn build_coworker_exec_args(coworker_id: &str, command: &str) -> Result<Vec<String>, String> {
+    build_coworker_exec_args_with_env(coworker_id, command, &[])
+}
+
+/// Builds Docker/Podman `exec` arguments forwarding validated environment variable keys (`-e KEY`)
+/// so secret values flow through child process environment rather than CLI argv.
+pub fn build_coworker_exec_args_with_env(
+    coworker_id: &str,
+    command: &str,
+    env_keys: &[&str],
+) -> Result<Vec<String>, String> {
     let workdir = coworker_workspace_path(coworker_id)?;
-    Ok(vec![
-        "exec".to_string(),
-        "-w".to_string(),
-        workdir,
-        SHARED_VM_CONTAINER_NAME.to_string(),
-        "sh".to_string(),
-        "-lc".to_string(),
-        command.to_string(),
-    ])
+    let mut args = vec!["exec".to_string(), "-w".to_string(), workdir];
+    for key in env_keys {
+        if let Ok(valid) = validate_vault_secret_key(key) {
+            args.push("-e".to_string());
+            args.push(valid);
+        }
+    }
+    args.push(SHARED_VM_CONTAINER_NAME.to_string());
+    args.push("sh".to_string());
+    args.push("-lc".to_string());
+    args.push(command.to_string());
+    Ok(args)
+}
+
+/// Injects validated per-user Vault secrets into a spawned local child [`Command`] via `cmd.env`.
+pub fn apply_vault_env_to_command(cmd: &mut Command, vault_secrets: &BTreeMap<String, String>) {
+    for (k, v) in vault_secrets {
+        if let Ok(valid_key) = validate_vault_secret_key(k) {
+            cmd.env(valid_key, v);
+        }
+    }
 }
 
 /// Builds the concrete OS command and argument vector for either local Docker/Podman
@@ -330,6 +353,14 @@ fn default_local_workspaces_dir(config: &SharedVmConfig) -> PathBuf {
 }
 
 fn run_vm_command(config: &SharedVmConfig, docker_args: &[String]) -> Result<String, String> {
+    run_vm_command_with_env(config, docker_args, &BTreeMap::new())
+}
+
+fn run_vm_command_with_env(
+    config: &SharedVmConfig,
+    docker_args: &[String],
+    vault_secrets: &BTreeMap<String, String>,
+) -> Result<String, String> {
     let local = if config
         .remote_ssh_host
         .as_deref()
@@ -350,12 +381,14 @@ fn run_vm_command(config: &SharedVmConfig, docker_args: &[String]) -> Result<Str
         program
     };
 
-    let mut child = Command::new(&bin)
-        .args(&argv)
+    let mut cmd = Command::new(&bin);
+    cmd.args(&argv)
         .env("PATH", enriched_path_env())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_vault_env_to_command(&mut cmd, vault_secrets);
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed starting VM runtime command: {e}"))?;
 
@@ -614,9 +647,117 @@ pub fn exec_in_shared_vm(
     coworker_id: &str,
     command: &str,
 ) -> Result<String, String> {
+    exec_in_shared_vm_with_env(config, coworker_id, command, &BTreeMap::new())
+}
+
+/// Runs a bounded command inside `/workspace/<coworker_id>` on the single shared VM,
+/// forwarding validated User Vault secret keys into the container environment.
+pub fn exec_in_shared_vm_with_env(
+    config: &SharedVmConfig,
+    coworker_id: &str,
+    command: &str,
+    vault_secrets: &BTreeMap<String, String>,
+) -> Result<String, String> {
     let _ = ensure_coworker_workspace(config, coworker_id)?;
-    let args = build_coworker_exec_args(coworker_id, command)?;
-    run_vm_command(config, &args)
+    let is_remote = config
+        .remote_ssh_host
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let keys: Vec<&str> = if is_remote {
+        Vec::new()
+    } else {
+        vault_secrets.keys().map(String::as_str).collect()
+    };
+    let args = build_coworker_exec_args_with_env(coworker_id, command, &keys)?;
+    run_vm_command_with_env(config, &args, vault_secrets)
+}
+
+/// Runs a bounded shell command inside a Local Bot's workspace directory (`~/.config/eigna/workspaces/<bot_id>`)
+/// with all validated per-user Vault secrets injected as environment variables (`cmd.envs`).
+pub fn run_local_bot_command_with_env(
+    bot_id: &str,
+    command: &str,
+    vault_secrets: &BTreeMap<String, String>,
+) -> Result<crate::cloud_vms::CloudVmTerminalResponse, String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err("Terminal command must not be empty.".into());
+    }
+    let workdir = bot_workspace_dir(bot_id)?;
+    fs::create_dir_all(&workdir)
+        .map_err(|e| format!("Failed preparing Bot workspace {}: {e}", workdir.display()))?;
+    run_shell_in_dir_with_env(&workdir, trimmed, vault_secrets)
+}
+
+/// Executes a bounded shell command inside `workdir` with validated User Vault secrets injected.
+pub fn run_shell_in_dir_with_env(
+    workdir: &std::path::Path,
+    command: &str,
+    vault_secrets: &BTreeMap<String, String>,
+) -> Result<crate::cloud_vms::CloudVmTerminalResponse, String> {
+    let started = Instant::now();
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    };
+    #[cfg(not(target_os = "windows"))]
+    let mut cmd = {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-lc", command]);
+        c
+    };
+    cmd.current_dir(workdir)
+        .env("PATH", enriched_path_env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_vault_env_to_command(&mut cmd, vault_secrets);
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed starting local terminal command: {e}"))?;
+    let deadline = Instant::now() + Duration::from_secs(EXEC_TIMEOUT_SECS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "Local terminal command timed out after {EXEC_TIMEOUT_SECS}s."
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("Error waiting for local command: {e}"));
+            }
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed reading local command output: {e}"))?;
+    let stdout = truncate_utf8_output(
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        MAX_EXEC_OUTPUT_BYTES,
+    );
+    let stderr = truncate_utf8_output(
+        String::from_utf8_lossy(&output.stderr).to_string(),
+        MAX_EXEC_OUTPUT_BYTES,
+    );
+    Ok(crate::cloud_vms::CloudVmTerminalResponse {
+        stdout,
+        stderr,
+        exit_code: output.status.code().unwrap_or(1),
+        cwd: workdir.display().to_string(),
+        duration_ms: started.elapsed().as_millis() as u64,
+        vm: None,
+    })
 }
 
 /// Puts the shared VM to sleep (`docker stop eigna-bots-shared-vm`) preserving workspace data.
@@ -750,5 +891,34 @@ mod tests {
         assert!(!clean.contains("docker.sock"));
         assert!(!clean.contains("/Users/"));
         assert!(clean.contains("Local VM runtime is not running"));
+    }
+
+    #[test]
+    fn injects_user_vault_secrets_into_local_bot_shell_and_docker_exec_keys() {
+        let mut secrets = BTreeMap::new();
+        secrets.insert("EIGNA_TEST_VAULT_TOKEN".into(), "vault_tok_7719".into());
+        secrets.insert("INVALID-KEY$".into(), "ignored".into());
+
+        // Docker exec args carry only validated key names via `-e KEY`, never secret values.
+        let args =
+            build_coworker_exec_args_with_env("cw-coding", "env", &["EIGNA_TEST_VAULT_TOKEN"])
+                .unwrap();
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-e", "EIGNA_TEST_VAULT_TOKEN"]));
+        assert!(!args.iter().any(|a| a.contains("vault_tok_7719")));
+
+        // Local workspace shell execution receives injected env vars directly.
+        let tmp =
+            std::env::temp_dir().join(format!("eigna-local-vault-env-{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp);
+        #[cfg(target_os = "windows")]
+        let cmd = "echo %EIGNA_TEST_VAULT_TOKEN%";
+        #[cfg(not(target_os = "windows"))]
+        let cmd = "printf '%s' \"$EIGNA_TEST_VAULT_TOKEN\"";
+        let res = run_shell_in_dir_with_env(&tmp, cmd, &secrets).unwrap();
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(res.stdout.trim(), "vault_tok_7719");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

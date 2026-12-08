@@ -1,5 +1,5 @@
 use crate::api::{CoWorker, DEFAULT_EIGNA_MODEL_ID};
-use crate::avatar::{embedded_image_for, outfit_by_id, outfits};
+use crate::avatar::{embedded_image_for, image_for_custom_or_outfit, outfit_by_id, outfits};
 use crate::bot_spawner::{
     build_forge_recommendation_with_harnesses, build_queued_specialist_model_item, SpawnDecision,
     SpecialistModelCreationRequest, TRAINING_METHOD_OWN_WEIGHTS,
@@ -11,9 +11,370 @@ use crate::state::{
     EIGNA_ACCOUNT_ENGINE_ID,
 };
 use crate::storage::SecretStore;
+use crate::text_input::TextInput;
 use crate::theme::EignaBotsTheme;
 use crate::views::shell::EignaBotsShell;
-use gpui::{div, img, prelude::*, px, AnyElement, Context, FontWeight, ObjectFit, SharedString};
+use gpui::{
+    div, img, point, prelude::*, px, svg, AnyElement, Context, Entity, FontWeight, ObjectFit,
+    ScrollHandle, SharedString,
+};
+
+/// Clamps horizontal carousel scroll offset when nudged by `<` (`+step`) or `>` (`-step`).
+pub fn nudge_carousel_scroll_x(cur_x: f32, max_x: f32, delta_x: f32) -> f32 {
+    let bound = max_x.max(0.0);
+    (cur_x + delta_x).clamp(-bound, 0.0)
+}
+
+/// Concise summary displayed on the collapsed `Advanced` dropdown row in `New Bot`.
+pub fn forge_advanced_summary(state: &AppState) -> String {
+    let model_label = match &state.forge_binding_choice {
+        ForgeBindingChoice::AutoRouter => "Auto model".to_string(),
+        ForgeBindingChoice::EignaPrivate { model_id: None } => "Eigna model".to_string(),
+        ForgeBindingChoice::EignaPrivate {
+            model_id: Some(mid),
+        } => state
+            .models
+            .iter()
+            .find(|m| m.id == *mid)
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| mid.clone()),
+        ForgeBindingChoice::EngineAccount(acc_id) => state
+            .engine_accounts
+            .iter()
+            .find(|a| a.id == *acc_id)
+            .map(|a| a.label.clone())
+            .unwrap_or_else(|| "Custom harness".to_string()),
+        ForgeBindingChoice::EngineModel { model_id, .. } => model_id.clone(),
+        ForgeBindingChoice::InlineProvider(kind) => forge_cloud_label(*kind).to_string(),
+    };
+    format!("{model_label} · Instructions · Harnesses")
+}
+
+/// Target mode for the shared horizontal Look carousel (used by both `New Bot` and `Edit Bot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookCarouselTarget {
+    Forge,
+    EditBot,
+}
+
+/// Renders the shared single-row horizontal Look carousel (`<` arrow, `"Prompt yours"` tile +
+/// all 10 built-in looks `Figure`..`Twin`, `>` arrow) plus the compact inline AI avatar prompt
+/// row when `"Prompt yours"` is active.
+#[allow(clippy::too_many_arguments)]
+pub fn render_look_carousel(
+    target: LookCarouselTarget,
+    selected_outfit_id: &str,
+    custom_avatar_b64: Option<&str>,
+    prompt_yours_open: bool,
+    generating: bool,
+    avatar_error: Option<&str>,
+    prompt_input: Entity<TextInput>,
+    scroll_handle: ScrollHandle,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let prefix = match target {
+        LookCarouselTarget::Forge => "forge",
+        LookCarouselTarget::EditBot => "edit-bot",
+    };
+    let selected_outfit = outfit_by_id(selected_outfit_id);
+    let custom_active = prompt_yours_open || custom_avatar_b64.is_some();
+
+    let mut tiles: Vec<AnyElement> = Vec::with_capacity(outfits().len() + 1);
+
+    // Special "Prompt yours" AI avatar tile right inside the horizontal carousel
+    let prompt_thumb: AnyElement = if let Some(b64) = custom_avatar_b64 {
+        img(image_for_custom_or_outfit(&selected_outfit.id, Some(b64)))
+            .size(px(26.0))
+            .rounded_full()
+            .object_fit(ObjectFit::Cover)
+            .into_any_element()
+    } else {
+        div()
+            .size(px(26.0))
+            .flex_shrink_0()
+            .rounded_full()
+            .bg(if custom_active {
+                theme.canvas
+            } else {
+                theme.surface_3
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                svg()
+                    .path("icons/sparkles.svg")
+                    .size(px(13.5))
+                    .text_color(if custom_active { theme.ink } else { theme.soft }),
+            )
+            .into_any_element()
+    };
+
+    tiles.push(
+        div()
+            .id(SharedString::from(format!("{prefix}-look-prompt-yours")))
+            .flex_shrink_0()
+            .px_2p5()
+            .py_1p5()
+            .rounded_full()
+            .cursor_pointer()
+            .bg(if custom_active {
+                theme.accent
+            } else {
+                theme.surface_2
+            })
+            .border_1()
+            .border_color(if custom_active {
+                theme.accent
+            } else {
+                theme.line_strong
+            })
+            .text_color(if custom_active {
+                theme.accent_ink
+            } else {
+                theme.ink
+            })
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .whitespace_nowrap()
+            .on_click(cx.listener(move |this, _ev, window, cx| {
+                match target {
+                    LookCarouselTarget::Forge => {
+                        this.state.forge_prompt_yours_open = true;
+                        this.state.forge_avatar_error = None;
+                        this.forge_avatar_prompt_input.read(cx).focus(window);
+                    }
+                    LookCarouselTarget::EditBot => {
+                        this.state.edit_bot_prompt_yours_open = true;
+                        this.state.edit_bot_avatar_error = None;
+                        this.edit_bot_avatar_prompt_input.read(cx).focus(window);
+                    }
+                }
+                cx.notify();
+            }))
+            .child(prompt_thumb)
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .whitespace_nowrap()
+                    .child("Prompt yours"),
+            )
+            .into_any_element(),
+    );
+
+    for o in outfits() {
+        let active = !custom_active && o.id == selected_outfit.id;
+        let oid = o.id.clone();
+        tiles.push(
+            div()
+                .id(SharedString::from(format!("{prefix}-outfit-{}", o.id)))
+                .flex_shrink_0()
+                .px_2p5()
+                .py_1p5()
+                .rounded_full()
+                .cursor_pointer()
+                .bg(if active { theme.accent } else { theme.surface })
+                .border_1()
+                .border_color(if active { theme.accent } else { theme.line })
+                .text_color(if active { theme.accent_ink } else { theme.ink })
+                .hover(|s| {
+                    if active {
+                        s
+                    } else {
+                        s.bg(theme.surface_3).border_color(theme.line_strong)
+                    }
+                })
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .whitespace_nowrap()
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    match target {
+                        LookCarouselTarget::Forge => {
+                            this.state.forge_selected_outfit = oid.clone();
+                            this.state.forge_prompt_yours_open = false;
+                            this.state.forge_custom_avatar_b64 = None;
+                            this.state.forge_avatar_error = None;
+                        }
+                        LookCarouselTarget::EditBot => {
+                            this.state.edit_bot_selected_outfit = oid.clone();
+                            this.state.edit_bot_prompt_yours_open = false;
+                            this.state.edit_bot_custom_avatar_b64 = None;
+                            this.state.edit_bot_avatar_error = None;
+                        }
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    img(embedded_image_for(&o.id))
+                        .size(px(26.0))
+                        .rounded_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .whitespace_nowrap()
+                        .child(o.name.clone()),
+                )
+                .into_any_element(),
+        );
+    }
+
+    let left_scroll = scroll_handle.clone();
+    let right_scroll = scroll_handle.clone();
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_2()
+        // Single-row horizontal scrollable carousel with crisp < / > arrow buttons
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{prefix}-carousel-prev")))
+                        .size(px(28.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(theme.surface_2)
+                        .border_1()
+                        .border_color(theme.line)
+                        .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(move |_this, _ev, _window, cx| {
+                            let cur = left_scroll.offset();
+                            let max_x = f32::from(left_scroll.max_offset().width);
+                            let next_x = nudge_carousel_scroll_x(f32::from(cur.x), max_x, 220.0);
+                            left_scroll.set_offset(point(px(next_x), cur.y));
+                            cx.notify();
+                        }))
+                        .child(
+                            svg()
+                                .path("icons/chevron-left.svg")
+                                .size(px(14.0))
+                                .text_color(theme.ink),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{prefix}-look-carousel-scroll")))
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_x_scroll()
+                        .track_scroll(&scroll_handle)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .py(px(2.0))
+                                .children(tiles),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{prefix}-carousel-next")))
+                        .size(px(28.0))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(theme.surface_2)
+                        .border_1()
+                        .border_color(theme.line)
+                        .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_click(cx.listener(move |_this, _ev, _window, cx| {
+                            let cur = right_scroll.offset();
+                            let max_x = f32::from(right_scroll.max_offset().width);
+                            let next_x = nudge_carousel_scroll_x(f32::from(cur.x), max_x, -220.0);
+                            right_scroll.set_offset(point(px(next_x), cur.y));
+                            cx.notify();
+                        }))
+                        .child(
+                            svg()
+                                .path("icons/chevron-right.svg")
+                                .size(px(14.0))
+                                .text_color(theme.ink),
+                        ),
+                ),
+        )
+        // Compact inline "Prompt yours" row when selected
+        .when(prompt_yours_open, |col| {
+            let err_owned = avatar_error.map(str::to_string);
+            col.child(
+                div()
+                    .w_full()
+                    .p_2p5()
+                    .rounded_xl()
+                    .bg(theme.sunk)
+                    .border_1()
+                    .border_color(theme.line)
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(prompt_input))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("{prefix}-generate-avatar-btn")))
+                                    .flex_shrink_0()
+                                    .px_3p5()
+                                    .py(px(6.5))
+                                    .rounded_full()
+                                    .when(!generating, |b| b.cursor_pointer())
+                                    .when(generating, |b| b.opacity(0.65))
+                                    .bg(theme.accent)
+                                    .text_color(theme.accent_ink)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .whitespace_nowrap()
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        if !generating {
+                                            this.trigger_generate_bot_avatar(target, cx);
+                                        }
+                                    }))
+                                    .child(if generating {
+                                        "Generating…"
+                                    } else {
+                                        "Generate"
+                                    }),
+                            ),
+                    )
+                    .when_some(err_owned, |box_el, err| {
+                        box_el.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.danger_ink)
+                                .child(err),
+                        )
+                    }),
+            )
+        })
+        .into_any_element()
+}
 
 pub const FORGE_LOCAL_SUBSCRIPTIONS: [EngineKind; 5] = [
     EngineKind::ClaudeCode,
@@ -360,6 +721,7 @@ pub fn forge_coworker_with_binding(
         responsibilities: vec![instructions.clone()],
         ownerless: false,
         outfit_id: Some(outfit.id.clone()),
+        custom_avatar_b64: state.forge_custom_avatar_b64.clone(),
         system_prompt: Some(instructions),
         model_id: None,
         harness_id: None,
@@ -371,6 +733,10 @@ pub fn forge_coworker_with_binding(
         is_orchestrator: false,
         pinned: true,
     };
+    state.forge_custom_avatar_b64 = None;
+    state.forge_prompt_yours_open = false;
+    state.forge_avatar_error = None;
+    state.forge_advanced_open = false;
     state.coworkers.push(coworker.clone());
     state.sync_cloud_quota_counts();
     state.refresh_local_device_hosted_bots();
@@ -643,42 +1009,29 @@ pub fn render_forge(
             .into_any_element()
     });
 
-    let outfit_cards: Vec<_> = outfits()
-        .iter()
-        .map(|o| {
-            let active = o.id == selected_outfit.id;
-            let oid = o.id.clone();
-            div()
-                .id(SharedString::from(format!("forge-outfit-{}", o.id)))
-                .px_2p5()
-                .py_1p5()
-                .rounded_full()
-                .cursor_pointer()
-                .bg(if active { theme.accent } else { theme.surface })
-                .border_1()
-                .border_color(if active { theme.accent } else { theme.line })
-                .text_color(if active { theme.accent_ink } else { theme.ink })
-                .flex()
-                .items_center()
-                .gap_2()
-                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                    this.state.forge_selected_outfit = oid.clone();
-                    cx.notify();
-                }))
-                .child(
-                    img(embedded_image_for(&o.id))
-                        .size(px(26.0))
-                        .rounded_full()
-                        .object_fit(ObjectFit::Cover),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(o.name.clone()),
-                )
-        })
-        .collect();
+    let look_carousel = render_look_carousel(
+        LookCarouselTarget::Forge,
+        &selected_outfit.id,
+        state.forge_custom_avatar_b64.as_deref(),
+        state.forge_prompt_yours_open,
+        state.forge_avatar_generating,
+        state.forge_avatar_error.as_deref(),
+        shell.forge_avatar_prompt_input.clone(),
+        shell.forge_carousel_scroll.clone(),
+        theme,
+        cx,
+    );
+    let preview_image = image_for_custom_or_outfit(
+        &selected_outfit.id,
+        state.forge_custom_avatar_b64.as_deref(),
+    );
+    let preview_label = if state.forge_custom_avatar_b64.is_some() {
+        "Custom".to_string()
+    } else {
+        selected_outfit.name.clone()
+    };
+    let advanced_open = state.forge_advanced_open;
+    let advanced_summary = forge_advanced_summary(state);
 
     // Group A: Routing
     let auto_active = matches!(state.forge_binding_choice, ForgeBindingChoice::AutoRouter);
@@ -1260,11 +1613,11 @@ pub fn render_forge(
                                 .child("Pick a look, a role, and a model."),
                         ),
                 )
-                // Look selector
+                // Look selector (Preview tile + single-row horizontal carousel with "Prompt yours")
                 .child(
                     div()
                         .flex()
-                        .items_center()
+                        .items_start()
                         .gap_4()
                         .p_3p5()
                         .rounded(px(16.0))
@@ -1286,7 +1639,7 @@ pub fn render_forge(
                                         .border_1()
                                         .border_color(theme.line)
                                         .child(
-                                            img(embedded_image_for(&selected_outfit.id))
+                                            img(preview_image)
                                                 .size_full()
                                                 .rounded(px(14.0))
                                                 .object_fit(ObjectFit::Cover),
@@ -1297,7 +1650,7 @@ pub fn render_forge(
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.soft)
-                                        .child(selected_outfit.name.clone()),
+                                        .child(preview_label),
                                 ),
                         )
                         .child(
@@ -1306,7 +1659,7 @@ pub fn render_forge(
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
-                                .gap_1p5()
+                                .gap_2()
                                 .child(
                                     div()
                                         .text_size(px(13.0))
@@ -1314,10 +1667,10 @@ pub fn render_forge(
                                         .text_color(theme.ink)
                                         .child("Look"),
                                 )
-                                .child(div().flex().flex_wrap().gap_1p5().children(outfit_cards)),
+                                .child(look_carousel),
                         ),
                 )
-                // Details & Model
+                // Details, Runtime, Collapsible Advanced, Create Bot
                 .child(
                     div()
                         .p_4()
@@ -1327,7 +1680,7 @@ pub fn render_forge(
                         .border_color(theme.line)
                         .flex()
                         .flex_col()
-                        .gap_2p5()
+                        .gap_3()
                         .child(
                             div()
                                 .flex()
@@ -1362,20 +1715,6 @@ pub fn render_forge(
                                         )
                                         .child(shell.forge_role_input.clone()),
                                 ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(theme.soft)
-                                        .child("Instructions"),
-                                )
-                                .child(shell.forge_instructions_input.clone()),
                         )
                         // Runtime selector: This computer · Free vs Eigna Cloud · Isolated VM
                         .child({
@@ -1643,104 +1982,230 @@ pub fn render_forge(
                                     )
                                 })
                         })
-                        // Model picker
+                        // Collapsible Advanced dropdown (collapsed by default)
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap_2p5()
+                                .gap_3()
                                 .pt_2p5()
                                 .border_t_1()
                                 .border_color(theme.line)
-                                .when_some(forge_recommendation_banner, |el, banner| el.child(banner))
                                 .child(
                                     div()
+                                        .id("forge-advanced-toggle")
+                                        .w_full()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_xl()
+                                        .cursor_pointer()
+                                        .bg(theme.sunk)
+                                        .border_1()
+                                        .border_color(if advanced_open {
+                                            theme.line_strong
+                                        } else {
+                                            theme.line
+                                        })
+                                        .hover(|s| s.border_color(theme.line_strong))
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_size(px(14.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.ink)
-                                                .child("Model"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted)
-                                                .child("Switch anytime"),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.muted)
-                                                .child("Routing"),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_start()
-                                                .flex_wrap()
-                                                .gap_2()
-                                                .children(group_a_pills),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.muted)
-                                                .child("Local harnesses"),
-                                        )
+                                        .gap_3()
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.state.forge_advanced_open =
+                                                !this.state.forge_advanced_open;
+                                            cx.notify();
+                                        }))
                                         .child(
                                             div()
                                                 .flex()
                                                 .items_center()
-                                                .flex_wrap()
                                                 .gap_2()
-                                                .children(group_b_cards),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(theme.muted)
-                                                .child("API keys"),
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(13.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.ink)
+                                                        .child("Advanced"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .px_2()
+                                                        .py(px(1.5))
+                                                        .rounded_full()
+                                                        .bg(theme.surface)
+                                                        .border_1()
+                                                        .border_color(theme.hairline_subtle)
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.muted)
+                                                        .child(advanced_summary),
+                                                ),
                                         )
                                         .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .flex_wrap()
-                                                .gap_2()
-                                                .children(group_c_pills),
+                                            svg()
+                                                .path(if advanced_open {
+                                                    "icons/chevron-up.svg"
+                                                } else {
+                                                    "icons/chevron-down.svg"
+                                                })
+                                                .size(px(15.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme.muted),
                                         ),
                                 )
-                                .when_some(inline_provider_panel, |el, panel| el.child(panel)),
+                                .when(advanced_open, |adv| {
+                                    adv.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_3()
+                                            .p_3p5()
+                                            .rounded_xl()
+                                            .bg(theme.surface_1)
+                                            .border_1()
+                                            .border_color(theme.hairline_subtle)
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme.soft)
+                                                            .child("Instructions"),
+                                                    )
+                                                    .child(shell.forge_instructions_input.clone()),
+                                            )
+                                            .when_some(
+                                                forge_recommendation_banner,
+                                                |el, banner| el.child(banner),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(theme.ink)
+                                                            .child("Model"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted)
+                                                            .child("Switch anytime"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme.muted)
+                                                            .child("Routing"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_start()
+                                                            .flex_wrap()
+                                                            .gap_2()
+                                                            .children(group_a_pills),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme.muted)
+                                                            .child("Local harnesses"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .flex_wrap()
+                                                            .gap_2()
+                                                            .children(group_b_cards),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme.muted)
+                                                            .child("API keys"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .flex_wrap()
+                                                            .gap_2()
+                                                            .children(group_c_pills),
+                                                    ),
+                                            )
+                                            .when_some(
+                                                inline_provider_panel,
+                                                |el, panel| el.child(panel),
+                                            )
+                                            .child(
+                                                div()
+                                                    .pt_1()
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .id("forge-open-harnesses-btn")
+                                                            .px_3p5()
+                                                            .py_1p5()
+                                                            .rounded_full()
+                                                            .cursor_pointer()
+                                                            .bg(theme.sunk)
+                                                            .border_1()
+                                                            .border_color(theme.line)
+                                                            .text_xs()
+                                                            .text_color(theme.soft)
+                                                            .hover(|s| s.text_color(theme.ink))
+                                                            .on_click(cx.listener(
+                                                                |this, _ev, _window, cx| {
+                                                                    this.state
+                                                                        .open_harnesses_settings();
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child("Harnesses in Settings"),
+                                                    ),
+                                            ),
+                                    )
+                                }),
                         )
                         .child(
                             div()
-                                .pt_2()
+                                .pt_1()
                                 .flex()
                                 .items_center()
                                 .gap_2()
@@ -1870,6 +2335,8 @@ pub fn render_forge(
                                             this.forge_role_input.update(cx, |i, cx| i.clear(cx));
                                             this.forge_instructions_input
                                                 .update(cx, |i, cx| i.clear(cx));
+                                            this.forge_avatar_prompt_input
+                                                .update(cx, |i, cx| i.clear(cx));
 
                                             this.state.status_banner =
                                                 Some(format!("Created {}.", created.name));
@@ -1881,25 +2348,6 @@ pub fn render_forge(
                                             );
                                         }))
                                         .child("Create Bot"),
-                                )
-                                .child(
-                                    div()
-                                        .id("forge-open-harnesses-btn")
-                                        .px_3p5()
-                                        .py_2()
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(theme.sunk)
-                                        .border_1()
-                                        .border_color(theme.line)
-                                        .text_xs()
-                                        .text_color(theme.soft)
-                                        .hover(|s| s.text_color(theme.ink))
-                                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                                            this.state.open_harnesses_settings();
-                                            cx.notify();
-                                        }))
-                                        .child("Harnesses in Settings"),
                                 ),
                         ),
                 ),
@@ -2071,5 +2519,32 @@ mod tests {
             state.display_coworker_binding_label(&cw_auto.id, false),
             "Auto"
         );
+    }
+
+    #[test]
+    fn forge_advanced_collapsed_by_default_carousel_clamps_and_custom_avatar_persists_on_created_bot(
+    ) {
+        let mut state = AppState::bootstrap();
+        assert!(!state.forge_advanced_open);
+        assert_eq!(
+            forge_advanced_summary(&state),
+            "Auto model · Instructions · Harnesses"
+        );
+
+        // Horizontal carousel scroll clamping works cleanly at both ends.
+        assert_eq!(nudge_carousel_scroll_x(0.0, 500.0, 220.0), 0.0);
+        assert_eq!(nudge_carousel_scroll_x(0.0, 500.0, -220.0), -220.0);
+        assert_eq!(nudge_carousel_scroll_x(-400.0, 500.0, -220.0), -500.0);
+        assert_eq!(nudge_carousel_scroll_x(-220.0, 500.0, 220.0), 0.0);
+
+        // Generated custom avatar carries into the created Bot and clears forge draft afterwards.
+        state.forge_advanced_open = true;
+        state.forge_prompt_yours_open = true;
+        state.forge_custom_avatar_b64 = Some("iVBORw0KGgo=".into());
+        let cw = forge_coworker_with_binding(&mut state, "Fox Architect", "Design", "");
+        assert_eq!(cw.custom_avatar_b64.as_deref(), Some("iVBORw0KGgo="));
+        assert_eq!(state.forge_custom_avatar_b64, None);
+        assert!(!state.forge_prompt_yours_open);
+        assert!(!state.forge_advanced_open);
     }
 }

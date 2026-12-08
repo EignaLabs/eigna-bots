@@ -1,6 +1,6 @@
 use crate::api::{
-    ApprovalItem, BotGroup, ChatMessage, CoWorker, ConversationSummary, EignaAccount, ModelItem,
-    PluginItem,
+    ApprovalItem, BotGroup, BrandThemePalette, ChatMessage, CoWorker, ConversationSummary,
+    EignaAccount, ModelItem, PluginItem,
 };
 use crate::devices::WorkspaceDevice;
 use crate::engines::{AgentEngineBinding, EngineAccount};
@@ -16,7 +16,7 @@ use crate::theme::{ThemeMode, UiFontFamily};
 use crate::vm_runtime::SharedVmConfig;
 use eigna_sandboxd::QuotaState;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -99,6 +99,10 @@ pub struct PersistedAppState {
     pub deleted_bot_ids: Vec<String>,
     #[serde(default)]
     pub deleted_group_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_brand_theme: Option<BrandThemePalette>,
+    #[serde(default = "default_true")]
+    pub use_org_brand_theme: bool,
 }
 
 fn default_schema_version() -> u32 {
@@ -185,10 +189,66 @@ impl PluginSecretRecord {
     }
 }
 
-/// API keys, session credentials, offline workspace admin entitlement receipt, plugin tokens, and
-/// local routing policy memory sealed in `~/.config/eigna-bots/vault.pqc.json`
-/// (`eigna-envelope-v1`, mode `0600`). Never serialized into `state.json` or `state.pqc.json` and
-/// never logged.
+pub const MAX_USER_VAULT_SECRETS: usize = 64;
+pub const MAX_USER_VAULT_VALUE_BYTES: usize = 8192;
+
+/// Normalizes a typed User Vault secret key toward valid uppercase env format (`^[A-Z_][A-Z0-9_]{0,63}$`).
+pub fn normalize_vault_secret_key(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' {
+                ch.to_ascii_uppercase()
+            } else if ch == '-' || ch.is_whitespace() {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+/// Strictly validates a User Vault environment secret key (`^[A-Z_][A-Z0-9_]{0,63}$`).
+pub fn validate_vault_secret_key(raw: &str) -> Result<String, String> {
+    let key = normalize_vault_secret_key(raw);
+    if key.is_empty() {
+        return Err("Enter a secret key (for example STRIPE_API_KEY).".into());
+    }
+    if key.len() > 64 {
+        return Err("Secret key must be at most 64 characters.".into());
+    }
+    let bytes = key.as_bytes();
+    if !(bytes[0].is_ascii_uppercase() || bytes[0] == b'_') {
+        return Err(
+            "Secret key must start with an uppercase letter or underscore (A-Z, _).".into(),
+        );
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+    {
+        return Err("Secret key may only contain A-Z, 0-9, and underscore (_).".into());
+    }
+    Ok(key)
+}
+
+/// Validates a User Vault secret value (non-empty and <= 8192 bytes).
+pub fn validate_vault_secret_value(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("Secret value cannot be empty.".into());
+    }
+    if value.len() > MAX_USER_VAULT_VALUE_BYTES {
+        return Err(format!(
+            "Secret value exceeds maximum size ({MAX_USER_VAULT_VALUE_BYTES} bytes)."
+        ));
+    }
+    Ok(())
+}
+
+/// API keys, session credentials, offline workspace admin entitlement receipt, plugin tokens,
+/// User Vault VM secrets, and local routing policy memory sealed in
+/// `~/.config/eigna-bots/vault.pqc.json` (`eigna-envelope-v1`, mode `0600`).
+/// Never serialized into `state.json` or `state.pqc.json` and never logged.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretStore {
@@ -206,6 +266,8 @@ pub struct SecretStore {
     pub local_memory: Vec<PersonalMemoryRecord>,
     #[serde(default)]
     pub plugin_secrets: HashMap<String, PluginSecretRecord>,
+    #[serde(default)]
+    pub user_vault_secrets: BTreeMap<String, String>,
 }
 
 impl SecretStore {
@@ -328,6 +390,33 @@ impl SecretStore {
         self.plugin_secret(slug)
             .is_some_and(PluginSecretRecord::has_credentials)
     }
+
+    pub fn user_vault_secrets(&self) -> &BTreeMap<String, String> {
+        &self.user_vault_secrets
+    }
+
+    pub fn set_user_vault_secret(
+        &mut self,
+        raw_key: &str,
+        value: String,
+    ) -> Result<String, String> {
+        let key = validate_vault_secret_key(raw_key)?;
+        validate_vault_secret_value(&value)?;
+        if !self.user_vault_secrets.contains_key(&key)
+            && self.user_vault_secrets.len() >= MAX_USER_VAULT_SECRETS
+        {
+            return Err(format!(
+                "User Vault limit reached (maximum {MAX_USER_VAULT_SECRETS} secrets)."
+            ));
+        }
+        self.user_vault_secrets.insert(key.clone(), value);
+        Ok(key)
+    }
+
+    pub fn remove_user_vault_secret(&mut self, raw_key: &str) -> bool {
+        let key = normalize_vault_secret_key(raw_key);
+        self.user_vault_secrets.remove(&key).is_some()
+    }
 }
 
 /// Resolves the user home directory from explicit environment values in cross-platform
@@ -434,6 +523,77 @@ pub fn remove_bot_workspace_dir_in(home: &Path, bot_id: &str) -> Result<bool, St
 /// Safely removes a deleted Bot's local workspace folder for the current user.
 pub fn remove_bot_workspace_dir(bot_id: &str) -> Result<bool, String> {
     remove_bot_workspace_dir_in(&home_dir(), bot_id)
+}
+
+fn clear_workspace_children_strict(
+    workspaces_root: &Path,
+    clean_id: &str,
+) -> Result<usize, String> {
+    if !workspaces_root.exists() {
+        return Ok(0);
+    }
+    let target = workspaces_root.join(clean_id);
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(format!("Failed inspecting Bot workspace: {err}")),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err("Refusing to clear non-directory or symlink Bot workspace.".into());
+    }
+    let root_canon = fs::canonicalize(workspaces_root)
+        .map_err(|err| format!("Failed resolving workspaces root: {err}"))?;
+    let target_canon = fs::canonicalize(&target)
+        .map_err(|err| format!("Failed resolving Bot workspace path: {err}"))?;
+    if target_canon == root_canon || !target_canon.starts_with(&root_canon) {
+        return Err("Refusing to clear path outside Bot workspaces directory.".into());
+    }
+
+    let entries = fs::read_dir(&target_canon)
+        .map_err(|err| format!("Failed reading Bot workspace directory: {err}"))?;
+    let mut removed_count = 0usize;
+    for entry_res in entries {
+        let entry =
+            entry_res.map_err(|err| format!("Failed listing Bot workspace entry: {err}"))?;
+        let child_path = entry.path();
+        if child_path.parent() != Some(target_canon.as_path()) {
+            return Err("Refusing to remove entry outside Bot workspace.".into());
+        }
+        let child_meta = fs::symlink_metadata(&child_path)
+            .map_err(|err| format!("Failed inspecting workspace item: {err}"))?;
+        if child_meta.file_type().is_dir() && !child_meta.file_type().is_symlink() {
+            fs::remove_dir_all(&child_path)
+                .map_err(|err| format!("Failed deleting workspace folder: {err}"))?;
+        } else {
+            fs::remove_file(&child_path)
+                .map_err(|err| format!("Failed deleting workspace file: {err}"))?;
+        }
+        removed_count += 1;
+    }
+    Ok(removed_count)
+}
+
+/// Safely deletes all files and subdirectories inside a Bot's local workspace folder(s)
+/// while preserving the Bot workspace root directory itself and guaranteeing canonical containment
+/// so sibling folders outside the workspace can never be modified.
+pub fn clear_bot_workspace_files_in(home: &Path, bot_id: &str) -> Result<usize, String> {
+    let clean = crate::vm_runtime::sanitize_coworker_workspace_id(bot_id)?;
+    let mut removed = 0usize;
+    for root in [
+        home.join(".config").join("eigna").join("workspaces"),
+        home.join(".config").join("eigna-bots").join("workspaces"),
+        home.join(".config")
+            .join("eigna-bots")
+            .join("shared-vm-workspaces"),
+    ] {
+        removed += clear_workspace_children_strict(&root, &clean)?;
+    }
+    Ok(removed)
+}
+
+/// Safely deletes all workspace files for `bot_id` on this computer while preserving the workspace root.
+pub fn clear_bot_workspace_files(bot_id: &str) -> Result<usize, String> {
+    clear_bot_workspace_files_in(&home_dir(), bot_id)
 }
 
 /// Legacy plaintext state path (automatically migrated into encrypted `state.pqc.json`).
@@ -724,6 +884,7 @@ mod tests {
                 responsibilities: vec!["Clear, direct answers.".into()],
                 ownerless: false,
                 outfit_id: Some("b01".into()),
+                custom_avatar_b64: None,
                 system_prompt: Some("Be helpful and concise.".into()),
                 model_id: Some("eigna-base".into()),
                 harness_id: None,
@@ -808,6 +969,8 @@ mod tests {
             bot_sync_revision: 0,
             deleted_bot_ids: Vec::new(),
             deleted_group_ids: Vec::new(),
+            org_brand_theme: None,
+            use_org_brand_theme: true,
         };
 
         save_state_to_dir(&dir, &persisted).unwrap();
@@ -1140,5 +1303,151 @@ mod tests {
         assert!(reloaded.has_plugin_credentials("github"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_vault_secrets_validate_keys_round_trip_in_pq_vault_and_never_leak_into_state_pqc() {
+        assert_eq!(
+            validate_vault_secret_key(" stripe-api key ").unwrap(),
+            "STRIPE_API_KEY"
+        );
+        assert_eq!(validate_vault_secret_key("_FOO_2").unwrap(), "_FOO_2");
+        assert!(validate_vault_secret_key("").is_err());
+        assert!(validate_vault_secret_key("9BAD").is_err());
+        assert!(validate_vault_secret_key("BAD$KEY").is_err());
+        assert!(validate_vault_secret_key(&"A".repeat(65)).is_err());
+        assert!(validate_vault_secret_value("").is_err());
+        assert!(validate_vault_secret_value(&"x".repeat(MAX_USER_VAULT_VALUE_BYTES + 1)).is_err());
+
+        let dir = unique_temp_dir("user-vault-secrets");
+        let mut secrets = SecretStore::default();
+        let stripe_val = "sk_live_SUPER_SECRET_VAULT_VALUE_8812";
+        assert_eq!(
+            secrets
+                .set_user_vault_secret("stripe_api_key", stripe_val.into())
+                .unwrap(),
+            "STRIPE_API_KEY"
+        );
+        assert_eq!(
+            secrets
+                .set_user_vault_secret("GITHUB_TOKEN", "ghp_vault_secret_9921".into())
+                .unwrap(),
+            "GITHUB_TOKEN"
+        );
+        save_secrets_to_dir(&dir, &secrets).unwrap();
+
+        let vault_raw = fs::read_to_string(pq_vault_file_path(&dir)).unwrap();
+        assert!(vault_raw.contains("eigna-envelope-v1"));
+        assert!(!vault_raw.contains(stripe_val));
+        assert!(!vault_raw.contains("ghp_vault_secret_9921"));
+
+        let loaded = load_secrets_from_dir(&dir);
+        assert_eq!(loaded.user_vault_secrets().len(), 2);
+        assert_eq!(
+            loaded
+                .user_vault_secrets()
+                .get("STRIPE_API_KEY")
+                .map(String::as_str),
+            Some(stripe_val)
+        );
+
+        // Enforce 64-secret cap on fresh inserts while allowing updating an existing key.
+        let mut capped = SecretStore::default();
+        for i in 0..MAX_USER_VAULT_SECRETS {
+            capped
+                .set_user_vault_secret(&format!("KEY_{i}"), "val".into())
+                .unwrap();
+        }
+        assert!(capped
+            .set_user_vault_secret("KEY_OVERFLOW", "val".into())
+            .is_err());
+        assert!(capped
+            .set_user_vault_secret("KEY_0", "updated".into())
+            .is_ok());
+
+        // PersistedAppState has zero user_vault_secrets fields.
+        let state_json = serde_json::to_string(&PersistedAppState {
+            schema_version: 2,
+            user_name: "Alex".into(),
+            company: "Acme".into(),
+            theme_mode: ThemeMode::Dark,
+            ui_font: UiFontFamily::System,
+            eigna_api_base: DEFAULT_EIGNA_API_BASE.into(),
+            coworkers: Vec::new(),
+            conversations: Vec::new(),
+            messages_by_conversation: HashMap::new(),
+            engine_accounts: Vec::new(),
+            coworker_engine_bindings: Vec::new(),
+            routines: Vec::new(),
+            approvals: Vec::new(),
+            plugins: Vec::new(),
+            custom_mcp_plugins: Vec::new(),
+            models: Vec::new(),
+            auto_learning_items: Vec::new(),
+            helpful_message_ids: Vec::new(),
+            selected_coworker_id: "cw-general".into(),
+            selected_conversation_id: "conv-1".into(),
+            selected_model_id: None,
+            show_plugins_notice: false,
+            eigna_only_mode: false,
+            auto_router_enabled: true,
+            learn_from_external_harnesses: false,
+            markets_mcp_url: DEFAULT_MARKETS_MCP_URL.into(),
+            eigna_account: None,
+            onboarding_completed: true,
+            shared_vm_config: SharedVmConfig::default(),
+            cloud_quota: QuotaState::default(),
+            known_devices: Vec::new(),
+            groups: Vec::new(),
+            active_group_id: None,
+            bot_sync_revision: 0,
+            deleted_bot_ids: Vec::new(),
+            deleted_group_ids: Vec::new(),
+            org_brand_theme: None,
+            use_org_brand_theme: true,
+        })
+        .unwrap();
+        assert!(!state_json.contains("userVaultSecrets"));
+        assert!(!state_json.contains(stripe_val));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_bot_workspace_files_deletes_contents_preserves_root_and_never_touches_siblings() {
+        let fake_home = unique_temp_dir("clear-ws-files");
+        let ws = bot_workspace_dir_in(&fake_home, "cw-forged-alpha").unwrap();
+        let nested = ws.join("sub").join("deep");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(ws.join("draft.txt"), b"hello").unwrap();
+        fs::write(nested.join("artifact.json"), b"{}").unwrap();
+
+        let sibling_ws = bot_workspace_dir_in(&fake_home, "cw-forged-beta").unwrap();
+        fs::create_dir_all(&sibling_ws).unwrap();
+        let sibling_file = sibling_ws.join("keep.txt");
+        fs::write(&sibling_file, b"untouched").unwrap();
+
+        let removed = clear_bot_workspace_files_in(&fake_home, "cw-forged-alpha").unwrap();
+        assert_eq!(removed, 2);
+        // Workspace root itself MUST still exist and be empty.
+        assert!(ws.exists() && ws.is_dir());
+        assert_eq!(fs::read_dir(&ws).unwrap().count(), 0);
+        // Sibling bot workspace MUST remain 100% untouched.
+        assert_eq!(fs::read(&sibling_file).unwrap(), b"untouched");
+
+        // Orchestrator Bot workspace files can also be cleared safely.
+        let orch_ws = bot_workspace_dir_in(&fake_home, "cw-general").unwrap();
+        fs::create_dir_all(&orch_ws).unwrap();
+        fs::write(orch_ws.join("temp.log"), b"log").unwrap();
+        assert_eq!(
+            clear_bot_workspace_files_in(&fake_home, "cw-general").unwrap(),
+            1
+        );
+        assert!(orch_ws.exists());
+
+        // Path traversal is strictly refused.
+        assert!(clear_bot_workspace_files_in(&fake_home, "../eigna-bots").is_err());
+
+        let _ = fs::remove_dir_all(&fake_home);
     }
 }

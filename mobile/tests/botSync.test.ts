@@ -632,4 +632,47 @@ describe("botSync EGS1 zero-knowledge encryption & cross-device parity", () => {
     expect(reMerged.nextState.conversations.some((c) => c.id === "conv-video-1")).toBe(false);
     expect(reMerged.nextState.deletedBotIds).toContain("cw-video-maker");
   });
+
+  it("round-trips custom_avatar_b64 across Desktop and Mobile EGS1 snapshots", () => {
+    const sampleB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
+    const base = createInitialAppState();
+    const remoteSnap: BotSyncSnapshot = {
+      schemaVersion: BOT_SYNC_SCHEMA_V1,
+      exportedAtEpoch: 1_776_999_999,
+      coworkers: [
+        {
+          id: "cw-custom-look",
+          name: "Prompted Bot",
+          role: "Design Ops",
+          status: "idle",
+          responsibilities: ["Review mockups."],
+          ownerless: false,
+          outfit_id: "b04",
+          custom_avatar_b64: sampleB64,
+          system_prompt: "You are Prompted Bot.",
+          model_id: null,
+          harness_id: null,
+          reasoning_effort: "medium",
+          speed_tier: "standard",
+          runtime_mode: "local_free",
+          cloud_vm_state: "local_only",
+          is_orchestrator: false,
+          pinned: true,
+        },
+      ],
+      groups: [],
+      coworkerEngineBindings: [],
+      conversations: [],
+      deletedBotIds: [],
+      deletedGroupIds: [],
+    };
+
+    const merged = mergeSyncedSnapshotIntoAppState(base, remoteSnap);
+    const bot = merged.nextState.coworkers.find((c) => c.id === "cw-custom-look");
+    expect(bot?.customAvatarB64).toBe(sampleB64);
+
+    const reExported = snapshotFromAppState(merged.nextState);
+    const wire = reExported.coworkers.find((c) => c.id === "cw-custom-look");
+    expect(wire?.custom_avatar_b64).toBe(sampleB64);
+  });
 });

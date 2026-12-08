@@ -331,7 +331,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 },
               ]}
             >
-              <Avatar outfitId={cw.outfitId} size={22} />
+              <Avatar
+                outfitId={cw.outfitId}
+                customAvatarB64={cw.customAvatarB64}
+                size={22}
+              />
               <Text
                 numberOfLines={1}
                 style={[styles.customBotPillText, { color: theme.ink }]}

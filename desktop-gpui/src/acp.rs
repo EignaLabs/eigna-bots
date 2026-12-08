@@ -1556,12 +1556,22 @@ pub struct StdioAcpTransport {
 
 impl StdioAcpTransport {
     pub fn spawn(program: &Path, args: &[String], cwd: &str) -> Result<Self, String> {
+        Self::spawn_with_env(program, args, cwd, &std::collections::BTreeMap::new())
+    }
+
+    pub fn spawn_with_env(
+        program: &Path,
+        args: &[String],
+        cwd: &str,
+        vault_secrets: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Self, String> {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .env("PATH", enriched_path_env())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        crate::vm_runtime::apply_vault_env_to_command(&mut cmd, vault_secrets);
         if !cwd.trim().is_empty() && Path::new(cwd).is_dir() {
             cmd.current_dir(cwd);
         }

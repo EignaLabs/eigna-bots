@@ -57,6 +57,7 @@ export interface DesktopCoWorkerWire {
   responsibilities: string[];
   ownerless: boolean;
   outfit_id: string | null;
+  custom_avatar_b64?: string | null;
   system_prompt: string | null;
   model_id: string | null;
   harness_id: string | null;
@@ -971,6 +972,9 @@ function sanitizeSyncedCoworkerWire(cw: DesktopCoWorkerWire): DesktopCoWorkerWir
     responsibilities: Array.isArray(cw.responsibilities) ? [...cw.responsibilities] : [],
     ownerless: Boolean(cw.ownerless),
     outfit_id: cw.outfit_id ?? null,
+    ...(cw.custom_avatar_b64 && cw.custom_avatar_b64.trim()
+      ? { custom_avatar_b64: cw.custom_avatar_b64.trim() }
+      : {}),
     system_prompt: cw.system_prompt ?? null,
     model_id: cw.model_id ?? null,
     harness_id: cw.harness_id ?? null,
@@ -1145,6 +1149,9 @@ function mobileCoworkerToWire(cw: CoWorker): DesktopCoWorkerWire {
     responsibilities: cw.summary.trim() ? [cw.summary.trim()] : [],
     ownerless: false,
     outfit_id: cw.outfitId,
+    ...(cw.customAvatarB64 && cw.customAvatarB64.trim()
+      ? { custom_avatar_b64: cw.customAvatarB64.trim() }
+      : {}),
     system_prompt: cw.systemPrompt || null,
     model_id: modelId,
     harness_id: null,
@@ -1185,6 +1192,9 @@ function wireCoworkerToMobile(
     role: wire.role || "Assistant",
     summary,
     outfitId: coerceAvatarId(wire.outfit_id),
+    ...(wire.custom_avatar_b64 && wire.custom_avatar_b64.trim()
+      ? { customAvatarB64: wire.custom_avatar_b64.trim() }
+      : {}),
     systemPrompt:
       wire.system_prompt?.trim() ||
       `You are ${resolvedName}, focused on ${wire.role || "workspace tasks"}.`,
@@ -1630,6 +1640,10 @@ export function mergeSyncedSnapshotIntoAppState(
         role: converted.role,
         summary: converted.summary || localCw.summary,
         outfitId: converted.outfitId,
+        customAvatarB64:
+          remoteCw.custom_avatar_b64 !== undefined
+            ? remoteCw.custom_avatar_b64?.trim() || null
+            : localCw.customAvatarB64 ?? null,
         systemPrompt: remoteCw.system_prompt?.trim()
           ? converted.systemPrompt
           : localCw.systemPrompt,

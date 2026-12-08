@@ -138,12 +138,20 @@ export const Drawer: React.FC<DrawerProps> = ({
         <View style={styles.dualAvatarWrap}>
           {members[0] ? (
             <View style={styles.dualAvatarTop}>
-              <Avatar outfitId={members[0].outfitId} size={22} />
+              <Avatar
+                outfitId={members[0].outfitId}
+                customAvatarB64={members[0].customAvatarB64}
+                size={22}
+              />
             </View>
           ) : null}
           {members[1] ? (
             <View style={styles.dualAvatarBottom}>
-              <Avatar outfitId={members[1].outfitId} size={22} />
+              <Avatar
+                outfitId={members[1].outfitId}
+                customAvatarB64={members[1].customAvatarB64}
+                size={22}
+              />
             </View>
           ) : null}
         </View>
@@ -240,7 +248,11 @@ export const Drawer: React.FC<DrawerProps> = ({
         ]}
       >
         <View style={styles.avatarWrap}>
-          <Avatar outfitId={cw.outfitId} size={34} />
+          <Avatar
+            outfitId={cw.outfitId}
+            customAvatarB64={cw.customAvatarB64}
+            size={34}
+          />
           <HarnessAvatarBadge
             kind={harnessKind}
             ringColor={selected ? theme.surface : theme.rail}

@@ -295,6 +295,7 @@ export interface CoWorker {
   role: string;
   summary: string;
   outfitId: AvatarId;
+  customAvatarB64?: string | null;
   systemPrompt: string;
   modelChoice: CoWorkerModelChoice;
   reasoningEffort: ReasoningEffort;

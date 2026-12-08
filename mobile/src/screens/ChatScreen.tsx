@@ -542,7 +542,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                       { backgroundColor: theme.canvas, borderColor: theme.line },
                     ]}
                   >
-                    <Avatar outfitId={fromBot?.outfitId ?? "b01"} size={18} />
+                    <Avatar
+                      outfitId={fromBot?.outfitId ?? "b01"}
+                      customAvatarB64={fromBot?.customAvatarB64}
+                      size={18}
+                    />
                     <Text
                       numberOfLines={1}
                       style={[styles.handoffNodeText, { color: theme.ink }]}
@@ -566,7 +570,13 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                       { backgroundColor: theme.canvas, borderColor: theme.line },
                     ]}
                   >
-                    {toBot ? <Avatar outfitId={toBot.outfitId} size={18} /> : null}
+                    {toBot ? (
+                      <Avatar
+                        outfitId={toBot.outfitId}
+                        customAvatarB64={toBot.customAvatarB64}
+                        size={18}
+                      />
+                    ) : null}
                     <Text
                       numberOfLines={1}
                       style={[styles.handoffNodeText, { color: theme.ink }]}
@@ -870,7 +880,12 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           <View style={styles.introRow}>
             <View style={styles.groupAvatarStack}>
               {activeGroupMembers.slice(0, 3).map((member) => (
-                <Avatar key={member.id} outfitId={member.outfitId} size={36} />
+                <Avatar
+                  key={member.id}
+                  outfitId={member.outfitId}
+                  customAvatarB64={member.customAvatarB64}
+                  size={36}
+                />
               ))}
             </View>
             <View style={styles.introText}>
@@ -1194,7 +1209,11 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 <View style={styles.metaRow}>
                   {senderBot ? (
                     <View style={styles.senderBotChip}>
-                      <Avatar outfitId={senderBot.outfitId} size={18} />
+                      <Avatar
+                        outfitId={senderBot.outfitId}
+                        customAvatarB64={senderBot.customAvatarB64}
+                        size={18}
+                      />
                       <Text style={[styles.senderBotName, { color: theme.ink }]}>
                         {senderBot.name}
                       </Text>

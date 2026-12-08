@@ -377,7 +377,12 @@ fn sanitize_synced_coworker(cw: &CoWorker) -> CoWorker {
     if is_immutable_orchestrator_bot(&clean) {
         clean.is_orchestrator = true;
         clean.pinned = true;
-        clean.name = ORCHESTRATOR_BOT_NAME.to_string();
+        if clean.name.trim().is_empty()
+            || clean.name.eq_ignore_ascii_case("General Assistant")
+            || clean.name.eq_ignore_ascii_case("Eigna")
+        {
+            clean.name = ORCHESTRATOR_BOT_NAME.to_string();
+        }
     }
     clean
 }
@@ -922,12 +927,19 @@ pub fn merge_synced_bots_snapshot(
         if let Some(local_cw) = state.coworkers.iter_mut().find(|c| c.id == remote_cw.id) {
             let mut changed = false;
             if is_immutable_orchestrator_bot(local_cw) {
-                if local_cw.name != ORCHESTRATOR_BOT_NAME {
-                    local_cw.name = ORCHESTRATOR_BOT_NAME.to_string();
-                    changed = true;
-                }
                 if !local_cw.is_orchestrator {
                     local_cw.is_orchestrator = true;
+                    changed = true;
+                }
+                let remote_trimmed = remote_cw.name.trim();
+                let remote_is_legacy = remote_trimmed.is_empty()
+                    || remote_trimmed.eq_ignore_ascii_case("General Assistant")
+                    || remote_trimmed.eq_ignore_ascii_case("Eigna");
+                if !remote_is_legacy && local_cw.name != remote_cw.name {
+                    local_cw.name = remote_cw.name.clone();
+                    changed = true;
+                } else if local_cw.name.trim().is_empty() {
+                    local_cw.name = ORCHESTRATOR_BOT_NAME.to_string();
                     changed = true;
                 }
             } else if local_cw.name != remote_cw.name {
@@ -944,6 +956,10 @@ pub fn merge_synced_bots_snapshot(
             }
             if local_cw.outfit_id != remote_cw.outfit_id {
                 local_cw.outfit_id = remote_cw.outfit_id.clone();
+                changed = true;
+            }
+            if local_cw.custom_avatar_b64 != remote_cw.custom_avatar_b64 {
+                local_cw.custom_avatar_b64 = remote_cw.custom_avatar_b64.clone();
                 changed = true;
             }
             if local_cw.system_prompt != remote_cw.system_prompt {
@@ -1649,6 +1665,7 @@ mod tests {
             responsibilities: vec!["Generate 9:16 vertical videos with Roman Video.".into()],
             ownerless: false,
             outfit_id: Some("b04".into()),
+            custom_avatar_b64: None,
             system_prompt: Some("You are Video maker, a top secret brand video director.".into()),
             model_id: Some("roman-video-v2".into()),
             harness_id: None,
@@ -1766,6 +1783,7 @@ mod tests {
             responsibilities: vec!["Review PRs".into()],
             ownerless: false,
             outfit_id: Some("b02".into()),
+            custom_avatar_b64: None,
             system_prompt: Some("Review Rust diffs.".into()),
             model_id: None,
             harness_id: None,
@@ -1870,6 +1888,7 @@ mod tests {
             responsibilities: vec!["Draft specs".into()],
             ownerless: false,
             outfit_id: Some("b03".into()),
+            custom_avatar_b64: None,
             system_prompt: None,
             model_id: Some("eigna-base".into()),
             harness_id: None,
@@ -2301,6 +2320,7 @@ mod tests {
                     responsibilities: vec!["Runs tasks".into()],
                     ownerless: false,
                     outfit_id: Some("b01".into()),
+                    custom_avatar_b64: None,
                     system_prompt: None,
                     model_id: None,
                     harness_id: None,
@@ -2320,6 +2340,7 @@ mod tests {
                     responsibilities: vec!["Generates videos".into()],
                     ownerless: false,
                     outfit_id: Some("b04".into()),
+                    custom_avatar_b64: None,
                     system_prompt: None,
                     model_id: Some("wl-31-video-v2.1".into()),
                     harness_id: None,

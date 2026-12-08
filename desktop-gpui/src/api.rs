@@ -772,6 +772,243 @@ pub fn fetch_eigna_models_with_session(
     Ok((models, None))
 }
 
+pub const SETTINGS_THEME_PATH: &str = "/v1/settings/theme";
+
+/// Organization brand theme palette (`primary`, `accent`, `bg`) matching `GET`/`PUT /v1/settings/theme`
+/// and `app.eigna.ai`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrandThemePalette {
+    pub primary: String,
+    pub accent: String,
+    pub bg: String,
+}
+
+/// Validates and canonicalizes a 7-character `#rrggbb` hex color (lowercase).
+pub fn normalize_hex_color(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "Invalid hex color {:?} (expected #RRGGBB).",
+            trimmed
+        ));
+    }
+    Ok(format!("#{}", hex.to_ascii_lowercase()))
+}
+
+impl BrandThemePalette {
+    pub fn eigna_default() -> Self {
+        Self {
+            primary: "#101114".into(),
+            accent: "#fafafa".into(),
+            bg: "#ffffff".into(),
+        }
+    }
+
+    pub fn validated(&self) -> Result<Self, String> {
+        Ok(Self {
+            primary: normalize_hex_color(&self.primary)?,
+            accent: normalize_hex_color(&self.accent)?,
+            bg: normalize_hex_color(&self.bg)?,
+        })
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.validated().is_ok()
+    }
+}
+
+/// Response shape of `GET /v1/settings/theme` and `PUT /v1/settings/theme`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OrgThemeState {
+    pub org_id: String,
+    #[serde(default)]
+    pub theme: Option<BrandThemePalette>,
+}
+
+/// Request payload for `PUT /v1/settings/theme` (optimistic concurrency via `expected`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PutOrgThemePayload {
+    pub theme: Option<BrandThemePalette>,
+    pub expected: Option<BrandThemePalette>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrgThemeError {
+    Unauthorized,
+    Forbidden,
+    Conflict,
+    Invalid(String),
+    Other(String),
+}
+
+impl std::fmt::Display for OrgThemeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unauthorized => f.write_str(EIGNA_SESSION_EXPIRED_MSG),
+            Self::Forbidden => {
+                f.write_str("Only organization admins can change the company theme.")
+            }
+            Self::Conflict => f.write_str(
+                "Another admin updated this organization's theme. Loaded the latest colors — review and save again.",
+            ),
+            Self::Invalid(msg) => f.write_str(msg),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for OrgThemeError {}
+
+pub fn parse_org_theme_state_response(raw: &str) -> Result<OrgThemeState, OrgThemeError> {
+    let parsed: OrgThemeState = serde_json::from_str(raw)
+        .map_err(|e| OrgThemeError::Other(format!("Invalid /v1/settings/theme response: {e}")))?;
+    let normalized_theme = match parsed.theme {
+        Some(palette) => Some(palette.validated().map_err(OrgThemeError::Invalid)?),
+        None => None,
+    };
+    Ok(OrgThemeState {
+        org_id: parsed.org_id,
+        theme: normalized_theme,
+    })
+}
+
+pub fn parse_org_theme_error(status: u16, raw_body: &str) -> OrgThemeError {
+    let code = serde_json::from_str::<serde_json::Value>(raw_body)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("code"))
+                .and_then(|c| c.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+        })
+        .unwrap_or_default();
+    match (status, code.as_str()) {
+        (401, _) => OrgThemeError::Unauthorized,
+        (403, _) => OrgThemeError::Forbidden,
+        (409, _) | (_, "theme_conflict") => OrgThemeError::Conflict,
+        (400, _) => OrgThemeError::Invalid("Invalid theme palette. Use #RRGGBB hex colors.".into()),
+        _ => OrgThemeError::Other(format_eigna_session_http_error(
+            "Organization theme request failed",
+            status,
+            raw_body,
+        )),
+    }
+}
+
+fn settings_theme_url(gateway_url: &str) -> String {
+    let base = gateway_url.trim().trim_end_matches('/');
+    let stripped = base.strip_suffix("/v1").unwrap_or(base);
+    format!("{stripped}{SETTINGS_THEME_PATH}")
+}
+
+fn session_only_theme_headers(
+    session_cookie: &str,
+    has_json_body: bool,
+) -> Result<Vec<(String, String)>, OrgThemeError> {
+    let cookie = session_cookie.trim();
+    if cookie.is_empty() {
+        return Err(OrgThemeError::Unauthorized);
+    }
+    let mut headers = vec![
+        ("Accept".to_string(), "application/json".to_string()),
+        ("Cookie".to_string(), cookie.to_string()),
+        ("Origin".to_string(), EIGNA_ORIGIN_HEADER_VALUE.to_string()),
+        (
+            EIGNA_PROTOCOL_HEADER.to_string(),
+            EIGNA_PROTOCOL_HEADER_VALUE.to_string(),
+        ),
+    ];
+    if has_json_body {
+        headers.push(("Content-Type".to_string(), "application/json".to_string()));
+    }
+    Ok(headers)
+}
+
+/// Fetches the active organization's brand theme via `GET /v1/settings/theme` using the
+/// pluggable HTTP transport (100% mockable offline in unit tests).
+pub fn fetch_org_brand_theme_with_transport(
+    gateway_url: &str,
+    session_cookie: &str,
+    transport: &dyn crate::cloud_vms::CloudHttpTransport,
+) -> Result<OrgThemeState, OrgThemeError> {
+    let url = settings_theme_url(gateway_url);
+    let headers = session_only_theme_headers(session_cookie, false)?;
+    let resp = transport
+        .send(&crate::cloud_vms::CloudHttpRequest {
+            method: "GET",
+            url,
+            headers,
+            body: None,
+            timeout_secs: 10,
+        })
+        .map_err(OrgThemeError::Other)?;
+    if (200..300).contains(&resp.status) {
+        parse_org_theme_state_response(&resp.body)
+    } else {
+        Err(parse_org_theme_error(resp.status, &resp.body))
+    }
+}
+
+pub fn fetch_org_brand_theme(
+    gateway_url: &str,
+    session_cookie: &str,
+) -> Result<OrgThemeState, OrgThemeError> {
+    let transport = crate::cloud_vms::ReqwestCloudTransport::new().map_err(OrgThemeError::Other)?;
+    fetch_org_brand_theme_with_transport(gateway_url, session_cookie, &transport)
+}
+
+/// Saves or clears (`theme: None`) the active organization's brand theme via
+/// `PUT /v1/settings/theme` with optimistic concurrency (`expected`).
+pub fn put_org_brand_theme_with_transport(
+    gateway_url: &str,
+    session_cookie: &str,
+    theme: Option<&BrandThemePalette>,
+    expected: Option<&BrandThemePalette>,
+    transport: &dyn crate::cloud_vms::CloudHttpTransport,
+) -> Result<OrgThemeState, OrgThemeError> {
+    let validated_theme = match theme {
+        Some(p) => Some(p.validated().map_err(OrgThemeError::Invalid)?),
+        None => None,
+    };
+    let validated_expected = match expected {
+        Some(p) => Some(p.validated().map_err(OrgThemeError::Invalid)?),
+        None => None,
+    };
+    let payload = PutOrgThemePayload {
+        theme: validated_theme,
+        expected: validated_expected,
+    };
+    let url = settings_theme_url(gateway_url);
+    let body = serde_json::to_vec(&payload)
+        .map_err(|e| OrgThemeError::Other(format!("Failed serializing theme payload: {e}")))?;
+    let headers = session_only_theme_headers(session_cookie, true)?;
+    let resp = transport
+        .send(&crate::cloud_vms::CloudHttpRequest {
+            method: "PUT",
+            url,
+            headers,
+            body: Some(body),
+            timeout_secs: 12,
+        })
+        .map_err(OrgThemeError::Other)?;
+    if (200..300).contains(&resp.status) {
+        parse_org_theme_state_response(&resp.body)
+    } else {
+        Err(parse_org_theme_error(resp.status, &resp.body))
+    }
+}
+
+pub fn put_org_brand_theme(
+    gateway_url: &str,
+    session_cookie: &str,
+    theme: Option<&BrandThemePalette>,
+    expected: Option<&BrandThemePalette>,
+) -> Result<OrgThemeState, OrgThemeError> {
+    let transport = crate::cloud_vms::ReqwestCloudTransport::new().map_err(OrgThemeError::Other)?;
+    put_org_brand_theme_with_transport(gateway_url, session_cookie, theme, expected, &transport)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HealthStatus {
     pub ok: bool,
@@ -846,6 +1083,8 @@ pub struct CoWorker {
     pub ownerless: bool,
     #[serde(default)]
     pub outfit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_avatar_b64: Option<String>,
     #[serde(default)]
     pub system_prompt: Option<String>,
     #[serde(default)]
@@ -2211,5 +2450,122 @@ mod tests {
             Some("ACP · eigna://bot/cw-coding")
         );
         assert_eq!(decoded.elapsed_ms, Some(318));
+    }
+
+    #[test]
+    fn org_brand_theme_validates_hex_and_round_trips_get_put_conflict_and_forbidden() {
+        use crate::cloud_vms::{CloudHttpRequest, CloudHttpResponse, CloudHttpTransport};
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        struct MockThemeTransport {
+            responses: Mutex<VecDeque<CloudHttpResponse>>,
+            recorded: Mutex<Vec<CloudHttpRequest>>,
+        }
+        impl CloudHttpTransport for MockThemeTransport {
+            fn send(&self, req: &CloudHttpRequest) -> Result<CloudHttpResponse, String> {
+                self.recorded.lock().unwrap().push(req.clone());
+                self.responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or_else(|| "no mock response".into())
+            }
+        }
+
+        let edel = BrandThemePalette {
+            primary: "#041914".into(),
+            accent: "#A8FAD1".into(),
+            bg: "#FFFFFF".into(),
+        };
+        let norm = edel.validated().unwrap();
+        assert_eq!(norm.primary, "#041914");
+        assert_eq!(norm.accent, "#a8fad1");
+        assert_eq!(norm.bg, "#ffffff");
+        assert!(normalize_hex_color("#xyz123").is_err());
+        assert!(normalize_hex_color("#12345").is_err());
+
+        let transport = MockThemeTransport {
+            responses: Mutex::new(VecDeque::from(vec![
+                CloudHttpResponse {
+                    status: 200,
+                    body: r##"{"org_id":"org-edel","theme":{"primary":"#041914","accent":"#a8fad1","bg":"#ffffff"}}"##.into(),
+                },
+                CloudHttpResponse {
+                    status: 200,
+                    body: r##"{"org_id":"org-edel","theme":{"primary":"#050505","accent":"#dfe3e6","bg":"#f5f6f7"}}"##.into(),
+                },
+                CloudHttpResponse {
+                    status: 409,
+                    body: r#"{"error":{"code":"theme_conflict"}}"#.into(),
+                },
+                CloudHttpResponse {
+                    status: 403,
+                    body: r#"{"error":{"code":"forbidden"}}"#.into(),
+                },
+            ])),
+            recorded: Mutex::new(Vec::new()),
+        };
+
+        let fetched = fetch_org_brand_theme_with_transport(
+            "https://api.eigna.ai",
+            "__Host-eigna=test-cookie",
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(fetched.org_id, "org-edel");
+        assert_eq!(fetched.theme, Some(norm.clone()));
+
+        let bsns = BrandThemePalette {
+            primary: "#050505".into(),
+            accent: "#DFE3E6".into(),
+            bg: "#F5F6F7".into(),
+        };
+        let saved = put_org_brand_theme_with_transport(
+            "https://api.eigna.ai",
+            "__Host-eigna=test-cookie",
+            Some(&bsns),
+            fetched.theme.as_ref(),
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(
+            saved.theme.as_ref().map(|t| t.accent.as_str()),
+            Some("#dfe3e6")
+        );
+
+        let conflict = put_org_brand_theme_with_transport(
+            "https://api.eigna.ai",
+            "__Host-eigna=test-cookie",
+            None,
+            Some(&norm),
+            &transport,
+        );
+        assert_eq!(conflict, Err(OrgThemeError::Conflict));
+
+        let forbidden = put_org_brand_theme_with_transport(
+            "https://api.eigna.ai",
+            "__Host-eigna=test-cookie",
+            None,
+            None,
+            &transport,
+        );
+        assert_eq!(forbidden, Err(OrgThemeError::Forbidden));
+
+        let reqs = transport.recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs[0].method, "GET");
+        assert_eq!(reqs[0].url, "https://api.eigna.ai/v1/settings/theme");
+        assert!(reqs[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Cookie" && v == "__Host-eigna=test-cookie"));
+        assert!(!reqs[0].headers.iter().any(|(k, _)| k == "Authorization"));
+
+        assert_eq!(reqs[1].method, "PUT");
+        let put_body: serde_json::Value =
+            serde_json::from_slice(reqs[1].body.as_deref().unwrap()).unwrap();
+        assert_eq!(put_body["theme"]["accent"], "#dfe3e6");
+        assert_eq!(put_body["expected"]["primary"], "#041914");
     }
 }

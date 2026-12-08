@@ -8,6 +8,7 @@ interface TopBarProps {
   title: string;
   subtitle?: string;
   avatarOutfitId?: string | null;
+  avatarCustomB64?: string | null;
   attentionDot?: "blue" | "amber" | null;
   onOpenDrawer: () => void;
   rightAction?: {
@@ -22,6 +23,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   title,
   subtitle,
   avatarOutfitId,
+  avatarCustomB64,
   attentionDot,
   onOpenDrawer,
   rightAction,
@@ -85,7 +87,13 @@ export const TopBar: React.FC<TopBarProps> = ({
           ) : null}
         </Pressable>
 
-        {avatarOutfitId ? <Avatar outfitId={avatarOutfitId} size={26} /> : null}
+        {avatarOutfitId ? (
+          <Avatar
+            outfitId={avatarOutfitId}
+            customAvatarB64={avatarCustomB64}
+            size={26}
+          />
+        ) : null}
 
         <View style={styles.titleWrap}>
           <Text

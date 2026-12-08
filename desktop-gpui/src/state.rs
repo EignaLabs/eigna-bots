@@ -1,7 +1,7 @@
 use crate::api::{
     canonical_bot_uri, resolve_eigna_gateway_url, ApprovalItem, BotGroup, BotHandoffEvent,
-    ChatMessage, CoWorker, ComputerState, ConversationSummary, EignaAccount, EignaBotsClient,
-    HandoffKind, HandoffStatus, HealthStatus, ModelItem, PluginItem, ReplyQuote,
+    BrandThemePalette, ChatMessage, CoWorker, ComputerState, ConversationSummary, EignaAccount,
+    EignaBotsClient, HandoffKind, HandoffStatus, HealthStatus, ModelItem, PluginItem, ReplyQuote,
     DEFAULT_EIGNA_MODEL_ID,
 };
 use crate::bot_spawner::{
@@ -272,15 +272,19 @@ pub enum SettingsTab {
     General,
     Devices,
     Plugins,
+    Vault,
+    Theming,
     SharedVm,
     Imports,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 5] = [
+    pub const ALL: [SettingsTab; 7] = [
         Self::General,
         Self::Devices,
         Self::Plugins,
+        Self::Vault,
+        Self::Theming,
         Self::SharedVm,
         Self::Imports,
     ];
@@ -290,6 +294,8 @@ impl SettingsTab {
             Self::General => "General",
             Self::Devices => "Devices",
             Self::Plugins => "Plugins",
+            Self::Vault => "Vault",
+            Self::Theming => "Theming",
             Self::SharedVm => "Shared VM",
             Self::Imports => "Imports",
         }
@@ -302,22 +308,28 @@ pub enum BotPanelTab {
     Screen,
     Terminal,
     Files,
+    Vault,
     Conversations,
 }
 
 impl BotPanelTab {
-    pub const ALL: [BotPanelTab; 4] = [
+    pub const ALL: [BotPanelTab; 5] = [
         Self::Screen,
         Self::Terminal,
         Self::Files,
+        Self::Vault,
         Self::Conversations,
     ];
+
+    pub const MODAL_TABS: [BotPanelTab; 4] =
+        [Self::Screen, Self::Terminal, Self::Files, Self::Vault];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Screen => "Screen",
             Self::Terminal => "Terminal",
             Self::Files => "Files",
+            Self::Vault => "Vault",
             Self::Conversations => "Chats",
         }
     }
@@ -327,6 +339,7 @@ impl BotPanelTab {
             Self::Screen => "icons/monitor.svg",
             Self::Terminal => "icons/terminal.svg",
             Self::Files => "icons/folder.svg",
+            Self::Vault => "icons/key-round.svg",
             Self::Conversations => "icons/message-square.svg",
         }
     }
@@ -804,6 +817,38 @@ pub struct AppState {
     pub bot_sync_status: Option<String>,
     pub deleted_bot_ids: Vec<String>,
     pub deleted_group_ids: Vec<String>,
+    // v0.15.0 New Bot decluttered Advanced dropdown + "Prompt yours" AI avatar generation
+    pub forge_advanced_open: bool,
+    pub forge_prompt_yours_open: bool,
+    pub forge_custom_avatar_b64: Option<String>,
+    pub forge_avatar_generating: bool,
+    pub forge_avatar_error: Option<String>,
+    // v0.15.0 Edit Bot Name & Icon modal (for ANY Bot, including Orchestrator Bot)
+    pub edit_bot_modal_id: Option<String>,
+    pub edit_bot_selected_outfit: String,
+    pub edit_bot_custom_avatar_b64: Option<String>,
+    pub edit_bot_prompt_yours_open: bool,
+    pub edit_bot_avatar_generating: bool,
+    pub edit_bot_avatar_error: Option<String>,
+    pub edit_bot_error: Option<String>,
+    // v0.15.0 Expanded VM Workspace modal & Clear VM files confirmation modal
+    pub vm_modal_expanded: bool,
+    pub confirm_clear_vm_files_bot_id: Option<String>,
+    pub clearing_vm_files_bot_id: Option<String>,
+    // v0.15.0 Per-User Vault UI transient state & Local Bot interactive terminal sessions
+    pub vault_new_value_revealed: bool,
+    pub vault_revealed_keys: HashSet<String>,
+    pub vault_error: Option<String>,
+    pub vault_sync_status: Option<String>,
+    pub local_vm_terminals: HashMap<String, CloudVmTerminalSession>,
+    // v0.15.0 Organization Brand Theme (`GET`/`PUT /v1/settings/theme`, 1:1 with app.eigna.ai)
+    pub org_brand_theme: Option<BrandThemePalette>,
+    pub use_org_brand_theme: bool,
+    pub theming_loading: bool,
+    pub theming_saving: bool,
+    pub theming_error: Option<String>,
+    pub theming_notice: Option<String>,
+    pub theming_draft: BrandThemePalette,
 }
 
 impl AppState {
@@ -1052,7 +1097,53 @@ impl AppState {
             bot_sync_status: None,
             deleted_bot_ids: Vec::new(),
             deleted_group_ids: Vec::new(),
+            forge_advanced_open: false,
+            forge_prompt_yours_open: false,
+            forge_custom_avatar_b64: None,
+            forge_avatar_generating: false,
+            forge_avatar_error: None,
+            edit_bot_modal_id: None,
+            edit_bot_selected_outfit: "b01".into(),
+            edit_bot_custom_avatar_b64: None,
+            edit_bot_prompt_yours_open: false,
+            edit_bot_avatar_generating: false,
+            edit_bot_avatar_error: None,
+            edit_bot_error: None,
+            vm_modal_expanded: false,
+            confirm_clear_vm_files_bot_id: None,
+            clearing_vm_files_bot_id: None,
+            vault_new_value_revealed: false,
+            vault_revealed_keys: HashSet::new(),
+            vault_error: None,
+            vault_sync_status: None,
+            local_vm_terminals: HashMap::new(),
+            org_brand_theme: None,
+            use_org_brand_theme: true,
+            theming_loading: false,
+            theming_saving: false,
+            theming_error: None,
+            theming_notice: None,
+            theming_draft: BrandThemePalette {
+                primary: "#0d0e10".into(),
+                accent: "#dfe3e6".into(),
+                bg: "#ffffff".into(),
+            },
         }
+    }
+
+    /// Returns the active organization brand theme when enabled (`use_org_brand_theme == true`).
+    pub fn active_brand_theme(&self) -> Option<&BrandThemePalette> {
+        if self.use_org_brand_theme {
+            self.org_brand_theme.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Resolves the live [`crate::theme::EignaBotsTheme`] for the current light/dark mode and
+    /// active organization brand palette.
+    pub fn active_theme(&self) -> crate::theme::EignaBotsTheme {
+        crate::theme::EignaBotsTheme::for_mode_and_brand(self.theme_mode, self.active_brand_theme())
     }
 
     /// Clears and zeroes any temporarily revealed recovery secret from memory immediately.
@@ -1100,7 +1191,10 @@ impl AppState {
             || self.plugin_connect_modal_slug.is_some()
             || self.add_mcp_modal_open
             || self.inspected_coworker_id.is_some()
-            || self.confirm_delete_bot_id.is_some();
+            || self.confirm_delete_bot_id.is_some()
+            || self.edit_bot_modal_id.is_some()
+            || self.vm_modal_expanded
+            || self.confirm_clear_vm_files_bot_id.is_some();
         self.engine_picker_open = false;
         self.composer_plus_menu_open = false;
         self.effort_anim_from = None;
@@ -1121,6 +1215,12 @@ impl AppState {
         self.add_mcp_error = None;
         self.inspected_coworker_id = None;
         self.confirm_delete_bot_id = None;
+        self.edit_bot_modal_id = None;
+        self.edit_bot_prompt_yours_open = false;
+        self.edit_bot_avatar_error = None;
+        self.edit_bot_error = None;
+        self.vm_modal_expanded = false;
+        self.confirm_clear_vm_files_bot_id = None;
         any_open
     }
 
@@ -1569,6 +1669,11 @@ impl AppState {
         self.deleted_bot_ids = saved.deleted_bot_ids;
         cap_deleted_bot_tombstones(&mut self.deleted_bot_ids);
         self.deleted_group_ids = saved.deleted_group_ids;
+        self.org_brand_theme = saved.org_brand_theme.and_then(|t| t.validated().ok());
+        self.use_org_brand_theme = saved.use_org_brand_theme;
+        if let Some(ref palette) = self.org_brand_theme {
+            self.theming_draft = palette.clone();
+        }
         self.ensure_orchestrator_bot();
         if let Some(cw) = self.coworker_by_id(&self.selected_coworker_id) {
             self.computer.active_coworker = cw.name.clone();
@@ -1638,6 +1743,8 @@ impl AppState {
             bot_sync_revision: self.bot_sync_revision,
             deleted_bot_ids: self.deleted_bot_ids.clone(),
             deleted_group_ids: self.deleted_group_ids.clone(),
+            org_brand_theme: self.org_brand_theme.clone(),
+            use_org_brand_theme: self.use_org_brand_theme,
         }
     }
 
@@ -3786,7 +3893,10 @@ impl AppState {
                     cw.pinned = true;
                     changed = true;
                 }
-                if cw.name != ORCHESTRATOR_BOT_NAME {
+                let is_legacy_orch_name = cw.name.trim().is_empty()
+                    || cw.name.eq_ignore_ascii_case("General Assistant")
+                    || cw.name.eq_ignore_ascii_case("Eigna");
+                if is_legacy_orch_name && cw.name != ORCHESTRATOR_BOT_NAME {
                     cw.name = ORCHESTRATOR_BOT_NAME.to_string();
                     changed = true;
                 }
@@ -3807,7 +3917,7 @@ impl AppState {
         changed
     }
 
-    /// Updates a Bot's name/role/prompt. Strictly refuses renaming `Orchestrator Bot`.
+    /// Updates a Bot's name/role/prompt (including `Orchestrator Bot`, which remains non-deletable).
     pub fn update_coworker(
         &mut self,
         coworker_id: &str,
@@ -3818,25 +3928,17 @@ impl AppState {
         let Some(cw) = self.coworkers.iter_mut().find(|c| c.id == coworker_id) else {
             return Err("Bot not found.".into());
         };
-        let immutable = is_immutable_orchestrator_bot(cw);
         let mut changed = false;
 
         if let Some(raw_name) = new_name {
             let trimmed = raw_name.trim();
-            if immutable {
-                cw.name = ORCHESTRATOR_BOT_NAME.to_string();
-                if new_role.is_none() && new_system_prompt.is_none() {
-                    return Err("Orchestrator Bot cannot be renamed.".into());
-                }
-            } else {
-                if trimmed.is_empty() {
-                    return Err("Bot name cannot be empty.".into());
-                }
-                let clean: String = trimmed.chars().take(64).collect();
-                if cw.name != clean {
-                    cw.name = clean;
-                    changed = true;
-                }
+            if trimmed.is_empty() {
+                return Err("Bot name cannot be empty.".into());
+            }
+            let clean: String = trimmed.chars().take(64).collect();
+            if cw.name != clean {
+                cw.name = clean;
+                changed = true;
             }
         }
         if let Some(raw_role) = new_role {
@@ -3860,7 +3962,59 @@ impl AppState {
         Ok(changed)
     }
 
-    /// Renames a user-created Bot. Refuses renaming `Orchestrator Bot`.
+    /// Updates a Bot's name, optional role, built-in look (`outfit_id`), and optional custom
+    /// generated PNG avatar (`custom_avatar_b64`). Works for any Bot including `Orchestrator Bot`.
+    pub fn update_coworker_identity(
+        &mut self,
+        coworker_id: &str,
+        new_name: &str,
+        new_role: Option<&str>,
+        new_outfit_id: Option<String>,
+        new_custom_avatar_b64: Option<String>,
+    ) -> Result<bool, String> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Bot name cannot be empty.".into());
+        }
+        let clean_name: String = trimmed.chars().take(64).collect();
+        let Some(cw) = self.coworkers.iter_mut().find(|c| c.id == coworker_id) else {
+            return Err("Bot not found.".into());
+        };
+        let mut changed = false;
+        if cw.name != clean_name {
+            cw.name = clean_name;
+            changed = true;
+        }
+        if let Some(raw_role) = new_role {
+            let clean_role: String = raw_role.trim().chars().take(64).collect();
+            if !clean_role.is_empty() && cw.role != clean_role {
+                cw.role = clean_role;
+                changed = true;
+            }
+        }
+        if let Some(oid) = new_outfit_id {
+            let clean_oid = crate::avatar::outfit_by_id(&oid).id.clone();
+            if cw.outfit_id.as_deref() != Some(clean_oid.as_str()) {
+                cw.outfit_id = Some(clean_oid);
+                changed = true;
+            }
+        }
+        let clean_custom = new_custom_avatar_b64
+            .map(|b| crate::avatar::strip_base64_data_uri(&b).to_string())
+            .filter(|b| !b.is_empty());
+        if cw.custom_avatar_b64 != clean_custom {
+            cw.custom_avatar_b64 = clean_custom;
+            changed = true;
+        }
+        if changed && self.selected_coworker_id == coworker_id {
+            if let Some(updated) = self.coworker_by_id(coworker_id) {
+                self.computer.active_coworker = updated.name.clone();
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Renames any Bot (including `Orchestrator Bot`).
     pub fn update_coworker_name(
         &mut self,
         coworker_id: &str,
@@ -4493,6 +4647,7 @@ impl AppState {
             responsibilities: vec![clean_instructions.clone()],
             ownerless: false,
             outfit_id: Some(outfit_id),
+            custom_avatar_b64: None,
             system_prompt: Some(clean_instructions),
             model_id: None,
             harness_id: None,
@@ -5231,6 +5386,7 @@ impl AppState {
             responsibilities: vec![proposal.proposed_instructions.clone()],
             ownerless: false,
             outfit_id: Some(proposal.outfit_id.clone()),
+            custom_avatar_b64: None,
             system_prompt: Some(proposal.proposed_instructions.clone()),
             model_id: bound_model_id.clone(),
             harness_id: bound_acc_id.clone(),
@@ -5555,7 +5711,12 @@ fn refresh_legacy_builtin_coworker_copy(coworkers: &mut [CoWorker]) {
             if cw.id == ORCHESTRATOR_BOT_ID || cw.is_orchestrator {
                 cw.is_orchestrator = true;
                 cw.pinned = true;
-                cw.name = ORCHESTRATOR_BOT_NAME.into();
+                if cw.name.trim().is_empty()
+                    || cw.name.eq_ignore_ascii_case("General Assistant")
+                    || cw.name.eq_ignore_ascii_case("Eigna")
+                {
+                    cw.name = ORCHESTRATOR_BOT_NAME.into();
+                }
                 if cw.role.eq_ignore_ascii_case("Everyday work") || cw.role.trim().is_empty() {
                     cw.role = fresh.role.clone();
                 }
@@ -5621,6 +5782,7 @@ fn default_coworkers() -> Vec<CoWorker> {
         responsibilities: vec!["Runs tasks, spawns specialist Bots and Groups.".into()],
         ownerless: false,
         outfit_id: Some("b01".into()),
+        custom_avatar_b64: None,
         system_prompt: Some(
             "You are Orchestrator Bot, the default orchestrator Bot. Run tasks directly, or spawn specialist Bots and Groups when helpful.".into(),
         ),
@@ -5762,7 +5924,15 @@ mod tests {
             .collect();
         assert_eq!(
             settings_labels,
-            vec!["General", "Devices", "Plugins", "Shared VM", "Imports"]
+            vec![
+                "General",
+                "Devices",
+                "Plugins",
+                "Vault",
+                "Theming",
+                "Shared VM",
+                "Imports"
+            ]
         );
         assert!(
             !settings_labels
@@ -6384,6 +6554,7 @@ mod tests {
             ],
             ownerless: false,
             outfit_id: Some("b02".into()),
+            custom_avatar_b64: None,
             system_prompt: Some(format!("You are Coding {forbidden_mixed}.")),
             model_id: None,
             harness_id: None,
@@ -6956,6 +7127,7 @@ mod tests {
             responsibilities: vec!["Writing, planning, and daily tasks.".into()],
             ownerless: false,
             outfit_id: Some("b01".into()),
+            custom_avatar_b64: None,
             system_prompt: Some(format!("You are {name}, a clear Bot.")),
             model_id: None,
             harness_id: None,
@@ -7318,7 +7490,14 @@ mod tests {
                 .into_iter()
                 .map(BotPanelTab::label)
                 .collect::<Vec<_>>(),
-            vec!["Screen", "Terminal", "Files", "Chats"]
+            vec!["Screen", "Terminal", "Files", "Vault", "Chats"]
+        );
+        assert_eq!(
+            BotPanelTab::MODAL_TABS
+                .into_iter()
+                .map(BotPanelTab::label)
+                .collect::<Vec<_>>(),
+            vec!["Screen", "Terminal", "Files", "Vault"]
         );
         assert_eq!(
             BotPanelTab::Conversations.icon_path(),
@@ -8463,6 +8642,7 @@ mod tests {
             responsibilities: vec!["Make videos".into()],
             ownerless: false,
             outfit_id: Some("b04".into()),
+            custom_avatar_b64: None,
             system_prompt: None,
             model_id: None,
             harness_id: None,
@@ -8768,26 +8948,48 @@ mod tests {
     }
 
     #[test]
-    fn orchestrator_bot_is_mandatory_immutable_and_migrates_legacy_eigna_name() {
+    fn orchestrator_bot_is_non_deletable_but_supports_custom_name_and_icon_edits() {
         let mut state = AppState::bootstrap();
         assert_eq!(
             state.coworker_by_id(ORCHESTRATOR_BOT_ID).unwrap().name,
             ORCHESTRATOR_BOT_NAME
         );
 
-        // Cannot delete or rename Orchestrator Bot.
+        // Cannot delete Orchestrator Bot.
         assert!(!state.delete_coworker(ORCHESTRATOR_BOT_ID));
-        assert!(state
-            .update_coworker_name(ORCHESTRATOR_BOT_ID, "Renamed")
-            .is_err());
-        assert_eq!(
-            state.coworker_by_id(ORCHESTRATOR_BOT_ID).unwrap().name,
-            ORCHESTRATOR_BOT_NAME
-        );
         assert!(!state
             .deleted_bot_ids
             .iter()
             .any(|id| id == ORCHESTRATOR_BOT_ID));
+
+        // Can rename and update look / custom avatar of Orchestrator Bot (still non-deletable!).
+        assert!(state
+            .update_coworker_identity(
+                ORCHESTRATOR_BOT_ID,
+                "Chief Pilot",
+                Some("Lead Coordinator"),
+                Some("b03".into()),
+                Some("iVBORw0KGgo=".into()),
+            )
+            .unwrap());
+        let updated = state.coworker_by_id(ORCHESTRATOR_BOT_ID).unwrap();
+        assert_eq!(updated.name, "Chief Pilot");
+        assert_eq!(updated.role, "Lead Coordinator");
+        assert_eq!(updated.outfit_id.as_deref(), Some("b03"));
+        assert_eq!(updated.custom_avatar_b64.as_deref(), Some("iVBORw0KGgo="));
+        assert!(updated.is_orchestrator);
+        // ensure_orchestrator_bot preserves custom name while keeping it pinned.
+        assert!(!state.ensure_orchestrator_bot());
+        assert_eq!(
+            state.coworker_by_id(ORCHESTRATOR_BOT_ID).unwrap().name,
+            "Chief Pilot"
+        );
+        assert!(!state.delete_coworker(ORCHESTRATOR_BOT_ID));
+
+        // Rejects empty name on edit.
+        assert!(state
+            .update_coworker_name(ORCHESTRATOR_BOT_ID, "   ")
+            .is_err());
 
         // Even if state is missing cw-general, ensure_orchestrator_bot restores it automatically.
         state.coworkers.clear();
@@ -8809,6 +9011,7 @@ mod tests {
             responsibilities: vec!["Generates clips".into()],
             ownerless: false,
             outfit_id: Some("b04".into()),
+            custom_avatar_b64: None,
             system_prompt: None,
             model_id: Some("eigna-media-studio-video-v1".into()),
             harness_id: None,
@@ -8955,6 +9158,7 @@ mod tests {
             responsibilities: vec!["Creates videos".into()],
             ownerless: false,
             outfit_id: Some("b04".into()),
+            custom_avatar_b64: None,
             system_prompt: None,
             model_id: Some("wl-31-video-v2.1".into()),
             harness_id: None,

@@ -150,7 +150,11 @@ export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
               ]}
             >
               <View style={styles.avatarWrap}>
-                <Avatar outfitId={cw.outfitId} size={46} />
+                <Avatar
+                  outfitId={cw.outfitId}
+                  customAvatarB64={cw.customAvatarB64}
+                  size={46}
+                />
                 <HarnessAvatarBadge
                   kind={resolvedHarnessKindForCoworker(state, cw.id)}
                   ringColor={theme.surface}

@@ -1,5 +1,5 @@
 use crate::api::{BotGroup, CoWorker, GeneratedMediaKind, HandoffStatus};
-use crate::avatar::derive_coworker_bot_dna;
+use crate::avatar::{derive_coworker_bot_dna, image_for_coworker};
 use crate::cloud_vms::{
     format_vm_file_size, join_vm_path, map_gpui_key_to_vm_input, parent_vm_path,
     sanitize_cloud_vm_output, scale_screen_pointer, CloudVmInputPayload,
@@ -11,7 +11,7 @@ use crate::state::{
     is_immutable_orchestrator_bot, AppState, BotPanelTab, CloudVmPowerState, SandboxRuntimeMode,
     ORCHESTRATOR_BOT_ID, ORCHESTRATOR_BOT_NAME,
 };
-use crate::storage::bot_workspace_dir;
+use crate::storage::{bot_workspace_dir, MAX_USER_VAULT_SECRETS};
 use crate::theme::{ui_mono_font_family, EignaBotsTheme};
 use crate::turns::{extract_sent_files, server_carries_turn};
 use crate::views::approvals::apply_approval_decision;
@@ -20,7 +20,7 @@ use crate::views::plan_badge::{render_plan_badge, PlanBadgeSize};
 use crate::views::shell::EignaBotsShell;
 use crate::vm_runtime::{coworker_workspace_path, VmPowerState};
 use gpui::{
-    canvas, div, img, prelude::*, px, rgb, rgba, svg, AnyElement, Context, FontWeight,
+    canvas, div, img, prelude::*, px, relative, rgb, rgba, svg, AnyElement, Context, FontWeight,
     KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, Rgba, ScrollDelta, ScrollWheelEvent,
     SharedString,
 };
@@ -468,6 +468,367 @@ fn render_pause_cloud_vm_button(
         .into_any_element()
 }
 
+/// Shared per-user encrypted Vault UI (`User Vault` · reusable secrets across all Bot VMs).
+/// Rendered identically in the Bot panel `Vault` tab, Expanded VM Workspace modal, and `Settings -> Vault`.
+pub fn render_user_vault_panel(
+    shell: &EignaBotsShell,
+    theme: &EignaBotsTheme,
+    id_prefix: &'static str,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let secrets = shell.secrets.user_vault_secrets();
+    let count = secrets.len();
+    let count_badge = match count {
+        0 => "Empty".to_string(),
+        1 => "1 secret".to_string(),
+        n => format!("{n} / {MAX_USER_VAULT_SECRETS}"),
+    };
+    let new_revealed = shell.state.vault_new_value_revealed;
+    let vault_err = shell.state.vault_error.clone();
+    let sync_note = shell.state.vault_sync_status.clone();
+
+    let secret_rows: Vec<AnyElement> = secrets
+        .keys()
+        .enumerate()
+        .map(|(idx, key)| {
+            let key_label = key.clone();
+            let key_toggle = key.clone();
+            let key_save = key.clone();
+            let key_del = key.clone();
+            let revealed = shell.state.vault_revealed_keys.contains(key);
+            let row_input = shell.vault_row_inputs.get(key).cloned();
+
+            div()
+                .w_full()
+                .p_2()
+                .rounded(px(10.0))
+                .bg(theme.surface_2)
+                .border_1()
+                .border_color(theme.hairline_subtle)
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(ui_mono_font_family())
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child(key_label),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("{id_prefix}-reveal-{idx}")))
+                                        .size(px(24.0))
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(theme.canvas)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .hover(|s| {
+                                            s.bg(theme.surface_3).border_color(theme.line_strong)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            this.toggle_user_vault_secret_reveal(&key_toggle, cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(if revealed {
+                                                    "icons/eye-off.svg"
+                                                } else {
+                                                    "icons/eye.svg"
+                                                })
+                                                .size(px(12.5))
+                                                .text_color(theme.soft),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("{id_prefix}-save-{idx}")))
+                                        .px_2p5()
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.accent)
+                                        .text_color(theme.accent_ink)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            this.save_existing_user_vault_secret(&key_save, cx);
+                                        }))
+                                        .child("Save"),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("{id_prefix}-del-{idx}")))
+                                        .size(px(24.0))
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(theme.danger_bg)
+                                        .hover(|s| s.opacity(0.85))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            this.delete_user_vault_secret(&key_del, cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path("icons/trash-2.svg")
+                                                .size(px(12.0))
+                                                .text_color(theme.danger_ink),
+                                        ),
+                                ),
+                        ),
+                )
+                .when_some(row_input, |card, input| {
+                    card.child(div().w_full().flex().flex_col().child(input))
+                })
+                .into_any_element()
+        })
+        .collect();
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap_2p5()
+        // Header: User Vault + badges
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap_1p5()
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.ink)
+                        .child("User Vault"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .px_2()
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(theme.ok_bg)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ok_ink)
+                                .child("PQ Encrypted"),
+                        )
+                        .child(
+                            div()
+                                .px_2()
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.line)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.soft)
+                                .child(count_badge),
+                        ),
+                ),
+        )
+        .when_some(sync_note, |col, note| {
+            col.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(theme.muted)
+                    .child(note),
+            )
+        })
+        // + Add secret form card
+        .child(
+            div()
+                .w_full()
+                .p_2p5()
+                .rounded(px(12.0))
+                .bg(theme.surface_2)
+                .border_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child("+ Add secret"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme.muted)
+                                .child("Injected as env vars in Local & Cloud VMs"),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.soft)
+                                .child("Key"),
+                        )
+                        .child(shell.vault_new_key_input.clone()),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.soft)
+                                .child("Value"),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(shell.vault_new_value_input.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "{id_prefix}-new-reveal"
+                                        )))
+                                        .size(px(30.0))
+                                        .flex_shrink_0()
+                                        .rounded_lg()
+                                        .cursor_pointer()
+                                        .bg(theme.canvas)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .hover(|s| {
+                                            s.bg(theme.surface_3).border_color(theme.line_strong)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.toggle_new_vault_secret_reveal(cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(if new_revealed {
+                                                    "icons/eye-off.svg"
+                                                } else {
+                                                    "icons/eye.svg"
+                                                })
+                                                .size(px(13.5))
+                                                .text_color(theme.soft),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("{id_prefix}-add-save")))
+                                        .flex_shrink_0()
+                                        .px_3p5()
+                                        .py(px(6.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.accent)
+                                        .text_color(theme.accent_ink)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.save_new_user_vault_secret(cx);
+                                        }))
+                                        .child("Save"),
+                                ),
+                        ),
+                )
+                .when_some(vault_err, |card, err| {
+                    card.child(
+                        div()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded_md()
+                            .bg(theme.danger_bg)
+                            .text_size(px(11.0))
+                            .text_color(theme.danger_ink)
+                            .child(err),
+                    )
+                }),
+        )
+        // Saved secrets list
+        .child(if secret_rows.is_empty() {
+            div()
+                .p_4()
+                .rounded(px(12.0))
+                .bg(theme.surface_2)
+                .border_1()
+                .border_color(theme.hairline_subtle)
+                .text_xs()
+                .line_height(px(18.0))
+                .text_color(theme.muted)
+                .child("No secrets saved yet. Add API keys or tokens above — they stay sealed in your PQ Vault and inject automatically into Local and Cloud Bot VMs.")
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(secret_rows)
+                .into_any_element()
+        })
+        .into_any_element()
+}
+
 /// Renders the approved 3rd-column right sidebar (`aside.comp`, `400px`) inside every Bot or Group view.
 pub fn render_bot_right_panel(
     shell: &EignaBotsShell,
@@ -494,7 +855,10 @@ pub fn render_bot_right_panel(
             true,
         ),
     };
-    let bot_dna = derive_coworker_bot_dna(&state.company, &cw_id, cw_outfit);
+    let bot_avatar_img = match active_cw {
+        Some(cw) => image_for_coworker(&state.company, cw),
+        None => derive_coworker_bot_dna(&state.company, &cw_id, cw_outfit).image(),
+    };
     let placement = state.bot_device_placement(&cw_id);
     let is_carrying_turn = state.thinking || server_carries_turn(&state.carried_work);
     let is_local = runtime_mode == SandboxRuntimeMode::LocalFree;
@@ -554,11 +918,7 @@ pub fn render_bot_right_panel(
             .iter()
             .filter_map(|id| state.coworker_by_id(id))
             .map(|member| {
-                let dna = derive_coworker_bot_dna(
-                    &state.company,
-                    &member.id,
-                    member.outfit_id.as_deref(),
-                );
+                let member_img = image_for_coworker(&state.company, member);
                 let mem_place = state.bot_device_placement(&member.id);
                 let member_id_open = member.id.clone();
                 let member_mention = format!("@{} ", member.name);
@@ -598,7 +958,7 @@ pub fn render_bot_right_panel(
                                     .border_1()
                                     .border_color(theme.line)
                                     .child(
-                                        img(dna.image())
+                                        img(member_img)
                                             .size_full()
                                             .rounded_full()
                                             .object_fit(ObjectFit::Cover),
@@ -771,6 +1131,7 @@ pub fn render_bot_right_panel(
         };
         let upgrade_note = state.cloud_upgrade_notice.clone();
 
+        let cw_id_edit_btn = cw_id.clone();
         div()
             .p_3()
             .rounded(px(14.0))
@@ -780,6 +1141,77 @@ pub fn render_bot_right_panel(
             .flex()
             .flex_col()
             .gap_2p5()
+            // Bot identity row with quick Edit Bot Name & Icon button
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pb_2()
+                    .border_b_1()
+                    .border_color(theme.hairline_subtle)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .size(px(26.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .child(
+                                        img(bot_avatar_img.clone())
+                                            .size_full()
+                                            .rounded_full()
+                                            .object_fit(ObjectFit::Cover),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.ink)
+                                    .child(cw_name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("bot-panel-edit-bot")
+                            .flex_shrink_0()
+                            .px_2()
+                            .py(px(3.5))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(theme.canvas)
+                            .border_1()
+                            .border_color(theme.line)
+                            .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.soft)
+                            .on_click(cx.listener(move |this, _ev, window, cx| {
+                                this.open_edit_bot_modal(cw_id_edit_btn.clone(), window, cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path("icons/pencil.svg")
+                                    .size(px(11.5))
+                                    .text_color(theme.soft),
+                            )
+                            .child("Edit"),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -976,110 +1408,122 @@ pub fn render_bot_right_panel(
                 )
             })
             .child({
-                let confirming_delete =
-                    state.confirm_delete_bot_id.as_deref() == Some(cw_id.as_str());
+                let cw_id_clear_files = cw_id.clone();
                 let cw_id_prompt = cw_id.clone();
-                let cw_id_confirm = cw_id.clone();
+                let clearing_now =
+                    state.clearing_vm_files_bot_id.as_deref() == Some(cw_id.as_str());
                 div()
-                    .pt_1p5()
+                    .pt_2()
                     .border_t_1()
                     .border_color(theme.hairline_subtle)
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
                     .gap_2()
-                    .when(cw_is_immutable, |row| {
-                        row.child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(theme.muted)
-                                .child("Built-in Bot · cannot be renamed or deleted"),
-                        )
-                    })
-                    .when(!cw_is_immutable && !confirming_delete, |row| {
-                        row.child(div().text_size(px(10.5)).text_color(theme.muted).child(
-                            if is_cloud {
-                                "Removes Bot and destroys its Cloud microVM"
-                            } else {
-                                "Removes Bot and its local workspace"
-                            },
-                        ))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("bot-panel-del-{cw_id}")))
-                                .flex_shrink_0()
-                                .px_2p5()
-                                .py(px(3.5))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .bg(theme.danger_bg)
-                                .text_color(theme.danger_ink)
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                    this.state.confirm_delete_bot_id = Some(cw_id_prompt.clone());
-                                    cx.notify();
-                                }))
-                                .child("Delete Bot"),
-                        )
-                    })
-                    .when(!cw_is_immutable && confirming_delete, |row| {
-                        row.child(
-                            div()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.danger_ink)
-                                .child("Confirm delete?"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
+                    // Clear VM files row (available for all Bots)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.muted)
+                                    .child("Permanently empties this Bot's workspace files"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "bot-panel-clear-files-{cw_id}"
+                                    )))
+                                    .flex_shrink_0()
+                                    .px_2p5()
+                                    .py(px(3.5))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.canvas)
+                                    .border_1()
+                                    .border_color(theme.line_strong)
+                                    .hover(|s| s.bg(theme.surface_3))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.ink)
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        if !clearing_now {
+                                            this.state.confirm_clear_vm_files_bot_id =
+                                                Some(cw_id_clear_files.clone());
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path("icons/trash-2.svg")
+                                            .size(px(11.0))
+                                            .text_color(theme.soft),
+                                    )
+                                    .child(if clearing_now {
+                                        "Clearing…"
+                                    } else {
+                                        "Clear VM files"
+                                    }),
+                            ),
+                    )
+                    // Delete Bot row (triggers confirmation modal; Orchestrator Bot stays non-deletable)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .when(cw_is_immutable, |row| {
+                                row.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.muted)
+                                        .child("Orchestrator Bot cannot be deleted"),
+                                )
+                            })
+                            .when(!cw_is_immutable, |row| {
+                                row.child(div().text_size(px(10.5)).text_color(theme.muted).child(
+                                    if is_cloud {
+                                        "Removes Bot and destroys its Cloud microVM"
+                                    } else {
+                                        "Removes Bot and its local workspace"
+                                    },
+                                ))
                                 .child(
                                     div()
-                                        .id("bot-panel-del-cancel")
-                                        .px_2()
-                                        .py(px(3.0))
+                                        .id(SharedString::from(format!("bot-panel-del-{cw_id}")))
+                                        .flex_shrink_0()
+                                        .px_2p5()
+                                        .py(px(3.5))
                                         .rounded_full()
                                         .cursor_pointer()
-                                        .bg(theme.canvas)
-                                        .border_1()
-                                        .border_color(theme.line)
+                                        .bg(theme.danger_bg)
+                                        .text_color(theme.danger_ink)
                                         .text_size(px(10.5))
-                                        .text_color(theme.ink)
-                                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                                            this.state.confirm_delete_bot_id = None;
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            this.state.confirm_delete_bot_id =
+                                                Some(cw_id_prompt.clone());
                                             cx.notify();
                                         }))
-                                        .child("Cancel"),
+                                        .child("Delete Bot"),
                                 )
-                                .child(
-                                    div()
-                                        .id("bot-panel-del-confirm")
-                                        .px_2p5()
-                                        .py(px(3.0))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(theme.danger_ink)
-                                        .text_size(px(10.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.canvas)
-                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                            this.delete_bot_and_cleanup(&cw_id_confirm, cx);
-                                        }))
-                                        .child("Delete"),
-                                ),
-                        )
-                    })
+                            }),
+                    )
             })
             .into_any_element()
     };
 
-    // 4 Segmented Tabs: Screen | Terminal | Files | Chats
+    // 5 Segmented Tabs: Screen | Terminal | Files | Vault | Chats
     let tab_bar = div()
         .w_full()
-        .p(px(3.0))
+        .p(px(2.5))
         .rounded(px(11.0))
         .bg(theme.surface_2)
         .border_1()
@@ -1096,8 +1540,8 @@ pub fn render_bot_right_panel(
                     tab.label().to_ascii_lowercase()
                 )))
                 .flex_1()
-                .py(px(5.5))
-                .px_2()
+                .py(px(5.0))
+                .px_1p5()
                 .rounded(px(8.0))
                 .cursor_pointer()
                 .bg(if active {
@@ -1110,9 +1554,9 @@ pub fn render_bot_right_panel(
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap_1p5()
+                .gap_1()
                 .whitespace_nowrap()
-                .text_size(px(11.0))
+                .text_size(px(10.5))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -1122,6 +1566,9 @@ pub fn render_bot_right_panel(
                 .hover(|s| if active { s } else { s.text_color(theme.ink) })
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                     this.state.set_right_panel_tab(tab);
+                    if tab == BotPanelTab::Vault {
+                        this.sync_vault_row_inputs(cx);
+                    }
                     if is_cloud && cloud_awake {
                         match tab {
                             BotPanelTab::Screen => {
@@ -1139,7 +1586,7 @@ pub fn render_bot_right_panel(
                 .child(
                     svg()
                         .path(tab.icon_path())
-                        .size(px(12.5))
+                        .size(px(11.5))
                         .flex_shrink_0()
                         .text_color(if active { theme.ink } else { theme.muted }),
                 )
@@ -1717,7 +2164,7 @@ pub fn render_bot_right_panel(
                             .border_1()
                             .border_color(theme.line)
                             .child(
-                                img(bot_dna.image())
+                                img(bot_avatar_img.clone())
                                     .size_full()
                                     .rounded_full()
                                     .object_fit(ObjectFit::Cover),
@@ -2109,7 +2556,7 @@ pub fn render_bot_right_panel(
                                                 .border_1()
                                                 .border_color(theme.line)
                                                 .child(
-                                                    img(bot_dna.image())
+                                                    img(bot_avatar_img.clone())
                                                         .size_full()
                                                         .rounded_full()
                                                         .object_fit(ObjectFit::Cover),
@@ -2167,7 +2614,7 @@ pub fn render_bot_right_panel(
                                         .border_1()
                                         .border_color(theme.line)
                                         .child(
-                                            img(bot_dna.image())
+                                            img(bot_avatar_img.clone())
                                                 .size_full()
                                                 .rounded_full()
                                                 .object_fit(ObjectFit::Cover),
@@ -2574,10 +3021,18 @@ pub fn render_bot_right_panel(
                     .into_any_element()
             } else {
                 let term_lines = build_terminal_lines(state, &cw_id, conv_id, &placement.label);
+                let local_sess = state
+                    .local_vm_terminals
+                    .get(&cw_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let cw_id_local_run = cw_id.clone();
+                let cw_id_local_clear = cw_id.clone();
+                let vault_count = shell.secrets.user_vault_secrets().len();
                 div()
                     .flex()
                     .flex_col()
-                    .gap_3()
+                    .gap_2p5()
                     .child(
                         div()
                             .flex()
@@ -2586,26 +3041,83 @@ pub fn render_bot_right_panel(
                             .gap_2()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.ink)
-                                    .child("Live terminal"),
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.ink)
+                                            .child("Live terminal"),
+                                    )
+                                    .when(vault_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.5))
+                                                .rounded_full()
+                                                .bg(theme.ok_bg)
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ok_ink)
+                                                .child(format!("{vault_count} Vault env")),
+                                        )
+                                    }),
                             )
-                            .child(render_test_vm_button(
-                                "bot-panel-term-run-check",
-                                "Run VM check",
-                                true,
-                                test_vm_enabled,
-                                false,
-                                cw_id.clone(),
-                                theme,
-                                cx,
-                            )),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .when(!local_sess.entries.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .id("bot-panel-local-term-clear")
+                                                .px_2()
+                                                .py(px(2.5))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(theme.surface_2)
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .text_size(px(10.5))
+                                                .text_color(theme.soft)
+                                                .hover(|s| s.text_color(theme.ink))
+                                                .on_click(cx.listener(
+                                                    move |this, _ev, _window, cx| {
+                                                        if let Some(sess) = this
+                                                            .state
+                                                            .local_vm_terminals
+                                                            .get_mut(&cw_id_local_clear)
+                                                        {
+                                                            sess.clear_output();
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child("Clear"),
+                                        )
+                                    })
+                                    .child(render_test_vm_button(
+                                        "bot-panel-term-run-check",
+                                        "Run VM check",
+                                        true,
+                                        test_vm_enabled,
+                                        false,
+                                        cw_id.clone(),
+                                        theme,
+                                        cx,
+                                    )),
+                            ),
                     )
                     .child(
                         div()
+                            .id("bot-panel-local-terminal-log")
                             .w_full()
                             .min_h(px(220.0))
+                            .max_h(px(340.0))
+                            .overflow_y_scroll()
                             .p_3()
                             .rounded(px(12.0))
                             .bg(theme.sunk)
@@ -2613,20 +3125,127 @@ pub fn render_bot_right_panel(
                             .border_color(theme.line)
                             .font_family(ui_mono_font_family())
                             .text_size(px(11.0))
-                            .line_height(px(17.0))
+                            .line_height(px(16.5))
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .children(term_lines.into_iter().map(|(is_cmd, text)| {
+                            .gap_2()
+                            .when(local_sess.entries.is_empty(), |el| {
+                                el.children(term_lines.into_iter().map(|(is_cmd, text)| {
+                                    div()
+                                        .text_color(if is_cmd { theme.ink } else { theme.soft })
+                                        .font_weight(if is_cmd {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .child(text)
+                                }))
+                            })
+                            .children(local_sess.entries.into_iter().map(|entry| {
+                                let ok = entry.exit_code == 0;
                                 div()
-                                    .text_color(if is_cmd { theme.ink } else { theme.soft })
-                                    .font_weight(if is_cmd {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.ink)
+                                            .child(format!("$ {}", entry.command)),
+                                    )
+                                    .when(!entry.stdout.trim_end().is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .text_color(theme.soft)
+                                                .child(entry.stdout.trim_end().to_string()),
+                                        )
                                     })
-                                    .child(text)
-                            })),
+                                    .when(!entry.stderr.trim_end().is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .text_color(theme.warn_ink)
+                                                .child(entry.stderr.trim_end().to_string()),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(if ok {
+                                                theme.ink_faint
+                                            } else {
+                                                theme.danger_ink
+                                            })
+                                            .child(format!(
+                                                "[exit {} · {} ms]",
+                                                entry.exit_code, entry.duration_ms
+                                            )),
+                                    )
+                            }))
+                            .when(local_sess.running, |el| {
+                                el.child(
+                                    div()
+                                        .text_color(theme.info_ink)
+                                        .child("Running in Bot workspace…"),
+                                )
+                            }),
+                    )
+                    // Local interactive workspace terminal bar (injects User Vault env vars)
+                    .child(
+                        div()
+                            .w_full()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(10.0))
+                            .bg(theme.canvas)
+                            .border_1()
+                            .border_color(theme.line_strong)
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(ui_mono_font_family())
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.muted)
+                                    .child("$"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(ui_mono_font_family())
+                                    .text_xs()
+                                    .child(shell.vm_terminal_input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("bot-panel-local-term-run-cmd")
+                                    .flex_shrink_0()
+                                    .px_2p5()
+                                    .py(px(3.5))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(theme.accent)
+                                    .text_color(theme.accent_ink)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        let cmd =
+                                            this.vm_terminal_input.read(cx).text().to_string();
+                                        if !cmd.trim().is_empty() {
+                                            this.vm_terminal_input.update(cx, |i, cx| i.clear(cx));
+                                            this.trigger_run_local_bot_terminal_command(
+                                                cw_id_local_run.clone(),
+                                                cmd,
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .child("Run"),
+                            ),
                     )
                     .into_any_element()
             }
@@ -2805,6 +3424,7 @@ pub fn render_bot_right_panel(
                                         )
                                     })
                                     .when(cloud_awake, |el| {
+                                        let cw_id_clear_cloud = cw_id.clone();
                                         el.child(
                                             div()
                                                 .id("bot-panel-vm-files-refresh")
@@ -2828,6 +3448,26 @@ pub fn render_bot_right_panel(
                                                     },
                                                 ))
                                                 .child("Refresh"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("bot-panel-vm-files-clear-cloud")
+                                                .px_2()
+                                                .py(px(2.5))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(theme.danger_bg)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.danger_ink)
+                                                .on_click(cx.listener(
+                                                    move |this, _ev, _window, cx| {
+                                                        this.state.confirm_clear_vm_files_bot_id =
+                                                            Some(cw_id_clear_cloud.clone());
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child("Clear VM files"),
                                         )
                                     }),
                             ),
@@ -2996,6 +3636,7 @@ pub fn render_bot_right_panel(
                     })
                     .collect();
 
+                let cw_id_clear_local = cw_id.clone();
                 div()
                     .flex()
                     .flex_col()
@@ -3005,19 +3646,48 @@ pub fn render_bot_right_panel(
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.ink)
-                                    .child("Workspace files"),
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.ink)
+                                            .child("Workspace files"),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family(ui_mono_font_family())
+                                            .text_size(px(10.0))
+                                            .text_color(theme.muted)
+                                            .child(ws_path),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .font_family(ui_mono_font_family())
+                                    .id("bot-panel-vm-files-clear-local")
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py(px(2.5))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.danger_bg)
                                     .text_size(px(10.5))
-                                    .text_color(theme.muted)
-                                    .child(ws_path),
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.danger_ink)
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        this.state.confirm_clear_vm_files_bot_id =
+                                            Some(cw_id_clear_local.clone());
+                                        cx.notify();
+                                    }))
+                                    .child("Clear VM files"),
                             ),
                     )
                     .child(if file_rows.is_empty() {
@@ -3045,6 +3715,7 @@ pub fn render_bot_right_panel(
                     .into_any_element()
             }
         }
+        BotPanelTab::Vault => render_user_vault_panel(shell, theme, "bot-panel-vault", cx),
         BotPanelTab::Conversations => {
             let scoped_convs = if let Some(group) = active_group {
                 state.conversations_for_group(&group.id)
@@ -3296,21 +3967,54 @@ pub fn render_bot_right_panel(
                 )
                 .child(
                     div()
-                        .id("bot-panel-close")
-                        .size(px(26.0))
-                        .rounded_md()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.surface_2))
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .text_sm()
-                        .text_color(theme.muted)
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.state.right_panel_open = false;
-                            cx.notify();
-                        }))
-                        .child("×"),
+                        .gap_1()
+                        .child(
+                            div()
+                                .id("bot-panel-vm-expand")
+                                .size(px(26.0))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.surface_2))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    if this.state.right_panel_tab == BotPanelTab::Conversations {
+                                        this.state.right_panel_tab = BotPanelTab::Screen;
+                                    }
+                                    if this.state.right_panel_tab == BotPanelTab::Vault {
+                                        this.sync_vault_row_inputs(cx);
+                                    }
+                                    this.state.vm_modal_expanded = true;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    svg()
+                                        .path("icons/maximize-2.svg")
+                                        .size(px(13.5))
+                                        .text_color(theme.muted),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("bot-panel-close")
+                                .size(px(26.0))
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.surface_2))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_sm()
+                                .text_color(theme.muted)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.state.right_panel_open = false;
+                                    cx.notify();
+                                }))
+                                .child("×"),
+                        ),
                 ),
         )
         // Scrollable panel body
@@ -3327,6 +4031,1159 @@ pub fn render_bot_right_panel(
                 .child(top_strip)
                 .child(tab_bar)
                 .child(tab_body),
+        )
+        .into_any_element()
+}
+
+/// Renders the large centered Expanded VM Workspace modal (`~88% x ~86%` viewport) with full
+/// interactive `Screen`, `Terminal`, `Files` (including `Clear VM files`), and `Vault` tabs.
+pub fn render_vm_expanded_modal(
+    shell: &EignaBotsShell,
+    theme: &EignaBotsTheme,
+    active_cw: Option<&CoWorker>,
+    conv_id: &str,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let state = &shell.state;
+    let (cw_id, cw_name, cw_outfit, runtime_mode) = match active_cw {
+        Some(cw) => (
+            cw.id.clone(),
+            cw.name.clone(),
+            cw.outfit_id.as_deref(),
+            cw.runtime_mode,
+        ),
+        None => (
+            ORCHESTRATOR_BOT_ID.to_string(),
+            ORCHESTRATOR_BOT_NAME.to_string(),
+            Some("b01"),
+            SandboxRuntimeMode::LocalFree,
+        ),
+    };
+    let bot_avatar_img = match active_cw {
+        Some(cw) => image_for_coworker(&state.company, cw),
+        None => derive_coworker_bot_dna(&state.company, &cw_id, cw_outfit).image(),
+    };
+    let placement = state.bot_device_placement(&cw_id);
+    let is_cloud = runtime_mode == SandboxRuntimeMode::EignaCloud;
+    let cloud_awake = is_cloud && state.coworker_cloud_status(&cw_id) == CloudVmPowerState::Awake;
+    let cloud_region = state
+        .cloud_vm_records
+        .get(&cw_id)
+        .map(|r| r.public_region_badge())
+        .unwrap_or("EU");
+    let vm_running = if is_cloud {
+        cloud_awake
+    } else {
+        state.shared_vm_status.power_state == VmPowerState::Running
+    };
+    let test_vm_enabled = is_test_vm_enabled(state);
+    let active_tab = match state.right_panel_tab {
+        BotPanelTab::Conversations => BotPanelTab::Screen,
+        other => other,
+    };
+
+    let (status_label, status_bg, status_ink, show_dot) = if is_cloud {
+        if cloud_awake {
+            (
+                format!("Awake · {cloud_region}"),
+                theme.ok_bg,
+                theme.ok_ink,
+                true,
+            )
+        } else {
+            (
+                "Asleep · $0/sec".to_string(),
+                theme.sunk,
+                theme.muted,
+                false,
+            )
+        }
+    } else if vm_running || placement.online {
+        (
+            format!("Ready · {}", placement.label),
+            theme.ok_bg,
+            theme.ok_ink,
+            false,
+        )
+    } else {
+        ("Standby".to_string(), theme.sunk, theme.muted, false)
+    };
+
+    let modal_tab_bar = div()
+        .p(px(3.0))
+        .rounded(px(11.0))
+        .bg(theme.surface_2)
+        .border_1()
+        .border_color(theme.hairline_subtle)
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .children(BotPanelTab::MODAL_TABS.into_iter().map(|tab| {
+            let active = active_tab == tab;
+            let cw_tab = cw_id.clone();
+            div()
+                .id(SharedString::from(format!(
+                    "vm-modal-tab-{}",
+                    tab.label().to_ascii_lowercase()
+                )))
+                .px_3()
+                .py(px(5.0))
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .bg(if active {
+                    theme.canvas
+                } else {
+                    rgba(0x00000000)
+                })
+                .border_1()
+                .border_color(if active { theme.line } else { rgba(0x00000000) })
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_xs()
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if active { theme.ink } else { theme.soft })
+                .hover(|s| if active { s } else { s.text_color(theme.ink) })
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.state.set_right_panel_tab(tab);
+                    if tab == BotPanelTab::Vault {
+                        this.sync_vault_row_inputs(cx);
+                    }
+                    if is_cloud && cloud_awake {
+                        match tab {
+                            BotPanelTab::Screen => {
+                                this.trigger_fetch_cloud_vm_screen(cw_tab.clone(), true, cx);
+                                this.ensure_cloud_vm_screen_poll(cw_tab.clone(), cx);
+                            }
+                            BotPanelTab::Files => {
+                                this.trigger_list_cloud_vm_files(cw_tab.clone(), None, cx);
+                            }
+                            _ => {}
+                        }
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    svg()
+                        .path(tab.icon_path())
+                        .size(px(13.0))
+                        .text_color(if active { theme.ink } else { theme.muted }),
+                )
+                .child(tab.label())
+        }));
+
+    let modal_body: AnyElement = match active_tab {
+        BotPanelTab::Screen => {
+            let live_screen = if is_cloud {
+                shell.vm_screens.get(&cw_id)
+            } else {
+                None
+            };
+            let takeover = state.right_panel_takeover;
+            let cw_id_wake = cw_id.clone();
+
+            if is_cloud && cloud_awake {
+                let cw_id_go = cw_id.clone();
+                let cw_id_browser = cw_id.clone();
+                let cw_id_term_open = cw_id.clone();
+                let cw_id_refresh = cw_id.clone();
+                let cw_id_click = cw_id.clone();
+                let cw_id_scroll = cw_id.clone();
+                let cw_id_key = cw_id.clone();
+                let cw_id_load = cw_id.clone();
+                let vm_w = live_screen
+                    .map(|s| s.width)
+                    .filter(|&w| w > 0)
+                    .unwrap_or(1280);
+                let vm_h = live_screen
+                    .map(|s| s.height)
+                    .filter(|&h| h > 0)
+                    .unwrap_or(720);
+                let frame_opt = live_screen.and_then(|s| s.frame.clone());
+                let screen_loading = live_screen.is_some_and(|s| s.loading);
+                let screen_err = live_screen.and_then(|s| s.last_error.clone());
+                let bounds_slot = shell.vm_modal_screen_bounds.clone();
+                let bounds_click = shell.vm_modal_screen_bounds.clone();
+                let bounds_scroll = shell.vm_modal_screen_bounds.clone();
+
+                let quick_pill = |id: &'static str, label: &'static str| {
+                    div()
+                        .id(id)
+                        .px_2p5()
+                        .py(px(3.5))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(theme.canvas)
+                        .border_1()
+                        .border_color(theme.line)
+                        .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.ink)
+                        .child(label)
+                };
+
+                div()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .rounded(px(14.0))
+                    .overflow_hidden()
+                    .bg(theme.canvas)
+                    .border_1()
+                    .border_color(if takeover { theme.accent } else { theme.line })
+                    .flex()
+                    .flex_col()
+                    // URL + quick action strip
+                    .child(
+                        div()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .bg(theme.surface_2)
+                            .border_b_1()
+                            .border_color(theme.hairline_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .pl_2()
+                                    .pr_1()
+                                    .py(px(2.0))
+                                    .rounded_md()
+                                    .bg(theme.canvas)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .font_family(ui_mono_font_family())
+                                            .text_xs()
+                                            .child(shell.vm_url_input.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("vm-modal-url-go")
+                                            .px_2p5()
+                                            .py(px(3.5))
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .bg(theme.accent)
+                                            .text_color(theme.accent_ink)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                this.trigger_navigate_cloud_vm_url(
+                                                    cw_id_go.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Go"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(quick_pill("vm-modal-open-browser", "Browser").on_click(
+                                        cx.listener(move |this, _ev, _window, cx| {
+                                            this.trigger_send_cloud_vm_input(
+                                                cw_id_browser.clone(),
+                                                CloudVmInputPayload::open_browser(),
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(quick_pill("vm-modal-open-term", "Terminal").on_click(
+                                        cx.listener(move |this, _ev, _window, cx| {
+                                            this.trigger_send_cloud_vm_input(
+                                                cw_id_term_open.clone(),
+                                                CloudVmInputPayload::open_terminal(),
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(quick_pill("vm-modal-refresh", "Refresh").on_click(
+                                        cx.listener(move |this, _ev, _window, cx| {
+                                            this.trigger_fetch_cloud_vm_screen(
+                                                cw_id_refresh.clone(),
+                                                false,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(render_pause_cloud_vm_button(
+                                        "vm-modal-pause-btn",
+                                        false,
+                                        cw_id.clone(),
+                                        theme,
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    // Large interactive live VM framebuffer viewport
+                    .child(
+                        div()
+                            .id("vm-modal-live-screen-viewport")
+                            .relative()
+                            .w_full()
+                            .flex_1()
+                            .min_h(px(440.0))
+                            .overflow_hidden()
+                            .bg(rgb(0x0b0e14))
+                            .track_focus(&shell.vm_screen_focus)
+                            .when(takeover, |el| el.cursor_pointer())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    if !this.state.right_panel_takeover {
+                                        return;
+                                    }
+                                    this.vm_screen_focus.focus(window);
+                                    if let Some(bounds) = *bounds_click.borrow() {
+                                        let local_x = f32::from(ev.position.x - bounds.left());
+                                        let local_y = f32::from(ev.position.y - bounds.top());
+                                        if let Some((vx, vy)) = scale_screen_pointer(
+                                            local_x,
+                                            local_y,
+                                            f32::from(bounds.size.width),
+                                            f32::from(bounds.size.height),
+                                            vm_w,
+                                            vm_h,
+                                        ) {
+                                            this.trigger_send_cloud_vm_input(
+                                                cw_id_click.clone(),
+                                                CloudVmInputPayload::click(
+                                                    vx,
+                                                    vy,
+                                                    ev.click_count >= 2,
+                                                ),
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                }),
+                            )
+                            .on_scroll_wheel(cx.listener(
+                                move |this, ev: &ScrollWheelEvent, _window, cx| {
+                                    if !this.state.right_panel_takeover {
+                                        return;
+                                    }
+                                    if let Some(bounds) = *bounds_scroll.borrow() {
+                                        let local_x = f32::from(ev.position.x - bounds.left());
+                                        let local_y = f32::from(ev.position.y - bounds.top());
+                                        let dy = match ev.delta {
+                                            ScrollDelta::Lines(pt) => {
+                                                (-pt.y * 3.0).round().clamp(-30.0, 30.0) as i32
+                                            }
+                                            ScrollDelta::Pixels(pt) => (-f32::from(pt.y) / 15.0)
+                                                .round()
+                                                .clamp(-30.0, 30.0)
+                                                as i32,
+                                        };
+                                        if dy != 0 {
+                                            if let Some((vx, vy)) = scale_screen_pointer(
+                                                local_x,
+                                                local_y,
+                                                f32::from(bounds.size.width),
+                                                f32::from(bounds.size.height),
+                                                vm_w,
+                                                vm_h,
+                                            ) {
+                                                this.trigger_send_cloud_vm_input(
+                                                    cw_id_scroll.clone(),
+                                                    CloudVmInputPayload::scroll(vx, vy, dy),
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                    }
+                                },
+                            ))
+                            .on_key_down(cx.listener(
+                                move |this, ev: &KeyDownEvent, _window, cx| {
+                                    if !this.state.right_panel_takeover {
+                                        return;
+                                    }
+                                    let ks = &ev.keystroke;
+                                    if let Some(payload) = map_gpui_key_to_vm_input(
+                                        &ks.key,
+                                        ks.key_char.as_deref(),
+                                        ks.modifiers.control,
+                                        ks.modifiers.platform,
+                                    ) {
+                                        cx.stop_propagation();
+                                        this.trigger_send_cloud_vm_input(
+                                            cw_id_key.clone(),
+                                            payload,
+                                            cx,
+                                        );
+                                    }
+                                },
+                            ))
+                            .child(if let Some(frame) = frame_opt {
+                                img(frame)
+                                    .size_full()
+                                    .object_fit(ObjectFit::Fill)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .size_full()
+                                    .p_6()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(0xE6EEF9))
+                                            .child(if screen_loading {
+                                                "Connecting to live Chromium display…".to_string()
+                                            } else if let Some(err) = screen_err {
+                                                err
+                                            } else {
+                                                format!(
+                                                    "Isolated microVM awake ({cloud_region}). Ready to display Chromium or terminal."
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("vm-modal-load-screen-btn")
+                                            .px_4()
+                                            .py_1p5()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(theme.accent)
+                                            .text_color(theme.accent_ink)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                this.trigger_fetch_cloud_vm_screen(
+                                                    cw_id_load.clone(),
+                                                    false,
+                                                    cx,
+                                                );
+                                                this.ensure_cloud_vm_screen_poll(
+                                                    cw_id_load.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Load live screen"),
+                                    )
+                                    .into_any_element()
+                            })
+                            .child(
+                                canvas(
+                                    move |bounds, _window, _cx| {
+                                        *bounds_slot.borrow_mut() = Some(bounds);
+                                    },
+                                    |_bounds, _, _window, _cx| {},
+                                )
+                                .absolute()
+                                .inset_0(),
+                            )
+                            .when(takeover, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top_3()
+                                        .right_3()
+                                        .px_2p5()
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .bg(rgba(0x10141ed8))
+                                        .border_1()
+                                        .border_color(theme.accent)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xE6EEF9))
+                                        .child("Take over · Click & type"),
+                                )
+                            }),
+                    )
+                    // Bottom control strip
+                    .child(
+                        div()
+                            .w_full()
+                            .px_4()
+                            .py_2p5()
+                            .bg(theme.surface_2)
+                            .border_t_1()
+                            .border_color(theme.hairline_subtle)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.soft)
+                                    .child(if takeover {
+                                        "You have control. Click, scroll, or type directly inside the VM display."
+                                    } else {
+                                        "Live Chromium & Linux desktop stream · Click Take over to interact directly."
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("vm-modal-takeover-btn")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(if takeover { theme.accent } else { theme.canvas })
+                                    .border_1()
+                                    .border_color(if takeover {
+                                        theme.accent
+                                    } else {
+                                        theme.line_strong
+                                    })
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if takeover {
+                                        theme.accent_ink
+                                    } else {
+                                        theme.ink
+                                    })
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
+                                        this.state.right_panel_takeover =
+                                            !this.state.right_panel_takeover;
+                                        if this.state.right_panel_takeover {
+                                            this.vm_screen_focus.focus(window);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(if takeover { "Give back" } else { "Take over" }),
+                            ),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .flex_1()
+                    .min_h(px(420.0))
+                    .rounded(px(14.0))
+                    .bg(theme.surface_2)
+                    .border_1()
+                    .border_color(theme.line)
+                    .p_8()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size(px(64.0))
+                            .rounded_full()
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(theme.line)
+                            .child(
+                                img(bot_avatar_img.clone())
+                                    .size_full()
+                                    .rounded_full()
+                                    .object_fit(ObjectFit::Cover),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.ink)
+                            .child(if is_cloud {
+                                format!("{cw_name} · Asleep in Eigna Cloud ($0/sec)")
+                            } else {
+                                format!("{cw_name} · Ready on {}", placement.label)
+                            }),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(480.0))
+                            .text_center()
+                            .text_xs()
+                            .line_height(px(18.0))
+                            .text_color(theme.muted)
+                            .child(if is_cloud {
+                                "Wake this Bot's isolated Cloud microVM to launch its live Chromium display, terminal, and workspace files."
+                            } else {
+                                "Switch to Terminal, Files, or Vault above to inspect this Bot's local workspace and injected Vault secrets."
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("vm-modal-wake-btn")
+                                    .px_4()
+                                    .py_1p5()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.accent)
+                                    .text_color(theme.accent_ink)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        if is_cloud {
+                                            this.trigger_wake_cloud_vm(cw_id_wake.clone(), cx);
+                                        } else {
+                                            this.trigger_wake_shared_vm(cx);
+                                        }
+                                    }))
+                                    .child("Wake now"),
+                            )
+                            .child(render_test_vm_button(
+                                "vm-modal-test-vm-btn",
+                                "Test VM",
+                                false,
+                                test_vm_enabled,
+                                is_cloud,
+                                cw_id.clone(),
+                                theme,
+                                cx,
+                            )),
+                    )
+                    .into_any_element()
+            }
+        }
+        BotPanelTab::Terminal => {
+            let sess = if is_cloud {
+                state
+                    .cloud_vm_terminals
+                    .get(&cw_id)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                state
+                    .local_vm_terminals
+                    .get(&cw_id)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let cw_id_run = cw_id.clone();
+            let cw_id_clear = cw_id.clone();
+            div()
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child(if is_cloud {
+                                    format!("Cloud microVM Terminal · {}", sess.cwd)
+                                } else {
+                                    format!("Local Bot Workspace Terminal · {}", placement.label)
+                                }),
+                        )
+                        .when(!sess.entries.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .id("vm-modal-term-clear")
+                                    .px_2p5()
+                                    .py(px(3.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.surface_2)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .text_xs()
+                                    .text_color(theme.soft)
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        let map = if is_cloud {
+                                            &mut this.state.cloud_vm_terminals
+                                        } else {
+                                            &mut this.state.local_vm_terminals
+                                        };
+                                        if let Some(s) = map.get_mut(&cw_id_clear) {
+                                            s.clear_output();
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Clear output"),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("vm-modal-terminal-log")
+                        .w_full()
+                        .flex_1()
+                        .min_h(px(380.0))
+                        .overflow_y_scroll()
+                        .p_4()
+                        .rounded(px(12.0))
+                        .bg(theme.sunk)
+                        .border_1()
+                        .border_color(theme.line)
+                        .font_family(ui_mono_font_family())
+                        .text_xs()
+                        .line_height(px(18.0))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .when(sess.entries.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_color(theme.muted)
+                                    .child("Ready. Type a command below and press Enter (User Vault secrets are automatically available as environment variables)."),
+                            )
+                        })
+                        .children(sess.entries.into_iter().map(|entry| {
+                            let ok = entry.exit_code == 0;
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink)
+                                        .child(format!("{}$ {}", entry.prompt_cwd, entry.command)),
+                                )
+                                .when(!entry.stdout.trim_end().is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_color(theme.soft)
+                                            .child(entry.stdout.trim_end().to_string()),
+                                    )
+                                })
+                                .when(!entry.stderr.trim_end().is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_color(theme.warn_ink)
+                                            .child(entry.stderr.trim_end().to_string()),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(if ok {
+                                            theme.ink_faint
+                                        } else {
+                                            theme.danger_ink
+                                        })
+                                        .child(format!(
+                                            "[exit {} · {} ms]",
+                                            entry.exit_code, entry.duration_ms
+                                        )),
+                                )
+                        })),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(10.0))
+                        .bg(theme.canvas)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_family(ui_mono_font_family())
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.muted)
+                                .child("$"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(ui_mono_font_family())
+                                .child(shell.vm_terminal_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("vm-modal-term-run")
+                                .px_3p5()
+                                .py_1()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.accent)
+                                .text_color(theme.accent_ink)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    let cmd = this.vm_terminal_input.read(cx).text().to_string();
+                                    if !cmd.trim().is_empty() {
+                                        this.vm_terminal_input.update(cx, |i, cx| i.clear(cx));
+                                        if is_cloud {
+                                            this.trigger_run_cloud_vm_terminal_command(
+                                                cw_id_run.clone(),
+                                                cmd,
+                                                cx,
+                                            );
+                                        } else {
+                                            this.trigger_run_local_bot_terminal_command(
+                                                cw_id_run.clone(),
+                                                cmd,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                }))
+                                .child("Run"),
+                        ),
+                )
+                .into_any_element()
+        }
+        BotPanelTab::Files => {
+            let cw_id_clear = cw_id.clone();
+            let cw_id_refresh = cw_id.clone();
+            let list_content: AnyElement = if is_cloud {
+                let remote_files = shell.vm_files.get(&cw_id);
+                let entries = remote_files.map(|f| f.entries.clone()).unwrap_or_default();
+                if entries.is_empty() {
+                    div()
+                        .p_5()
+                        .rounded(px(12.0))
+                        .bg(theme.surface_2)
+                        .border_1()
+                        .border_color(theme.hairline_subtle)
+                        .text_xs()
+                        .text_color(theme.muted)
+                        .child("Workspace is empty.")
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .children(entries.into_iter().map(|entry| {
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(10.0))
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.hairline_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .child(entry.name),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(ui_mono_font_family())
+                                        .text_xs()
+                                        .text_color(theme.muted)
+                                        .child(if entry.is_dir {
+                                            "Folder".to_string()
+                                        } else {
+                                            format_vm_file_size(entry.size)
+                                        }),
+                                )
+                        }))
+                        .into_any_element()
+                }
+            } else {
+                let local_ws = bot_workspace_dir(&cw_id).ok();
+                let files =
+                    extract_panel_files_with_workspace_dir(state, conv_id, local_ws.as_deref());
+                if files.is_empty() {
+                    div()
+                        .p_5()
+                        .rounded(px(12.0))
+                        .bg(theme.surface_2)
+                        .border_1()
+                        .border_color(theme.hairline_subtle)
+                        .text_xs()
+                        .text_color(theme.muted)
+                        .child("Workspace is empty.")
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .children(files.into_iter().map(|f| {
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(10.0))
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.hairline_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .child(f.name),
+                                )
+                                .child(div().text_xs().text_color(theme.muted).child(f.note))
+                        }))
+                        .into_any_element()
+                }
+            };
+
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child(format!("{cw_name} · Workspace files")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .when(is_cloud && cloud_awake, |row| {
+                                    row.child(
+                                        div()
+                                            .id("vm-modal-files-refresh")
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(theme.surface_2)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .text_xs()
+                                            .text_color(theme.ink)
+                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                this.trigger_list_cloud_vm_files(
+                                                    cw_id_refresh.clone(),
+                                                    None,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Refresh"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("vm-modal-clear-vm-files")
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.danger_bg)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.danger_ink)
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            this.state.confirm_clear_vm_files_bot_id =
+                                                Some(cw_id_clear.clone());
+                                            cx.notify();
+                                        }))
+                                        .child("Clear VM files"),
+                                ),
+                        ),
+                )
+                .child(list_content)
+                .into_any_element()
+        }
+        BotPanelTab::Vault => render_user_vault_panel(shell, theme, "vm-modal-vault", cx),
+        BotPanelTab::Conversations => div().into_any_element(),
+    };
+
+    div()
+        .id("vm-expanded-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(rgba(0x0b0c0e88))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_click(cx.listener(|this, _ev, _window, cx| {
+            this.state.vm_modal_expanded = false;
+            cx.notify();
+        }))
+        .child(
+            div()
+                .id("vm-expanded-modal-card")
+                .w(relative(0.88))
+                .h(relative(0.86))
+                .rounded(px(18.0))
+                .bg(theme.surface_1)
+                .border_1()
+                .border_color(theme.line_strong)
+                .shadow_lg()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .on_click(|_ev, _window, cx| {
+                    cx.stop_propagation();
+                })
+                // Header: Bot identity + status | Tabs | Collapse & Close
+                .child(
+                    div()
+                        .h(px(56.0))
+                        .px_4()
+                        .flex_shrink_0()
+                        .bg(theme.surface_2)
+                        .border_b_1()
+                        .border_color(theme.hairline_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2p5()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .size(px(28.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .child(
+                                            img(bot_avatar_img)
+                                                .size_full()
+                                                .rounded_full()
+                                                .object_fit(ObjectFit::Cover),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink)
+                                        .child(cw_name),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_2p5()
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(status_bg)
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(status_ink)
+                                        .when(show_dot, |el| {
+                                            el.child(
+                                                div().size(px(5.5)).rounded_full().bg(status_ink),
+                                            )
+                                        })
+                                        .child(status_label),
+                                ),
+                        )
+                        .child(modal_tab_bar)
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id("vm-expanded-modal-collapse")
+                                        .size(px(28.0))
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.surface_3))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.state.vm_modal_expanded = false;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path("icons/minimize-2.svg")
+                                                .size(px(14.0))
+                                                .text_color(theme.soft),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("vm-expanded-modal-close")
+                                        .size(px(28.0))
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.surface_3))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_sm()
+                                        .text_color(theme.muted)
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.state.vm_modal_expanded = false;
+                                            cx.notify();
+                                        }))
+                                        .child("×"),
+                                ),
+                        ),
+                )
+                // Modal body
+                .child(
+                    div()
+                        .id("vm-expanded-modal-body")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .p_5()
+                        .flex()
+                        .flex_col()
+                        .child(modal_body),
+                ),
         )
         .into_any_element()
 }

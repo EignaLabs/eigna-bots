@@ -2,7 +2,7 @@ use crate::api::{
     build_reply_quote, BotHandoffEvent, ChatMessage, EignaModelTier, GeneratedMediaAsset,
     GeneratedMediaKind, HandoffKind, HandoffStatus, ReplyQuote, DEFAULT_EIGNA_MODEL_ID,
 };
-use crate::avatar::{derive_coworker_bot_dna, embedded_image_for};
+use crate::avatar::{derive_coworker_bot_dna, embedded_image_for, image_for_coworker};
 use crate::bot_spawner::SpawnDecision;
 use crate::chat_selection::{
     format_full_conversation_text, hit_test_chat_text_position, message_display_text,
@@ -1352,10 +1352,12 @@ fn render_handoff_cards(
         .iter()
         .enumerate()
         .map(|(hidx, ev)| {
-            let from_outfit = state
+            let from_img = state
                 .coworker_by_id(&ev.from_bot_id)
-                .and_then(|c| c.outfit_id.as_deref());
-            let from_dna = derive_coworker_bot_dna(&state.company, &ev.from_bot_id, from_outfit);
+                .map(|c| image_for_coworker(&state.company, c))
+                .unwrap_or_else(|| {
+                    derive_coworker_bot_dna(&state.company, &ev.from_bot_id, None).image()
+                });
 
             let to_bot = ev
                 .to_bot_id
@@ -1386,11 +1388,7 @@ fn render_handoff_cards(
             let is_running = ev.status == HandoffStatus::Running;
 
             let target_node: AnyElement = if let Some(target_cw) = to_bot {
-                let target_dna = derive_coworker_bot_dna(
-                    &state.company,
-                    &target_cw.id,
-                    target_cw.outfit_id.as_deref(),
-                );
+                let target_img = image_for_coworker(&state.company, target_cw);
                 div()
                     .flex()
                     .items_center()
@@ -1408,7 +1406,7 @@ fn render_handoff_cards(
                             .rounded_full()
                             .overflow_hidden()
                             .child(
-                                img(target_dna.image())
+                                img(target_img)
                                     .size_full()
                                     .rounded_full()
                                     .object_fit(ObjectFit::Cover),
@@ -1511,7 +1509,7 @@ fn render_handoff_cards(
                                                 .rounded_full()
                                                 .overflow_hidden()
                                                 .child(
-                                                    img(from_dna.image())
+                                                    img(from_img)
                                                         .size_full()
                                                         .rounded_full()
                                                         .object_fit(ObjectFit::Cover),
@@ -3672,6 +3670,9 @@ pub fn render_chat(
         .map(|c| c.id.as_str())
         .unwrap_or(state.selected_conversation_id.as_str());
     let active_bot = derive_coworker_bot_dna(&state.company, cw_id, cw_outfit);
+    let active_bot_image = active_cw
+        .map(|cw| image_for_coworker(&state.company, cw))
+        .unwrap_or_else(|| active_bot.image());
     let active_engine_label = shell.effective_engine_label_for_conversation(conv_id);
     let picker_model_label = state.conversation_picker_model_label(conv_id);
     let active_engine_kind = state.resolved_engine_kind_for_conversation(conv_id);
@@ -4022,11 +4023,9 @@ pub fn render_chat(
                     .unwrap_or_else(|| cw_id.to_string());
                 let sender_bot_chip = if active_group.is_some() || msg.sender_bot_id.is_some() {
                     let s_id = msg.sender_bot_id.as_deref().unwrap_or(cw_id);
-                    state.coworker_by_id(s_id).map(|b| {
-                        let dna =
-                            derive_coworker_bot_dna(&state.company, &b.id, b.outfit_id.as_deref());
-                        (b.name.clone(), dna.image())
-                    })
+                    state
+                        .coworker_by_id(s_id)
+                        .map(|b| (b.name.clone(), image_for_coworker(&state.company, b)))
                 } else {
                     None
                 };
@@ -5606,12 +5605,12 @@ pub fn render_chat(
             .iter()
             .filter_map(|id| state.coworker_by_id(id))
             .collect();
-        let first_img = group_members.first().map(|m| {
-            derive_coworker_bot_dna(&state.company, &m.id, m.outfit_id.as_deref()).image()
-        });
-        let second_img = group_members.get(1).map(|m| {
-            derive_coworker_bot_dna(&state.company, &m.id, m.outfit_id.as_deref()).image()
-        });
+        let first_img = group_members
+            .first()
+            .map(|m| image_for_coworker(&state.company, m));
+        let second_img = group_members
+            .get(1)
+            .map(|m| image_for_coworker(&state.company, m));
         let member_pills: Vec<_> = group_members
             .iter()
             .map(|m| {
@@ -5741,7 +5740,7 @@ pub fn render_chat(
                         })
                     })
                     .child(
-                        img(active_bot.image())
+                        img(active_bot_image.clone())
                             .size_full()
                             .rounded_full()
                             .object_fit(ObjectFit::Cover),
@@ -5755,6 +5754,31 @@ pub fn render_chat(
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.ink)
                     .child(cw_name.to_string()),
+            )
+            .child(
+                div()
+                    .id("chat-top-edit-bot")
+                    .size(px(24.0))
+                    .flex_shrink_0()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(theme.muted)
+                    .hover(|s| s.bg(theme.surface_2).text_color(theme.ink))
+                    .on_click({
+                        let id = cw_id.to_string();
+                        cx.listener(move |this, _ev, window, cx| {
+                            this.open_edit_bot_modal(id.clone(), window, cx);
+                        })
+                    })
+                    .child(
+                        svg()
+                            .path("icons/pencil.svg")
+                            .size(px(13.0))
+                            .text_color(theme.muted),
+                    ),
             )
             .when(
                 active_is_orchestrator && !cw_name.to_ascii_lowercase().contains("orchestrator"),
@@ -6221,11 +6245,7 @@ pub fn render_chat(
                                 .take(3)
                                 .filter_map(|id| state.coworker_by_id(id))
                                 .map(|m| {
-                                    let dna = derive_coworker_bot_dna(
-                                        &state.company,
-                                        &m.id,
-                                        m.outfit_id.as_deref(),
-                                    );
+                                    let member_img = image_for_coworker(&state.company, m);
                                     div()
                                         .size(px(40.0))
                                         .rounded_full()
@@ -6234,7 +6254,7 @@ pub fn render_chat(
                                         .border_color(theme.canvas)
                                         .bg(theme.sunk)
                                         .child(
-                                            img(dna.image())
+                                            img(member_img)
                                                 .size_full()
                                                 .rounded_full()
                                                 .object_fit(ObjectFit::Cover),
@@ -6312,7 +6332,7 @@ pub fn render_chat(
                                             })
                                         })
                                         .child(
-                                            img(active_bot.image())
+                                            img(active_bot_image)
                                                 .size_full()
                                                 .rounded_full()
                                                 .object_fit(ObjectFit::Cover),
@@ -6329,10 +6349,54 @@ pub fn render_chat(
                                             div()
                                                 .w_full()
                                                 .min_w_0()
-                                                .text_size(px(18.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.ink)
-                                                .child(cw_name.to_string()),
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(18.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.ink)
+                                                        .child(cw_name.to_string()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("chat-hero-edit-bot")
+                                                        .size(px(26.0))
+                                                        .flex_shrink_0()
+                                                        .rounded_md()
+                                                        .cursor_pointer()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .bg(theme.surface_1)
+                                                        .border_1()
+                                                        .border_color(theme.hairline_subtle)
+                                                        .hover(|s| {
+                                                            s.bg(theme.surface_2)
+                                                                .border_color(theme.line_strong)
+                                                        })
+                                                        .on_click({
+                                                            let id = cw_id.to_string();
+                                                            cx.listener(
+                                                                move |this, _ev, window, cx| {
+                                                                    this.open_edit_bot_modal(
+                                                                        id.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )
+                                                        })
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/pencil.svg")
+                                                                .size(px(13.0))
+                                                                .text_color(theme.soft),
+                                                        ),
+                                                ),
                                         )
                                         .child(
                                             div()

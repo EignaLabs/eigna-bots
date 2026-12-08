@@ -1,4 +1,4 @@
-use crate::avatar::derive_coworker_bot_dna;
+use crate::avatar::image_for_coworker;
 use crate::engines::{capabilities_for_model, EngineKind, MediaGenMode};
 use crate::harness_icons::render_harness_inline_icon;
 use crate::state::Route;
@@ -430,7 +430,7 @@ pub fn render_home(
         .filter(|cw| !cw.is_orchestrator)
         .take(6)
         .map(|cw| {
-            let bot = derive_coworker_bot_dna(&state.company, &cw.id, cw.outfit_id.as_deref());
+            let bot_img = image_for_coworker(&state.company, cw);
             let cw_id_open = cw.id.clone();
 
             div()
@@ -472,7 +472,7 @@ pub fn render_home(
                         .overflow_hidden()
                         .bg(theme.sunk)
                         .child(
-                            img(bot.image())
+                            img(bot_img)
                                 .size_full()
                                 .rounded_full()
                                 .object_fit(ObjectFit::Cover),

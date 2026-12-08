@@ -3286,6 +3286,7 @@ mod tests {
             responsibilities: vec!["Help".into()],
             ownerless: false,
             outfit_id: Some("b01".into()),
+            custom_avatar_b64: None,
             system_prompt: None,
             model_id: None,
             harness_id: None,

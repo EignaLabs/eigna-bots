@@ -345,6 +345,7 @@ pub struct ChatExecutionRequest {
     pub sandbox_endpoint: Option<SandboxEndpoint>,
     pub cloud_vm_context: Option<CloudVmAcpContext>,
     pub plugin_runtime: Option<PluginToolRuntimeSnapshot>,
+    pub user_vault_secrets: std::collections::BTreeMap<String, String>,
 }
 
 fn target_model_id_hint(target: &ExecutionTarget) -> Option<&str> {
@@ -2661,6 +2662,7 @@ where
         sandbox_endpoint: None,
         cloud_vm_context: None,
         plugin_runtime: None,
+        user_vault_secrets: std::collections::BTreeMap::new(),
     };
 
     let model_label_owned = model_label.to_string();
@@ -2733,7 +2735,12 @@ fn try_run_local_cli_via_acp(
         let Some(binary) = resolve_command_path(&cmd) else {
             continue;
         };
-        let Ok(mut transport) = StdioAcpTransport::spawn(&binary, &args, &session_cfg.cwd) else {
+        let Ok(mut transport) = StdioAcpTransport::spawn_with_env(
+            &binary,
+            &args,
+            &session_cfg.cwd,
+            &req.user_vault_secrets,
+        ) else {
             continue;
         };
         let mut policy = DefaultAcpPermissionPolicy::SafeWorkspaceReadOnly;
@@ -3159,6 +3166,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 sandbox_endpoint: req.sandbox_endpoint.clone(),
                 cloud_vm_context: req.cloud_vm_context.clone(),
                 plugin_runtime: req.plugin_runtime.clone(),
+                user_vault_secrets: req.user_vault_secrets.clone(),
             };
             if let Some(acp_outcome) =
                 try_run_local_cli_via_acp(kind, &cli_label, model_id.as_deref(), &acp_req)
@@ -3173,6 +3181,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 &outbound_history,
                 req.reasoning_effort,
                 req.speed_tier,
+                &req.user_vault_secrets,
                 &req.cancel,
             )?;
             let from_bot_id = req.coworker_id.as_deref().unwrap_or("cw-general");
@@ -3226,7 +3235,12 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 &cwd,
                 req.plugin_mcp_servers.clone(),
             )?;
-            let mut transport = StdioAcpTransport::spawn(&binary, &args, &session_cfg.cwd)?;
+            let mut transport = StdioAcpTransport::spawn_with_env(
+                &binary,
+                &args,
+                &session_cfg.cwd,
+                &req.user_vault_secrets,
+            )?;
             let mut policy = DefaultAcpPermissionPolicy::SafeWorkspaceReadOnly;
             let acp_req = ChatExecutionRequest {
                 target: target_clone,
@@ -3246,6 +3260,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 sandbox_endpoint: req.sandbox_endpoint,
                 cloud_vm_context: req.cloud_vm_context,
                 plugin_runtime: req.plugin_runtime,
+                user_vault_secrets: req.user_vault_secrets,
             };
             execute_chat_via_acp(&acp_req, &session_cfg, &mut transport, &mut policy)
         }
@@ -4286,6 +4301,7 @@ fn run_local_cli(
     history: &[ChatMessage],
     effort: ReasoningEffort,
     speed_tier: SpeedTier,
+    user_vault_secrets: &std::collections::BTreeMap<String, String>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, String> {
     let binary = resolve_command_path(command)
@@ -4306,12 +4322,14 @@ fn run_local_cli(
     let args = build_cli_args_with_options(kind, &prompt, model_id, effort, speed_tier);
     let enriched_path = enriched_path_env();
 
-    let mut child = Command::new(&binary)
-        .args(&args)
+    let mut cmd = Command::new(&binary);
+    cmd.args(&args)
         .env("PATH", enriched_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::vm_runtime::apply_vault_env_to_command(&mut cmd, user_vault_secrets);
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start `{command}`: {e}"))?;
 
@@ -6015,6 +6033,7 @@ mod tests {
             sandbox_endpoint: None,
             cloud_vm_context: None,
             plugin_runtime: None,
+            user_vault_secrets: std::collections::BTreeMap::new(),
         })
         .unwrap();
         assert!(res.reply.contains("Harnesses"));
@@ -6082,6 +6101,7 @@ mod tests {
                 sandbox_endpoint: None,
                 cloud_vm_context: None,
                 plugin_runtime: None,
+                user_vault_secrets: std::collections::BTreeMap::new(),
             })
             .unwrap_err();
             assert!(
@@ -6351,6 +6371,7 @@ mod tests {
             sandbox_endpoint: None,
             cloud_vm_context: None,
             plugin_runtime: None,
+            user_vault_secrets: std::collections::BTreeMap::new(),
         })
         .unwrap();
         assert_eq!(blocked_phi.engine_label, "Local Privacy Shield");
@@ -6396,6 +6417,7 @@ mod tests {
             sandbox_endpoint: None,
             cloud_vm_context: None,
             plugin_runtime: None,
+            user_vault_secrets: std::collections::BTreeMap::new(),
         })
         .unwrap();
         assert_eq!(blocked_wipe.engine_label, "Local Privacy Shield");
@@ -6575,6 +6597,7 @@ mod tests {
             sandbox_endpoint: None,
             cloud_vm_context: None,
             plugin_runtime: None,
+            user_vault_secrets: std::collections::BTreeMap::new(),
         };
         let err = execute_chat_via_acp(&blocked_req, &ext_cfg, &mut blocked_transport, &mut policy)
             .unwrap_err();
@@ -6627,6 +6650,7 @@ mod tests {
             sandbox_endpoint: None,
             cloud_vm_context: None,
             plugin_runtime: None,
+            user_vault_secrets: std::collections::BTreeMap::new(),
         };
         let ext_res =
             execute_chat_via_acp(&ext_req, &ext_cfg, &mut ext_transport, &mut policy).unwrap();
@@ -6724,6 +6748,7 @@ mod tests {
             sandbox_endpoint: None,
             cloud_vm_context: None,
             plugin_runtime: None,
+            user_vault_secrets: std::collections::BTreeMap::new(),
         };
         let int_res =
             execute_chat_via_acp(&int_req, &int_cfg, &mut pq_transport, &mut policy).unwrap();
@@ -6763,6 +6788,7 @@ mod tests {
             sandbox_endpoint: Some(cloud_endpoint.clone()),
             cloud_vm_context: None,
             plugin_runtime: None,
+            user_vault_secrets: std::collections::BTreeMap::new(),
         })
         .unwrap_err();
         assert!(free_err.contains("Pro Cloud"));
@@ -6788,6 +6814,7 @@ mod tests {
             sandbox_endpoint: Some(cloud_endpoint.clone()),
             cloud_vm_context: None,
             plugin_runtime: None,
+            user_vault_secrets: std::collections::BTreeMap::new(),
         })
         .unwrap_err();
         assert!(zero_err.contains("$0.00"));
@@ -6812,6 +6839,7 @@ mod tests {
             sandbox_endpoint: Some(cloud_endpoint),
             cloud_vm_context: None,
             plugin_runtime: None,
+            user_vault_secrets: std::collections::BTreeMap::new(),
         })
         .unwrap();
         assert_eq!(
@@ -7890,6 +7918,7 @@ mod tests {
             sandbox_endpoint: None,
             cloud_vm_context: None,
             plugin_runtime: None,
+            user_vault_secrets: std::collections::BTreeMap::new(),
         };
 
         let eigna_res =
@@ -7961,6 +7990,7 @@ mod tests {
             sandbox_endpoint: None,
             cloud_vm_context: None,
             plugin_runtime: None,
+            user_vault_secrets: std::collections::BTreeMap::new(),
         };
         let ext_res =
             execute_bot_turn_via_pq_acp_with_backend(&ext_api_req, |input, sys, hist, _cancel| {
@@ -8044,6 +8074,7 @@ mod tests {
                     sandbox_endpoint: None,
                     cloud_vm_context: None,
                     plugin_runtime: None,
+                    user_vault_secrets: std::collections::BTreeMap::new(),
                 },
                 policy,
             }
@@ -8301,6 +8332,7 @@ mod tests {
                 model_id: Some("eigna-coding-v1".into()),
             }),
             plugin_runtime: None,
+            user_vault_secrets: std::collections::BTreeMap::new(),
         };
 
         let res = execute_cloud_vm_acp_turn_with_transport(&req, &transport, |_, _| {
@@ -8447,6 +8479,7 @@ mod tests {
             sandbox_endpoint: None,
             cloud_vm_context: None,
             plugin_runtime: None,
+            user_vault_secrets: std::collections::BTreeMap::new(),
         };
 
         let result = execute_bot_turn_via_pq_acp_with_backend(
@@ -8872,6 +8905,7 @@ mod tests {
             sandbox_endpoint: None,
             cloud_vm_context: None,
             plugin_runtime: Some(rt.clone()),
+            user_vault_secrets: std::collections::BTreeMap::new(),
         })
         .expect("multi-round Gmail tool loop must succeed");
 

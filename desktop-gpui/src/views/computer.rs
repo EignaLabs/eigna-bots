@@ -1,4 +1,4 @@
-use crate::avatar::derive_coworker_bot_dna;
+use crate::avatar::image_for_coworker;
 use crate::state::{AppState, CloudVmPowerState, SandboxRuntimeMode};
 use crate::theme::EignaBotsTheme;
 use crate::views::shell::EignaBotsShell;
@@ -102,7 +102,7 @@ pub fn render_computer(
         .coworkers
         .iter()
         .map(|cw| {
-            let bot = derive_coworker_bot_dna(&state.company, &cw.id, cw.outfit_id.as_deref());
+            let bot_img = image_for_coworker(&state.company, cw);
             let ws_path =
                 coworker_workspace_path(&cw.id).unwrap_or_else(|_| format!("/workspace/{}", cw.id));
             div()
@@ -130,7 +130,7 @@ pub fn render_computer(
                                 .border_1()
                                 .border_color(theme.line)
                                 .child(
-                                    img(bot.image())
+                                    img(bot_img)
                                         .size_full()
                                         .rounded_full()
                                         .object_fit(ObjectFit::Cover),
@@ -176,7 +176,7 @@ pub fn render_computer(
         .iter()
         .filter(|cw| cw.runtime_mode == SandboxRuntimeMode::EignaCloud)
         .map(|cw| {
-            let bot = derive_coworker_bot_dna(&state.company, &cw.id, cw.outfit_id.as_deref());
+            let bot_img = image_for_coworker(&state.company, cw);
             let awake = state.coworker_cloud_status(&cw.id) == CloudVmPowerState::Awake;
             let region = state
                 .cloud_vm_records
@@ -211,7 +211,7 @@ pub fn render_computer(
                                 .border_1()
                                 .border_color(theme.line)
                                 .child(
-                                    img(bot.image())
+                                    img(bot_img)
                                         .size_full()
                                         .rounded_full()
                                         .object_fit(ObjectFit::Cover),

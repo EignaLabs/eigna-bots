@@ -30,6 +30,7 @@ use std::time::Duration;
 
 pub const VAULT_PUBLIC_KEY_PATH: &str = "/v1/vault/public-key";
 pub const VAULT_RECORDS_PATH: &str = "/v1/vault/records";
+pub const USER_VM_SECRETS_RECORD_ID: &str = "user-vm-secrets";
 pub const MAX_VAULT_ENVELOPE_BYTES: usize = 256 * 1024;
 pub const MAX_VAULT_LIST_LIMIT: usize = 100;
 
@@ -462,6 +463,42 @@ impl<T: VaultHttpTransport> VaultSyncClient<T> {
         )
     }
 
+    /// Seals and syncs the user's reusable VM Vault secrets under `/v1/vault/records/user-vm-secrets`.
+    pub fn seal_and_put_user_vault_secrets(
+        &self,
+        identity: &EignaIdentity,
+        org_id: &str,
+        secrets: &std::collections::BTreeMap<String, String>,
+    ) -> Result<VaultRecordSummary, String> {
+        let payload = serde_json::to_vec(secrets)
+            .map_err(|e| format!("Failed serializing user vault secrets for sealing: {e}"))?;
+        self.seal_and_put_record(
+            identity,
+            org_id,
+            USER_VM_SECRETS_RECORD_ID,
+            ZkRecordKind::DocumentBlob,
+            "application/json",
+            &payload,
+        )
+    }
+
+    /// Fetches and locally decrypts `/v1/vault/records/user-vm-secrets`.
+    pub fn fetch_and_open_user_vault_secrets(
+        &self,
+        identity: &EignaIdentity,
+        expected_org_id: &str,
+    ) -> Result<Option<std::collections::BTreeMap<String, String>>, String> {
+        let Some(rec) =
+            self.fetch_and_open_record(identity, expected_org_id, USER_VM_SECRETS_RECORD_ID)?
+        else {
+            return Ok(None);
+        };
+        let map: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&rec.plaintext)
+                .map_err(|e| format!("Invalid decrypted user vault secrets JSON: {e}"))?;
+        Ok(Some(map))
+    }
+
     /// Lists encrypted record summaries via `GET /v1/vault/records`.
     pub fn list_records(
         &self,
@@ -619,6 +656,32 @@ pub fn sync_encrypted_record_to_gateway(
         content_type,
         plaintext,
     )
+}
+
+/// Seals and uploads the user's reusable VM Vault secrets to
+/// `PUT <gateway_url>/v1/vault/records/user-vm-secrets`.
+pub fn sync_user_vault_secrets_to_gateway(
+    config_dir: &Path,
+    gateway_url: &str,
+    session_cookie: &str,
+    org_id: &str,
+    secrets: &std::collections::BTreeMap<String, String>,
+) -> Result<VaultRecordSummary, String> {
+    let vault_id = PqVaultIdentity::load_or_create(config_dir)?;
+    let client = VaultSyncClient::live(gateway_url, session_cookie)?;
+    client.seal_and_put_user_vault_secrets(vault_id.inner_identity(), org_id, secrets)
+}
+
+/// Fetches and locally decrypts `GET <gateway_url>/v1/vault/records/user-vm-secrets`.
+pub fn pull_user_vault_secrets_from_gateway(
+    config_dir: &Path,
+    gateway_url: &str,
+    session_cookie: &str,
+    expected_org_id: &str,
+) -> Result<Option<std::collections::BTreeMap<String, String>>, String> {
+    let vault_id = PqVaultIdentity::load_or_create(config_dir)?;
+    let client = VaultSyncClient::live(gateway_url, session_cookie)?;
+    client.fetch_and_open_user_vault_secrets(vault_id.inner_identity(), expected_org_id)
 }
 
 #[cfg(test)]
@@ -1040,5 +1103,35 @@ mod tests {
             server.recorded_requests.borrow().is_empty(),
             "invalid ids must fail before touching transport"
         );
+    }
+
+    #[test]
+    fn user_vm_secrets_round_trip_encrypted_under_user_vm_secrets_record_id() {
+        let server = MockVaultServer::default();
+        let client = VaultSyncClient::with_transport(MOCK_COOKIE, &server).unwrap();
+        let owner = EignaIdentity::generate().unwrap();
+        client.register_public_key(&owner).unwrap();
+
+        let mut secrets = BTreeMap::new();
+        secrets.insert("STRIPE_API_KEY".into(), "sk_live_encrypted_only_999".into());
+        secrets.insert("DATABASE_URL".into(), "postgres://vault-only".into());
+
+        let summary = client
+            .seal_and_put_user_vault_secrets(&owner, "org-acme", &secrets)
+            .unwrap();
+        assert_eq!(summary.record_id, USER_VM_SECRETS_RECORD_ID);
+
+        // Ciphertext on wire MUST never contain plaintext secret strings.
+        let last_req = server.recorded_requests.borrow().last().unwrap().clone();
+        assert_eq!(last_req.path, "/v1/vault/records/user-vm-secrets");
+        let wire_str = String::from_utf8_lossy(last_req.body.as_deref().unwrap());
+        assert!(!wire_str.contains("sk_live_encrypted_only_999"));
+        assert!(!wire_str.contains("postgres://vault-only"));
+
+        let opened = client
+            .fetch_and_open_user_vault_secrets(&owner, "org-acme")
+            .unwrap()
+            .unwrap();
+        assert_eq!(opened, secrets);
     }
 }

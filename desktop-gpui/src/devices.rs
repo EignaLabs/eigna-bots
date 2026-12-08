@@ -1568,6 +1568,7 @@ Unknown adapter Tailscale:
             responsibilities: vec!["Ship clean code".to_string()],
             ownerless: false,
             outfit_id: Some("b02".to_string()),
+            custom_avatar_b64: None,
             system_prompt: None,
             model_id: None,
             harness_id: None,

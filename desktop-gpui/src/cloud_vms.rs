@@ -15,11 +15,13 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use eigna_sandboxd::CloudVmPowerState;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
 pub const CLOUD_VMS_PATH: &str = "/v1/cloud-vms";
+pub const BOTS_AVATAR_PATH: &str = "/v1/bots/avatar";
 pub const DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS: u32 = 15;
 pub const CYBERSECURITY_CLOUD_BLOCKED_MSG: &str =
     "Cybersecurity models run locally or on a dedicated GPU only (Cloud microVMs disabled for safety).";
@@ -1208,6 +1210,248 @@ pub fn list_cloud_vm_files(
     list_cloud_vm_files_with_transport(gateway_url, auth, bot_id, path, &transport)
 }
 
+/// Request body for `POST /v1/bots/avatar`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GenerateBotAvatarPayload {
+    pub prompt: String,
+}
+
+fn default_avatar_mime_type() -> String {
+    "image/png".to_string()
+}
+
+/// Response body returned by `POST /v1/bots/avatar`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GenerateBotAvatarResponse {
+    pub image_b64: String,
+    #[serde(default = "default_avatar_mime_type")]
+    pub mime_type: String,
+}
+
+pub fn parse_generate_bot_avatar_response(
+    raw: &str,
+) -> Result<GenerateBotAvatarResponse, CloudVmError> {
+    let parsed: GenerateBotAvatarResponse = serde_json::from_str(raw)
+        .map_err(|e| CloudVmError::Other(format!("Invalid Bot avatar response: {e}")))?;
+    let clean = crate::avatar::strip_base64_data_uri(&parsed.image_b64);
+    if clean.is_empty() {
+        return Err(CloudVmError::Other(
+            "Avatar generation returned an empty image.".into(),
+        ));
+    }
+    Ok(GenerateBotAvatarResponse {
+        image_b64: clean.to_string(),
+        mime_type: if parsed.mime_type.trim().is_empty() {
+            default_avatar_mime_type()
+        } else {
+            parsed.mime_type.trim().to_string()
+        },
+    })
+}
+
+/// Generates a custom Bot avatar PNG via `POST /v1/bots/avatar`.
+pub fn generate_bot_avatar_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    prompt: &str,
+    transport: &dyn CloudHttpTransport,
+) -> Result<GenerateBotAvatarResponse, CloudVmError> {
+    let clean_prompt = prompt.trim();
+    if clean_prompt.is_empty() {
+        return Err(CloudVmError::InvalidRequest(
+            "Describe your Bot's look before generating.".to_string(),
+        ));
+    }
+    let payload = GenerateBotAvatarPayload {
+        prompt: clean_prompt.chars().take(400).collect(),
+    };
+    let url = format!("{}{BOTS_AVATAR_PATH}", gateway_base(gateway_url));
+    let body = serde_json::to_vec(&payload)
+        .map_err(|e| CloudVmError::Other(format!("Failed serializing avatar request: {e}")))?;
+    let headers = build_cloud_gateway_headers("POST", &url, &body, auth, true)
+        .map_err(CloudVmError::Other)?;
+    let resp = transport
+        .send(&CloudHttpRequest {
+            method: "POST",
+            url,
+            headers,
+            body: Some(body),
+            timeout_secs: 45,
+        })
+        .map_err(CloudVmError::Other)?;
+    if (200..300).contains(&resp.status) {
+        parse_generate_bot_avatar_response(&resp.body)
+    } else {
+        Err(parse_cloud_vm_error(resp.status, &resp.body))
+    }
+}
+
+pub fn generate_bot_avatar(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    prompt: &str,
+) -> Result<GenerateBotAvatarResponse, CloudVmError> {
+    let transport = ReqwestCloudTransport::new().map_err(CloudVmError::Other)?;
+    generate_bot_avatar_with_transport(gateway_url, auth, prompt, &transport)
+}
+
+/// Response body returned by `DELETE /v1/cloud-vms/{bot_id}/files`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ClearCloudVmFilesResult {
+    #[serde(default)]
+    pub cleared: bool,
+    #[serde(default)]
+    pub bot_id: String,
+    #[serde(default)]
+    pub deleted_count: u64,
+}
+
+pub fn parse_clear_cloud_vm_files_response(
+    raw: &str,
+) -> Result<ClearCloudVmFilesResult, CloudVmError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(ClearCloudVmFilesResult {
+            cleared: true,
+            ..Default::default()
+        });
+    }
+    serde_json::from_str(trimmed)
+        .map_err(|e| CloudVmError::Other(format!("Invalid clear Cloud VM files response: {e}")))
+}
+
+/// Permanently clears all workspace files inside a Cloud Bot's isolated microVM via
+/// `DELETE /v1/cloud-vms/{bot_id}/files`.
+pub fn clear_cloud_vm_files_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+    transport: &dyn CloudHttpTransport,
+) -> Result<ClearCloudVmFilesResult, CloudVmError> {
+    if !valid_cloud_bot_id(bot_id) {
+        return Err(CloudVmError::InvalidRequest(format!(
+            "Invalid Bot ID for clearing Cloud VM files: {bot_id}"
+        )));
+    }
+    let url = format!(
+        "{}{CLOUD_VMS_PATH}/{bot_id}/files",
+        gateway_base(gateway_url)
+    );
+    let headers = build_cloud_gateway_headers("DELETE", &url, &[], auth, false)
+        .map_err(CloudVmError::Other)?;
+    let resp = transport
+        .send(&CloudHttpRequest {
+            method: "DELETE",
+            url,
+            headers,
+            body: None,
+            timeout_secs: 25,
+        })
+        .map_err(CloudVmError::Other)?;
+    if (200..300).contains(&resp.status) {
+        parse_clear_cloud_vm_files_response(&resp.body)
+    } else {
+        Err(parse_cloud_vm_error(resp.status, &resp.body))
+    }
+}
+
+pub fn clear_cloud_vm_files(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+) -> Result<ClearCloudVmFilesResult, CloudVmError> {
+    let transport = ReqwestCloudTransport::new().map_err(CloudVmError::Other)?;
+    clear_cloud_vm_files_with_transport(gateway_url, auth, bot_id, &transport)
+}
+
+/// Request body sent to `PUT /v1/cloud-vms/{bot_id}/vault`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PutCloudVmVaultPayload {
+    pub secrets: BTreeMap<String, String>,
+}
+
+/// Response returned by `PUT /v1/cloud-vms/{bot_id}/vault`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct PutCloudVmVaultResult {
+    #[serde(default)]
+    pub synced: bool,
+    #[serde(default)]
+    pub count: usize,
+}
+
+pub fn parse_put_cloud_vm_vault_response(raw: &str) -> Result<PutCloudVmVaultResult, CloudVmError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(PutCloudVmVaultResult {
+            synced: true,
+            count: 0,
+        });
+    }
+    serde_json::from_str(trimmed)
+        .map_err(|e| CloudVmError::Other(format!("Invalid Cloud VM vault response: {e}")))
+}
+
+/// Pushes the user's reusable Vault secrets to an active Cloud Bot microVM via
+/// `PUT /v1/cloud-vms/{bot_id}/vault` so `/run/eigna-vault.env` stays up to date.
+pub fn sync_cloud_vm_vault_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+    secrets: &BTreeMap<String, String>,
+    transport: &dyn CloudHttpTransport,
+) -> Result<PutCloudVmVaultResult, CloudVmError> {
+    if !valid_cloud_bot_id(bot_id) {
+        return Err(CloudVmError::InvalidRequest(format!(
+            "Invalid Bot ID for Cloud VM vault sync: {bot_id}"
+        )));
+    }
+    if secrets.len() > crate::storage::MAX_USER_VAULT_SECRETS {
+        return Err(CloudVmError::InvalidRequest(format!(
+            "Too many vault secrets (max {}).",
+            crate::storage::MAX_USER_VAULT_SECRETS
+        )));
+    }
+    for (k, v) in secrets {
+        crate::storage::validate_vault_secret_key(k).map_err(CloudVmError::InvalidRequest)?;
+        crate::storage::validate_vault_secret_value(v).map_err(CloudVmError::InvalidRequest)?;
+    }
+    let payload = PutCloudVmVaultPayload {
+        secrets: secrets.clone(),
+    };
+    let url = format!(
+        "{}{CLOUD_VMS_PATH}/{bot_id}/vault",
+        gateway_base(gateway_url)
+    );
+    let body = serde_json::to_vec(&payload)
+        .map_err(|e| CloudVmError::Other(format!("Failed serializing Cloud VM vault body: {e}")))?;
+    let headers =
+        build_cloud_gateway_headers("PUT", &url, &body, auth, true).map_err(CloudVmError::Other)?;
+    let resp = transport
+        .send(&CloudHttpRequest {
+            method: "PUT",
+            url,
+            headers,
+            body: Some(body),
+            timeout_secs: 20,
+        })
+        .map_err(CloudVmError::Other)?;
+    if (200..300).contains(&resp.status) {
+        parse_put_cloud_vm_vault_response(&resp.body)
+    } else {
+        Err(parse_cloud_vm_error(resp.status, &resp.body))
+    }
+}
+
+pub fn sync_cloud_vm_vault(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+    secrets: &BTreeMap<String, String>,
+) -> Result<PutCloudVmVaultResult, CloudVmError> {
+    let transport = ReqwestCloudTransport::new().map_err(CloudVmError::Other)?;
+    sync_cloud_vm_vault_with_transport(gateway_url, auth, bot_id, secrets, &transport)
+}
+
 /// Scales a pointer position inside the rendered live viewport (`rendered_w x rendered_h`) into
 /// integer pixel coordinates `(0..vm_width, 0..vm_height)` inside the remote microVM framebuffer.
 pub fn scale_screen_pointer(
@@ -2087,5 +2331,96 @@ mod tests {
             reqs[1].url,
             "https://api.eigna.ai/v1/cloud-vms/cw-forged-local"
         );
+    }
+
+    #[test]
+    fn generate_bot_avatar_clear_cloud_vm_files_and_sync_cloud_vm_vault_match_gateway_contracts() {
+        let auth = CloudGatewayAuth {
+            session_cookie: Some("__Host-eigna=live-cookie".into()),
+            api_key: None,
+            delegation_token: None,
+        };
+        let transport = RecordedMockTransport::new(vec![
+            CloudHttpResponse {
+                status: 200,
+                body: r#"{"image_b64":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==","mime_type":"image/png"}"#.into(),
+            },
+            CloudHttpResponse {
+                status: 200,
+                body: r#"{"cleared":true,"bot_id":"cw-cloud-1","deleted_count":5}"#.into(),
+            },
+            CloudHttpResponse {
+                status: 200,
+                body: r#"{"synced":true,"count":2}"#.into(),
+            },
+        ]);
+
+        // 1. POST /v1/bots/avatar
+        assert!(generate_bot_avatar_with_transport(
+            "https://api.eigna.ai",
+            &auth,
+            "   ",
+            &transport,
+        )
+        .is_err());
+        let avatar = generate_bot_avatar_with_transport(
+            "https://api.eigna.ai",
+            &auth,
+            "minimalist graphite fox robot",
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(avatar.mime_type, "image/png");
+        assert!(avatar.image_b64.starts_with("iVBORw0K"));
+
+        // 2. DELETE /v1/cloud-vms/{bot_id}/files
+        let cleared = clear_cloud_vm_files_with_transport(
+            "https://api.eigna.ai",
+            &auth,
+            "cw-cloud-1",
+            &transport,
+        )
+        .unwrap();
+        assert!(cleared.cleared);
+        assert_eq!(cleared.deleted_count, 5);
+
+        // 3. PUT /v1/cloud-vms/{bot_id}/vault
+        let mut secrets = BTreeMap::new();
+        secrets.insert("STRIPE_API_KEY".into(), "sk_live_mock_123".into());
+        secrets.insert("GITHUB_TOKEN".into(), "ghp_mock_456".into());
+        let synced = sync_cloud_vm_vault_with_transport(
+            "https://api.eigna.ai",
+            &auth,
+            "cw-cloud-1",
+            &secrets,
+            &transport,
+        )
+        .unwrap();
+        assert!(synced.synced);
+        assert_eq!(synced.count, 2);
+
+        let reqs = transport.recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].method, "POST");
+        assert_eq!(reqs[0].url, "https://api.eigna.ai/v1/bots/avatar");
+        let avatar_body: serde_json::Value =
+            serde_json::from_slice(reqs[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(avatar_body["prompt"], "minimalist graphite fox robot");
+
+        assert_eq!(reqs[1].method, "DELETE");
+        assert_eq!(
+            reqs[1].url,
+            "https://api.eigna.ai/v1/cloud-vms/cw-cloud-1/files"
+        );
+
+        assert_eq!(reqs[2].method, "PUT");
+        assert_eq!(
+            reqs[2].url,
+            "https://api.eigna.ai/v1/cloud-vms/cw-cloud-1/vault"
+        );
+        let vault_body: serde_json::Value =
+            serde_json::from_slice(reqs[2].body.as_deref().unwrap()).unwrap();
+        assert_eq!(vault_body["secrets"]["STRIPE_API_KEY"], "sk_live_mock_123");
+        assert_eq!(vault_body["secrets"]["GITHUB_TOKEN"], "ghp_mock_456");
     }
 }

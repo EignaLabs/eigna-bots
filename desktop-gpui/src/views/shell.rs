@@ -1,11 +1,14 @@
 use crate::acp::plugin_mcp_servers_from_enabled;
 use crate::api::{
     exchange_eigna_handoff, fetch_eigna_models_with_session, fetch_eigna_session_with_plan,
-    generate_pkce_s256, is_eigna_session_expired_error, resolve_eigna_gateway_url,
-    start_eigna_handoff, switch_eigna_org, ChatMessage, GeneratedMediaKind, HandoffExchangeOutcome,
-    HandoffStatus,
+    fetch_org_brand_theme, generate_pkce_s256, is_eigna_session_expired_error, put_org_brand_theme,
+    resolve_eigna_gateway_url, start_eigna_handoff, switch_eigna_org, BrandThemePalette,
+    ChatMessage, GeneratedMediaKind, HandoffExchangeOutcome, HandoffStatus, OrgThemeError,
 };
-use crate::avatar::derive_coworker_bot_dna;
+use crate::avatar::{
+    derive_coworker_bot_dna, image_for_coworker, image_for_custom_or_outfit,
+    persist_custom_avatar_png,
+};
 use crate::bot_spawner::{
     build_bot_spawn_proposal_for_caller, detect_create_group_intent,
     submit_specialist_model_creation, ReqwestSpecialistTransport, SpecialistModelCreationOutcome,
@@ -20,13 +23,14 @@ use crate::chat_selection::{
     select_all_conversation_bounds, ChatSelectionState, ChatTextLayoutRegistry,
 };
 use crate::cloud_vms::{
-    decode_screen_base64_to_render_image, delete_cloud_vm_if_exists, exec_cloud_vm,
-    fetch_cloud_vm_screen, format_cloud_vm_exec_output, is_forbidden_cloud_vm_model,
-    list_cloud_vm_files, list_cloud_vms, normalize_browser_url, pause_cloud_vm, provision_cloud_vm,
-    run_cloud_vm_terminal, send_cloud_vm_input, valid_cloud_bot_id, wake_cloud_vm,
-    CloudGatewayAuth, CloudVmError, CloudVmFileEntry, CloudVmInputPayload, CloudVmRemotePowerState,
-    CloudVmScreenResponse, CreateCloudVmPayload, CYBERSECURITY_CLOUD_BLOCKED_MSG,
-    DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS, DEFAULT_CLOUD_VM_TEST_CMD,
+    clear_cloud_vm_files, decode_screen_base64_to_render_image, delete_cloud_vm_if_exists,
+    exec_cloud_vm, fetch_cloud_vm_screen, format_cloud_vm_exec_output, generate_bot_avatar,
+    is_forbidden_cloud_vm_model, list_cloud_vm_files, list_cloud_vms, normalize_browser_url,
+    pause_cloud_vm, provision_cloud_vm, run_cloud_vm_terminal, send_cloud_vm_input,
+    sync_cloud_vm_vault, valid_cloud_bot_id, wake_cloud_vm, CloudGatewayAuth, CloudVmError,
+    CloudVmFileEntry, CloudVmInputPayload, CloudVmRemotePowerState, CloudVmScreenResponse,
+    CreateCloudVmPayload, CYBERSECURITY_CLOUD_BLOCKED_MSG, DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS,
+    DEFAULT_CLOUD_VM_TEST_CMD,
 };
 use crate::cross_harness_learning::{
     append_observation_jsonl, capture_external_harness_turn, clear_observations_jsonl,
@@ -79,27 +83,32 @@ use crate::state::{
     SandboxRuntimeMode, SettingsTab, ORCHESTRATOR_BOT_NAME,
 };
 use crate::storage::{
-    default_config_dir, export_encrypted_backup, issue_and_store_hq_entitlement,
-    load_secrets_with_status, remove_bot_workspace_dir, save_secrets_to_dir,
-    verify_stored_hq_entitlement, PluginSecretRecord, SecretStore,
+    clear_bot_workspace_files, default_config_dir, export_encrypted_backup,
+    issue_and_store_hq_entitlement, load_secrets_with_status, remove_bot_workspace_dir,
+    save_secrets_to_dir, verify_stored_hq_entitlement, PluginSecretRecord, SecretStore,
 };
 use crate::text_input::{TextInput, TextInputEvent};
-use crate::theme::{EignaBotsTheme, ThemeMode, UiFontFamily};
+use crate::theme::{ActiveBrandTheme, ThemeMode, UiFontFamily};
 use crate::updater::{
     check_for_updates, download_and_stage_update, resolve_current_macos_app_bundle,
     resolve_manifest_url, spawn_swap_and_relaunch_helper, UpdateState, CURRENT_APP_VERSION,
 };
 use crate::vault_sync::{
-    sanitize_vault_record_id, sync_encrypted_record_to_gateway, sync_local_public_key_to_gateway,
+    pull_user_vault_secrets_from_gateway, sanitize_vault_record_id,
+    sync_encrypted_record_to_gateway, sync_local_public_key_to_gateway,
+    sync_user_vault_secrets_to_gateway,
 };
 use crate::views::{
-    approvals, chat, coworkers, forge, home, models, onboarding,
+    approvals, bot_panel, chat, coworkers,
+    forge::{self, LookCarouselTarget},
+    home, models, onboarding,
     plan_badge::{render_plan_badge, PlanBadgeHoverState, PlanBadgeSize},
     plugins, routines, settings,
 };
 use crate::vm_runtime::{
-    exec_in_shared_vm, humanize_vm_runtime_error, inspect_shared_vm, reset_shared_vm,
-    sleep_shared_vm, validate_remote_ssh_host, wake_shared_vm, VmPowerState,
+    exec_in_shared_vm_with_env, humanize_vm_runtime_error, inspect_shared_vm, reset_shared_vm,
+    run_local_bot_command_with_env, sleep_shared_vm, validate_remote_ssh_host, wake_shared_vm,
+    VmPowerState,
 };
 use crate::zk_data::{
     reveal_recovery_secret_from_dir, SystemPasskeyVerifier, ZkRecordKind, REVEALED_SECRET_TTL_SECS,
@@ -108,8 +117,8 @@ use base64::Engine as _;
 use gpui::{
     div, img, prelude::*, px, rgba, svg, AnyElement, Bounds, ClipboardItem, Context, Entity,
     FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Render, RenderImage, Rgba, SharedString,
-    Subscription, Window,
+    MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Render, RenderImage, Rgba, ScrollHandle,
+    SharedString, Subscription, Window,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -204,6 +213,12 @@ pub struct EignaBotsShell {
     pub forge_role_input: Entity<TextInput>,
     pub forge_instructions_input: Entity<TextInput>,
     pub forge_api_key_input: Entity<TextInput>,
+    pub forge_avatar_prompt_input: Entity<TextInput>,
+    pub forge_carousel_scroll: ScrollHandle,
+    pub edit_bot_name_input: Entity<TextInput>,
+    pub edit_bot_role_input: Entity<TextInput>,
+    pub edit_bot_avatar_prompt_input: Entity<TextInput>,
+    pub edit_bot_carousel_scroll: ScrollHandle,
     pub routine_input: Entity<TextInput>,
     pub settings_user_input: Entity<TextInput>,
     pub settings_company_input: Entity<TextInput>,
@@ -224,8 +239,17 @@ pub struct EignaBotsShell {
     pub vm_terminal_input: Entity<TextInput>,
     pub vm_screen_focus: FocusHandle,
     pub vm_screen_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
+    pub vm_modal_screen_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub vm_screens: HashMap<String, CloudVmLiveScreenState>,
     pub vm_files: HashMap<String, CloudVmLiveFilesState>,
+    // Per-user Vault secret inputs (always masked by default)
+    pub vault_new_key_input: Entity<TextInput>,
+    pub vault_new_value_input: Entity<TextInput>,
+    pub vault_row_inputs: HashMap<String, Entity<TextInput>>,
+    // Organization Brand Theming hex inputs (1:1 with app.eigna.ai)
+    pub theming_primary_input: Entity<TextInput>,
+    pub theming_accent_input: Entity<TextInput>,
+    pub theming_bg_input: Entity<TextInput>,
     // Full-conversation drag-to-select state & per-frame painted text layout registry
     pub chat_selection: ChatSelectionState,
     pub chat_selection_focus: FocusHandle,
@@ -328,6 +352,10 @@ fn parse_start_route() -> Option<(Route, Option<SettingsTab>)> {
             Some((Route::Settings, Some(SettingsTab::SharedVm)))
         }
         "plugins" | "settings:plugins" => Some((Route::Settings, Some(SettingsTab::Plugins))),
+        "vault" | "settings:vault" => Some((Route::Settings, Some(SettingsTab::Vault))),
+        "theming" | "theme" | "settings:theming" => {
+            Some((Route::Settings, Some(SettingsTab::Theming)))
+        }
         "devices" | "settings:devices" => Some((Route::Settings, Some(SettingsTab::Devices))),
         "engines" | "harnesses" | "settings:harnesses" | "settings:security" | "settings" => {
             Some((Route::Settings, Some(SettingsTab::General)))
@@ -401,6 +429,7 @@ impl EignaBotsShell {
         }
         state.refresh_permissions();
         cx.set_global(state.theme_mode);
+        cx.set_global(ActiveBrandTheme(state.active_brand_theme().cloned()));
 
         let root_focus = cx.focus_handle();
 
@@ -652,8 +681,106 @@ impl EignaBotsShell {
                 .compact(true)
                 .min_height(26.0)
         });
+        let forge_avatar_prompt_input = cx.new(|cx| {
+            TextInput::new(
+                "forge-avatar-prompt-input",
+                "Describe your Bot's look...",
+                cx,
+            )
+            .compact(true)
+            .min_height(30.0)
+        });
+        let edit_bot_name_input = cx.new(|cx| {
+            TextInput::new("edit-bot-name-input", "Bot name", cx)
+                .compact(true)
+                .min_height(32.0)
+        });
+        let edit_bot_role_input = cx.new(|cx| {
+            TextInput::new("edit-bot-role-input", "Role (optional)", cx)
+                .compact(true)
+                .min_height(32.0)
+        });
+        let edit_bot_avatar_prompt_input = cx.new(|cx| {
+            TextInput::new(
+                "edit-bot-avatar-prompt-input",
+                "Describe your Bot's look...",
+                cx,
+            )
+            .compact(true)
+            .min_height(30.0)
+        });
+        let vault_new_key_input = cx.new(|cx| {
+            TextInput::new("vault-new-key-input", "STRIPE_API_KEY", cx)
+                .compact(true)
+                .min_height(30.0)
+        });
+        let vault_new_value_input = cx.new(|cx| {
+            TextInput::new("vault-new-value-input", "Secret value", cx)
+                .masked(true)
+                .compact(true)
+                .min_height(30.0)
+        });
+        let mut vault_row_inputs: HashMap<String, Entity<TextInput>> = HashMap::new();
+        for (k, v) in secrets.user_vault_secrets() {
+            let input_id = format!("vault-row-val-{k}");
+            let initial = v.clone();
+            let ent = cx.new(|cx| {
+                TextInput::new(input_id, "Secret value", cx)
+                    .with_initial(initial)
+                    .masked(true)
+                    .compact(true)
+                    .min_height(28.0)
+            });
+            vault_row_inputs.insert(k.clone(), ent);
+        }
+        let draft_primary = state.theming_draft.primary.clone();
+        let draft_accent = state.theming_draft.accent.clone();
+        let draft_bg = state.theming_draft.bg.clone();
+        let theming_primary_input = cx.new(|cx| {
+            TextInput::new("theming-primary-input", "#041914", cx)
+                .with_initial(draft_primary)
+                .compact(true)
+                .min_height(30.0)
+        });
+        let theming_accent_input = cx.new(|cx| {
+            TextInput::new("theming-accent-input", "#a8fad1", cx)
+                .with_initial(draft_accent)
+                .compact(true)
+                .min_height(30.0)
+        });
+        let theming_bg_input = cx.new(|cx| {
+            TextInput::new("theming-bg-input", "#ffffff", cx)
+                .with_initial(draft_bg)
+                .compact(true)
+                .min_height(30.0)
+        });
         let vm_screen_focus = cx.focus_handle();
         let chat_selection_focus = cx.focus_handle();
+
+        subscriptions.push(cx.subscribe(&theming_primary_input, |this, _, event, cx| {
+            if let TextInputEvent::Changed(val) = event {
+                this.state.theming_draft.primary = val.trim().to_string();
+                this.state.theming_error = None;
+                this.state.theming_notice = None;
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.subscribe(&theming_accent_input, |this, _, event, cx| {
+            if let TextInputEvent::Changed(val) = event {
+                this.state.theming_draft.accent = val.trim().to_string();
+                this.state.theming_error = None;
+                this.state.theming_notice = None;
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.subscribe(&theming_bg_input, |this, _, event, cx| {
+            if let TextInputEvent::Changed(val) = event {
+                this.state.theming_draft.bg = val.trim().to_string();
+                this.state.theming_error = None;
+                this.state.theming_notice = None;
+                cx.notify();
+            }
+        }));
 
         subscriptions.push(cx.subscribe(&vm_url_input, |this, _, event, cx| {
             if let TextInputEvent::Submit(_) = event {
@@ -664,33 +791,40 @@ impl EignaBotsShell {
 
         subscriptions.push(cx.subscribe(&vm_terminal_input, |this, _, event, cx| {
             let bot_id = this.active_bot_id_for_panel();
+            let is_cloud = this
+                .state
+                .coworker_by_id(&bot_id)
+                .is_some_and(|c| c.runtime_mode == SandboxRuntimeMode::EignaCloud);
             match event {
                 TextInputEvent::Submit(cmd) => {
                     let trimmed = cmd.trim().to_string();
                     if !trimmed.is_empty() {
                         this.vm_terminal_input.update(cx, |i, cx| i.clear(cx));
-                        this.trigger_run_cloud_vm_terminal_command(bot_id, trimmed, cx);
+                        if is_cloud {
+                            this.trigger_run_cloud_vm_terminal_command(bot_id, trimmed, cx);
+                        } else {
+                            this.trigger_run_local_bot_terminal_command(bot_id, trimmed, cx);
+                        }
                     }
                 }
                 TextInputEvent::HistoryUp => {
-                    if let Some(prev) = this
-                        .state
-                        .cloud_vm_terminals
-                        .entry(bot_id)
-                        .or_default()
-                        .navigate_history(true)
-                    {
+                    let term_map = if is_cloud {
+                        &mut this.state.cloud_vm_terminals
+                    } else {
+                        &mut this.state.local_vm_terminals
+                    };
+                    if let Some(prev) = term_map.entry(bot_id).or_default().navigate_history(true) {
                         this.vm_terminal_input
                             .update(cx, |i, cx| i.set_text(prev, cx));
                     }
                 }
                 TextInputEvent::HistoryDown => {
-                    if let Some(next) = this
-                        .state
-                        .cloud_vm_terminals
-                        .entry(bot_id)
-                        .or_default()
-                        .navigate_history(false)
+                    let term_map = if is_cloud {
+                        &mut this.state.cloud_vm_terminals
+                    } else {
+                        &mut this.state.local_vm_terminals
+                    };
+                    if let Some(next) = term_map.entry(bot_id).or_default().navigate_history(false)
                     {
                         this.vm_terminal_input
                             .update(cx, |i, cx| i.set_text(next, cx));
@@ -715,6 +849,12 @@ impl EignaBotsShell {
             forge_role_input,
             forge_instructions_input,
             forge_api_key_input,
+            forge_avatar_prompt_input,
+            forge_carousel_scroll: ScrollHandle::new(),
+            edit_bot_name_input,
+            edit_bot_role_input,
+            edit_bot_avatar_prompt_input,
+            edit_bot_carousel_scroll: ScrollHandle::new(),
             routine_input,
             settings_user_input,
             settings_company_input,
@@ -734,8 +874,15 @@ impl EignaBotsShell {
             vm_terminal_input,
             vm_screen_focus,
             vm_screen_bounds: Rc::new(RefCell::new(None)),
+            vm_modal_screen_bounds: Rc::new(RefCell::new(None)),
             vm_screens: HashMap::new(),
             vm_files: HashMap::new(),
+            vault_new_key_input,
+            vault_new_value_input,
+            vault_row_inputs,
+            theming_primary_input,
+            theming_accent_input,
+            theming_bg_input,
             chat_selection: ChatSelectionState::default(),
             chat_selection_focus,
             chat_text_layouts: Rc::new(RefCell::new(Vec::new())),
@@ -769,6 +916,8 @@ impl EignaBotsShell {
         shell.start_routine_scheduler_loop(cx);
         if shell.state.is_hq_approved() {
             shell.trigger_sync_eigna_session_on_startup(cx);
+            shell.trigger_fetch_org_brand_theme(cx);
+            shell.trigger_pull_user_vault_secrets(cx);
             shell.trigger_inspect_shared_vm(cx);
             shell.trigger_register_zk_public_key(cx);
             shell.trigger_sync_devices(false, cx);
@@ -845,6 +994,7 @@ impl EignaBotsShell {
             responsibilities: vec!["Review Rust and ACP transport code.".into()],
             ownerless: false,
             outfit_id: Some("coding".into()),
+            custom_avatar_b64: None,
             system_prompt: Some("You are Coding Bot.".into()),
             model_id: Some("eigna-coding-v1".into()),
             harness_id: None,
@@ -864,6 +1014,7 @@ impl EignaBotsShell {
             responsibilities: vec!["Run workspace checks inside isolated Cloud microVM.".into()],
             ownerless: false,
             outfit_id: Some("security".into()),
+            custom_avatar_b64: None,
             system_prompt: Some("You are Cloud Runner.".into()),
             model_id: Some("eigna-base".into()),
             harness_id: None,
@@ -1002,23 +1153,49 @@ impl EignaBotsShell {
             || scenario == "cloud-screen"
             || scenario == "cloud-terminal"
             || scenario == "cloud-files"
+            || scenario == "edit-bot-modal"
+            || scenario == "vm-expanded-modal"
+            || scenario == "clear-vm-files-modal"
+            || scenario == "user-vault-tab"
             || scenario == "hover-unlimited"
         {
             if scenario == "cloud-screen"
                 || scenario == "cloud-terminal"
                 || scenario == "cloud-files"
                 || scenario == "bot-delete-inspector"
+                || scenario == "edit-bot-modal"
+                || scenario == "vm-expanded-modal"
+                || scenario == "clear-vm-files-modal"
+                || scenario == "user-vault-tab"
             {
                 state.selected_coworker_id = "cw-cloud-fixture".into();
                 state.active_group_id = None;
                 state.right_panel_open = true;
                 state.right_panel_tab = match scenario.as_str() {
                     "cloud-terminal" => BotPanelTab::Terminal,
-                    "cloud-files" => BotPanelTab::Files,
+                    "cloud-files" | "clear-vm-files-modal" => BotPanelTab::Files,
+                    "user-vault-tab" => BotPanelTab::Vault,
                     _ => BotPanelTab::Screen,
                 };
-                if scenario == "cloud-screen" {
+                if scenario == "cloud-screen" || scenario == "vm-expanded-modal" {
                     state.right_panel_takeover = true;
+                }
+                if scenario == "vm-expanded-modal" {
+                    state.vm_modal_expanded = true;
+                }
+                if scenario == "clear-vm-files-modal" {
+                    state.confirm_clear_vm_files_bot_id = Some("cw-cloud-fixture".into());
+                }
+                if scenario == "edit-bot-modal" {
+                    state.edit_bot_modal_id = Some("cw-cloud-fixture".into());
+                    state.edit_bot_selected_outfit = derive_coworker_bot_dna(
+                        &state.company,
+                        "cw-cloud-fixture",
+                        Some("security"),
+                    )
+                    .outfit
+                    .id
+                    .to_string();
                 }
                 if scenario == "bot-delete-inspector" {
                     state.inspected_coworker_id = Some("cw-cloud-fixture".into());
@@ -1201,12 +1378,55 @@ impl EignaBotsShell {
                     last_summary: None,
                 },
             ];
+        } else if scenario == "new-bot-collapsed" {
+            state.route = Route::Forge;
+            state.right_panel_open = false;
+            state.forge_advanced_open = false;
+            state.forge_prompt_yours_open = false;
+            state.status_banner = None;
+        } else if scenario == "new-bot-advanced" {
+            state.route = Route::Forge;
+            state.right_panel_open = false;
+            state.forge_advanced_open = true;
+            state.forge_prompt_yours_open = true;
+            state.status_banner = None;
+        } else if scenario == "user-vault-tab" {
+            state.route = Route::Chat;
+            state.right_panel_open = true;
+            state.right_panel_tab = BotPanelTab::Vault;
+            fixture_secrets
+                .set_user_vault_secret("STRIPE_API_KEY", "sk_test_fixture_masked_12345678".into())
+                .ok();
+            fixture_secrets
+                .set_user_vault_secret("GITHUB_TOKEN", "ghp_fixture_masked_87654321".into())
+                .ok();
+            state.vault_sync_status = Some("Encrypted in PQ Vault · Synced to Cloud VMs".into());
+        } else if scenario == "theming-edel" {
+            let edel = BrandThemePalette {
+                primary: "#041914".into(),
+                accent: "#a8fad1".into(),
+                bg: "#ffffff".into(),
+            };
+            state.company = "Edel Finance".into();
+            if let Some(acc) = state.eigna_account.as_mut() {
+                acc.org_name = "Edel Finance".into();
+                acc.org_slug = "edel".into();
+            }
+            state.org_brand_theme = Some(edel.clone());
+            state.theming_draft = edel;
+            state.use_org_brand_theme = true;
+            state.route = Route::Settings;
+            state.settings_tab = SettingsTab::Theming;
+            state.right_panel_open = false;
+            state.status_banner = None;
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
         } else if scenario == "badges-showcase" || scenario == "settings-security" {
             state.route = Route::Settings;
             state.settings_tab = SettingsTab::General;
         } else {
             state.route = Route::Chat;
         }
+        cx.set_global(ActiveBrandTheme(state.active_brand_theme().cloned()));
 
         if scenario == "hover-unlimited" {
             plan_badge_hovers.insert(
@@ -1414,6 +1634,28 @@ impl EignaBotsShell {
             cx.new(|cx| TextInput::new(id, ph, cx).borderless(true).compact(true))
         };
 
+        let mut fx_vault_row_inputs: HashMap<String, Entity<TextInput>> = HashMap::new();
+        for (k, v) in fixture_secrets.user_vault_secrets() {
+            let input_id = format!("fx-vault-row-{k}");
+            let initial = v.clone();
+            let ent = cx.new(|cx| {
+                TextInput::new(input_id, "Secret value", cx)
+                    .with_initial(initial)
+                    .masked(true)
+                    .compact(true)
+                    .min_height(28.0)
+            });
+            fx_vault_row_inputs.insert(k.clone(), ent);
+        }
+        let fx_theming_primary = state.theming_draft.primary.clone();
+        let fx_theming_accent = state.theming_draft.accent.clone();
+        let fx_theming_bg = state.theming_draft.bg.clone();
+        let fx_forge_prompt_initial = if scenario == "new-bot-advanced" {
+            "Minimalist obsidian robot silhouette with soft mint rim light"
+        } else {
+            ""
+        };
+
         Self {
             state,
             secrets: fixture_secrets,
@@ -1428,10 +1670,47 @@ impl EignaBotsShell {
             home_composer: make_input("fx-home", "Message...", cx),
             engine_endpoint_input: make_input("fx-ep", "Endpoint", cx),
             engine_key_input: make_input("fx-key", "Key", cx),
-            forge_name_input: make_input("fx-fn", "Name", cx),
-            forge_role_input: make_input("fx-fr", "Role", cx),
+            forge_name_input: cx.new(|cx| {
+                TextInput::new("fx-fn", "Name", cx)
+                    .compact(true)
+                    .min_height(32.0)
+            }),
+            forge_role_input: cx.new(|cx| {
+                TextInput::new("fx-fr", "Role", cx)
+                    .compact(true)
+                    .min_height(32.0)
+            }),
             forge_instructions_input: make_input("fx-fi", "Instructions", cx),
             forge_api_key_input: make_input("fx-fak", "API Key", cx),
+            forge_avatar_prompt_input: cx.new(|cx| {
+                TextInput::new("fx-forge-avatar-prompt", "Describe your Bot's look...", cx)
+                    .with_initial(fx_forge_prompt_initial)
+                    .compact(true)
+                    .min_height(30.0)
+            }),
+            forge_carousel_scroll: ScrollHandle::new(),
+            edit_bot_name_input: cx.new(|cx| {
+                TextInput::new("fx-edit-bot-name", "Bot name", cx)
+                    .with_initial("Cloud Runner")
+                    .compact(true)
+                    .min_height(32.0)
+            }),
+            edit_bot_role_input: cx.new(|cx| {
+                TextInput::new("fx-edit-bot-role", "Role (optional)", cx)
+                    .with_initial("Isolated VM QA")
+                    .compact(true)
+                    .min_height(32.0)
+            }),
+            edit_bot_avatar_prompt_input: cx.new(|cx| {
+                TextInput::new(
+                    "fx-edit-bot-avatar-prompt",
+                    "Describe your Bot's look...",
+                    cx,
+                )
+                .compact(true)
+                .min_height(30.0)
+            }),
+            edit_bot_carousel_scroll: ScrollHandle::new(),
             routine_input: cx.new(|cx| {
                 TextInput::new(
                     "fx-rt",
@@ -1486,8 +1765,39 @@ impl EignaBotsShell {
             }),
             vm_screen_focus,
             vm_screen_bounds: Rc::new(RefCell::new(None)),
+            vm_modal_screen_bounds: Rc::new(RefCell::new(None)),
             vm_screens,
             vm_files,
+            vault_new_key_input: cx.new(|cx| {
+                TextInput::new("fx-vault-new-key", "STRIPE_API_KEY", cx)
+                    .compact(true)
+                    .min_height(30.0)
+            }),
+            vault_new_value_input: cx.new(|cx| {
+                TextInput::new("fx-vault-new-val", "Secret value", cx)
+                    .masked(true)
+                    .compact(true)
+                    .min_height(30.0)
+            }),
+            vault_row_inputs: fx_vault_row_inputs,
+            theming_primary_input: cx.new(|cx| {
+                TextInput::new("fx-theming-primary", "#041914", cx)
+                    .with_initial(fx_theming_primary)
+                    .compact(true)
+                    .min_height(30.0)
+            }),
+            theming_accent_input: cx.new(|cx| {
+                TextInput::new("fx-theming-accent", "#a8fad1", cx)
+                    .with_initial(fx_theming_accent)
+                    .compact(true)
+                    .min_height(30.0)
+            }),
+            theming_bg_input: cx.new(|cx| {
+                TextInput::new("fx-theming-bg", "#ffffff", cx)
+                    .with_initial(fx_theming_bg)
+                    .compact(true)
+                    .min_height(30.0)
+            }),
             chat_selection,
             chat_selection_focus,
             chat_text_layouts: Rc::new(RefCell::new(Vec::new())),
@@ -1523,9 +1833,14 @@ impl EignaBotsShell {
         let _ = save_secrets_to_dir(&dir, &self.secrets);
     }
 
+    pub fn sync_brand_theme_global(&self, cx: &mut Context<Self>) {
+        cx.set_global(ActiveBrandTheme(self.state.active_brand_theme().cloned()));
+    }
+
     pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         self.state.theme_mode = mode;
         cx.set_global(mode);
+        self.sync_brand_theme_global(cx);
         self.persist_state();
         cx.notify();
     }
@@ -2059,6 +2374,12 @@ impl EignaBotsShell {
                             if shell.state.route == Route::Onboarding {
                                 shell.state.route = Route::Home;
                             }
+                            shell.state.org_brand_theme = None;
+                            shell.state.theming_draft = BrandThemePalette::eigna_default();
+                            shell.sync_brand_theme_global(cx);
+                            shell.sync_theming_inputs(cx);
+                            shell.trigger_fetch_org_brand_theme(cx);
+                            shell.trigger_pull_user_vault_secrets(cx);
                             shell.trigger_inspect_shared_vm(cx);
                             shell.trigger_register_zk_public_key(cx);
                             shell.trigger_pull_and_reconcile_bots_sync(false, cx);
@@ -2183,12 +2504,19 @@ impl EignaBotsShell {
                         shell
                             .settings_company_input
                             .update(cx, |i, cx| i.set_text(company_display, cx));
+                        shell.state.org_brand_theme = None;
+                        shell.state.theming_draft = BrandThemePalette::eigna_default();
+                        shell.state.theming_error = None;
+                        shell.state.theming_notice = None;
+                        shell.sync_brand_theme_global(cx);
+                        shell.sync_theming_inputs(cx);
                         shell.persist_secrets();
                         shell.persist_state();
                         shell.state.status_banner = Some(format!(
                             "Switched to {org_name} ({model_count} {}).",
                             if model_count == 1 { "model" } else { "models" }
                         ));
+                        shell.trigger_fetch_org_brand_theme(cx);
                         shell.trigger_register_zk_public_key(cx);
                         shell.trigger_pull_and_reconcile_bots_sync(false, cx);
                         shell.trigger_sync_cloud_vms(cx);
@@ -2335,6 +2663,7 @@ impl EignaBotsShell {
         let cfg = self.state.shared_vm_config.clone();
         let cw_id = self.state.selected_coworker_id.clone();
         let cw_ids: Vec<String> = self.state.coworkers.iter().map(|c| c.id.clone()).collect();
+        let vault_env = self.secrets.user_vault_secrets().clone();
         self.state.shared_vm_busy = true;
         self.state.status_banner = Some("Running shared VM check…".into());
         cx.notify();
@@ -2343,7 +2672,12 @@ impl EignaBotsShell {
                 .background_executor()
                 .spawn(async move {
                     let mut st = wake_shared_vm(&cfg, &cw_ids)?;
-                    let out = exec_in_shared_vm(&cfg, &cw_id, "uname -a && ls -la /workspace")?;
+                    let out = exec_in_shared_vm_with_env(
+                        &cfg,
+                        &cw_id,
+                        "uname -a && ls -la /workspace",
+                        &vault_env,
+                    )?;
                     st.last_check_output = Some(out);
                     Ok::<_, String>(st)
                 })
@@ -2477,6 +2811,7 @@ impl EignaBotsShell {
         let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
         let bot_id_for_req = coworker_id.clone();
         let bot_name_for_req = bot_name.clone();
+        let vault_secrets_for_wake = self.secrets.user_vault_secrets().clone();
 
         self.state.cloud_vm_busy_action = Some((coworker_id.clone(), "Waking".into()));
         self.state.status_banner = Some(format!("Waking {bot_name} Cloud microVM…"));
@@ -2497,11 +2832,20 @@ impl EignaBotsShell {
                             model_id,
                         },
                     )?;
-                    if created.power_state == CloudVmRemotePowerState::Awake {
-                        Ok(created)
+                    let vm = if created.power_state == CloudVmRemotePowerState::Awake {
+                        created
                     } else {
-                        wake_cloud_vm(&gateway_url, &auth, &bot_id_for_req)
+                        wake_cloud_vm(&gateway_url, &auth, &bot_id_for_req)?
+                    };
+                    if !vault_secrets_for_wake.is_empty() {
+                        let _ = sync_cloud_vm_vault(
+                            &gateway_url,
+                            &auth,
+                            &bot_id_for_req,
+                            &vault_secrets_for_wake,
+                        );
                     }
+                    Ok(vm)
                 })
                 .await;
 
@@ -3033,11 +3377,24 @@ impl EignaBotsShell {
             &self.vm_ssh_host_input,
             &self.create_group_name_input,
             &self.bot_rename_input,
+            &self.forge_avatar_prompt_input,
+            &self.edit_bot_name_input,
+            &self.edit_bot_role_input,
+            &self.edit_bot_avatar_prompt_input,
+            &self.vault_new_key_input,
+            &self.vault_new_value_input,
+            &self.theming_primary_input,
+            &self.theming_accent_input,
+            &self.theming_bg_input,
             &self.vm_url_input,
             &self.vm_terminal_input,
         ]
         .iter()
         .any(|input| input.read(cx).is_focused(window))
+            || self
+                .vault_row_inputs
+                .values()
+                .any(|input| input.read(cx).is_focused(window))
     }
 
     pub fn open_bot_inspector(&mut self, coworker_id: String, cx: &mut Context<Self>) {
@@ -3162,6 +3519,782 @@ impl EignaBotsShell {
         })
         .detach();
         true
+    }
+
+    pub fn open_edit_bot_modal(
+        &mut self,
+        coworker_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(cw) = self.state.coworker_by_id(&coworker_id).cloned() else {
+            return;
+        };
+        self.state.inspected_coworker_id = None;
+        self.state.confirm_delete_bot_id = None;
+        self.state.edit_bot_modal_id = Some(cw.id.clone());
+        self.state.edit_bot_selected_outfit =
+            derive_coworker_bot_dna(&self.state.company, &cw.id, cw.outfit_id.as_deref())
+                .outfit
+                .id
+                .to_string();
+        self.state.edit_bot_custom_avatar_b64 = cw.custom_avatar_b64;
+        self.state.edit_bot_prompt_yours_open = false;
+        self.state.edit_bot_avatar_generating = false;
+        self.state.edit_bot_avatar_error = None;
+        self.edit_bot_name_input
+            .update(cx, |i, cx| i.set_text(cw.name, cx));
+        self.edit_bot_role_input
+            .update(cx, |i, cx| i.set_text(cw.role, cx));
+        self.edit_bot_avatar_prompt_input
+            .update(cx, |i, cx| i.clear(cx));
+        let name_input = self.edit_bot_name_input.clone();
+        name_input.read(cx).focus(window);
+        cx.notify();
+    }
+
+    pub fn save_edit_bot_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(bot_id) = self.state.edit_bot_modal_id.clone() else {
+            return;
+        };
+        let next_name = self.edit_bot_name_input.read(cx).text().to_string();
+        let next_role = self.edit_bot_role_input.read(cx).text().to_string();
+        let next_outfit = if self.state.edit_bot_selected_outfit.trim().is_empty() {
+            None
+        } else {
+            Some(self.state.edit_bot_selected_outfit.clone())
+        };
+        let next_custom = self.state.edit_bot_custom_avatar_b64.clone();
+        match self.state.update_coworker_identity(
+            &bot_id,
+            &next_name,
+            Some(&next_role),
+            next_outfit,
+            next_custom,
+        ) {
+            Ok(_) => {
+                let clean = next_name.trim().to_string();
+                self.state.edit_bot_modal_id = None;
+                self.state.edit_bot_prompt_yours_open = false;
+                self.state.edit_bot_avatar_error = None;
+                self.update_composer_placeholder(cx);
+                self.persist_state();
+                self.trigger_push_bots_sync(cx);
+                self.state.status_banner = Some(format!("Updated Bot \"{clean}\"."));
+            }
+            Err(err) => {
+                self.state.edit_bot_avatar_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_generate_bot_avatar(
+        &mut self,
+        target: LookCarouselTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = match target {
+            LookCarouselTarget::Forge => self
+                .forge_avatar_prompt_input
+                .read(cx)
+                .text()
+                .trim()
+                .to_string(),
+            LookCarouselTarget::EditBot => self
+                .edit_bot_avatar_prompt_input
+                .read(cx)
+                .text()
+                .trim()
+                .to_string(),
+        };
+        if prompt.is_empty() {
+            let msg = Some("Describe the Bot look you want to generate.".to_string());
+            match target {
+                LookCarouselTarget::Forge => self.state.forge_avatar_error = msg,
+                LookCarouselTarget::EditBot => self.state.edit_bot_avatar_error = msg,
+            }
+            cx.notify();
+            return;
+        }
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            let msg = Some("Sign in to your Eigna account to generate a custom Bot avatar.".into());
+            match target {
+                LookCarouselTarget::Forge => self.state.forge_avatar_error = msg,
+                LookCarouselTarget::EditBot => self.state.edit_bot_avatar_error = msg,
+            }
+            cx.notify();
+            return;
+        }
+        match target {
+            LookCarouselTarget::Forge => {
+                self.state.forge_avatar_generating = true;
+                self.state.forge_avatar_error = None;
+            }
+            LookCarouselTarget::EditBot => {
+                self.state.edit_bot_avatar_generating = true;
+                self.state.edit_bot_avatar_error = None;
+            }
+        }
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let generated = generate_bot_avatar(&gateway_url, &auth, &prompt)?;
+                    let config_dir = default_config_dir();
+                    let (_saved_path, compact_b64) =
+                        persist_custom_avatar_png(&config_dir, &generated.image_b64)
+                            .map_err(CloudVmError::Other)?;
+                    Ok::<_, CloudVmError>(compact_b64)
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                match target {
+                    LookCarouselTarget::Forge => shell.state.forge_avatar_generating = false,
+                    LookCarouselTarget::EditBot => shell.state.edit_bot_avatar_generating = false,
+                }
+                match res {
+                    Ok(compact_b64) => {
+                        match target {
+                            LookCarouselTarget::Forge => {
+                                shell.state.forge_custom_avatar_b64 = Some(compact_b64);
+                                shell.state.forge_avatar_error = None;
+                            }
+                            LookCarouselTarget::EditBot => {
+                                shell.state.edit_bot_custom_avatar_b64 = Some(compact_b64);
+                                shell.state.edit_bot_avatar_error = None;
+                            }
+                        }
+                        shell.state.status_banner = Some("Generated custom Bot avatar.".into());
+                    }
+                    Err(CloudVmError::Unauthorized) => {
+                        shell.expire_eigna_session(cx);
+                        return;
+                    }
+                    Err(err) => {
+                        let msg = Some(err.to_string());
+                        match target {
+                            LookCarouselTarget::Forge => shell.state.forge_avatar_error = msg,
+                            LookCarouselTarget::EditBot => shell.state.edit_bot_avatar_error = msg,
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_clear_vm_files(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        self.state.confirm_clear_vm_files_bot_id = None;
+        let Some(cw) = self.state.coworker_by_id(&bot_id).cloned() else {
+            cx.notify();
+            return;
+        };
+        let bot_name = cw.name.clone();
+        let is_cloud = cw.runtime_mode == SandboxRuntimeMode::EignaCloud;
+        self.state.clearing_vm_files_bot_id = Some(bot_id.clone());
+        cx.notify();
+
+        if !is_cloud {
+            let bot_id_bg = bot_id.clone();
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { clear_bot_workspace_files(&bot_id_bg) })
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.state.clearing_vm_files_bot_id = None;
+                    match res {
+                        Ok(removed) => {
+                            shell.state.record_event(format!(
+                                "Cleared {removed} workspace item(s) for {bot_name}"
+                            ));
+                            shell.state.status_banner =
+                                Some(format!("Cleared workspace files for {bot_name}."));
+                        }
+                        Err(err) => {
+                            shell.state.status_banner = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            self.state.clearing_vm_files_bot_id = None;
+            self.state.status_banner =
+                Some("Sign in to your Eigna account to clear Cloud VM files.".into());
+            cx.notify();
+            return;
+        }
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let bot_id_bg = bot_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { clear_cloud_vm_files(&gateway_url, &auth, &bot_id_bg) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.clearing_vm_files_bot_id = None;
+                match res {
+                    Ok(_) => {
+                        shell.vm_files.remove(&bot_id);
+                        shell.state.record_event(format!(
+                            "Cleared Cloud VM workspace files for {bot_name}"
+                        ));
+                        shell.state.status_banner =
+                            Some(format!("Cleared workspace files for {bot_name}."));
+                        shell.trigger_list_cloud_vm_files(bot_id.clone(), None, cx);
+                    }
+                    Err(CloudVmError::Unauthorized) => {
+                        shell.expire_eigna_session(cx);
+                        return;
+                    }
+                    Err(err) => {
+                        shell.state.status_banner = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn sync_vault_row_inputs(&mut self, cx: &mut Context<Self>) {
+        let keys: Vec<(String, String)> = self
+            .secrets
+            .user_vault_secrets()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        self.vault_row_inputs
+            .retain(|k, _| self.secrets.user_vault_secrets().contains_key(k));
+        self.state
+            .vault_revealed_keys
+            .retain(|k| self.secrets.user_vault_secrets().contains_key(k));
+        for (k, v) in keys {
+            let revealed = self.state.vault_revealed_keys.contains(&k);
+            if let Some(existing) = self.vault_row_inputs.get(&k) {
+                existing.update(cx, |input, cx| {
+                    input.set_masked(!revealed, cx);
+                });
+            } else {
+                let input_id = format!("vault-row-val-{k}");
+                let ent = cx.new(|cx| {
+                    TextInput::new(input_id, "Secret value", cx)
+                        .with_initial(v)
+                        .masked(!revealed)
+                        .compact(true)
+                        .min_height(28.0)
+                });
+                self.vault_row_inputs.insert(k, ent);
+            }
+        }
+    }
+
+    pub fn toggle_new_vault_secret_reveal(&mut self, cx: &mut Context<Self>) {
+        self.state.vault_new_value_revealed = !self.state.vault_new_value_revealed;
+        let masked = !self.state.vault_new_value_revealed;
+        self.vault_new_value_input
+            .update(cx, |i, cx| i.set_masked(masked, cx));
+        cx.notify();
+    }
+
+    pub fn toggle_user_vault_secret_reveal(&mut self, key: &str, cx: &mut Context<Self>) {
+        let now_revealed = if self.state.vault_revealed_keys.contains(key) {
+            self.state.vault_revealed_keys.remove(key);
+            false
+        } else {
+            self.state.vault_revealed_keys.insert(key.to_string());
+            true
+        };
+        if let Some(input) = self.vault_row_inputs.get(key) {
+            input.update(cx, |i, cx| i.set_masked(!now_revealed, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn save_new_user_vault_secret(&mut self, cx: &mut Context<Self>) {
+        let raw_key = self.vault_new_key_input.read(cx).text().to_string();
+        let raw_val = self.vault_new_value_input.read(cx).text().to_string();
+        match self
+            .secrets
+            .set_user_vault_secret(&raw_key, raw_val.clone())
+        {
+            Ok(canonical_key) => {
+                self.state.vault_error = None;
+                self.state.vault_new_value_revealed = false;
+                self.vault_new_key_input.update(cx, |i, cx| i.clear(cx));
+                self.vault_new_value_input.update(cx, |i, cx| {
+                    i.clear(cx);
+                    i.set_masked(true, cx);
+                });
+                let input_id = format!("vault-row-val-{canonical_key}");
+                let ent = cx.new(|cx| {
+                    TextInput::new(input_id, "Secret value", cx)
+                        .with_initial(raw_val)
+                        .masked(true)
+                        .compact(true)
+                        .min_height(28.0)
+                });
+                self.vault_row_inputs.insert(canonical_key.clone(), ent);
+                self.state.vault_revealed_keys.remove(&canonical_key);
+                self.persist_secrets();
+                self.state.status_banner =
+                    Some(format!("Saved {canonical_key} in encrypted PQ Vault."));
+                self.trigger_sync_user_vault_everywhere(cx);
+            }
+            Err(err) => {
+                self.state.vault_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn save_existing_user_vault_secret(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(input) = self.vault_row_inputs.get(key) else {
+            return;
+        };
+        let next_val = input.read(cx).text().to_string();
+        match self.secrets.set_user_vault_secret(key, next_val) {
+            Ok(canonical_key) => {
+                self.state.vault_error = None;
+                self.state.vault_revealed_keys.remove(&canonical_key);
+                if let Some(ent) = self.vault_row_inputs.get(&canonical_key) {
+                    ent.update(cx, |i, cx| i.set_masked(true, cx));
+                }
+                self.persist_secrets();
+                self.state.status_banner =
+                    Some(format!("Updated {canonical_key} in encrypted PQ Vault."));
+                self.trigger_sync_user_vault_everywhere(cx);
+            }
+            Err(err) => {
+                self.state.vault_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn delete_user_vault_secret(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.secrets.remove_user_vault_secret(key) {
+            self.vault_row_inputs.remove(key);
+            self.state.vault_revealed_keys.remove(key);
+            self.state.vault_error = None;
+            self.persist_secrets();
+            self.state.status_banner = Some(format!("Removed {key} from Vault."));
+            self.trigger_sync_user_vault_everywhere(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn trigger_sync_user_vault_everywhere(&mut self, cx: &mut Context<Self>) {
+        let secrets_map = self.secrets.user_vault_secrets().clone();
+        let auth = self.cloud_gateway_auth();
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let org_id = self
+            .state
+            .eigna_account
+            .as_ref()
+            .map(|a| a.org_id.clone())
+            .filter(|s| !s.trim().is_empty());
+        let session_cookie = self.secrets.eigna_session_cookie().map(str::to_string);
+        let cloud_bot_ids: Vec<String> = self
+            .state
+            .coworkers
+            .iter()
+            .filter(|cw| {
+                cw.runtime_mode == SandboxRuntimeMode::EignaCloud
+                    && self.state.coworker_cloud_status(&cw.id) == CloudVmPowerState::Awake
+                    && valid_cloud_bot_id(&cw.id)
+            })
+            .map(|cw| cw.id.clone())
+            .collect();
+
+        if session_cookie.is_none() && (cloud_bot_ids.is_empty() || !auth.has_credentials()) {
+            self.state.vault_sync_status = Some("Saved locally in encrypted PQ Vault.".into());
+            cx.notify();
+            return;
+        }
+        self.state.vault_sync_status = Some("Syncing encrypted Vault…".into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let (vault_synced, cloud_synced_count) = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut vault_ok = false;
+                    if let (Some(cookie), Some(oid)) =
+                        (session_cookie.as_deref(), org_id.as_deref())
+                    {
+                        let config_dir = default_config_dir();
+                        if sync_user_vault_secrets_to_gateway(
+                            &config_dir,
+                            &gateway_url,
+                            cookie,
+                            oid,
+                            &secrets_map,
+                        )
+                        .is_ok()
+                        {
+                            vault_ok = true;
+                        }
+                    }
+                    let mut cloud_ok = 0usize;
+                    if auth.has_credentials() {
+                        for bot_id in &cloud_bot_ids {
+                            if sync_cloud_vm_vault(&gateway_url, &auth, bot_id, &secrets_map)
+                                .is_ok()
+                            {
+                                cloud_ok += 1;
+                            }
+                        }
+                    }
+                    (vault_ok, cloud_ok)
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.vault_sync_status = Some(match (vault_synced, cloud_synced_count) {
+                    (true, n) if n > 0 => format!(
+                        "Encrypted in PQ Vault · Synced to cloud & {n} active Cloud VM{}",
+                        if n == 1 { "" } else { "s" }
+                    ),
+                    (true, _) => "Encrypted in PQ Vault · Synced across devices".into(),
+                    (false, n) if n > 0 => format!(
+                        "Encrypted locally · Synced to {n} active Cloud VM{}",
+                        if n == 1 { "" } else { "s" }
+                    ),
+                    (false, _) => "Encrypted locally in PQ Vault".into(),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_pull_user_vault_secrets(&mut self, cx: &mut Context<Self>) {
+        let Some(cookie) = self.secrets.eigna_session_cookie().map(str::to_string) else {
+            return;
+        };
+        let Some(org_id) = self
+            .state
+            .eigna_account
+            .as_ref()
+            .map(|a| a.org_id.clone())
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return;
+        };
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let config_dir = default_config_dir();
+                    pull_user_vault_secrets_from_gateway(
+                        &config_dir,
+                        &gateway_url,
+                        &cookie,
+                        &org_id,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Ok(Some(remote_secrets)) = res {
+                    let mut changed = false;
+                    for (k, v) in remote_secrets {
+                        if !shell.secrets.user_vault_secrets().contains_key(&k)
+                            && shell.secrets.set_user_vault_secret(&k, v).is_ok()
+                        {
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        shell.persist_secrets();
+                        shell.sync_vault_row_inputs(cx);
+                        shell.state.vault_sync_status =
+                            Some("Encrypted in PQ Vault · Synced across devices".into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_run_local_bot_terminal_command(
+        &mut self,
+        bot_id: String,
+        command: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = command.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let prompt_cwd = {
+            let sess = self
+                .state
+                .local_vm_terminals
+                .entry(bot_id.clone())
+                .or_default();
+            sess.record_command(&trimmed);
+            sess.running = true;
+            if sess.cwd.is_empty() || sess.cwd == "/workspace" {
+                sess.cwd = "~/workspace".into();
+            }
+            sess.cwd.clone()
+        };
+        let vault_env = self.secrets.user_vault_secrets().clone();
+        let bot_id_bg = bot_id.clone();
+        let cmd_bg = trimmed.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let started = std::time::Instant::now();
+            let res = cx
+                .background_executor()
+                .spawn(
+                    async move { run_local_bot_command_with_env(&bot_id_bg, &cmd_bg, &vault_env) },
+                )
+                .await;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+
+            let _ = this.update(cx, |shell, cx| {
+                let sess = shell
+                    .state
+                    .local_vm_terminals
+                    .entry(bot_id.clone())
+                    .or_default();
+                sess.running = false;
+                match res {
+                    Ok(resp) => {
+                        sess.push_result(prompt_cwd, trimmed, &resp);
+                    }
+                    Err(err) => {
+                        let err_resp = crate::cloud_vms::CloudVmTerminalResponse {
+                            vm: None,
+                            cwd: sess.cwd.clone(),
+                            stdout: String::new(),
+                            stderr: err,
+                            exit_code: -1,
+                            duration_ms: elapsed_ms,
+                        };
+                        sess.push_result(prompt_cwd, trimmed, &err_resp);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn sync_theming_inputs(&mut self, cx: &mut Context<Self>) {
+        let primary = self.state.theming_draft.primary.clone();
+        let accent = self.state.theming_draft.accent.clone();
+        let bg = self.state.theming_draft.bg.clone();
+        self.theming_primary_input
+            .update(cx, |i, cx| i.set_text(primary, cx));
+        self.theming_accent_input
+            .update(cx, |i, cx| i.set_text(accent, cx));
+        self.theming_bg_input.update(cx, |i, cx| i.set_text(bg, cx));
+    }
+
+    pub fn trigger_fetch_org_brand_theme(&mut self, cx: &mut Context<Self>) {
+        let Some(cookie) = self.secrets.eigna_session_cookie().map(str::to_string) else {
+            return;
+        };
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        self.state.theming_loading = true;
+        self.state.theming_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { fetch_org_brand_theme(&gateway_url, &cookie) })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.theming_loading = false;
+                match res {
+                    Ok(theme_state) => {
+                        shell.state.org_brand_theme = theme_state.theme.clone();
+                        shell.state.theming_draft = theme_state
+                            .theme
+                            .unwrap_or_else(BrandThemePalette::eigna_default);
+                        shell.state.theming_error = None;
+                        shell.sync_theming_inputs(cx);
+                        shell.sync_brand_theme_global(cx);
+                        shell.persist_state();
+                    }
+                    Err(OrgThemeError::Unauthorized) => {
+                        shell.expire_eigna_session(cx);
+                        return;
+                    }
+                    Err(err) => {
+                        shell.state.theming_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_save_org_brand_theme(&mut self, cx: &mut Context<Self>) {
+        let Some(cookie) = self.secrets.eigna_session_cookie().map(str::to_string) else {
+            self.state.theming_error =
+                Some("Sign in to your Eigna account to save organization theming.".into());
+            cx.notify();
+            return;
+        };
+        let normalized = match self.state.theming_draft.validated() {
+            Ok(p) => p,
+            Err(err) => {
+                self.state.theming_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let expected = self.state.org_brand_theme.clone();
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        self.state.theming_saving = true;
+        self.state.theming_error = None;
+        self.state.theming_notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    put_org_brand_theme(
+                        &gateway_url,
+                        &cookie,
+                        Some(&normalized),
+                        expected.as_ref(),
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.theming_saving = false;
+                match res {
+                    Ok(saved) => {
+                        shell.state.org_brand_theme = saved.theme.clone();
+                        shell.state.theming_draft = saved
+                            .theme
+                            .unwrap_or_else(BrandThemePalette::eigna_default);
+                        shell.state.use_org_brand_theme = true;
+                        shell.state.theming_error = None;
+                        shell.state.theming_notice =
+                            Some("Saved organization theme and synced with app.eigna.ai.".into());
+                        shell.sync_theming_inputs(cx);
+                        shell.sync_brand_theme_global(cx);
+                        shell.persist_state();
+                        shell.state.status_banner = Some("Saved organization brand theme.".into());
+                    }
+                    Err(OrgThemeError::Conflict) => {
+                        shell.state.theming_error = Some(
+                            "Organization theme was updated elsewhere. Refreshed to latest palette."
+                                .into(),
+                        );
+                        shell.trigger_fetch_org_brand_theme(cx);
+                    }
+                    Err(OrgThemeError::Forbidden) => {
+                        shell.state.theming_error = Some(
+                            "Only workspace admins can edit the organization theme. Viewing in read-only mode."
+                                .into(),
+                        );
+                    }
+                    Err(OrgThemeError::Unauthorized) => {
+                        shell.expire_eigna_session(cx);
+                        return;
+                    }
+                    Err(err) => {
+                        shell.state.theming_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_reset_org_brand_theme(&mut self, cx: &mut Context<Self>) {
+        let Some(cookie) = self.secrets.eigna_session_cookie().map(str::to_string) else {
+            self.state.org_brand_theme = None;
+            self.state.theming_draft = BrandThemePalette::eigna_default();
+            self.sync_theming_inputs(cx);
+            self.sync_brand_theme_global(cx);
+            self.persist_state();
+            self.state.theming_notice = Some("Reset local preview to Eigna default.".into());
+            cx.notify();
+            return;
+        };
+        let expected = self.state.org_brand_theme.clone();
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        self.state.theming_saving = true;
+        self.state.theming_error = None;
+        self.state.theming_notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    put_org_brand_theme(&gateway_url, &cookie, None, expected.as_ref())
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.theming_saving = false;
+                match res {
+                    Ok(_) => {
+                        shell.state.org_brand_theme = None;
+                        shell.state.theming_draft = BrandThemePalette::eigna_default();
+                        shell.state.theming_error = None;
+                        shell.state.theming_notice =
+                            Some("Reset organization theme to Eigna default.".into());
+                        shell.sync_theming_inputs(cx);
+                        shell.sync_brand_theme_global(cx);
+                        shell.persist_state();
+                        shell.state.status_banner =
+                            Some("Reset organization theme to Eigna default.".into());
+                    }
+                    Err(OrgThemeError::Conflict) => {
+                        shell.state.theming_error = Some(
+                            "Organization theme was updated elsewhere. Refreshed to latest palette."
+                                .into(),
+                        );
+                        shell.trigger_fetch_org_brand_theme(cx);
+                    }
+                    Err(OrgThemeError::Forbidden) => {
+                        shell.state.theming_error =
+                            Some("Only workspace admins can reset the organization theme.".into());
+                    }
+                    Err(OrgThemeError::Unauthorized) => {
+                        shell.expire_eigna_session(cx);
+                        return;
+                    }
+                    Err(err) => {
+                        shell.state.theming_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn active_conversation_speaker_messages(&self) -> Vec<(String, String)> {
@@ -3569,6 +4702,7 @@ impl EignaBotsShell {
         let need_wake = self.state.coworker_cloud_status(&bot_id) != CloudVmPowerState::Awake;
         let bot_id_req = bot_id.clone();
         let cmd_req = trimmed.clone();
+        let vault_secrets_for_wake = self.secrets.user_vault_secrets().clone();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -3589,6 +4723,14 @@ impl EignaBotsShell {
                         )?;
                         if vm.power_state != CloudVmRemotePowerState::Awake {
                             let _ = wake_cloud_vm(&gateway_url, &auth, &bot_id_req)?;
+                        }
+                        if !vault_secrets_for_wake.is_empty() {
+                            let _ = sync_cloud_vm_vault(
+                                &gateway_url,
+                                &auth,
+                                &bot_id_req,
+                                &vault_secrets_for_wake,
+                            );
                         }
                     }
                     run_cloud_vm_terminal(
@@ -5170,6 +6312,7 @@ impl EignaBotsShell {
             sandbox_endpoint: Some(sandbox_endpoint),
             cloud_vm_context,
             plugin_runtime: Some(plugin_runtime),
+            user_vault_secrets: self.secrets.user_vault_secrets().clone(),
         };
 
         cx.notify();
@@ -5657,6 +6800,7 @@ impl EignaBotsShell {
             sandbox_endpoint: Some(sandbox_endpoint),
             cloud_vm_context,
             plugin_runtime: Some(plugin_runtime_b2b),
+            user_vault_secrets: self.secrets.user_vault_secrets().clone(),
         };
 
         let delegation_req = BotAcpDelegationRequest {
@@ -8384,6 +9528,7 @@ impl EignaBotsShell {
             sandbox_endpoint,
             cloud_vm_context: None,
             plugin_runtime: Some(plugin_runtime),
+            user_vault_secrets: self.secrets.user_vault_secrets().clone(),
         };
 
         let routine_title = rtn
@@ -8674,7 +9819,7 @@ impl Render for EignaBotsShell {
             self.revealed_secret_run_id = self.revealed_secret_run_id.wrapping_add(1);
             self.state.clear_revealed_pq_secret();
         }
-        let theme = EignaBotsTheme::for_mode(self.state.theme_mode);
+        let theme = self.state.active_theme();
 
         // Strict Mandatory Sign-In & Workspace Approval Gate: lock the entire workspace until signed in!
         if !self.state.is_hq_approved() {
@@ -8755,12 +9900,12 @@ impl Render for EignaBotsShell {
                 .iter()
                 .filter_map(|id| self.state.coworker_by_id(id))
                 .collect();
-            let first_img = members.first().map(|m| {
-                derive_coworker_bot_dna(&self.state.company, &m.id, m.outfit_id.as_deref()).image()
-            });
-            let second_img = members.get(1).map(|m| {
-                derive_coworker_bot_dna(&self.state.company, &m.id, m.outfit_id.as_deref()).image()
-            });
+            let first_img = members
+                .first()
+                .map(|m| image_for_coworker(&self.state.company, m));
+            let second_img = members
+                .get(1)
+                .map(|m| image_for_coworker(&self.state.company, m));
             let latest_conv = group
                 .active_conversation_id
                 .as_deref()
@@ -8965,7 +10110,7 @@ impl Render for EignaBotsShell {
             } else {
                 theme.surface_1
             };
-            let bot = derive_coworker_bot_dna(&self.state.company, &cw.id, cw.outfit_id.as_deref());
+            let bot_img = image_for_coworker(&self.state.company, cw);
             let bot_convs = self.state.conversations_for_bot(&cw.id);
             let latest_conv = bot_convs
                 .iter()
@@ -9055,7 +10200,7 @@ impl Render for EignaBotsShell {
                                 .border_1()
                                 .border_color(theme.line)
                                 .child(
-                                    img(bot.image())
+                                    img(bot_img)
                                         .size_full()
                                         .rounded_full()
                                         .object_fit(ObjectFit::Cover),
@@ -10427,7 +11572,7 @@ impl Render for EignaBotsShell {
                         .state
                         .coworker_by_id(&inspect_id)
                         .or_else(|| self.state.coworkers.first());
-                    let (cw_target_id, name, role, outfit_override, runtime_mode, is_immutable) = match cw {
+                    let (cw_target_id, _name, role, outfit_override, runtime_mode, is_immutable) = match cw {
                         Some(c) => (
                             c.id.clone(),
                             c.name.clone(),
@@ -10471,6 +11616,9 @@ impl Render for EignaBotsShell {
                     let inspector_upgrade = self.state.cloud_upgrade_notice.clone();
                     let dna =
                         derive_coworker_bot_dna(&self.state.company, &inspect_id, outfit_override);
+                    let inspect_img = cw
+                        .map(|c| image_for_coworker(&self.state.company, c))
+                        .unwrap_or_else(|| dna.image());
                     el.child(
                         div()
                             .id("bot-inspector-backdrop")
@@ -10509,7 +11657,7 @@ impl Render for EignaBotsShell {
                                             .border_1()
                                             .border_color(theme.line)
                                             .child(
-                                                img(dna.image())
+                                                img(inspect_img)
                                                     .size_full()
                                                     .rounded(px(20.0))
                                                     .object_fit(ObjectFit::Cover),
@@ -10522,74 +11670,45 @@ impl Render for EignaBotsShell {
                                             .flex_col()
                                             .items_center()
                                             .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .child(self.bot_rename_input.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("inspector-save-bot-name")
+                                                            .flex_shrink_0()
+                                                            .px_3()
+                                                            .py(px(6.0))
+                                                            .rounded(px(8.0))
+                                                            .cursor_pointer()
+                                                            .bg(theme.sunk)
+                                                            .border_1()
+                                                            .border_color(theme.line)
+                                                            .hover(|s| s.border_color(theme.line_strong))
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme.ink)
+                                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                                this.save_inspected_bot_name(cx);
+                                                            }))
+                                                            .child("Rename"),
+                                                    ),
+                                            )
                                             .when(is_immutable, |el| {
                                                 el.child(
                                                     div()
-                                                        .w_full()
-                                                        .px_3()
-                                                        .py_1p5()
-                                                        .rounded(px(10.0))
-                                                        .bg(theme.surface_1)
-                                                        .border_1()
-                                                        .border_color(theme.line)
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap_2()
-                                                        .child(
-                                                            div()
-                                                                .text_sm()
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(theme.ink)
-                                                                .child(name.clone()),
-                                                        )
-                                                        .child(
-                                                            svg()
-                                                                .path("icons/lock.svg")
-                                                                .size(px(13.0))
-                                                                .text_color(theme.muted),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
                                                         .text_size(px(11.0))
                                                         .text_color(theme.muted)
-                                                        .child("Built-in Bot · cannot be renamed or deleted"),
-                                                )
-                                            })
-                                            .when(!is_immutable, |el| {
-                                                el.child(
-                                                    div()
-                                                        .w_full()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap_1p5()
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .child(self.bot_rename_input.clone()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .id("inspector-save-bot-name")
-                                                                .flex_shrink_0()
-                                                                .px_3()
-                                                                .py(px(6.0))
-                                                                .rounded(px(8.0))
-                                                                .cursor_pointer()
-                                                                .bg(theme.sunk)
-                                                                .border_1()
-                                                                .border_color(theme.line)
-                                                                .hover(|s| s.border_color(theme.line_strong))
-                                                                .text_xs()
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(theme.ink)
-                                                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                                    this.save_inspected_bot_name(cx);
-                                                                }))
-                                                                .child("Rename"),
-                                                        ),
+                                                        .child("Built-in Bot · cannot be deleted"),
                                                 )
                                             })
                                             .child(
@@ -11702,11 +12821,7 @@ impl Render for EignaBotsShell {
                     .iter()
                     .map(|cw| {
                         let is_checked = selected_ids.iter().any(|id| id == &cw.id);
-                        let dna = derive_coworker_bot_dna(
-                            &self.state.company,
-                            &cw.id,
-                            cw.outfit_id.as_deref(),
-                        );
+                        let member_img = image_for_coworker(&self.state.company, cw);
                         let toggle_id = cw.id.clone();
 
                         div()
@@ -11752,7 +12867,7 @@ impl Render for EignaBotsShell {
                                             .border_1()
                                             .border_color(theme.line)
                                             .child(
-                                                img(dna.image())
+                                                img(member_img)
                                                     .size_full()
                                                     .rounded_full()
                                                     .object_fit(ObjectFit::Cover),
@@ -12435,6 +13550,583 @@ impl Render for EignaBotsShell {
                         ),
                 )
             })
+            // Expanded VM Workspace Modal (Screen | Terminal | Files | Vault)
+            .when(self.state.vm_modal_expanded, |el| {
+                let active_cw = self
+                    .state
+                    .coworker_by_id(&self.state.selected_coworker_id);
+                let conv_id = self.state.selected_conversation_id.clone();
+                el.child(bot_panel::render_vm_expanded_modal(
+                    self,
+                    &theme,
+                    active_cw,
+                    &conv_id,
+                    cx,
+                ))
+            })
+            // Edit Bot Modal (Name, Role, Horizontal Look Carousel with Prompt yours, bottom-left Delete Bot)
+            .when_some(self.state.edit_bot_modal_id.clone(), |el, edit_bot_id| {
+                let target_cw = self.state.coworker_by_id(&edit_bot_id);
+                let is_immutable = target_cw.is_some_and(is_immutable_orchestrator_bot);
+                let can_delete = !is_immutable && self.state.coworkers.len() > 1;
+                let preview_img = image_for_custom_or_outfit(
+                    &self.state.edit_bot_selected_outfit,
+                    self.state.edit_bot_custom_avatar_b64.as_deref(),
+                );
+                let look_carousel = forge::render_look_carousel(
+                    LookCarouselTarget::EditBot,
+                    &self.state.edit_bot_selected_outfit,
+                    self.state.edit_bot_custom_avatar_b64.as_deref(),
+                    self.state.edit_bot_prompt_yours_open,
+                    self.state.edit_bot_avatar_generating,
+                    self.state.edit_bot_avatar_error.as_deref(),
+                    self.edit_bot_avatar_prompt_input.clone(),
+                    self.edit_bot_carousel_scroll.clone(),
+                    &theme,
+                    cx,
+                );
+                let delete_id = edit_bot_id.clone();
+                el.child(
+                    div()
+                        .id("edit-bot-modal-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x0b0c0e88))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_6()
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.state.edit_bot_modal_id = None;
+                            this.state.edit_bot_prompt_yours_open = false;
+                            this.state.edit_bot_avatar_error = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id("edit-bot-modal-card")
+                                .w(px(580.0))
+                                .max_w_full()
+                                .p_5()
+                                .rounded(px(20.0))
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .flex()
+                                .flex_col()
+                                .gap_4()
+                                .on_click(|_ev, _window, cx| {
+                                    cx.stop_propagation();
+                                })
+                                // Modal Header
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_3()
+                                                .child(
+                                                    div()
+                                                        .size(px(44.0))
+                                                        .flex_shrink_0()
+                                                        .rounded_full()
+                                                        .overflow_hidden()
+                                                        .bg(theme.sunk)
+                                                        .border_1()
+                                                        .border_color(theme.line_strong)
+                                                        .child(
+                                                            img(preview_img)
+                                                                .size_full()
+                                                                .rounded_full()
+                                                                .object_fit(ObjectFit::Cover),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(px(1.0))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(16.0))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(theme.ink)
+                                                                .child("Edit Bot"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.muted)
+                                                                .child("Update name, role, or icon across desktop and mobile."),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("edit-bot-modal-close")
+                                                .size(px(28.0))
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .hover(|s| s.bg(theme.surface_3))
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.state.edit_bot_modal_id = None;
+                                                    this.state.edit_bot_prompt_yours_open = false;
+                                                    this.state.edit_bot_avatar_error = None;
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    svg()
+                                                        .path("icons/x.svg")
+                                                        .size(px(14.0))
+                                                        .text_color(theme.muted),
+                                                ),
+                                        ),
+                                )
+                                // Look Carousel + Prompt yours
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.soft)
+                                                .child("Look"),
+                                        )
+                                        .child(look_carousel),
+                                )
+                                // Name & Role inputs side-by-side
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_start()
+                                        .flex_wrap()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(210.0))
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.soft)
+                                                        .child("Name"),
+                                                )
+                                                .child(self.edit_bot_name_input.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(210.0))
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.soft)
+                                                        .child("Role"),
+                                                )
+                                                .child(self.edit_bot_role_input.clone()),
+                                        ),
+                                )
+                                // Footer: bottom-left Delete Bot (disabled for Orchestrator), right Cancel + Save
+                                .child(
+                                    div()
+                                        .pt_3()
+                                        .border_t_1()
+                                        .border_color(theme.hairline_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(if is_immutable {
+                                            div()
+                                                .px_3()
+                                                .py(px(6.0))
+                                                .rounded_full()
+                                                .bg(theme.surface_1)
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .text_size(px(11.0))
+                                                .text_color(theme.muted)
+                                                .child("Orchestrator Bot cannot be deleted")
+                                                .into_any_element()
+                                        } else if can_delete {
+                                            div()
+                                                .id("edit-bot-delete-btn")
+                                                .px_3()
+                                                .py(px(6.0))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(theme.danger_bg)
+                                                .border_1()
+                                                .border_color(theme.danger_ink)
+                                                .hover(|s| s.opacity(0.9))
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.danger_ink)
+                                                .on_click(cx.listener(
+                                                    move |this, _ev, _window, cx| {
+                                                        this.state.edit_bot_modal_id = None;
+                                                        this.state.confirm_delete_bot_id =
+                                                            Some(delete_id.clone());
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child(
+                                                    svg()
+                                                        .path("icons/trash-2.svg")
+                                                        .size(px(12.5))
+                                                        .text_color(theme.danger_ink),
+                                                )
+                                                .child("Delete Bot")
+                                                .into_any_element()
+                                        } else {
+                                            div().into_any_element()
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .id("edit-bot-cancel-btn")
+                                                        .px_3p5()
+                                                        .py(px(6.0))
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .bg(theme.surface_1)
+                                                        .border_1()
+                                                        .border_color(theme.line_strong)
+                                                        .hover(|s| s.bg(theme.surface_3))
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.ink)
+                                                        .on_click(cx.listener(
+                                                            |this, _ev, _window, cx| {
+                                                                this.state.edit_bot_modal_id = None;
+                                                                this.state
+                                                                    .edit_bot_prompt_yours_open =
+                                                                    false;
+                                                                this.state.edit_bot_avatar_error =
+                                                                    None;
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child("Cancel"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("edit-bot-save-btn")
+                                                        .px_4()
+                                                        .py(px(6.0))
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .bg(theme.accent)
+                                                        .text_color(theme.accent_ink)
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .on_click(cx.listener(
+                                                            |this, _ev, _window, cx| {
+                                                                this.save_edit_bot_modal(cx);
+                                                            },
+                                                        ))
+                                                        .child("Save"),
+                                                ),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+            // Clear VM Files Confirmation Modal
+            .when_some(
+                self.state.confirm_clear_vm_files_bot_id.clone(),
+                |el, clear_bot_id| {
+                    let bot_name = self
+                        .state
+                        .coworker_by_id(&clear_bot_id)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "this Bot".into());
+                    let confirm_id = clear_bot_id.clone();
+                    el.child(
+                        div()
+                            .id("clear-vm-files-modal-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .bg(rgba(0x0b0c0e88))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .p_6()
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.state.confirm_clear_vm_files_bot_id = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .id("clear-vm-files-modal-card")
+                                    .w(px(430.0))
+                                    .max_w_full()
+                                    .p_5()
+                                    .rounded(px(18.0))
+                                    .bg(theme.surface_2)
+                                    .border_1()
+                                    .border_color(theme.line_strong)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3p5()
+                                    .on_click(|_ev, _window, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .child(
+                                                div()
+                                                    .size(px(32.0))
+                                                    .rounded_full()
+                                                    .bg(theme.danger_bg)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        svg()
+                                                            .path("icons/trash-2.svg")
+                                                            .size(px(15.0))
+                                                            .text_color(theme.danger_ink),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(15.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.ink)
+                                                    .child("Clear VM files?"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .line_height(px(18.5))
+                                            .text_color(theme.soft)
+                                            .child(format!(
+                                                "This permanently deletes all workspace files inside {bot_name}'s workspace. Your Bot, chat history, and Vault secrets will stay safe."
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .pt_2()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("clear-vm-files-cancel")
+                                                    .px_3p5()
+                                                    .py(px(6.0))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(theme.surface_1)
+                                                    .border_1()
+                                                    .border_color(theme.line_strong)
+                                                    .hover(|s| s.bg(theme.surface_3))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.ink)
+                                                    .on_click(cx.listener(
+                                                        |this, _ev, _window, cx| {
+                                                            this.state
+                                                                .confirm_clear_vm_files_bot_id =
+                                                                None;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child("Cancel"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("clear-vm-files-confirm")
+                                                    .px_4()
+                                                    .py(px(6.0))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(theme.danger_ink)
+                                                    .text_color(theme.canvas)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .on_click(cx.listener(
+                                                        move |this, _ev, _window, cx| {
+                                                            this.trigger_clear_vm_files(
+                                                                confirm_id.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child("Clear files"),
+                                            ),
+                                    ),
+                            ),
+                    )
+                },
+            )
+            // Safe Delete Bot Confirmation Modal (for Edit Bot modal, Bot right-hand panel, and Bots list)
+            .when_some(
+                if self.state.inspected_coworker_id.is_none() {
+                    self.state.confirm_delete_bot_id.clone()
+                } else {
+                    None
+                },
+                |el, del_bot_id| {
+                    let bot_name = self
+                        .state
+                        .coworker_by_id(&del_bot_id)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "Bot".into());
+                    let confirm_id = del_bot_id.clone();
+                    el.child(
+                        div()
+                            .id("delete-bot-modal-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .bg(rgba(0x0b0c0e88))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .p_6()
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.state.confirm_delete_bot_id = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .id("delete-bot-modal-card")
+                                    .w(px(430.0))
+                                    .max_w_full()
+                                    .p_5()
+                                    .rounded(px(18.0))
+                                    .bg(theme.surface_2)
+                                    .border_1()
+                                    .border_color(theme.line_strong)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3p5()
+                                    .on_click(|_ev, _window, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .child(
+                                                div()
+                                                    .size(px(32.0))
+                                                    .rounded_full()
+                                                    .bg(theme.danger_bg)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(
+                                                        svg()
+                                                            .path("icons/trash-2.svg")
+                                                            .size(px(15.0))
+                                                            .text_color(theme.danger_ink),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(15.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.ink)
+                                                    .child(format!("Delete \"{bot_name}\"?")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .line_height(px(18.5))
+                                            .text_color(theme.soft)
+                                            .child("This removes the Bot, its chats, and its workspace / Cloud VM."),
+                                    )
+                                    .child(
+                                        div()
+                                            .pt_2()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("delete-bot-modal-cancel")
+                                                    .px_3p5()
+                                                    .py(px(6.0))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(theme.surface_1)
+                                                    .border_1()
+                                                    .border_color(theme.line_strong)
+                                                    .hover(|s| s.bg(theme.surface_3))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.ink)
+                                                    .on_click(cx.listener(
+                                                        |this, _ev, _window, cx| {
+                                                            this.state.confirm_delete_bot_id = None;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child("Cancel"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("delete-bot-modal-confirm")
+                                                    .px_4()
+                                                    .py(px(6.0))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(theme.danger_ink)
+                                                    .text_color(theme.canvas)
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .on_click(cx.listener(
+                                                        move |this, _ev, _window, cx| {
+                                                            this.delete_bot_and_cleanup(
+                                                                &confirm_id,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child("Delete Bot"),
+                                            ),
+                                    ),
+                            ),
+                    )
+                },
+            )
     }
 }
 

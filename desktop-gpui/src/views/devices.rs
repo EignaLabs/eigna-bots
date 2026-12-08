@@ -1,4 +1,4 @@
-use crate::avatar::derive_coworker_bot_dna;
+use crate::avatar::image_for_coworker;
 use crate::devices::{resolve_device_transport, DeviceTransport, WorkspaceDevice};
 use crate::state::SandboxRuntimeMode;
 use crate::theme::EignaBotsTheme;
@@ -445,7 +445,7 @@ pub fn render_devices(
         .coworkers
         .iter()
         .map(|cw| {
-            let dna = derive_coworker_bot_dna(&state.company, &cw.id, cw.outfit_id.as_deref());
+            let bot_img = image_for_coworker(&state.company, cw);
             let placement = state.bot_device_placement(&cw.id);
             let is_cloud = cw.runtime_mode == SandboxRuntimeMode::EignaCloud;
             let cw_id_cloud = cw.id.clone();
@@ -479,7 +479,7 @@ pub fn render_devices(
                                         .border_1()
                                         .border_color(theme.line)
                                         .child(
-                                            img(dna.image())
+                                            img(bot_img)
                                                 .size_full()
                                                 .rounded_full()
                                                 .object_fit(ObjectFit::Cover),

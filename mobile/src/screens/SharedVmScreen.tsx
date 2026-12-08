@@ -235,7 +235,11 @@ export const SharedVmScreen: React.FC<SharedVmScreenProps> = ({
               ]}
             >
               <View style={styles.cwLeft}>
-                <Avatar outfitId={cw.outfitId} size={30} />
+                <Avatar
+                  outfitId={cw.outfitId}
+                  customAvatarB64={cw.customAvatarB64}
+                  size={30}
+                />
                 <View style={styles.cwCopy}>
                   <Text
                     numberOfLines={1}

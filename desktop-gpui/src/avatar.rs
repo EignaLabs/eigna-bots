@@ -1,8 +1,13 @@
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use gpui::{rgb, Image, ImageFormat, Rgba};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const EIGNA_BOT_ART_MANIFEST_JSON: &str = include_str!("../../shared/eigna-bot-art.json");
 
@@ -86,6 +91,165 @@ pub fn embedded_image_for(id: &str) -> Arc<Image> {
         .find(|(key, _)| key.eq_ignore_ascii_case(&outfit.id))
         .map(|(_, img)| Arc::clone(img))
         .unwrap_or_else(|| Arc::clone(&images[0].1))
+}
+
+const MAX_CACHED_CUSTOM_AVATARS: usize = 64;
+const MAX_CUSTOM_AVATAR_B64_LEN: usize = 700_000;
+const MAX_CUSTOM_AVATAR_DIM_PX: u32 = 256;
+
+static CUSTOM_AVATAR_IMAGES: OnceLock<Mutex<HashMap<[u8; 32], Arc<Image>>>> = OnceLock::new();
+
+/// Strips an optional `data:<mime>;base64,` prefix and trims whitespace.
+pub fn strip_base64_data_uri(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some((_, rest)) = trimmed.split_once(";base64,") {
+        rest.trim()
+    } else {
+        trimmed
+    }
+}
+
+fn detect_image_format(bytes: &[u8]) -> Option<ImageFormat> {
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        Some(ImageFormat::Png)
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some(ImageFormat::Webp)
+    } else if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        Some(ImageFormat::Jpeg)
+    } else if bytes.len() >= 6 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        Some(ImageFormat::Gif)
+    } else {
+        None
+    }
+}
+
+/// Decodes a custom Bot avatar base64 string (raw base64 or `data:image/...;base64,...`)
+/// into verified image bytes and GPUI [`ImageFormat`].
+pub fn decode_custom_avatar_bytes(raw_b64: &str) -> Result<(Vec<u8>, ImageFormat), String> {
+    let clean = strip_base64_data_uri(raw_b64);
+    if clean.is_empty() {
+        return Err("Custom avatar image payload is empty.".into());
+    }
+    if clean.len() > MAX_CUSTOM_AVATAR_B64_LEN {
+        return Err("Custom avatar image exceeds maximum supported size.".into());
+    }
+    let bytes = B64
+        .decode(clean)
+        .map_err(|e| format!("Invalid custom avatar base64: {e}"))?;
+    let format = detect_image_format(&bytes).ok_or_else(|| {
+        "Unsupported custom avatar image format (expected PNG, WebP, or JPEG).".to_string()
+    })?;
+    // Verify image header & pixels decode cleanly before accepting into UI or disk cache.
+    image::load_from_memory(&bytes)
+        .map_err(|e| format!("Failed decoding custom avatar image: {e}"))?;
+    Ok((bytes, format))
+}
+
+/// Directory storing generated custom Bot avatar PNGs (`<config_dir>/avatars`).
+pub fn avatars_dir_in(config_dir: &Path) -> PathBuf {
+    config_dir.join("avatars")
+}
+
+/// Persists a generated Bot avatar as a compact PNG under `<config_dir>/avatars/<id>.png`
+/// (downscaling large outputs to <=256x256 so state & EGS1 sync stay fast and compact)
+/// and returns `(saved_png_path, canonical_png_base64)`.
+pub fn persist_custom_avatar_png(
+    config_dir: &Path,
+    image_b64: &str,
+) -> Result<(PathBuf, String), String> {
+    let clean = strip_base64_data_uri(image_b64);
+    if clean.is_empty() {
+        return Err("Generated avatar payload was empty.".into());
+    }
+    let raw_bytes = B64
+        .decode(clean)
+        .map_err(|e| format!("Invalid generated avatar base64: {e}"))?;
+    let decoded = image::load_from_memory(&raw_bytes)
+        .map_err(|e| format!("Could not decode generated avatar PNG: {e}"))?;
+
+    let resized = if decoded.width() > MAX_CUSTOM_AVATAR_DIM_PX
+        || decoded.height() > MAX_CUSTOM_AVATAR_DIM_PX
+    {
+        decoded.resize(
+            MAX_CUSTOM_AVATAR_DIM_PX,
+            MAX_CUSTOM_AVATAR_DIM_PX,
+            image::imageops::FilterType::Lanczos3,
+        )
+    } else {
+        decoded
+    };
+
+    let mut png_bytes = Vec::new();
+    resized
+        .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+        .map_err(|e| format!("Failed encoding custom avatar PNG: {e}"))?;
+
+    let digest = Sha256::digest(&png_bytes);
+    let mut hex_prefix = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write;
+        let _ = write!(&mut hex_prefix, "{b:02x}");
+    }
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+
+    let dir = avatars_dir_in(config_dir);
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed creating avatars directory {}: {e}", dir.display()))?;
+    let path = dir.join(format!("avatar-{ts_ms}-{hex_prefix}.png"));
+    std::fs::write(&path, &png_bytes)
+        .map_err(|e| format!("Failed writing custom avatar {}: {e}", path.display()))?;
+
+    Ok((path, B64.encode(&png_bytes)))
+}
+
+/// Decodes and caches an in-memory `Arc<gpui::Image>` for a custom generated Bot avatar.
+/// Returns `None` if `custom_avatar_b64` is empty or malformed so callers gracefully fall back
+/// to the built-in outfit image.
+pub fn custom_avatar_image(custom_avatar_b64: &str) -> Option<Arc<Image>> {
+    let clean = strip_base64_data_uri(custom_avatar_b64);
+    if clean.is_empty() || clean.len() > MAX_CUSTOM_AVATAR_B64_LEN {
+        return None;
+    }
+    let key: [u8; 32] = Sha256::digest(clean.as_bytes()).into();
+    let cache = CUSTOM_AVATAR_IMAGES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(existing) = guard.get(&key) {
+            return Some(Arc::clone(existing));
+        }
+    }
+    let (bytes, format) = decode_custom_avatar_bytes(clean).ok()?;
+    let img = Arc::new(Image::from_bytes(format, bytes));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_CACHED_CUSTOM_AVATARS {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&img));
+    }
+    Some(img)
+}
+
+/// Resolves the rendered `Arc<gpui::Image>` for a custom avatar override or built-in outfit id.
+pub fn image_for_custom_or_outfit(outfit_id: &str, custom_avatar_b64: Option<&str>) -> Arc<Image> {
+    if let Some(b64) = custom_avatar_b64 {
+        if let Some(img) = custom_avatar_image(b64) {
+            return img;
+        }
+    }
+    embedded_image_for(outfit_id)
+}
+
+/// Resolves the rendered `Arc<gpui::Image>` for a Bot, preferring its custom generated PNG avatar
+/// (`custom_avatar_b64`) when present and falling back to its deterministic/selected built-in look.
+pub fn image_for_coworker(company: &str, cw: &crate::api::CoWorker) -> Arc<Image> {
+    if let Some(b64) = cw.custom_avatar_b64.as_deref() {
+        if let Some(img) = custom_avatar_image(b64) {
+            return img;
+        }
+    }
+    derive_coworker_bot_dna(company, &cw.id, cw.outfit_id.as_deref()).image()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -630,5 +794,45 @@ mod tests {
             &embedded_image_for("missing"),
             &embedded_image_for("b01")
         ));
+    }
+
+    #[test]
+    fn custom_avatar_persists_png_caches_image_and_falls_back_when_invalid() {
+        let mut rgba = image::RgbaImage::new(8, 8);
+        for p in rgba.pixels_mut() {
+            *p = image::Rgba([0x18, 0x77, 0xF2, 0xFF]);
+        }
+        let mut raw_png = Vec::new();
+        image::DynamicImage::ImageRgba8(rgba)
+            .write_to(&mut Cursor::new(&mut raw_png), image::ImageFormat::Png)
+            .unwrap();
+        let data_uri = format!("data:image/png;base64,{}", B64.encode(&raw_png));
+
+        let dir = std::env::temp_dir().join(format!(
+            "eigna-custom-avatar-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let (saved_path, canonical_b64) = persist_custom_avatar_png(&dir, &data_uri).unwrap();
+        assert!(saved_path.exists());
+        assert!(saved_path.starts_with(avatars_dir_in(&dir)));
+        assert_eq!(saved_path.extension().and_then(|e| e.to_str()), Some("png"));
+
+        let img_a = custom_avatar_image(&canonical_b64).expect("decodes custom PNG");
+        let img_b = custom_avatar_image(&canonical_b64).expect("returns cached custom PNG");
+        assert!(Arc::ptr_eq(&img_a, &img_b));
+        assert_eq!(img_a.format, ImageFormat::Png);
+
+        let chosen = image_for_custom_or_outfit("b03", Some(&canonical_b64));
+        assert!(Arc::ptr_eq(&chosen, &img_a));
+
+        // Corrupted base64 falls back cleanly to built-in outfit image.
+        let fallback = image_for_custom_or_outfit("b03", Some("not-valid-base64!!!"));
+        assert!(Arc::ptr_eq(&fallback, &embedded_image_for("b03")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
