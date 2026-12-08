@@ -27,6 +27,7 @@
     },
     "android": {
       "package": "ai.eigna.bots.mobile",
+      "versionCode": 21,
       "adaptiveIcon": {
         "foregroundImage": "./assets/icon.png",
         "backgroundColor": "#0b0c0e"
