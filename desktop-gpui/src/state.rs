@@ -32,7 +32,9 @@ use crate::executor::{BotAcpDelegationDecision, BotAcpDelegationPolicy};
 use crate::imports::{ImportResult, ImportStatus, LocalSessionSummary, LocalSessionsResponse};
 use crate::mcp_client::DEFAULT_MARKETS_MCP_URL;
 use crate::permissions::PermissionsSnapshot;
-use crate::plugins::{DirectoryPluginApp, PagedPluginsResponse, PluginDirectoryState};
+use crate::plugins::{
+    builtin_plugin_catalog, CustomMcpPlugin, PagedPluginsResponse, PluginDirectoryState,
+};
 use crate::pq_vault::PqVaultStatus;
 use crate::routines::{RoutineReading, RoutineSummary};
 use crate::storage::{
@@ -706,7 +708,17 @@ pub struct AppState {
     pub routines: Vec<RoutineSummary>,
     pub routine_draft_input: String,
     pub routine_reading: Option<RoutineReading>,
+    pub routine_selected_bot_id: Option<String>,
     pub plugin_directory: PluginDirectoryState,
+    pub custom_mcp_plugins: Vec<CustomMcpPlugin>,
+    pub plugin_connect_modal_slug: Option<String>,
+    pub plugin_connect_busy: bool,
+    pub plugin_connect_status: Option<String>,
+    pub plugin_connect_error: Option<String>,
+    pub plugin_testing_slug: Option<String>,
+    pub add_mcp_modal_open: bool,
+    pub add_mcp_busy: bool,
+    pub add_mcp_error: Option<String>,
     pub permissions: PermissionsSnapshot,
     // v0.3.0 PQ Vault, Privacy Shield, Auto Router, Eigna-Only Mode & Local MCP
     pub eigna_only_mode: bool,
@@ -961,7 +973,17 @@ impl AppState {
             routines: Vec::new(),
             routine_draft_input: String::new(),
             routine_reading: None,
+            routine_selected_bot_id: None,
             plugin_directory: default_plugin_catalog(),
+            custom_mcp_plugins: Vec::new(),
+            plugin_connect_modal_slug: None,
+            plugin_connect_busy: false,
+            plugin_connect_status: None,
+            plugin_connect_error: None,
+            plugin_testing_slug: None,
+            add_mcp_modal_open: false,
+            add_mcp_busy: false,
+            add_mcp_error: None,
             permissions: PermissionsSnapshot::default_unchecked(),
             eigna_only_mode: false,
             auto_router_enabled: true,
@@ -1075,6 +1097,8 @@ impl AppState {
             || self.sidebar_create_menu_open
             || self.create_group_modal_open
             || self.cloud_subscribe_modal_open
+            || self.plugin_connect_modal_slug.is_some()
+            || self.add_mcp_modal_open
             || self.inspected_coworker_id.is_some()
             || self.confirm_delete_bot_id.is_some();
         self.engine_picker_open = false;
@@ -1088,6 +1112,13 @@ impl AppState {
         self.create_group_error = None;
         self.cloud_subscribe_modal_open = false;
         self.cloud_subscribe_status = None;
+        self.plugin_connect_modal_slug = None;
+        self.plugin_connect_busy = false;
+        self.plugin_connect_status = None;
+        self.plugin_connect_error = None;
+        self.add_mcp_modal_open = false;
+        self.add_mcp_busy = false;
+        self.add_mcp_error = None;
         self.inspected_coworker_id = None;
         self.confirm_delete_bot_id = None;
         any_open
@@ -1340,6 +1371,7 @@ impl AppState {
         self.routines = saved.routines;
         self.approvals = saved.approvals;
         self.plugins = saved.plugins;
+        self.custom_mcp_plugins = saved.custom_mcp_plugins;
         for p in &self.plugins {
             if let Some(dir_app) = self
                 .plugin_directory
@@ -1579,6 +1611,7 @@ impl AppState {
             routines: self.routines.clone(),
             approvals: self.approvals.clone(),
             plugins,
+            custom_mcp_plugins: self.custom_mcp_plugins.clone(),
             models: self.models.clone(),
             auto_learning_items: self.auto_learning_items.clone(),
             helpful_message_ids: helpful,
@@ -3140,6 +3173,74 @@ impl AppState {
 
     pub fn append_plugin_directory_page(&mut self, page: PagedPluginsResponse) {
         self.plugin_directory.append_page(page);
+    }
+
+    /// Reconciles built-in plugin `enabled` flags strictly against sealed PQ Vault credentials so
+    /// no plugin ever appears enabled without real stored credentials.
+    pub fn reconcile_plugins_with_secrets(&mut self, secrets: &crate::storage::SecretStore) {
+        for app in &mut self.plugin_directory.apps {
+            if !secrets.has_plugin_credentials(&app.slug) {
+                app.enabled = false;
+            }
+        }
+    }
+
+    pub fn set_directory_plugin_enabled(&mut self, slug: &str, enabled: bool) {
+        if let Some(app) = self
+            .plugin_directory
+            .apps
+            .iter_mut()
+            .find(|a| a.slug.eq_ignore_ascii_case(slug))
+        {
+            app.enabled = enabled;
+        }
+    }
+
+    pub fn upsert_custom_mcp_plugin(&mut self, plugin: CustomMcpPlugin) {
+        if let Some(existing) = self
+            .custom_mcp_plugins
+            .iter_mut()
+            .find(|p| p.slug.eq_ignore_ascii_case(&plugin.slug))
+        {
+            *existing = plugin;
+        } else {
+            self.custom_mcp_plugins.push(plugin);
+        }
+    }
+
+    pub fn remove_custom_mcp_plugin(&mut self, slug: &str) -> bool {
+        let before = self.custom_mcp_plugins.len();
+        self.custom_mcp_plugins
+            .retain(|p| !p.slug.eq_ignore_ascii_case(slug));
+        self.custom_mcp_plugins.len() < before
+    }
+
+    pub fn toggle_custom_mcp_plugin(&mut self, slug: &str) -> Option<bool> {
+        let mcp = self
+            .custom_mcp_plugins
+            .iter_mut()
+            .find(|p| p.slug.eq_ignore_ascii_case(slug))?;
+        mcp.enabled = !mcp.enabled;
+        Some(mcp.enabled)
+    }
+
+    /// Cycles the Bot assigned to a routine across all workspace Bots.
+    pub fn cycle_routine_bot(&mut self, routine_id: &str) -> Option<String> {
+        if self.coworkers.is_empty() {
+            return None;
+        }
+        let rtn = self.routines.iter_mut().find(|r| r.id == routine_id)?;
+        let current = rtn.effective_bot_id().to_string();
+        let idx = self
+            .coworkers
+            .iter()
+            .position(|c| c.id == current)
+            .unwrap_or(0);
+        let next = &self.coworkers[(idx + 1) % self.coworkers.len()];
+        rtn.agent_id = next.id.clone();
+        rtn.bot_id = Some(next.id.clone());
+        rtn.channel.name = Some(next.name.clone());
+        Some(next.name.clone())
     }
 
     fn is_eigna_engine_account_id(&self, engine_account_id: Option<&str>) -> bool {
@@ -5536,79 +5637,7 @@ fn default_coworkers() -> Vec<CoWorker> {
 }
 
 fn default_plugin_catalog() -> PluginDirectoryState {
-    PluginDirectoryState {
-        apps: vec![
-            DirectoryPluginApp {
-                slug: "github".into(),
-                name: "GitHub".into(),
-                description: "Repositories, issues and pull requests".into(),
-                logo: None,
-                categories: vec!["developer".into()],
-                action_count: 42,
-                permission_count: Some(3),
-                scoped_action_count: Some(42),
-                enabled: false,
-            },
-            DirectoryPluginApp {
-                slug: "slack".into(),
-                name: "Slack".into(),
-                description: "Team channels, digests and status updates".into(),
-                logo: None,
-                categories: vec!["communication".into()],
-                action_count: 25,
-                permission_count: Some(4),
-                scoped_action_count: Some(25),
-                enabled: false,
-            },
-            DirectoryPluginApp {
-                slug: "linear".into(),
-                name: "Linear".into(),
-                description: "Issue tracking, sprints and roadmap cycles".into(),
-                logo: None,
-                categories: vec!["productivity".into(), "developer".into()],
-                action_count: 18,
-                permission_count: Some(2),
-                scoped_action_count: Some(18),
-                enabled: false,
-            },
-            DirectoryPluginApp {
-                slug: "notion".into(),
-                name: "Notion".into(),
-                description: "Company wiki, specs and meeting notes".into(),
-                logo: None,
-                categories: vec!["productivity".into()],
-                action_count: 22,
-                permission_count: Some(2),
-                scoped_action_count: Some(22),
-                enabled: false,
-            },
-            DirectoryPluginApp {
-                slug: "google-drive".into(),
-                name: "Google Drive".into(),
-                description: "Shared company documents, policies and decks".into(),
-                logo: None,
-                categories: vec!["productivity".into()],
-                action_count: 28,
-                permission_count: Some(2),
-                scoped_action_count: Some(28),
-                enabled: false,
-            },
-            DirectoryPluginApp {
-                slug: "gmail".into(),
-                name: "Gmail".into(),
-                description: "Inbox triage, thread summaries and drafts".into(),
-                logo: None,
-                categories: vec!["communication".into()],
-                action_count: 20,
-                permission_count: Some(2),
-                scoped_action_count: Some(20),
-                enabled: false,
-            },
-        ],
-        total: 12,
-        next_cursor: Some("6".into()),
-        query: String::new(),
-    }
+    builtin_plugin_catalog()
 }
 
 #[cfg(test)]

@@ -27,7 +27,7 @@ pub struct McpToolAnnotations {
     pub open_world_hint: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct McpToolDescriptor {
     pub name: String,
@@ -312,6 +312,7 @@ fn check_jsonrpc_error(val: &Value) -> Result<(), String> {
 #[derive(Debug, Clone)]
 pub struct StreamableHttpMcpClient {
     pub endpoint: String,
+    bearer_token: Option<String>,
     timeout: Duration,
 }
 
@@ -325,8 +326,16 @@ impl StreamableHttpMcpClient {
             } else {
                 clean
             },
+            bearer_token: None,
             timeout: Duration::from_secs(20),
         }
+    }
+
+    pub fn with_bearer_token(mut self, token: Option<String>) -> Self {
+        self.bearer_token = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        self
     }
 
     fn post_jsonrpc(&self, payload: &Value) -> Result<String, String> {
@@ -334,10 +343,14 @@ impl StreamableHttpMcpClient {
             .timeout(self.timeout)
             .build()
             .map_err(|e| format!("MCP HTTP client error: {e}"))?;
-        let resp = client
+        let mut req = client
             .post(&self.endpoint)
             .header("Accept", "application/json, text/event-stream")
-            .header("Content-Type", "application/json")
+            .header("Content-Type", "application/json");
+        if let Some(ref token) = self.bearer_token {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        let resp = req
             .json(payload)
             .send()
             .map_err(|e| format!("Could not reach MCP sidecar at {}: {e}", self.endpoint))?;

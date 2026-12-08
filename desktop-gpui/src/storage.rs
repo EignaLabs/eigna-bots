@@ -5,6 +5,7 @@ use crate::api::{
 use crate::devices::WorkspaceDevice;
 use crate::engines::{AgentEngineBinding, EngineAccount};
 use crate::mcp_client::DEFAULT_MARKETS_MCP_URL;
+use crate::plugins::CustomMcpPlugin;
 use crate::pq_vault::{
     legacy_identity_file_path, open_legacy_v1_vault, secure_zero_and_remove_file, vault_file_path,
     write_private_file_0600, HqEntitlementReceipt, PqEnvelope, PqVaultIdentity, PqVaultStatus,
@@ -56,6 +57,8 @@ pub struct PersistedAppState {
     pub approvals: Vec<ApprovalItem>,
     #[serde(default)]
     pub plugins: Vec<PluginItem>,
+    #[serde(default)]
+    pub custom_mcp_plugins: Vec<CustomMcpPlugin>,
     #[serde(default)]
     pub models: Vec<ModelItem>,
     #[serde(default)]
@@ -124,9 +127,68 @@ pub struct PersonalMemoryRecord {
     pub created_at: String,
 }
 
-/// API keys, session credentials, offline workspace admin entitlement receipt, and local routing policy memory
-/// sealed in `~/.config/eigna-bots/vault.pqc.json` (`eigna-envelope-v1`, mode `0600`).
-/// Never serialized into `state.json` and never logged.
+/// Sealed per-plugin credentials (OAuth2 PKCE tokens or API keys/custom headers).
+/// Stored strictly inside `~/.config/eigna-bots/vault.pqc.json` (mode `0600`), never in
+/// `state.pqc.json` and never logged.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSecretRecord {
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
+    #[serde(default)]
+    pub oauth_client_secret: Option<String>,
+    #[serde(default)]
+    pub access_token: Option<String>,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expires_at_epoch_secs: Option<i64>,
+    #[serde(default)]
+    pub account_label: Option<String>,
+    #[serde(default)]
+    pub api_token: Option<String>,
+    #[serde(default)]
+    pub custom_headers: HashMap<String, String>,
+}
+
+impl PluginSecretRecord {
+    pub fn has_credentials(&self) -> bool {
+        self.access_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+            || self
+                .refresh_token
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+            || self
+                .api_token
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+    }
+
+    pub fn bearer_token(&self) -> Option<&str> {
+        self.access_token
+            .as_deref()
+            .or(self.api_token.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn account_display(&self) -> Option<&str> {
+        self.account_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// API keys, session credentials, offline workspace admin entitlement receipt, plugin tokens, and
+/// local routing policy memory sealed in `~/.config/eigna-bots/vault.pqc.json`
+/// (`eigna-envelope-v1`, mode `0600`). Never serialized into `state.json` or `state.pqc.json` and
+/// never logged.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SecretStore {
@@ -142,6 +204,8 @@ pub struct SecretStore {
     pub engine_keys: HashMap<String, String>,
     #[serde(default)]
     pub local_memory: Vec<PersonalMemoryRecord>,
+    #[serde(default)]
+    pub plugin_secrets: HashMap<String, PluginSecretRecord>,
 }
 
 impl SecretStore {
@@ -230,6 +294,39 @@ impl SecretStore {
 
     pub fn remove_engine_key(&mut self, account_id: &str) {
         self.engine_keys.remove(account_id);
+    }
+
+    pub fn plugin_secret(&self, slug: &str) -> Option<&PluginSecretRecord> {
+        let key = slug.trim().to_ascii_lowercase();
+        self.plugin_secrets.get(&key)
+    }
+
+    pub fn set_plugin_secret(&mut self, slug: impl Into<String>, record: PluginSecretRecord) {
+        let key = slug.into().trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        if record.has_credentials()
+            || record
+                .oauth_client_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+        {
+            self.plugin_secrets.insert(key, record);
+        } else {
+            self.plugin_secrets.remove(&key);
+        }
+    }
+
+    pub fn remove_plugin_secret(&mut self, slug: &str) {
+        let key = slug.trim().to_ascii_lowercase();
+        self.plugin_secrets.remove(&key);
+    }
+
+    pub fn has_plugin_credentials(&self, slug: &str) -> bool {
+        self.plugin_secret(slug)
+            .is_some_and(PluginSecretRecord::has_credentials)
     }
 }
 
@@ -671,6 +768,7 @@ mod tests {
             routines: Vec::new(),
             approvals: Vec::new(),
             plugins: Vec::new(),
+            custom_mcp_plugins: Vec::new(),
             models: Vec::new(),
             auto_learning_items: vec![AutoLearningItem {
                 id: "al-1".into(),
@@ -985,5 +1083,62 @@ mod tests {
         assert!(remove_bot_workspace_dir_in(&fake_home, "cw-general").is_err());
 
         let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    #[test]
+    fn pq_vault_round_trips_plugin_secrets_with_zero_plaintext_leakage() {
+        let dir = unique_temp_dir("plugin-secrets-vault");
+        let mut secrets = SecretStore::default();
+        secrets.set_plugin_secret(
+            "gmail",
+            PluginSecretRecord {
+                oauth_client_id: Some("12345.apps.googleusercontent.com".into()),
+                oauth_client_secret: Some("GOCSPX-top-secret-client".into()),
+                access_token: Some("ya29.a0AfB_real_access_token_xyz".into()),
+                refresh_token: Some("1//0g_real_refresh_token_abc".into()),
+                expires_at_epoch_secs: Some(1_900_000_000),
+                account_label: Some("alex@acme.example".into()),
+                api_token: None,
+                custom_headers: HashMap::new(),
+            },
+        );
+        secrets.set_plugin_secret(
+            "github",
+            PluginSecretRecord {
+                api_token: Some("ghp_secret_github_token_999".into()),
+                account_label: Some("alexrivera".into()),
+                ..Default::default()
+            },
+        );
+
+        save_secrets_to_dir(&dir, &secrets).unwrap();
+
+        let vault_raw = fs::read_to_string(pq_vault_file_path(&dir)).unwrap();
+        assert!(vault_raw.contains("eigna-envelope-v1"));
+        assert!(!vault_raw.contains("GOCSPX-top-secret-client"));
+        assert!(!vault_raw.contains("ya29.a0AfB_real_access_token_xyz"));
+        assert!(!vault_raw.contains("1//0g_real_refresh_token_abc"));
+        assert!(!vault_raw.contains("ghp_secret_github_token_999"));
+
+        let loaded = load_secrets_from_dir(&dir);
+        assert!(loaded.has_plugin_credentials("gmail"));
+        assert!(loaded.has_plugin_credentials("github"));
+        assert!(!loaded.has_plugin_credentials("stripe"));
+        let gmail = loaded.plugin_secret("gmail").unwrap();
+        assert_eq!(gmail.account_display(), Some("alex@acme.example"));
+        assert_eq!(
+            gmail.refresh_token.as_deref(),
+            Some("1//0g_real_refresh_token_abc")
+        );
+
+        // Removing credentials wipes plugin secret cleanly.
+        let mut wiped = loaded;
+        wiped.remove_plugin_secret("gmail");
+        save_secrets_to_dir(&dir, &wiped).unwrap();
+        let reloaded = load_secrets_from_dir(&dir);
+        assert!(!reloaded.has_plugin_credentials("gmail"));
+        assert!(reloaded.has_plugin_credentials("github"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

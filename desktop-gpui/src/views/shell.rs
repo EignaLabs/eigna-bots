@@ -59,8 +59,17 @@ use crate::local_sessions::scan_local_sessions;
 use crate::permissions::open_target;
 #[cfg(target_os = "macos")]
 use crate::permissions::{prompt_accessibility_access, PermissionKind, PermissionStatus};
+use crate::plugin_runtime::{
+    discover_custom_mcp_plugin, now_epoch_secs, run_gmail_oauth_pkce_flow, test_connected_plugin,
+    verify_api_token_plugin, PluginApiEndpoints, PluginToolRuntimeSnapshot,
+};
+use crate::plugins::{
+    builtin_plugin_auth_kind, builtin_plugin_spec, slugify_custom_mcp_name, CustomMcpPlugin,
+    PluginAuthKind,
+};
 use crate::pq_vault::PqVaultIdentity;
 use crate::router::{route_turn, RouteRequest};
+use crate::routines::{current_local_wall_clock, is_routine_due, RoutineLastRun};
 use crate::state::{
     active_cloud_plan_badge_label, asset_skeleton_kind_for, cloud_subscribe_url,
     coworker_uses_cybersecurity_model, directives_require_bots_sync, initials_for_name,
@@ -72,7 +81,7 @@ use crate::state::{
 use crate::storage::{
     default_config_dir, export_encrypted_backup, issue_and_store_hq_entitlement,
     load_secrets_with_status, remove_bot_workspace_dir, save_secrets_to_dir,
-    verify_stored_hq_entitlement, SecretStore,
+    verify_stored_hq_entitlement, PluginSecretRecord, SecretStore,
 };
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::{EignaBotsTheme, ThemeMode, UiFontFamily};
@@ -86,7 +95,7 @@ use crate::vault_sync::{
 use crate::views::{
     approvals, chat, coworkers, forge, home, models, onboarding,
     plan_badge::{render_plan_badge, PlanBadgeHoverState, PlanBadgeSize},
-    routines, settings,
+    plugins, routines, settings,
 };
 use crate::vm_runtime::{
     exec_in_shared_vm, humanize_vm_runtime_error, inspect_shared_vm, reset_shared_vm,
@@ -201,6 +210,12 @@ pub struct EignaBotsShell {
     pub settings_eigna_url_input: Entity<TextInput>,
     pub settings_eigna_key_input: Entity<TextInput>,
     pub settings_markets_mcp_input: Entity<TextInput>,
+    pub plugin_oauth_client_id_input: Entity<TextInput>,
+    pub plugin_oauth_client_secret_input: Entity<TextInput>,
+    pub plugin_api_token_input: Entity<TextInput>,
+    pub custom_mcp_name_input: Entity<TextInput>,
+    pub custom_mcp_url_input: Entity<TextInput>,
+    pub custom_mcp_token_input: Entity<TextInput>,
     pub vm_ssh_host_input: Entity<TextInput>,
     pub create_group_name_input: Entity<TextInput>,
     pub bot_rename_input: Entity<TextInput>,
@@ -234,6 +249,10 @@ pub struct EignaBotsShell {
     vm_screen_poll_run_id: u64,
     warming_poll_run_id: u64,
     live_bot_sync_loop_started: bool,
+    plugin_connect_cancel: Option<Arc<AtomicBool>>,
+    plugin_connect_run_id: u64,
+    routine_scheduler_started: bool,
+    running_routine_ids: std::collections::HashSet<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -342,6 +361,7 @@ impl EignaBotsShell {
         let config_dir = default_config_dir();
         let mut state = AppState::load_or_bootstrap_from(&config_dir);
         let (secrets, vault_status) = load_secrets_with_status(&config_dir);
+        state.reconcile_plugins_with_secrets(&secrets);
         if vault_status.migrated_from_plaintext {
             state.status_banner = Some("Moved saved keys to encrypted vault.".into());
         }
@@ -497,6 +517,35 @@ impl EignaBotsShell {
             )
             .with_initial(initial_markets_mcp)
             .compact(true)
+        });
+        let plugin_oauth_client_id_input = cx.new(|cx| {
+            TextInput::new(
+                "plugin-oauth-client-id-input",
+                "1234567890-abc.apps.googleusercontent.com",
+                cx,
+            )
+            .compact(true)
+        });
+        let plugin_oauth_client_secret_input = cx.new(|cx| {
+            TextInput::new("plugin-oauth-client-secret-input", "GOCSPX-...", cx)
+                .masked(true)
+                .compact(true)
+        });
+        let plugin_api_token_input = cx.new(|cx| {
+            TextInput::new("plugin-api-token-input", "Paste API token", cx)
+                .masked(true)
+                .compact(true)
+        });
+        let custom_mcp_name_input = cx.new(|cx| {
+            TextInput::new("custom-mcp-name-input", "e.g. Scaleway Ops MCP", cx).compact(true)
+        });
+        let custom_mcp_url_input = cx.new(|cx| {
+            TextInput::new("custom-mcp-url-input", "https://mcp.example.com/mcp", cx).compact(true)
+        });
+        let custom_mcp_token_input = cx.new(|cx| {
+            TextInput::new("custom-mcp-token-input", "Optional bearer token", cx)
+                .masked(true)
+                .compact(true)
         });
         let vm_ssh_host_input = cx.new(|cx| {
             TextInput::new("vm-ssh-host-input", "dev@workstation.local", cx)
@@ -672,6 +721,12 @@ impl EignaBotsShell {
             settings_eigna_url_input,
             settings_eigna_key_input,
             settings_markets_mcp_input,
+            plugin_oauth_client_id_input,
+            plugin_oauth_client_secret_input,
+            plugin_api_token_input,
+            custom_mcp_name_input,
+            custom_mcp_url_input,
+            custom_mcp_token_input,
             vm_ssh_host_input,
             create_group_name_input,
             bot_rename_input,
@@ -699,14 +754,19 @@ impl EignaBotsShell {
             vm_screen_poll_run_id: 0,
             warming_poll_run_id: 0,
             live_bot_sync_loop_started: false,
+            plugin_connect_cancel: None,
+            plugin_connect_run_id: 0,
+            routine_scheduler_started: false,
+            running_routine_ids: std::collections::HashSet::new(),
             _subscriptions: subscriptions,
         };
 
-        // Kick off real background discovery, silent update check, and live cross-device sync loop.
+        // Kick off real background discovery, silent update check, 24/7 routine scheduler, and live sync loop.
         shell.trigger_local_engine_scan(cx);
         shell.trigger_local_session_scan(cx);
         shell.trigger_server_health_check(cx);
         shell.trigger_check_for_updates(false, cx);
+        shell.start_routine_scheduler_loop(cx);
         if shell.state.is_hq_approved() {
             shell.trigger_sync_eigna_session_on_startup(cx);
             shell.trigger_inspect_shared_vm(cx);
@@ -998,6 +1058,7 @@ impl EignaBotsShell {
             state.right_panel_open = false;
         }
         state.selected_conversation_id = conv_id.clone();
+        let mut fixture_secrets = SecretStore::default();
         if scenario == "locked-fresh" {
             state.eigna_account = None;
             state.hq_entitlement_verified = false;
@@ -1026,6 +1087,120 @@ impl EignaBotsShell {
                 Some(crate::state::EIGNA_ACCOUNT_ENGINE_ID.into()),
                 Some("eigna-base".into()),
             );
+        } else if scenario == "plugins" || scenario == "plugins-gmail-modal" {
+            state.route = Route::Settings;
+            state.settings_tab = SettingsTab::Plugins;
+            state.right_panel_open = false;
+            fixture_secrets.set_plugin_secret(
+                "gmail",
+                PluginSecretRecord {
+                    oauth_client_id: Some("841293740112-eigna.apps.googleusercontent.com".into()),
+                    access_token: Some("ya29.fixture".into()),
+                    refresh_token: Some("1//fixture".into()),
+                    expires_at_epoch_secs: Some(i64::MAX / 2),
+                    account_label: Some("alex@acme.example".into()),
+                    ..Default::default()
+                },
+            );
+            fixture_secrets.set_plugin_secret(
+                "github",
+                PluginSecretRecord {
+                    api_token: Some("ghp_fixture".into()),
+                    account_label: Some("@alexrivera".into()),
+                    ..Default::default()
+                },
+            );
+            state.set_directory_plugin_enabled("gmail", true);
+            state.set_directory_plugin_enabled("github", true);
+            state.upsert_custom_mcp_plugin(CustomMcpPlugin {
+                slug: "mcp-scaleway-ops".into(),
+                name: "Scaleway Ops MCP".into(),
+                description: "Cloud billing and credit quotas".into(),
+                endpoint_url: "https://mcp.acme.example/scaleway".into(),
+                enabled: true,
+                discovered_tools: vec![
+                    crate::mcp_client::McpToolDescriptor {
+                        name: "list_credits".into(),
+                        description: "Inspect active cloud credits".into(),
+                        input_schema: serde_json::json!({ "type": "object" }),
+                        annotations: Default::default(),
+                    },
+                    crate::mcp_client::McpToolDescriptor {
+                        name: "list_instances".into(),
+                        description: "List running instances".into(),
+                        input_schema: serde_json::json!({ "type": "object" }),
+                        annotations: Default::default(),
+                    },
+                ],
+                last_checked: Some("Just now".into()),
+            });
+            if scenario == "plugins-gmail-modal" {
+                state.plugin_connect_modal_slug = Some("gmail".into());
+            }
+        } else if scenario == "routines" {
+            state.route = Route::Routines;
+            state.right_panel_open = false;
+            fixture_secrets.set_plugin_secret(
+                "gmail",
+                PluginSecretRecord {
+                    oauth_client_id: Some("841293740112-eigna.apps.googleusercontent.com".into()),
+                    access_token: Some("ya29.fixture".into()),
+                    refresh_token: Some("1//fixture".into()),
+                    expires_at_epoch_secs: Some(i64::MAX / 2),
+                    account_label: Some("alex@acme.example".into()),
+                    ..Default::default()
+                },
+            );
+            state.set_directory_plugin_enabled("gmail", true);
+            state.routines = vec![
+                crate::routines::RoutineSummary {
+                    id: "rtn-credits-inbox".into(),
+                    agent_id: "cw-coding-fixture".into(),
+                    bot_id: Some("cw-coding-fixture".into()),
+                    schedule: "Every 30 minutes (*/30 * * * *)".into(),
+                    cron: Some("*/30 * * * *".into()),
+                    interval_minutes: None,
+                    timezone: "Local".into(),
+                    instruction: "Every 30 minutes check Gmail for Google Cloud, AWS, Scaleway, NVIDIA Inception, D&B, or client invites and create reply drafts".into(),
+                    title: Some("Credits & Inbox check".into()),
+                    channel: crate::routines::RoutineChannel {
+                        id: conv_id.clone(),
+                        name: Some("Code Specialist".into()),
+                        title: Some("Credits & Inbox".into()),
+                        gone: false,
+                    },
+                    enabled: true,
+                    next_run_at: "Every 30 minutes".into(),
+                    last_run: Some(RoutineLastRun {
+                        status: Some("succeeded".into()),
+                        at: Some("14:30".into()),
+                    }),
+                    last_run_epoch_secs: Some(now_epoch_secs() - 900),
+                    last_summary: Some("Checked Gmail (2 new Scaleway & D&B emails) and prepared 2 reply drafts ready in Gmail.".into()),
+                },
+                crate::routines::RoutineSummary {
+                    id: "rtn-weekday-brief".into(),
+                    agent_id: lead_id.clone(),
+                    bot_id: Some(lead_id.clone()),
+                    schedule: "Weekdays at 9:00 AM (0 9 * * 1-5)".into(),
+                    cron: Some("0 9 * * 1-5".into()),
+                    interval_minutes: None,
+                    timezone: "Local".into(),
+                    instruction: "Every weekday at 9am summarize priorities and open items".into(),
+                    title: Some("Weekday morning brief".into()),
+                    channel: crate::routines::RoutineChannel {
+                        id: conv_id.clone(),
+                        name: Some(ORCHESTRATOR_BOT_NAME.into()),
+                        title: Some("Weekday brief".into()),
+                        gone: false,
+                    },
+                    enabled: false,
+                    next_run_at: "Weekdays 09:00".into(),
+                    last_run: None,
+                    last_run_epoch_secs: None,
+                    last_summary: None,
+                },
+            ];
         } else if scenario == "badges-showcase" || scenario == "settings-security" {
             state.route = Route::Settings;
             state.settings_tab = SettingsTab::General;
@@ -1241,7 +1416,7 @@ impl EignaBotsShell {
 
         Self {
             state,
-            secrets: SecretStore::default(),
+            secrets: fixture_secrets,
             root_focus,
             search_input: make_input("fx-search", "Search", cx),
             chat_composer: cx.new(|cx| {
@@ -1257,12 +1432,37 @@ impl EignaBotsShell {
             forge_role_input: make_input("fx-fr", "Role", cx),
             forge_instructions_input: make_input("fx-fi", "Instructions", cx),
             forge_api_key_input: make_input("fx-fak", "API Key", cx),
-            routine_input: make_input("fx-rt", "Routine", cx),
+            routine_input: cx.new(|cx| {
+                TextInput::new(
+                    "fx-rt",
+                    "Every 30 minutes check Gmail for cloud credits and create reply drafts",
+                    cx,
+                )
+                .compact(false)
+            }),
             settings_user_input: make_input("fx-su", "User", cx),
             settings_company_input: make_input("fx-sc", "Company", cx),
             settings_eigna_url_input: make_input("fx-surl", "URL", cx),
             settings_eigna_key_input: make_input("fx-skey", "Key", cx),
             settings_markets_mcp_input: make_input("fx-smcp", "MCP", cx),
+            plugin_oauth_client_id_input: cx.new(|cx| {
+                TextInput::new(
+                    "fx-plg-cid",
+                    "1234567890-abc.apps.googleusercontent.com",
+                    cx,
+                )
+                .with_initial("841293740112-eigna.apps.googleusercontent.com")
+                .compact(true)
+            }),
+            plugin_oauth_client_secret_input: cx.new(|cx| {
+                TextInput::new("fx-plg-csec", "GOCSPX-...", cx)
+                    .masked(true)
+                    .compact(true)
+            }),
+            plugin_api_token_input: make_input("fx-plg-tok", "Paste API token", cx),
+            custom_mcp_name_input: make_input("fx-mcp-name", "Plugin name", cx),
+            custom_mcp_url_input: make_input("fx-mcp-url", "https://mcp.example.com/mcp", cx),
+            custom_mcp_token_input: make_input("fx-mcp-tok", "Bearer token", cx),
             vm_ssh_host_input: make_input("fx-vm", "Host", cx),
             create_group_name_input: make_input("fx-grp", "Group", cx),
             bot_rename_input: cx.new(|cx| {
@@ -1306,6 +1506,10 @@ impl EignaBotsShell {
             vm_screen_poll_run_id: 0,
             warming_poll_run_id: 0,
             live_bot_sync_loop_started: false,
+            plugin_connect_cancel: None,
+            plugin_connect_run_id: 0,
+            routine_scheduler_started: false,
+            running_routine_ids: std::collections::HashSet::new(),
             _subscriptions: Vec::new(),
         }
     }
@@ -2820,6 +3024,12 @@ impl EignaBotsShell {
             &self.settings_eigna_url_input,
             &self.settings_eigna_key_input,
             &self.settings_markets_mcp_input,
+            &self.plugin_oauth_client_id_input,
+            &self.plugin_oauth_client_secret_input,
+            &self.plugin_api_token_input,
+            &self.custom_mcp_name_input,
+            &self.custom_mcp_url_input,
+            &self.custom_mcp_token_input,
             &self.vm_ssh_host_input,
             &self.create_group_name_input,
             &self.bot_rename_input,
@@ -4937,6 +5147,11 @@ impl EignaBotsShell {
             None
         };
         let active_bot_id_for_handoffs = effective_cw_id.clone();
+        let plugin_runtime = PluginToolRuntimeSnapshot::from_app(
+            &self.state.plugin_directory,
+            &self.state.custom_mcp_plugins,
+            &self.secrets,
+        );
         let req = ChatExecutionRequest {
             target: decision.target,
             system_prompt,
@@ -4954,6 +5169,7 @@ impl EignaBotsShell {
             cloud_quota: Some(self.state.cloud_quota.clone()),
             sandbox_endpoint: Some(sandbox_endpoint),
             cloud_vm_context,
+            plugin_runtime: Some(plugin_runtime),
         };
 
         cx.notify();
@@ -4983,9 +5199,20 @@ impl EignaBotsShell {
                     succeeded,
                 ) = match outcome {
                     Ok(res) => {
+                        let mut secrets_changed = false;
                         if res.clear_stale_delegation {
                             shell.secrets.set_eigna_delegation_token(None);
+                            secrets_changed = true;
+                        }
+                        for (slug, updated_rec) in res.refreshed_plugin_secrets {
+                            shell.secrets.set_plugin_secret(slug, updated_rec);
+                            secrets_changed = true;
+                        }
+                        if secrets_changed {
                             shell.persist_secrets();
+                        }
+                        for trace in &res.plugin_trace_lines {
+                            shell.state.record_event(trace.clone());
                         }
                         let warming_id = res.warming_model_id.clone();
                         let note = match (warming_id.as_deref(), res.warming_fallback_note) {
@@ -5394,6 +5621,11 @@ impl EignaBotsShell {
         let video_size = self.state.video_aspect_preset.wire_size().to_string();
         let video_seconds = self.state.video_duration_secs;
 
+        let plugin_runtime_b2b = PluginToolRuntimeSnapshot::from_app(
+            &self.state.plugin_directory,
+            &self.state.custom_mcp_plugins,
+            &self.secrets,
+        );
         let target_request = ChatExecutionRequest {
             target: decision.target,
             system_prompt,
@@ -5424,6 +5656,7 @@ impl EignaBotsShell {
             cloud_quota: Some(self.state.cloud_quota.clone()),
             sandbox_endpoint: Some(sandbox_endpoint),
             cloud_vm_context,
+            plugin_runtime: Some(plugin_runtime_b2b),
         };
 
         let delegation_req = BotAcpDelegationRequest {
@@ -7501,6 +7734,771 @@ impl EignaBotsShell {
         .detach();
     }
 
+    // ── Real Plugins (Native Gmail OAuth2 PKCE, API Tokens & Custom MCP) ────────────────────
+
+    pub fn open_plugin_connect_modal(&mut self, slug: String, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.plugin_connect_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.state.plugin_connect_modal_slug = Some(slug.clone());
+        self.state.plugin_connect_busy = false;
+        self.state.plugin_connect_status = None;
+        self.state.plugin_connect_error = None;
+
+        if builtin_plugin_auth_kind(&slug) == PluginAuthKind::OAuth2Pkce {
+            let existing_cid = self
+                .secrets
+                .plugin_secret(&slug)
+                .and_then(|r| r.oauth_client_id.clone())
+                .unwrap_or_default();
+            let existing_csec = self
+                .secrets
+                .plugin_secret(&slug)
+                .and_then(|r| r.oauth_client_secret.clone())
+                .unwrap_or_default();
+            self.plugin_oauth_client_id_input
+                .update(cx, |i, cx| i.set_text(existing_cid, cx));
+            self.plugin_oauth_client_secret_input
+                .update(cx, |i, cx| i.set_text(existing_csec, cx));
+        } else {
+            self.plugin_api_token_input.update(cx, |i, cx| i.clear(cx));
+        }
+        cx.notify();
+    }
+
+    pub fn close_plugin_connect_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.plugin_connect_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.plugin_connect_run_id = self.plugin_connect_run_id.wrapping_add(1);
+        self.state.plugin_connect_modal_slug = None;
+        self.state.plugin_connect_busy = false;
+        self.state.plugin_connect_status = None;
+        self.state.plugin_connect_error = None;
+        cx.notify();
+    }
+
+    pub fn submit_plugin_connect_modal(&mut self, slug: String, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.plugin_connect_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.plugin_connect_run_id = self.plugin_connect_run_id.wrapping_add(1);
+        let run_id = self.plugin_connect_run_id;
+        let auth_kind = builtin_plugin_auth_kind(&slug);
+
+        if auth_kind == PluginAuthKind::OAuth2Pkce {
+            let client_id = self
+                .plugin_oauth_client_id_input
+                .read(cx)
+                .text()
+                .trim()
+                .to_string();
+            let client_secret = {
+                let s = self
+                    .plugin_oauth_client_secret_input
+                    .read(cx)
+                    .text()
+                    .trim()
+                    .to_string();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s)
+                }
+            };
+            if client_id.is_empty() {
+                self.state.plugin_connect_error =
+                    Some("Enter your Google OAuth Client ID first.".into());
+                cx.notify();
+                return;
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            self.plugin_connect_cancel = Some(Arc::clone(&cancel));
+            self.state.plugin_connect_busy = true;
+            self.state.plugin_connect_error = None;
+            self.state.plugin_connect_status =
+                Some("Waiting for Google sign-in in your browser…".into());
+            cx.notify();
+
+            let slug_bg = slug.clone();
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        run_gmail_oauth_pkce_flow(&client_id, client_secret.as_deref(), cancel)
+                    })
+                    .await;
+                this.update(cx, |shell, cx| {
+                    if shell.plugin_connect_run_id != run_id {
+                        return;
+                    }
+                    shell.plugin_connect_cancel = None;
+                    shell.state.plugin_connect_busy = false;
+                    shell.state.plugin_connect_status = None;
+                    match res {
+                        Ok(record) => {
+                            let label = record
+                                .account_display()
+                                .unwrap_or("connected account")
+                                .to_string();
+                            shell.secrets.set_plugin_secret(&slug_bg, record);
+                            shell.persist_secrets();
+                            shell.state.set_directory_plugin_enabled(&slug_bg, true);
+                            shell.state.plugin_connect_modal_slug = None;
+                            shell.state.plugin_connect_error = None;
+                            shell.state.status_banner =
+                                Some(format!("Gmail connected as {label} (3 tools ready)."));
+                            shell
+                                .state
+                                .record_event(format!("Plugin · Gmail connected ({label})"));
+                            shell.persist_state();
+                        }
+                        Err(err) => {
+                            shell.state.plugin_connect_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
+
+        let token = self
+            .plugin_api_token_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        if token.is_empty() {
+            self.state.plugin_connect_error = Some("Paste an API token first.".into());
+            cx.notify();
+            return;
+        }
+        self.state.plugin_connect_busy = true;
+        self.state.plugin_connect_error = None;
+        self.state.plugin_connect_status = Some("Verifying credentials live…".into());
+        cx.notify();
+
+        let slug_bg = slug.clone();
+        let display_name = builtin_plugin_spec(&slug)
+            .map(|s| s.name.to_string())
+            .unwrap_or_else(|| slug.clone());
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    verify_api_token_plugin(&PluginApiEndpoints::default(), &slug_bg, &token)
+                })
+                .await;
+            this.update(cx, |shell, cx| {
+                if shell.plugin_connect_run_id != run_id {
+                    return;
+                }
+                shell.state.plugin_connect_busy = false;
+                shell.state.plugin_connect_status = None;
+                match res {
+                    Ok(record) => {
+                        let label = record
+                            .account_display()
+                            .unwrap_or(&display_name)
+                            .to_string();
+                        shell.secrets.set_plugin_secret(&slug, record);
+                        shell.persist_secrets();
+                        shell.state.set_directory_plugin_enabled(&slug, true);
+                        shell.state.plugin_connect_modal_slug = None;
+                        shell.state.plugin_connect_error = None;
+                        shell.plugin_api_token_input.update(cx, |i, cx| i.clear(cx));
+                        shell.state.status_banner =
+                            Some(format!("{display_name} connected ({label})."));
+                        shell
+                            .state
+                            .record_event(format!("Plugin · {display_name} connected ({label})"));
+                        shell.persist_state();
+                    }
+                    Err(err) => {
+                        shell.state.plugin_connect_error = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn trigger_test_builtin_plugin(&mut self, slug: String, cx: &mut Context<Self>) {
+        let Some(record) = self.secrets.plugin_secret(&slug).cloned() else {
+            self.state.status_banner = Some("Connect this plugin before testing.".into());
+            cx.notify();
+            return;
+        };
+        self.state.plugin_testing_slug = Some(slug.clone());
+        self.state.status_banner = Some(format!("Testing {slug} plugin…"));
+        cx.notify();
+
+        let slug_bg = slug.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    test_connected_plugin(&PluginApiEndpoints::default(), &slug_bg, &record)
+                })
+                .await;
+            this.update(cx, |shell, cx| {
+                shell.state.plugin_testing_slug = None;
+                match res {
+                    Ok((msg, updated_record)) => {
+                        if let Some(rec) = updated_record {
+                            shell.secrets.set_plugin_secret(&slug, rec);
+                            shell.persist_secrets();
+                        }
+                        shell.state.status_banner = Some(msg);
+                    }
+                    Err(err) => {
+                        shell.state.status_banner = Some(format!("Plugin test failed: {err}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn toggle_connected_builtin_plugin(&mut self, slug: String, cx: &mut Context<Self>) {
+        plugins::toggle_directory_plugin_by_slug(&mut self.state, &self.secrets, &slug);
+        self.persist_state();
+        cx.notify();
+    }
+
+    pub fn disconnect_builtin_plugin(&mut self, slug: String, cx: &mut Context<Self>) {
+        self.secrets.remove_plugin_secret(&slug);
+        self.persist_secrets();
+        self.state.set_directory_plugin_enabled(&slug, false);
+        let display = builtin_plugin_spec(&slug)
+            .map(|s| s.name.to_string())
+            .unwrap_or_else(|| slug.clone());
+        self.state.status_banner = Some(format!(
+            "Disconnected {display} and wiped credentials from PQ Vault."
+        ));
+        self.state
+            .record_event(format!("Plugin · {display} disconnected"));
+        self.persist_state();
+        cx.notify();
+    }
+
+    pub fn open_add_mcp_modal(&mut self, cx: &mut Context<Self>) {
+        self.state.add_mcp_modal_open = true;
+        self.state.add_mcp_busy = false;
+        self.state.add_mcp_error = None;
+        self.custom_mcp_name_input.update(cx, |i, cx| i.clear(cx));
+        self.custom_mcp_url_input.update(cx, |i, cx| i.clear(cx));
+        self.custom_mcp_token_input.update(cx, |i, cx| i.clear(cx));
+        cx.notify();
+    }
+
+    pub fn close_add_mcp_modal(&mut self, cx: &mut Context<Self>) {
+        self.state.add_mcp_modal_open = false;
+        self.state.add_mcp_busy = false;
+        self.state.add_mcp_error = None;
+        cx.notify();
+    }
+
+    pub fn submit_add_mcp_modal(&mut self, cx: &mut Context<Self>) {
+        let name = self
+            .custom_mcp_name_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let url = self.custom_mcp_url_input.read(cx).text().trim().to_string();
+        let token = {
+            let t = self
+                .custom_mcp_token_input
+                .read(cx)
+                .text()
+                .trim()
+                .to_string();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t)
+            }
+        };
+        if name.is_empty() {
+            self.state.add_mcp_error = Some("Enter a plugin name.".into());
+            cx.notify();
+            return;
+        }
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            self.state.add_mcp_error =
+                Some("MCP endpoint URL must start with http:// or https://.".into());
+            cx.notify();
+            return;
+        }
+        self.state.add_mcp_busy = true;
+        self.state.add_mcp_error = None;
+        cx.notify();
+
+        let url_bg = url.clone();
+        let token_bg = token.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { discover_custom_mcp_plugin(&url_bg, token_bg) })
+                .await;
+            this.update(cx, |shell, cx| {
+                shell.state.add_mcp_busy = false;
+                match res {
+                    Ok((info, tools)) => {
+                        let slug = slugify_custom_mcp_name(&name);
+                        let desc = info
+                            .map(|i| format!("{} v{}", i.name, i.version))
+                            .unwrap_or_else(|| "Custom Streamable HTTP MCP".into());
+                        let tool_count = tools.len();
+                        let plugin = CustomMcpPlugin {
+                            slug: slug.clone(),
+                            name: name.clone(),
+                            description: desc,
+                            endpoint_url: url,
+                            enabled: true,
+                            discovered_tools: tools,
+                            last_checked: Some("Just now".into()),
+                        };
+                        if let Some(bearer) = token {
+                            shell.secrets.set_plugin_secret(
+                                &slug,
+                                PluginSecretRecord {
+                                    api_token: Some(bearer),
+                                    account_label: Some(name.clone()),
+                                    ..Default::default()
+                                },
+                            );
+                            shell.persist_secrets();
+                        }
+                        shell.state.upsert_custom_mcp_plugin(plugin);
+                        shell.state.add_mcp_modal_open = false;
+                        shell.state.add_mcp_error = None;
+                        shell.state.status_banner = Some(format!(
+                            "Added {name} ({tool_count} tool{} discovered).",
+                            if tool_count == 1 { "" } else { "s" }
+                        ));
+                        shell.state.record_event(format!(
+                            "Plugin · Added custom MCP {name} ({tool_count} tools)"
+                        ));
+                        shell.persist_state();
+                    }
+                    Err(err) => {
+                        shell.state.add_mcp_error = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn trigger_test_custom_mcp(&mut self, slug: String, cx: &mut Context<Self>) {
+        let Some(mcp) = self
+            .state
+            .custom_mcp_plugins
+            .iter()
+            .find(|p| p.slug.eq_ignore_ascii_case(&slug))
+            .cloned()
+        else {
+            return;
+        };
+        let bearer = self
+            .secrets
+            .plugin_secret(&slug)
+            .and_then(|s| s.bearer_token().map(str::to_string));
+        self.state.plugin_testing_slug = Some(slug.clone());
+        self.state.status_banner = Some(format!("Discovering tools from {}…", mcp.name));
+        cx.notify();
+
+        let endpoint = mcp.endpoint_url.clone();
+        let name = mcp.name.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { discover_custom_mcp_plugin(&endpoint, bearer) })
+                .await;
+            this.update(cx, |shell, cx| {
+                shell.state.plugin_testing_slug = None;
+                match res {
+                    Ok((_, tools)) => {
+                        let count = tools.len();
+                        if let Some(slot) = shell
+                            .state
+                            .custom_mcp_plugins
+                            .iter_mut()
+                            .find(|p| p.slug.eq_ignore_ascii_case(&slug))
+                        {
+                            slot.discovered_tools = tools;
+                            slot.last_checked = Some("Just now".into());
+                        }
+                        shell.persist_state();
+                        shell.state.status_banner = Some(format!(
+                            "{name} reachable ({count} tool{}).",
+                            if count == 1 { "" } else { "s" }
+                        ));
+                    }
+                    Err(err) => {
+                        shell.state.status_banner = Some(format!("{name} test failed: {err}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn toggle_custom_mcp_plugin(&mut self, slug: String, cx: &mut Context<Self>) {
+        if let Some(now_on) = self.state.toggle_custom_mcp_plugin(&slug) {
+            self.persist_state();
+            self.state.status_banner = Some(if now_on {
+                "Custom MCP plugin enabled.".into()
+            } else {
+                "Custom MCP plugin paused.".into()
+            });
+            cx.notify();
+        }
+    }
+
+    pub fn remove_custom_mcp_plugin(&mut self, slug: String, cx: &mut Context<Self>) {
+        if self.state.remove_custom_mcp_plugin(&slug) {
+            self.secrets.remove_plugin_secret(&slug);
+            self.persist_secrets();
+            self.persist_state();
+            self.state.status_banner = Some("Removed custom MCP plugin.".into());
+            cx.notify();
+        }
+    }
+
+    // ── 24/7 Background Routine Scheduler ───────────────────────────────────────────────────
+
+    /// Lightweight 30-second background timer that evaluates all enabled routines while signed
+    /// in (`state.is_hq_approved()`) and dispatches due routines to their assigned Bots with all
+    /// connected plugins active (zero double-firing per window).
+    pub fn start_routine_scheduler_loop(&mut self, cx: &mut Context<Self>) {
+        if self.routine_scheduler_started {
+            return;
+        }
+        self.routine_scheduler_started = true;
+
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(30))
+                .await;
+
+            let due_ids = this
+                .update(cx, |shell, _cx| {
+                    if !shell.state.is_hq_approved() {
+                        return Vec::new();
+                    }
+                    let now = current_local_wall_clock();
+                    shell
+                        .state
+                        .routines
+                        .iter()
+                        .filter(|rtn| {
+                            !shell.running_routine_ids.contains(&rtn.id) && is_routine_due(rtn, now)
+                        })
+                        .map(|rtn| rtn.id.clone())
+                        .collect::<Vec<_>>()
+                })
+                .ok();
+
+            let Some(ids) = due_ids else {
+                break;
+            };
+            for routine_id in ids {
+                let _ = this.update(cx, |shell, cx| {
+                    shell.execute_routine_in_background(routine_id, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn execute_routine_in_background(&mut self, routine_id: String, cx: &mut Context<Self>) {
+        if !self.state.is_hq_approved() || self.running_routine_ids.contains(&routine_id) {
+            return;
+        }
+        let Some(rtn) = self
+            .state
+            .routines
+            .iter()
+            .find(|r| r.id == routine_id)
+            .cloned()
+        else {
+            return;
+        };
+
+        let now = current_local_wall_clock();
+        self.running_routine_ids.insert(routine_id.clone());
+        let bot_id = rtn.effective_bot_id().to_string();
+        let target_bot_id = if self.state.coworker_by_id(&bot_id).is_some() {
+            bot_id
+        } else {
+            "cw-general".to_string()
+        };
+
+        // Reuse existing routine thread conversation if valid, otherwise create a quiet thread
+        // without changing the user's currently open route or selected conversation.
+        let prev_route = self.state.route;
+        let prev_conv = self.state.selected_conversation_id.clone();
+        let prev_cw = self.state.selected_coworker_id.clone();
+        let conv_id = if self
+            .state
+            .conversations
+            .iter()
+            .any(|c| c.id == rtn.channel.id && c.coworker_id == target_bot_id)
+        {
+            rtn.channel.id.clone()
+        } else {
+            let title = rtn
+                .title
+                .clone()
+                .unwrap_or_else(|| rtn.instruction.chars().take(48).collect());
+            let new_id = self.state.create_conversation(&target_bot_id, Some(title));
+            self.state.route = prev_route;
+            self.state.selected_conversation_id = prev_conv.clone();
+            self.state.selected_coworker_id = prev_cw;
+            new_id
+        };
+
+        if let Some(slot) = self.state.routines.iter_mut().find(|r| r.id == routine_id) {
+            slot.channel.id = conv_id.clone();
+            slot.last_run_epoch_secs = Some(now.epoch_secs);
+            slot.last_run = Some(RoutineLastRun {
+                status: Some("running".into()),
+                at: Some(now.format_hhmm()),
+            });
+        }
+
+        let user_msg_num = self.state.messages_for(&conv_id).len() + 1;
+        self.state.push_message(
+            &conv_id,
+            ChatMessage {
+                id: format!("m-{user_msg_num}"),
+                role: "user".into(),
+                content: rtn.instruction.clone(),
+                timestamp: now.format_hhmm(),
+                engine_label: None,
+                routing_receipt: Some("Scheduled routine".into()),
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
+                attached_image_paths: Vec::new(),
+                reply_to: None,
+            },
+        );
+        self.persist_state();
+
+        let account = self
+            .effective_engine_account_for_conversation(&conv_id)
+            .cloned();
+        let (_, model_override) = self.state.effective_binding_for_conversation(&conv_id);
+        let is_eigna_acc = account
+            .as_ref()
+            .map(|a| a.kind == EngineKind::Eigna)
+            .unwrap_or(true);
+        let selected_model = if is_eigna_acc {
+            model_override
+                .as_deref()
+                .or(self.state.selected_model_id.as_deref())
+                .or_else(|| self.state.models.first().map(|m| m.id.as_str()))
+        } else {
+            model_override.as_deref()
+        };
+        let org_slug = self.state.eigna_account.as_ref().map(|a| {
+            if !a.org_slug.trim().is_empty() {
+                a.org_slug.as_str()
+            } else {
+                a.org_id.as_str()
+            }
+        });
+        let decision = route_turn(&RouteRequest {
+            prompt: &rtn.instruction,
+            active_coworker_id: &target_bot_id,
+            auto_router_enabled: false,
+            eigna_only_mode: self.state.eigna_only_mode,
+            bound_account: account.as_ref(),
+            all_accounts: &self.state.engine_accounts,
+            eigna_api_base: &self.state.eigna_api_base,
+            selected_model_id: selected_model,
+            org_slug,
+            secrets: &self.secrets,
+            markets_mcp_url: &self.state.markets_mcp_url,
+        });
+
+        let workspace_cwd = std::env::current_dir()
+            .ok()
+            .map(|p| p.to_string_lossy().to_string());
+        let sandbox_mode = self.state.coworker_runtime_mode(&target_bot_id);
+        let sandbox_endpoint = self
+            .state
+            .resolve_coworker_sandbox_endpoint(
+                &target_bot_id,
+                workspace_cwd.as_deref().unwrap_or("."),
+            )
+            .ok();
+        let system_prompt = self.state.build_bot_system_prompt(
+            &target_bot_id,
+            None,
+            &[],
+            false,
+            sandbox_mode == SandboxRuntimeMode::EignaCloud,
+        );
+        let history = self.state.messages_for(&conv_id).to_vec();
+        let plugin_mcp_servers =
+            plugin_mcp_servers_from_enabled(&self.state.plugins, &self.state.eigna_api_base);
+        let plugin_runtime = PluginToolRuntimeSnapshot::from_app(
+            &self.state.plugin_directory,
+            &self.state.custom_mcp_plugins,
+            &self.secrets,
+        );
+        let req = ChatExecutionRequest {
+            target: decision.target,
+            system_prompt,
+            history,
+            cancel: Arc::new(AtomicBool::new(false)),
+            eigna_only_mode: self.state.eigna_only_mode,
+            restore_token_map: decision.verdict.token_map,
+            routing_receipt: Some(decision.receipt_pill),
+            reasoning_effort: self
+                .state
+                .coworker_reasoning_effort_for_conversation(&conv_id),
+            speed_tier: self.state.coworker_speed_tier_for_conversation(&conv_id),
+            coworker_id: Some(target_bot_id.clone()),
+            workspace_cwd,
+            plugin_mcp_servers,
+            sandbox_mode,
+            cloud_quota: Some(self.state.cloud_quota.clone()),
+            sandbox_endpoint,
+            cloud_vm_context: None,
+            plugin_runtime: Some(plugin_runtime),
+        };
+
+        let routine_title = rtn
+            .title
+            .clone()
+            .unwrap_or_else(|| rtn.instruction.chars().take(48).collect());
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { execute_chat(req) })
+                .await;
+            this.update(cx, |shell, cx| {
+                shell.running_routine_ids.remove(&routine_id);
+                let done_clock = current_local_wall_clock();
+                match outcome {
+                    Ok(res) => {
+                        let mut secrets_changed = false;
+                        for (slug, updated_rec) in res.refreshed_plugin_secrets {
+                            shell.secrets.set_plugin_secret(slug, updated_rec);
+                            secrets_changed = true;
+                        }
+                        if secrets_changed {
+                            shell.persist_secrets();
+                        }
+                        for trace in &res.plugin_trace_lines {
+                            shell.state.record_event(trace.clone());
+                        }
+                        if let Some(mut card) = res.pending_approval {
+                            card.conversation_id = Some(conv_id.clone());
+                            if let Some(existing) =
+                                shell.state.approvals.iter_mut().find(|a| a.id == card.id)
+                            {
+                                *existing = card;
+                            } else {
+                                shell.state.approvals.insert(0, card);
+                            }
+                        }
+                        let summary: String = res
+                            .reply
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .chars()
+                            .take(160)
+                            .collect();
+                        if let Some(slot) =
+                            shell.state.routines.iter_mut().find(|r| r.id == routine_id)
+                        {
+                            slot.last_run = Some(RoutineLastRun {
+                                status: Some("succeeded".into()),
+                                at: Some(done_clock.format_hhmm()),
+                            });
+                            slot.last_run_epoch_secs = Some(done_clock.epoch_secs);
+                            slot.last_summary = Some(summary.clone());
+                        }
+                        let next_num = shell.state.messages_for(&conv_id).len() + 1;
+                        shell.state.push_message(
+                            &conv_id,
+                            ChatMessage {
+                                id: format!("m-{next_num}"),
+                                role: "assistant".into(),
+                                content: res.reply,
+                                timestamp: done_clock.format_hhmm(),
+                                engine_label: Some(res.engine_label),
+                                routing_receipt: res.routing_receipt,
+                                reasoning_content: res.reasoning_content,
+                                handoffs: res.handoffs,
+                                sender_bot_id: Some(target_bot_id.clone()),
+                                generated_media: None,
+                                attached_image_paths: Vec::new(),
+                                reply_to: None,
+                            },
+                        );
+                        if shell.state.selected_conversation_id != conv_id {
+                            if let Some(c) = shell
+                                .state
+                                .conversations
+                                .iter_mut()
+                                .find(|c| c.id == conv_id)
+                            {
+                                c.has_unread = true;
+                            }
+                        }
+                        shell.state.record_event(format!(
+                            "Routine · {routine_title} completed at {}",
+                            done_clock.format_hhmm()
+                        ));
+                    }
+                    Err(err) => {
+                        let clean = humanize_acp_turn_error(&err);
+                        if is_eigna_session_expired_error(&err)
+                            || is_eigna_session_expired_error(&clean)
+                        {
+                            shell.expire_eigna_session(cx);
+                        }
+                        if let Some(slot) =
+                            shell.state.routines.iter_mut().find(|r| r.id == routine_id)
+                        {
+                            slot.last_run = Some(RoutineLastRun {
+                                status: Some("error".into()),
+                                at: Some(done_clock.format_hhmm()),
+                            });
+                            slot.last_run_epoch_secs = Some(done_clock.epoch_secs);
+                            slot.last_summary = Some(format!("Error: {clean}"));
+                        }
+                    }
+                }
+                shell.persist_state();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub fn run_routine_now(&mut self, routine_id: String, cx: &mut Context<Self>) {
         let Some(rtn) = self
             .state
@@ -7511,17 +8509,29 @@ impl EignaBotsShell {
         else {
             return;
         };
+        let now = current_local_wall_clock();
+        let bound_bot_id = rtn.effective_bot_id().to_string();
+        let target_bot_id = if self.state.coworker_by_id(&bound_bot_id).is_some() {
+            bound_bot_id
+        } else {
+            "cw-general".to_string()
+        };
         if let Some(slot) = self.state.routines.iter_mut().find(|r| r.id == routine_id) {
-            slot.last_run = Some(crate::routines::RoutineLastRun {
+            slot.last_run = Some(RoutineLastRun {
                 status: Some("ran".into()),
-                at: Some("Just now".into()),
+                at: Some(now.format_hhmm()),
             });
+            slot.last_run_epoch_secs = Some(now.epoch_secs);
+            slot.last_summary = Some("Triggered manually via Run now.".into());
         }
         let title = rtn
             .title
             .clone()
             .unwrap_or_else(|| rtn.instruction.chars().take(48).collect());
-        self.state.create_conversation(&rtn.agent_id, Some(title));
+        let conv_id = self.state.create_conversation(&target_bot_id, Some(title));
+        if let Some(slot) = self.state.routines.iter_mut().find(|r| r.id == routine_id) {
+            slot.channel.id = conv_id;
+        }
         self.state.route = Route::Chat;
         self.update_composer_placeholder(cx);
         self.send_chat_message(rtn.instruction, cx);
@@ -10975,6 +11985,14 @@ impl Render for EignaBotsShell {
                                 ),
                         ),
                 )
+            })
+            // Plugin Connect Modal (Gmail OAuth2 PKCE & API Token Plugins)
+            .when_some(self.state.plugin_connect_modal_slug.clone(), |el, slug| {
+                el.child(plugins::render_plugin_connect_modal(self, &slug, &theme, cx))
+            })
+            // Add Custom MCP Plugin Modal
+            .when(self.state.add_mcp_modal_open, |el| {
+                el.child(plugins::render_add_mcp_modal(self, &theme, cx))
             })
             // Full-Screen Eigna Cloud Subscription Modal (Stripe checkout on app.eigna.ai)
             .when(self.state.cloud_subscribe_modal_open, |el| {

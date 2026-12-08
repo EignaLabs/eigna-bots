@@ -14,9 +14,8 @@ import { useTheme } from "../theme/ThemeContext";
 
 const FILTER_CHIPS: ReadonlyArray<{ label: string; value: string }> = [
   { label: "All", value: "" },
-  { label: "Developer", value: "developer" },
-  { label: "Productivity", value: "productivity" },
   { label: "Communication", value: "communication" },
+  { label: "Developer", value: "developer" },
   { label: "Finance", value: "finance" },
 ];
 
@@ -47,9 +46,10 @@ export const PluginsScreen: React.FC<PluginsScreenProps> = ({
     if (!state.pluginCategoryFilter) return true;
     return p.category === state.pluginCategoryFilter;
   });
-  const enabledCount = state.plugins.filter((p) => p.enabled).length;
-  const totalCount = 12;
-  const hasMore = state.pluginsPageLoaded < 2;
+  const connectedCount = state.plugins.filter((p) => Boolean(p.connected)).length;
+  const totalCount = state.plugins.length;
+  const hasMore = false;
+  void onLoadMore;
 
   const body = (
     <>
@@ -63,7 +63,7 @@ export const PluginsScreen: React.FC<PluginsScreenProps> = ({
           Plugins
         </Text>
         <Text style={[styles.subtitle, { color: theme.soft }]}>
-          {filtered.length} of {totalCount} plugins · {enabledCount} enabled
+          {totalCount} built-in · {connectedCount} connected
         </Text>
       </View>
 
@@ -187,18 +187,22 @@ export const PluginsScreen: React.FC<PluginsScreenProps> = ({
               style={[
                 styles.togglePill,
                 {
-                  backgroundColor: app.enabled ? theme.okBg : theme.sunk,
-                  borderColor: app.enabled ? theme.okInk : theme.lineStrong,
+                  backgroundColor: app.connected ? theme.okBg : theme.sunk,
+                  borderColor: app.connected ? theme.okInk : theme.lineStrong,
                 },
               ]}
             >
               <Text
                 style={[
                   styles.toggleText,
-                  { color: app.enabled ? theme.okInk : theme.soft },
+                  { color: app.connected ? theme.okInk : theme.soft },
                 ]}
               >
-                {app.enabled ? "Enabled" : "Enable"}
+                {app.connected
+                  ? `Connected · ${app.toolCount ?? 1} ${
+                      (app.toolCount ?? 1) === 1 ? "tool" : "tools"
+                    }`
+                  : "Configure on Desktop"}
               </Text>
             </Pressable>
           </View>

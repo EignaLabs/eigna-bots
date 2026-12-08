@@ -1,3 +1,4 @@
+use crate::plugin_runtime::active_connected_plugins_count;
 use crate::routines::{
     CreateRoutinePayload, RoutineChannel, RoutineDraft, RoutineReading, RoutineSummary,
 };
@@ -6,7 +7,11 @@ use crate::theme::EignaBotsTheme;
 use crate::views::shell::EignaBotsShell;
 use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
 
-const ROUTINE_PRESETS: [(&str, &str); 3] = [
+const ROUTINE_PRESETS: [(&str, &str); 4] = [
+    (
+        "Credits & Inbox check",
+        "Every 30 minutes check Gmail for Google Cloud, AWS, Scaleway, NVIDIA Inception, D&B, or client invites and create reply drafts",
+    ),
     (
         "Weekday brief",
         "Every weekday at 9am summarize priorities and open items",
@@ -116,7 +121,11 @@ pub fn evaluate_routine_input(state: &mut AppState) -> RoutineReading {
 
 /// Creates a routine from a `Ready` draft and inserts it into `state.routines`.
 pub fn create_routine_from_draft(state: &mut AppState, draft: &RoutineDraft) -> RoutineSummary {
-    let agent_id = state.selected_coworker_id.clone();
+    let agent_id = state
+        .routine_selected_bot_id
+        .clone()
+        .filter(|id| state.coworker_by_id(id).is_some())
+        .unwrap_or_else(|| state.selected_coworker_id.clone());
     let channel_id = state.selected_conversation_id.clone();
     let cron = draft
         .cron
@@ -132,7 +141,7 @@ pub fn create_routine_from_draft(state: &mut AppState, draft: &RoutineDraft) -> 
         timezone: Some(draft.timezone.clone()),
     };
 
-    let created = if state.health.ok {
+    let mut created = if state.health.ok {
         state
             .client
             .create_routine(&payload)
@@ -140,6 +149,15 @@ pub fn create_routine_from_draft(state: &mut AppState, draft: &RoutineDraft) -> 
     } else {
         build_local_routine(state, draft, &agent_id, &channel_id, &cron)
     };
+    if created.bot_id.is_none() {
+        created.bot_id = Some(agent_id);
+    }
+    if created.cron.is_none() {
+        created.cron = Some(cron);
+    }
+    if created.interval_minutes.is_none() {
+        created.interval_minutes = draft.interval_minutes;
+    }
 
     state.routines.insert(0, created.clone());
     state.set_routine_reading(None);
@@ -168,10 +186,20 @@ fn build_local_routine(
         num += 1;
         id = format!("rtn-{num}");
     }
+    let schedule_label = match cron {
+        "*/15 * * * *" => "Every 15 minutes (*/15 * * * *)".to_string(),
+        "*/30 * * * *" => "Every 30 minutes (*/30 * * * *)".to_string(),
+        "0 * * * *" => "Every hour (0 * * * *)".to_string(),
+        "0 9 * * 1-5" => "Weekdays at 9:00 AM (0 9 * * 1-5)".to_string(),
+        other => format!("Scheduled ({other})"),
+    };
     RoutineSummary {
         id,
         agent_id: agent_id.to_string(),
-        schedule: format!("Scheduled ({cron})"),
+        bot_id: Some(agent_id.to_string()),
+        schedule: schedule_label,
+        cron: Some(cron.to_string()),
+        interval_minutes: draft.interval_minutes,
         timezone: draft.timezone.clone(),
         instruction: draft.instruction.clone(),
         title: Some(draft.title.clone()),
@@ -184,6 +212,8 @@ fn build_local_routine(
         enabled: true,
         next_run_at: "Next scheduled slot".into(),
         last_run: None,
+        last_run_epoch_secs: None,
+        last_summary: None,
     }
 }
 
@@ -369,25 +399,72 @@ pub fn render_routines(
             .into_any_element(),
     });
 
+    let selected_bot_id = state
+        .routine_selected_bot_id
+        .as_deref()
+        .filter(|id| state.coworker_by_id(id).is_some())
+        .unwrap_or(&state.selected_coworker_id)
+        .to_string();
+    let bot_picker_pills: Vec<_> = state
+        .coworkers
+        .iter()
+        .map(|cw| {
+            let active = cw.id == selected_bot_id;
+            let bot_id = cw.id.clone();
+            div()
+                .id(SharedString::from(format!("routine-bot-pick-{}", cw.id)))
+                .px_2p5()
+                .py(px(3.5))
+                .rounded_full()
+                .cursor_pointer()
+                .bg(if active { theme.accent } else { theme.sunk })
+                .border_1()
+                .border_color(if active { theme.accent } else { theme.line })
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if active { theme.accent_ink } else { theme.soft })
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.state.routine_selected_bot_id = Some(bot_id.clone());
+                    cx.notify();
+                }))
+                .child(cw.name.clone())
+        })
+        .collect();
+
+    let active_plugins = active_connected_plugins_count(
+        &state.plugin_directory,
+        &state.custom_mcp_plugins,
+        &shell.secrets,
+    );
+
     let routine_rows: Vec<_> = state
         .routines
         .iter()
         .map(|rtn| {
+            let bound_bot_id = rtn.effective_bot_id();
             let cw_name = state
-                .coworker_by_id(&rtn.agent_id)
+                .coworker_by_id(bound_bot_id)
                 .map(|c| c.name.clone())
-                .unwrap_or_else(|| rtn.agent_id.clone());
+                .unwrap_or_else(|| bound_bot_id.to_string());
             let title = rtn.title.clone().unwrap_or_else(|| rtn.instruction.clone());
             let rtn_id_run = rtn.id.clone();
             let rtn_id_toggle = rtn.id.clone();
             let rtn_id_del = rtn.id.clone();
+            let rtn_id_bot = rtn.id.clone();
             let enabled = rtn.enabled;
+            let can_switch_bot = state.coworkers.len() > 1;
             let last_run_label = rtn
                 .last_run
                 .as_ref()
                 .and_then(|lr| lr.at.as_ref())
                 .map(|at| format!("Last run: {at}"))
                 .unwrap_or_else(|| "Not run yet".into());
+            let last_summary = rtn
+                .last_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
 
             div()
                 .flex()
@@ -434,6 +511,38 @@ pub fn render_routines(
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .child(if enabled { "Active" } else { "Paused" }),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("routine-bot-{}", rtn.id)))
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(theme.sunk)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .text_xs()
+                                        .text_color(theme.soft)
+                                        .when(can_switch_bot, |el| {
+                                            el.cursor_pointer().on_click(cx.listener(
+                                                move |this, _ev, _window, cx| {
+                                                    if let Some(new_bot) =
+                                                        this.state.cycle_routine_bot(&rtn_id_bot)
+                                                    {
+                                                        this.persist_state();
+                                                        this.state.status_banner = Some(format!(
+                                                            "Assigned routine to {new_bot}."
+                                                        ));
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                        })
+                                        .child(if can_switch_bot {
+                                            format!("Bot: {cw_name} ↻")
+                                        } else {
+                                            format!("Bot: {cw_name}")
+                                        }),
                                 ),
                         )
                         .child(
@@ -443,9 +552,17 @@ pub fn render_routines(
                                 .child(rtn.instruction.clone()),
                         )
                         .child(div().text_xs().text_color(theme.muted).child(format!(
-                            "{} · {} ({}) · {}",
-                            cw_name, rtn.schedule, rtn.timezone, last_run_label
-                        ))),
+                            "{} ({}) · {}",
+                            rtn.schedule, rtn.timezone, last_run_label
+                        )))
+                        .when_some(last_summary, |el, summary| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.soft)
+                                    .child(format!("Last output: {summary}")),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -532,21 +649,46 @@ pub fn render_routines(
                 .child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap_1()
+                        .items_end()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_3()
                         .child(
                             div()
-                                .text_size(px(22.0))
-                                .line_height(px(28.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.ink)
-                                .child("Routines"),
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(px(22.0))
+                                        .line_height(px(28.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink)
+                                        .child("Routines"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(theme.soft)
+                                        .child("Schedule autonomous Bot checks in plain English."),
+                                ),
                         )
                         .child(
                             div()
-                                .text_size(px(13.0))
-                                .text_color(theme.soft)
-                                .child("Schedule tasks in plain English."),
+                                .px_3()
+                                .py(px(4.5))
+                                .rounded_full()
+                                .bg(theme.ok_bg)
+                                .border_1()
+                                .border_color(theme.line)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ok_ink)
+                                .child(format!(
+                                    "24/7 scheduler active · {} plugin{} ready",
+                                    active_plugins,
+                                    if active_plugins == 1 { "" } else { "s" }
+                                )),
                         ),
                 )
                 // One-box routine input
@@ -586,6 +728,21 @@ pub fn render_routines(
                                         }))
                                         .child("Preview"),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.muted)
+                                        .child("Run with Bot:"),
+                                )
+                                .children(bot_picker_pills),
                         )
                         .child(
                             div()

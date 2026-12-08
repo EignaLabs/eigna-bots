@@ -22,93 +22,54 @@ export const DEFAULT_COWORKERS: readonly CoWorker[] = [
 
 export const PLUGIN_PAGE_1: readonly PluginApp[] = [
   {
-    slug: "github",
-    name: "GitHub",
-    description: "Repositories, issues and pull requests",
-    category: "developer",
-    enabled: false,
-  },
-  {
-    slug: "slack",
-    name: "Slack",
-    description: "Team channels, digests and status updates",
-    category: "communication",
-    enabled: false,
-  },
-  {
-    slug: "linear",
-    name: "Linear",
-    description: "Issue tracking, sprints and roadmap cycles",
-    category: "productivity",
-    enabled: false,
-  },
-  {
-    slug: "notion",
-    name: "Notion",
-    description: "Company wiki, specs and meeting notes",
-    category: "productivity",
-    enabled: false,
-  },
-  {
-    slug: "google-drive",
-    name: "Google Drive",
-    description: "Shared company documents, policies and decks",
-    category: "productivity",
-    enabled: false,
-  },
-  {
     slug: "gmail",
     name: "Gmail",
-    description: "Inbox triage, thread summaries and drafts",
+    description:
+      "Read inbox, search threads, inspect messages, and create ready-to-send Gmail drafts via Google OAuth2 PKCE.",
     category: "communication",
     enabled: false,
+    connected: false,
+    toolCount: 3,
   },
-];
-
-export const PLUGIN_PAGE_2: readonly PluginApp[] = [
   {
-    slug: "jira",
-    name: "Jira",
-    description: "Engineering tickets, boards and releases",
+    slug: "github",
+    name: "GitHub",
+    description: "Inspect repositories, issues, and pull requests via GitHub REST API.",
     category: "developer",
     enabled: false,
-  },
-  {
-    slug: "hubspot",
-    name: "HubSpot",
-    description: "CRM accounts, contacts and deal pipeline",
-    category: "finance",
-    enabled: false,
+    connected: false,
+    toolCount: 3,
   },
   {
     slug: "stripe",
     name: "Stripe",
-    description: "Invoices, refunds and subscription billing",
+    description: "Read customers and subscriptions via Stripe API.",
     category: "finance",
     enabled: false,
+    connected: false,
+    toolCount: 2,
   },
   {
-    slug: "figma",
-    name: "Figma",
-    description: "Design frames, tokens and comments",
-    category: "productivity",
-    enabled: false,
-  },
-  {
-    slug: "discord",
-    name: "Discord",
-    description: "Community channels, alerts and threads",
+    slug: "slack",
+    name: "Slack",
+    description: "Read channels and recent messages via Slack Web API.",
     category: "communication",
     enabled: false,
+    connected: false,
+    toolCount: 2,
   },
   {
-    slug: "postgres",
-    name: "Postgres",
-    description: "Read-only schema inspection and SQL queries",
+    slug: "linear",
+    name: "Linear",
+    description: "Query teams and issues via Linear GraphQL API.",
     category: "developer",
     enabled: false,
+    connected: false,
+    toolCount: 1,
   },
 ];
+
+export const PLUGIN_PAGE_2: readonly PluginApp[] = [];
 
 export const DEFAULT_HARNESSES: readonly HarnessItem[] = [
   {
@@ -332,12 +293,18 @@ export function buildVisualQaFixture(): VisualQaFixture {
     },
   ];
 
-  const plugins: PluginApp[] = [
-    ...PLUGIN_PAGE_1.map((p) =>
-      p.slug === "github" || p.slug === "linear" ? { ...p, enabled: true } : { ...p }
-    ),
-    ...PLUGIN_PAGE_2.map((p) => ({ ...p })),
-  ];
+  const plugins: PluginApp[] = PLUGIN_PAGE_1.map((p) =>
+    p.slug === "gmail"
+      ? {
+          ...p,
+          connected: true,
+          enabled: true,
+          accountLabel: "alex@acme.example",
+        }
+      : p.slug === "github"
+      ? { ...p, connected: true, enabled: true, accountLabel: "@alexrivera" }
+      : { ...p }
+  );
 
   const sharedVm: SharedVmState = {
     ...INITIAL_SHARED_VM,

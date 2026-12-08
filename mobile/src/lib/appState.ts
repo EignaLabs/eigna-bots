@@ -378,6 +378,9 @@ export interface PluginApp {
   description: string;
   category: "developer" | "productivity" | "communication" | "finance";
   enabled: boolean;
+  connected?: boolean;
+  toolCount?: number;
+  accountLabel?: string;
 }
 
 export interface HarnessItem {

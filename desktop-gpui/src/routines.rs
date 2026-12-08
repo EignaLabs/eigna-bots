@@ -1,4 +1,13 @@
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn default_true() -> bool {
+    true
+}
+
+/// Minimum permitted interval between scheduled routine runs (owner & server cadence cap).
+pub const MIN_ROUTINE_INTERVAL_MINUTES: u32 = 15;
 
 /// Structured draft produced by `POST /api/routines/read`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -72,22 +81,346 @@ pub struct RoutineLastRun {
     pub at: Option<String>,
 }
 
-/// Routine row returned by `GET /api/routines` and `POST /api/routines`.
+/// Routine row returned by `GET /api/routines`, `POST /api/routines`, and persisted locally.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RoutineSummary {
     pub id: String,
     pub agent_id: String,
+    #[serde(default)]
+    pub bot_id: Option<String>,
     pub schedule: String,
+    #[serde(default)]
+    pub cron: Option<String>,
+    #[serde(default)]
+    pub interval_minutes: Option<u32>,
     pub timezone: String,
     pub instruction: String,
     #[serde(default)]
     pub title: Option<String>,
     pub channel: RoutineChannel,
+    #[serde(default = "default_true")]
     pub enabled: bool,
     pub next_run_at: String,
     #[serde(default)]
     pub last_run: Option<RoutineLastRun>,
+    #[serde(default)]
+    pub last_run_epoch_secs: Option<i64>,
+    #[serde(default)]
+    pub last_summary: Option<String>,
+}
+
+impl RoutineSummary {
+    /// Resolves the Bot ID bound to this routine, defaulting to `cw-general` (Orchestrator Bot).
+    pub fn effective_bot_id(&self) -> &str {
+        self.bot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let a = self.agent_id.trim();
+                if a.is_empty() {
+                    None
+                } else {
+                    Some(a)
+                }
+            })
+            .unwrap_or("cw-general")
+    }
+
+    /// Resolves a 5-field cron expression from `self.cron` or human-readable `self.schedule`.
+    pub fn effective_cron(&self) -> Option<String> {
+        if let Some(ref c) = self.cron {
+            let trimmed = c.trim();
+            if trimmed.split_whitespace().count() == 5 {
+                return Some(trimmed.to_string());
+            }
+        }
+        extract_cron_from_schedule(&self.schedule)
+    }
+}
+
+/// Deterministic wall-clock representation for pure local cron evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalWallClock {
+    pub epoch_secs: i64,
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    /// Day of week in standard cron numbering: `0` = Sunday, `1` = Monday, ..., `6` = Saturday.
+    pub weekday: u8,
+    pub hour: u8,
+    pub minute: u8,
+}
+
+impl LocalWallClock {
+    /// Converts a Unix timestamp + local UTC offset (seconds east of UTC) into calendar fields
+    /// using Howard Hinnant's civil-from-days algorithm (zero external dependencies).
+    pub fn from_epoch_with_offset(epoch_secs: i64, utc_offset_secs: i64) -> Self {
+        let local_secs = epoch_secs.saturating_add(utc_offset_secs);
+        let days = local_secs.div_euclid(86_400);
+        let secs_of_day = local_secs.rem_euclid(86_400);
+        let hour = (secs_of_day / 3_600) as u8;
+        let minute = ((secs_of_day % 3_600) / 60) as u8;
+        // 1970-01-01 was a Thursday (weekday 4).
+        let weekday = (days + 4).rem_euclid(7) as u8;
+
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe as i64 + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+
+        Self {
+            epoch_secs,
+            year,
+            month: m as u8,
+            day: d as u8,
+            weekday,
+            hour,
+            minute,
+        }
+    }
+
+    pub fn format_hhmm(&self) -> String {
+        format!("{:02}:{:02}", self.hour, self.minute)
+    }
+}
+
+fn parse_signed_hhmm_offset(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 5 {
+        return None;
+    }
+    let sign = match s.as_bytes()[0] {
+        b'+' => 1i64,
+        b'-' => -1i64,
+        _ => return None,
+    };
+    let hours: i64 = s.get(1..3)?.parse().ok()?;
+    let mins: i64 = s.get(3..5)?.parse().ok()?;
+    if hours > 14 || mins >= 60 {
+        return None;
+    }
+    Some(sign * (hours * 3600 + mins * 60))
+}
+
+fn cached_local_utc_offset_secs() -> i64 {
+    static OFFSET: OnceLock<i64> = OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        #[cfg(unix)]
+        {
+            if let Ok(out) = std::process::Command::new("/bin/date").arg("+%z").output() {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    if let Some(secs) = parse_signed_hhmm_offset(&s) {
+                        return secs;
+                    }
+                }
+            }
+        }
+        0
+    })
+}
+
+pub fn current_local_wall_clock() -> LocalWallClock {
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    LocalWallClock::from_epoch_with_offset(epoch, cached_local_utc_offset_secs())
+}
+
+/// Extracts a canonical 5-field cron expression from human-readable schedule strings.
+pub fn extract_cron_from_schedule(schedule: &str) -> Option<String> {
+    let trimmed = schedule.trim();
+    if trimmed.split_whitespace().count() == 5 {
+        return Some(trimmed.to_string());
+    }
+    if let Some(start) = trimmed.find('(') {
+        if let Some(end) = trimmed[start + 1..].find(')') {
+            let inner = trimmed[start + 1..start + 1 + end].trim();
+            if inner.split_whitespace().count() == 5 {
+                return Some(inner.to_string());
+            }
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("every 15") {
+        Some("*/15 * * * *".into())
+    } else if lower.contains("every 30") {
+        Some("*/30 * * * *".into())
+    } else if lower.contains("every hour") || lower.contains("hourly") {
+        Some("0 * * * *".into())
+    } else if lower.contains("weekday") && lower.contains("9") {
+        Some("0 9 * * 1-5".into())
+    } else if lower.contains("friday") && lower.contains("4") {
+        Some("0 16 * * 5".into())
+    } else if lower.contains("daily") || lower.contains("every day") {
+        Some("0 9 * * *".into())
+    } else {
+        None
+    }
+}
+
+/// Parses one cron field (`*`, `*/N`, `A`, `A-B`, `A-B/N`, or comma-separated list) and tests
+/// whether `value` matches. Rejects malformed fields cleanly.
+fn cron_field_matches(field: &str, value: u8, min_val: u8, max_val: u8, is_dow: bool) -> bool {
+    let clean = field.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    for part in clean.split(',') {
+        let part = part.trim();
+        let (range_part, step) = if let Some((lhs, rhs)) = part.split_once('/') {
+            let Ok(st) = rhs.parse::<u8>() else {
+                continue;
+            };
+            if st == 0 {
+                continue;
+            }
+            (lhs, st)
+        } else {
+            (part, 1u8)
+        };
+
+        let (start, end) = if range_part == "*" {
+            (min_val, max_val)
+        } else if let Some((a, b)) = range_part.split_once('-') {
+            let (Ok(mut s), Ok(mut e)) = (a.parse::<u8>(), b.parse::<u8>()) else {
+                continue;
+            };
+            if is_dow {
+                if s == 7 {
+                    s = 0;
+                }
+                if e == 7 {
+                    e = 0;
+                }
+            }
+            (s, e)
+        } else {
+            let Ok(mut single) = range_part.parse::<u8>() else {
+                continue;
+            };
+            if is_dow && single == 7 {
+                single = 0;
+            }
+            if step == 1 {
+                if value == single {
+                    return true;
+                }
+                continue;
+            }
+            (single, max_val)
+        };
+
+        if start > max_val || end > max_val || start > end {
+            continue;
+        }
+        if value >= start && value <= end && (value - start).is_multiple_of(step) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates that a 5-field cron expression respects the `>= 15 minute` minimum cadence cap.
+fn cron_respects_min_cadence(min_field: &str) -> bool {
+    let trimmed = min_field.trim();
+    if trimmed == "*" {
+        return false;
+    }
+    if let Some(step_str) = trimmed.strip_prefix("*/") {
+        let Ok(step) = step_str.parse::<u32>() else {
+            return false;
+        };
+        return step >= MIN_ROUTINE_INTERVAL_MINUTES;
+    }
+    // Check explicit minute list spacing (e.g. `0,5,10` violates 15m cap; `0,30` is valid).
+    if trimmed.contains(',') {
+        let mut mins: Vec<i32> = trimmed
+            .split(',')
+            .filter_map(|p| p.trim().parse::<i32>().ok())
+            .collect();
+        if mins.len() < 2 {
+            return false;
+        }
+        mins.sort_unstable();
+        for pair in mins.windows(2) {
+            if pair[1] - pair[0] < MIN_ROUTINE_INTERVAL_MINUTES as i32 {
+                return false;
+            }
+        }
+        // Also check wrap-around gap across the hour boundary.
+        if (60 - mins[mins.len() - 1]) + mins[0] < MIN_ROUTINE_INTERVAL_MINUTES as i32 {
+            return false;
+        }
+        return true;
+    }
+    // Single fixed minute (e.g. `0` or `30`) runs at most once per hour.
+    trimmed.parse::<u8>().is_ok_and(|m| m < 60)
+}
+
+/// Pure deterministic scheduler check: returns `true` iff `routine` is enabled, respects the
+/// minimum 15-minute cadence rule, matches `now_local`, and has NOT already run in the current
+/// scheduled window (zero double-firing).
+pub fn is_routine_due(routine: &RoutineSummary, now_local: LocalWallClock) -> bool {
+    if !routine.enabled {
+        return false;
+    }
+
+    let slot_start_epoch = now_local.epoch_secs - now_local.epoch_secs.rem_euclid(60);
+
+    // Pure interval-based routine (when no 5-field cron is present).
+    if let Some(interval_mins) = routine.interval_minutes {
+        if routine.effective_cron().is_none() {
+            if interval_mins < MIN_ROUTINE_INTERVAL_MINUTES {
+                return false;
+            }
+            let min_delta_secs = (interval_mins as i64) * 60;
+            return match routine.last_run_epoch_secs {
+                None => true,
+                Some(last) => now_local.epoch_secs.saturating_sub(last) >= min_delta_secs,
+            };
+        }
+    }
+
+    let Some(cron) = routine.effective_cron() else {
+        return false;
+    };
+    let fields: Vec<&str> = cron.split_whitespace().collect();
+    if fields.len() != 5 {
+        return false;
+    }
+    if !cron_respects_min_cadence(fields[0]) {
+        return false;
+    }
+
+    let matches_now = cron_field_matches(fields[0], now_local.minute, 0, 59, false)
+        && cron_field_matches(fields[1], now_local.hour, 0, 23, false)
+        && cron_field_matches(fields[2], now_local.day, 1, 31, false)
+        && cron_field_matches(fields[3], now_local.month, 1, 12, false)
+        && cron_field_matches(fields[4], now_local.weekday, 0, 6, true);
+    if !matches_now {
+        return false;
+    }
+
+    // Deduplicate within the same minute slot (and enforce >= 14m guard against clock jitter).
+    if let Some(last) = routine.last_run_epoch_secs {
+        if last >= slot_start_epoch {
+            return false;
+        }
+        if now_local.epoch_secs.saturating_sub(last) < 14 * 60 {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -242,5 +575,96 @@ mod tests {
         assert_eq!(list.routines[0].id, "rtn-1");
         assert!(list.routines[0].enabled);
         assert!(list.sweep.as_ref().unwrap().working);
+    }
+
+    fn make_routine(cron: Option<&str>, interval: Option<u32>, enabled: bool) -> RoutineSummary {
+        RoutineSummary {
+            id: "rtn-test".into(),
+            agent_id: "cw-general".into(),
+            bot_id: Some("cw-inbox".into()),
+            schedule: cron
+                .map(|c| format!("Scheduled ({c})"))
+                .unwrap_or_else(|| "Interval".into()),
+            cron: cron.map(str::to_string),
+            interval_minutes: interval,
+            timezone: "Local".into(),
+            instruction: "Check Gmail for cloud credits and draft replies".into(),
+            title: Some("Credits & Inbox".into()),
+            channel: RoutineChannel {
+                id: "conv-1".into(),
+                name: Some("Inbox Bot".into()),
+                title: Some("Credits & Inbox".into()),
+                gone: false,
+            },
+            enabled,
+            next_run_at: "Next slot".into(),
+            last_run: None,
+            last_run_epoch_secs: None,
+            last_summary: None,
+        }
+    }
+
+    #[test]
+    fn evaluates_cron_and_interval_schedules_with_dedup_and_15_min_cap() {
+        // Tuesday 2026-12-08 09:00:00 UTC -> weekday = 2 (Tuesday).
+        let tue_0900 = LocalWallClock::from_epoch_with_offset(1_796_720_400, 0);
+        assert_eq!((tue_0900.year, tue_0900.month, tue_0900.day), (2026, 12, 8));
+        assert_eq!(
+            (tue_0900.hour, tue_0900.minute, tue_0900.weekday),
+            (9, 0, 2)
+        );
+
+        // 1. Every 15 minutes (`*/15 * * * *`) fires at :00, :15, :30, :45 and NOT at :07.
+        let mut r15 = make_routine(Some("*/15 * * * *"), None, true);
+        assert_eq!(r15.effective_bot_id(), "cw-inbox");
+        assert!(is_routine_due(&r15, tue_0900));
+        let tue_0907 = LocalWallClock::from_epoch_with_offset(tue_0900.epoch_secs + 7 * 60, 0);
+        assert!(!is_routine_due(&r15, tue_0907));
+        let tue_0915 = LocalWallClock::from_epoch_with_offset(tue_0900.epoch_secs + 15 * 60, 0);
+        assert!(is_routine_due(&r15, tue_0915));
+
+        // Dedup within the same scheduled window (e.g. second 30s tick at 09:00:30).
+        r15.last_run_epoch_secs = Some(tue_0900.epoch_secs + 5);
+        let tue_0900_35 = LocalWallClock::from_epoch_with_offset(tue_0900.epoch_secs + 35, 0);
+        assert!(!is_routine_due(&r15, tue_0900_35));
+        // Next window at 09:15 fires cleanly.
+        assert!(is_routine_due(&r15, tue_0915));
+
+        // 2. Every 30 minutes (`*/30 * * * *`).
+        let r30 = make_routine(Some("*/30 * * * *"), None, true);
+        assert!(is_routine_due(&r30, tue_0900));
+        assert!(!is_routine_due(&r30, tue_0915));
+        let tue_0930 = LocalWallClock::from_epoch_with_offset(tue_0900.epoch_secs + 30 * 60, 0);
+        assert!(is_routine_due(&r30, tue_0930));
+
+        // 3. Hourly (`0 * * * *`).
+        let r_hourly = make_routine(Some("0 * * * *"), None, true);
+        assert!(is_routine_due(&r_hourly, tue_0900));
+        assert!(!is_routine_due(&r_hourly, tue_0930));
+
+        // 4. Weekday 9am (`0 9 * * 1-5`) fires Tuesday 9am, skips Sunday 9am.
+        let r_wd = make_routine(Some("0 9 * * 1-5"), None, true);
+        assert!(is_routine_due(&r_wd, tue_0900));
+        // Sunday 2026-12-06 09:00 UTC (2 days earlier).
+        let sun_0900 = LocalWallClock::from_epoch_with_offset(tue_0900.epoch_secs - 2 * 86_400, 0);
+        assert_eq!(sun_0900.weekday, 0);
+        assert!(!is_routine_due(&r_wd, sun_0900));
+
+        // 5. Paused routine never fires.
+        let r_paused = make_routine(Some("*/15 * * * *"), None, false);
+        assert!(!is_routine_due(&r_paused, tue_0900));
+
+        // 6. < 15 minute schedules (`*/5 * * * *` and `interval_minutes: 5`) are strictly refused.
+        let r_too_fast_cron = make_routine(Some("*/5 * * * *"), None, true);
+        assert!(!is_routine_due(&r_too_fast_cron, tue_0900));
+        let r_too_fast_int = make_routine(None, Some(5), true);
+        assert!(!is_routine_due(&r_too_fast_int, tue_0900));
+
+        // 7. Interval >= 15 minutes fires on first run, dedups until 30m elapsed.
+        let mut r_int = make_routine(None, Some(30), true);
+        assert!(is_routine_due(&r_int, tue_0900));
+        r_int.last_run_epoch_secs = Some(tue_0900.epoch_secs);
+        assert!(!is_routine_due(&r_int, tue_0915));
+        assert!(is_routine_due(&r_int, tue_0930));
     }
 }

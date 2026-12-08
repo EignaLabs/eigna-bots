@@ -24,11 +24,12 @@ use crate::engines::{
 };
 use crate::local_detect::{enriched_path_env, resolve_command_path};
 use crate::mcp_client::{execute_markets_turn, StreamableHttpMcpClient};
+use crate::plugin_runtime::{PluginToolOutcome, PluginToolRuntimeSnapshot};
 use crate::pq_auth::{is_pq_api_key, sign_pq_request};
 use crate::pq_vault::install_pq_tls_provider;
 use crate::privacy_shield::{evaluate_forbidden_actions, restore_tokens, scan_prompt};
 use crate::router::is_local_loopback_endpoint;
-use crate::storage::{bot_workspace_dir, SecretStore};
+use crate::storage::{bot_workspace_dir, PluginSecretRecord, SecretStore};
 use base64::Engine as _;
 use eigna_sandboxd::{QuotaDecision, QuotaState, SandboxEndpoint, SandboxRuntimeMode};
 use serde_json::{json, Value};
@@ -343,6 +344,7 @@ pub struct ChatExecutionRequest {
     pub cloud_quota: Option<QuotaState>,
     pub sandbox_endpoint: Option<SandboxEndpoint>,
     pub cloud_vm_context: Option<CloudVmAcpContext>,
+    pub plugin_runtime: Option<PluginToolRuntimeSnapshot>,
 }
 
 fn target_model_id_hint(target: &ExecutionTarget) -> Option<&str> {
@@ -410,15 +412,25 @@ pub struct ChatExecutionResult {
     pub acp_protocol_version: Option<u32>,
     pub generated_media: Option<GeneratedMediaAsset>,
     pub cloud_vm_exec_used: bool,
+    pub refreshed_plugin_secrets: Vec<(String, PluginSecretRecord)>,
+    pub plugin_trace_lines: Vec<String>,
 }
 
 /// Alias matching the turn-outcome naming for UI handoff rendering.
 pub type TurnExecutionOutcome = ChatExecutionResult;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenAiToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedChatReply {
     pub content: String,
     pub reasoning_content: Option<String>,
+    pub tool_calls: Vec<OpenAiToolCall>,
 }
 
 fn is_claude_subagent_tool(name: &str) -> bool {
@@ -1222,9 +1234,42 @@ fn extract_text_field(val: Option<&Value>) -> String {
     }
 }
 
+fn parse_json_tool_calls(val: Option<&Value>) -> Vec<OpenAiToolCall> {
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let func = item.get("function")?;
+            let name = func.get("name")?.as_str()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("call_{idx}"));
+            let arguments = match func.get("arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) if !other.is_null() => other.to_string(),
+                _ => "{}".to_string(),
+            };
+            Some(OpenAiToolCall {
+                id,
+                name: name.to_string(),
+                arguments,
+            })
+        })
+        .collect()
+}
+
 /// Parses an OpenAI-compatible or Eigna `/v1/chat/completions` body, supporting both standard JSON
-/// (`choices[0].message.content` + `choices[0].message.reasoning_content`) and SSE streams
-/// (`data: {"choices":[{"delta":{"content":"...","reasoning_content":"..."}}]}`).
+/// (`choices[0].message.content`, `reasoning_content`, `tool_calls`) and SSE streams
+/// (`data: {"choices":[{"delta":{"content":"...","reasoning_content":"...","tool_calls":[...]}}]}`).
 pub fn parse_openai_chat_response(raw: &str) -> Result<ParsedChatReply, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1235,6 +1280,7 @@ pub fn parse_openai_chat_response(raw: &str) -> Result<ParsedChatReply, String> 
     if trimmed.starts_with("data:") || trimmed.starts_with("event:") {
         let mut content_buf = String::new();
         let mut reasoning_buf = String::new();
+        let mut streamed_tools: Vec<OpenAiToolCall> = Vec::new();
         let mut saw_chunk = false;
 
         for line in trimmed.lines() {
@@ -1262,11 +1308,44 @@ pub fn parse_openai_chat_response(raw: &str) -> Result<ParsedChatReply, String> 
                         reasoning_buf.push_str(rc);
                     }
                     content_buf.push_str(&extract_text_field(delta.get("content")));
+                    if let Some(tc_arr) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                        for item in tc_arr {
+                            let idx =
+                                item.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                            while streamed_tools.len() <= idx {
+                                streamed_tools.push(OpenAiToolCall {
+                                    id: format!("call_{}", streamed_tools.len()),
+                                    name: String::new(),
+                                    arguments: String::new(),
+                                });
+                            }
+                            let slot = &mut streamed_tools[idx];
+                            if let Some(id) = item
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                slot.id = id.to_string();
+                            }
+                            if let Some(func) = item.get("function") {
+                                if let Some(n) = func.get("name").and_then(|v| v.as_str()) {
+                                    slot.name.push_str(n);
+                                }
+                                if let Some(a) = func.get("arguments").and_then(|v| v.as_str()) {
+                                    slot.arguments.push_str(a);
+                                }
+                            }
+                        }
+                    }
                 } else if let Some(msg) = choice.get("message") {
                     if let Some(rc) = msg.get("reasoning_content").and_then(|v| v.as_str()) {
                         reasoning_buf.push_str(rc);
                     }
                     content_buf.push_str(&extract_text_field(msg.get("content")));
+                    let msg_tools = parse_json_tool_calls(msg.get("tool_calls"));
+                    if !msg_tools.is_empty() {
+                        streamed_tools = msg_tools;
+                    }
                 }
             }
         }
@@ -1274,8 +1353,12 @@ pub fn parse_openai_chat_response(raw: &str) -> Result<ParsedChatReply, String> 
         if !saw_chunk {
             return Err("Provider SSE stream contained no completion chunks.".into());
         }
+        let tool_calls: Vec<OpenAiToolCall> = streamed_tools
+            .into_iter()
+            .filter(|tc| !tc.name.trim().is_empty())
+            .collect();
         let content = content_buf.trim().to_string();
-        if content.is_empty() {
+        if content.is_empty() && tool_calls.is_empty() {
             return Err("Provider returned an empty message.".into());
         }
         let reasoning_content = {
@@ -1289,6 +1372,7 @@ pub fn parse_openai_chat_response(raw: &str) -> Result<ParsedChatReply, String> 
         return Ok(ParsedChatReply {
             content,
             reasoning_content,
+            tool_calls,
         });
     }
 
@@ -1311,11 +1395,13 @@ pub fn parse_openai_chat_response(raw: &str) -> Result<ParsedChatReply, String> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let tool_calls = parse_json_tool_calls(message.and_then(|m| m.get("tool_calls")));
     let content = message.and_then(|m| m.get("content"));
     match content {
         Some(Value::String(s)) if !s.trim().is_empty() => Ok(ParsedChatReply {
             content: s.trim().to_string(),
             reasoning_content,
+            tool_calls,
         }),
         Some(Value::Array(parts)) => {
             let joined: Vec<&str> = parts
@@ -1323,15 +1409,21 @@ pub fn parse_openai_chat_response(raw: &str) -> Result<ParsedChatReply, String> 
                 .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
                 .collect();
             let text = joined.join("\n").trim().to_string();
-            if text.is_empty() {
+            if text.is_empty() && tool_calls.is_empty() {
                 Err("Provider returned an empty message.".into())
             } else {
                 Ok(ParsedChatReply {
                     content: text,
                     reasoning_content,
+                    tool_calls,
                 })
             }
         }
+        _ if !tool_calls.is_empty() => Ok(ParsedChatReply {
+            content: String::new(),
+            reasoning_content,
+            tool_calls,
+        }),
         _ => Err("Provider response did not include choices[0].message.content.".into()),
     }
 }
@@ -2026,6 +2118,8 @@ pub fn execute_chat_via_acp<T: AcpTransport>(
             acp_protocol_version: None,
             generated_media: None,
             cloud_vm_exec_used: false,
+            refreshed_plugin_secrets: Vec::new(),
+            plugin_trace_lines: Vec::new(),
         });
     }
 
@@ -2081,6 +2175,8 @@ pub fn execute_chat_via_acp<T: AcpTransport>(
             acp_protocol_version: Some(report.protocol_version),
             generated_media: None,
             cloud_vm_exec_used: false,
+            refreshed_plugin_secrets: Vec::new(),
+            plugin_trace_lines: Vec::new(),
         });
     }
 
@@ -2124,6 +2220,8 @@ pub fn execute_chat_via_acp<T: AcpTransport>(
         acp_protocol_version: Some(report.protocol_version),
         generated_media: None,
         cloud_vm_exec_used: false,
+        refreshed_plugin_secrets: Vec::new(),
+        plugin_trace_lines: Vec::new(),
     })
 }
 
@@ -2183,6 +2281,8 @@ where
             acp_protocol_version: None,
             generated_media: None,
             cloud_vm_exec_used: false,
+            refreshed_plugin_secrets: Vec::new(),
+            plugin_trace_lines: Vec::new(),
         });
     }
 
@@ -2281,6 +2381,8 @@ where
             acp_protocol_version: Some(report.protocol_version),
             generated_media: None,
             cloud_vm_exec_used: false,
+            refreshed_plugin_secrets: Vec::new(),
+            plugin_trace_lines: Vec::new(),
         });
     }
 
@@ -2312,7 +2414,9 @@ where
         reasoning_content: report.reasoning_content,
         engine_label,
         routing_receipt,
-        pending_approval: report.pending_approvals.into_iter().next(),
+        pending_approval: turn_meta
+            .pending_approval
+            .or_else(|| report.pending_approvals.into_iter().next()),
         warming_model_id: turn_meta.warming_model_id,
         warming_fallback_note: turn_meta.warming_fallback_note,
         clear_stale_delegation: turn_meta.clear_stale_delegation,
@@ -2322,6 +2426,8 @@ where
         acp_protocol_version: Some(report.protocol_version),
         generated_media: turn_meta.generated_media,
         cloud_vm_exec_used: turn_meta.cloud_vm_exec_used,
+        refreshed_plugin_secrets: turn_meta.refreshed_plugin_secrets,
+        plugin_trace_lines: turn_meta.plugin_trace_lines,
     })
 }
 
@@ -2554,6 +2660,7 @@ where
         cloud_quota: None,
         sandbox_endpoint: None,
         cloud_vm_context: None,
+        plugin_runtime: None,
     };
 
     let model_label_owned = model_label.to_string();
@@ -2673,6 +2780,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 .unwrap_or_else(|| "cw-general".to_string());
             let label_for_handoffs = label.clone();
             let cloud_ctx = req.cloud_vm_context.clone();
+            let mut plugin_rt = req.plugin_runtime.clone();
 
             return execute_bot_turn_via_pq_acp_with_backend(
                 &req,
@@ -2716,12 +2824,15 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                             eigna_uri,
                         } => {
                             let url = openai_chat_completions_url(base_url);
-                            execute_eigna_chat_with_warming_fallback(
+                            execute_eigna_chat_with_plugins_and_warming(
                                 model_id,
                                 eigna_uri.as_deref(),
                                 outbound_system,
                                 outbound_history,
                                 reasoning_effort,
+                                &from_bot_id,
+                                plugin_rt.as_mut(),
+                                cancel,
                                 |call_model_id, call_uri, call_payload, call_folded| {
                                     post_eigna_chat(
                                         &url,
@@ -2743,19 +2854,17 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                             ..
                         } => {
                             let url = openai_chat_completions_url(endpoint);
-                            let payload =
-                                build_openai_payload(model_id, outbound_system, outbound_history);
-                            let parsed =
-                                post_openai_compat(&url, api_key.as_deref(), None, &payload)?;
-                            AcpBotTurnOutput {
-                                thought_chunks: parsed
-                                    .reasoning_content
-                                    .as_deref()
-                                    .map(|rc| split_acp_stream_chunks(rc, 240))
-                                    .unwrap_or_default(),
-                                message_chunks: split_acp_stream_chunks(&parsed.content, 240),
-                                ..Default::default()
-                            }
+                            execute_openai_compat_with_plugins(
+                                model_id,
+                                outbound_system,
+                                outbound_history,
+                                &from_bot_id,
+                                plugin_rt.as_mut(),
+                                cancel,
+                                |call_payload| {
+                                    post_openai_compat(&url, api_key.as_deref(), None, call_payload)
+                                },
+                            )?
                         }
                         ExecutionTarget::Anthropic {
                             endpoint,
@@ -2927,6 +3036,8 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
             acp_protocol_version: None,
             generated_media: None,
             cloud_vm_exec_used: false,
+            refreshed_plugin_secrets: Vec::new(),
+            plugin_trace_lines: Vec::new(),
         });
     }
 
@@ -2962,6 +3073,8 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
             acp_protocol_version: None,
             generated_media: None,
             cloud_vm_exec_used: false,
+            refreshed_plugin_secrets: Vec::new(),
+            plugin_trace_lines: Vec::new(),
         }),
         ExecutionTarget::LocalPrivacyBlocked { reason } => Ok(ChatExecutionResult {
             reply: reason,
@@ -2978,6 +3091,8 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
             acp_protocol_version: None,
             generated_media: None,
             cloud_vm_exec_used: false,
+            refreshed_plugin_secrets: Vec::new(),
+            plugin_trace_lines: Vec::new(),
         }),
         ExecutionTarget::MarketsMcp { endpoint } => {
             let prompt = req
@@ -3003,6 +3118,8 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 acp_protocol_version: None,
                 generated_media: None,
                 cloud_vm_exec_used: false,
+                refreshed_plugin_secrets: Vec::new(),
+                plugin_trace_lines: Vec::new(),
             })
         }
         ExecutionTarget::EignaApi { .. }
@@ -3041,6 +3158,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 cloud_quota: req.cloud_quota.clone(),
                 sandbox_endpoint: req.sandbox_endpoint.clone(),
                 cloud_vm_context: req.cloud_vm_context.clone(),
+                plugin_runtime: req.plugin_runtime.clone(),
             };
             if let Some(acp_outcome) =
                 try_run_local_cli_via_acp(kind, &cli_label, model_id.as_deref(), &acp_req)
@@ -3074,6 +3192,8 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 acp_protocol_version: None,
                 generated_media: None,
                 cloud_vm_exec_used: false,
+                refreshed_plugin_secrets: Vec::new(),
+                plugin_trace_lines: Vec::new(),
             })
         }
         ExecutionTarget::AcpSession {
@@ -3125,6 +3245,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 cloud_quota: req.cloud_quota,
                 sandbox_endpoint: req.sandbox_endpoint,
                 cloud_vm_context: req.cloud_vm_context,
+                plugin_runtime: req.plugin_runtime,
             };
             execute_chat_via_acp(&acp_req, &session_cfg, &mut transport, &mut policy)
         }
@@ -3474,9 +3595,481 @@ where
     })
 }
 
+/// Maximum tool-calling rounds per Bot turn before forcing a final natural-language summary.
+pub const MAX_PLUGIN_TOOL_ROUNDS: usize = 6;
+
+fn is_tools_unsupported_http_error(err: &str) -> bool {
+    err.starts_with("HTTP 400:") || err.starts_with("HTTP 422:")
+}
+
+fn build_plugin_messages_array(
+    outbound_system: Option<&str>,
+    outbound_history: &[ChatMessage],
+) -> Vec<Value> {
+    let mut messages = Vec::new();
+    let plugin_hint = "Connected workspace plugins are available as function tools. Use them to inspect real data or create drafts; never fabricate inbox or API contents, and never attempt unauthorized external sends.";
+    let combined_sys = match outbound_system.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sys) => format!("{sys}\n\n{plugin_hint}"),
+        None => plugin_hint.to_string(),
+    };
+    messages.push(json!({ "role": "system", "content": combined_sys }));
+    for msg in outbound_history
+        .iter()
+        .rev()
+        .take(24)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let role = match msg.role.as_str() {
+            "user" => "user",
+            "assistant" => "assistant",
+            _ => continue,
+        };
+        if !msg.content.trim().is_empty() {
+            messages.push(json!({ "role": role, "content": msg.content }));
+        }
+    }
+    messages
+}
+
+fn format_reasoning_with_plugin_traces(
+    model_reasoning: Option<String>,
+    trace_lines: &[String],
+) -> Option<String> {
+    if trace_lines.is_empty() {
+        return model_reasoning;
+    }
+    let trace_block = format!(
+        "Plugin tools executed:\n{}",
+        trace_lines
+            .iter()
+            .map(|l| format!("- {l}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    match model_reasoning
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(rc) => Some(format!("{trace_block}\n\n{rc}")),
+        None => Some(trace_block),
+    }
+}
+
+fn serialize_assistant_tool_calls_message(reply: &str, tool_calls: &[OpenAiToolCall]) -> Value {
+    let tc_json: Vec<Value> = tool_calls
+        .iter()
+        .map(|tc| {
+            json!({
+                "id": tc.id,
+                "type": "function",
+                "function": {
+                    "name": tc.name,
+                    "arguments": tc.arguments,
+                }
+            })
+        })
+        .collect();
+    let mut msg = json!({
+        "role": "assistant",
+        "tool_calls": tc_json,
+    });
+    if reply.trim().is_empty() {
+        msg["content"] = Value::Null;
+    } else {
+        msg["content"] = Value::String(reply.to_string());
+    }
+    msg
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_plugin_tool_calls_round(
+    plugin_rt: &mut PluginToolRuntimeSnapshot,
+    bot_id: &str,
+    tool_calls: &[OpenAiToolCall],
+    messages: &mut Vec<Value>,
+    tool_events: &mut Vec<AcpBotToolEvent>,
+    trace_lines: &mut Vec<String>,
+    refreshed_secrets: &mut Vec<(String, PluginSecretRecord)>,
+    pending_approval: &mut Option<ApprovalItem>,
+) {
+    for tc in tool_calls {
+        let outcome = plugin_rt.execute_tool(&tc.name, &tc.arguments, bot_id);
+        match outcome {
+            Ok(PluginToolOutcome::Executed {
+                plugin_label,
+                trace_line,
+                result_json,
+                refreshed_secret,
+            }) => {
+                if let Some(refreshed) = refreshed_secret {
+                    refreshed_secrets.retain(|(k, _)| k != &refreshed.0);
+                    refreshed_secrets.push(refreshed);
+                }
+                trace_lines.push(trace_line.clone());
+                tool_events.push(AcpBotToolEvent {
+                    tool_call_id: tc.id.clone(),
+                    title: format!("{plugin_label}: {}", tc.name),
+                    kind: Some("plugin".to_string()),
+                    raw_input: serde_json::from_str::<Value>(&tc.arguments).ok(),
+                    locations: Vec::new(),
+                    output_text: Some(trace_line),
+                    final_status: "completed".to_string(),
+                });
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": result_json,
+                }));
+            }
+            Ok(PluginToolOutcome::RequiresApproval {
+                approval,
+                trace_line,
+                notice,
+            }) => {
+                trace_lines.push(trace_line.clone());
+                tool_events.push(AcpBotToolEvent {
+                    tool_call_id: tc.id.clone(),
+                    title: format!("Safety gate: {}", tc.name),
+                    kind: Some("approval".to_string()),
+                    raw_input: serde_json::from_str::<Value>(&tc.arguments).ok(),
+                    locations: Vec::new(),
+                    output_text: Some(notice.clone()),
+                    final_status: "failed".to_string(),
+                });
+                if pending_approval.is_none() {
+                    *pending_approval = Some(approval);
+                }
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": json!({
+                        "status": "approval_required",
+                        "message": notice,
+                    }).to_string(),
+                }));
+            }
+            Err(err) => {
+                let err_trace = format!("Plugin · {} -> error: {err}", tc.name);
+                trace_lines.push(err_trace.clone());
+                tool_events.push(AcpBotToolEvent {
+                    tool_call_id: tc.id.clone(),
+                    title: format!("Plugin error: {}", tc.name),
+                    kind: Some("plugin".to_string()),
+                    raw_input: serde_json::from_str::<Value>(&tc.arguments).ok(),
+                    locations: Vec::new(),
+                    output_text: Some(err.clone()),
+                    final_status: "failed".to_string(),
+                });
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": json!({ "error": err }).to_string(),
+                }));
+            }
+        }
+    }
+}
+
+/// Calls an Eigna API model with connected plugin function tools (up to 6 rounds),
+/// preserving `503 serving_warming` -> `eigna-base` fallback AND gracefully retrying once
+/// without `tools` if a narrow model rejects tool schemas with HTTP `400`/`422`.
+#[allow(clippy::too_many_arguments)]
+fn execute_eigna_chat_with_plugins_and_warming<F>(
+    model_id: &str,
+    eigna_uri: Option<&str>,
+    outbound_system: Option<&str>,
+    outbound_history: &[ChatMessage],
+    reasoning_effort: ReasoningEffort,
+    bot_id: &str,
+    plugin_rt: Option<&mut PluginToolRuntimeSnapshot>,
+    cancel: &AtomicBool,
+    mut post_fn: F,
+) -> Result<AcpBotTurnOutput, String>
+where
+    F: FnMut(&str, Option<&str>, &Value, Option<&Value>) -> Result<EignaChatPostOutcome, String>,
+{
+    let Some(rt) = plugin_rt else {
+        return execute_eigna_chat_with_warming_fallback(
+            model_id,
+            eigna_uri,
+            outbound_system,
+            outbound_history,
+            reasoning_effort,
+            post_fn,
+        );
+    };
+    let tool_schemas = rt.openai_tool_schemas();
+    if tool_schemas.is_empty() {
+        return execute_eigna_chat_with_warming_fallback(
+            model_id,
+            eigna_uri,
+            outbound_system,
+            outbound_history,
+            reasoning_effort,
+            post_fn,
+        );
+    }
+
+    let mut active_model = model_id.to_string();
+    let mut active_uri = eigna_uri.map(str::to_string);
+    let mut warming_model_id: Option<String> = None;
+    let mut warming_fallback_note: Option<String> = None;
+    let mut engine_label_override: Option<String> = None;
+    let mut clear_stale_delegation = false;
+
+    let mut messages = build_plugin_messages_array(outbound_system, outbound_history);
+    let mut tool_events = Vec::new();
+    let mut trace_lines = Vec::new();
+    let mut refreshed_secrets = Vec::new();
+    let mut pending_approval: Option<ApprovalItem> = None;
+    let mut include_tools = true;
+
+    for round in 0..=MAX_PLUGIN_TOOL_ROUNDS {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Stopped by user.".into());
+        }
+        let clamped = clamp_effort_for(reasoning_effort, EngineKind::Eigna, &active_model);
+        let mut payload = json!({
+            "model": active_model,
+            "messages": messages,
+            "reasoning_effort": clamped.wire_value(),
+            "stream": false,
+        });
+        if include_tools && round < MAX_PLUGIN_TOOL_ROUNDS {
+            payload["tools"] = Value::Array(tool_schemas.clone());
+            payload["tool_choice"] = Value::String("auto".into());
+        }
+
+        let call_res = post_fn(&active_model, active_uri.as_deref(), &payload, None);
+        let mut outcome = match call_res {
+            Ok(o) => o,
+            Err(err) if round == 0 && include_tools && is_tools_unsupported_http_error(&err) => {
+                // Graceful fallback when an upstream model rejects OpenAI `tools` with 400/422.
+                include_tools = false;
+                let mut plain_payload = json!({
+                    "model": active_model,
+                    "messages": messages,
+                    "reasoning_effort": clamped.wire_value(),
+                    "stream": false,
+                });
+                let _ = &mut plain_payload;
+                post_fn(&active_model, active_uri.as_deref(), &plain_payload, None)?
+            }
+            Err(err) => return Err(err),
+        };
+        clear_stale_delegation |= outcome.cleared_stale_delegation;
+
+        // Handle 503 serving_warming transparently on round 0 by falling back to Eigna Base.
+        if outcome.model_warming {
+            if active_model.eq_ignore_ascii_case(DEFAULT_EIGNA_MODEL_ID) {
+                return Err(
+                    "Eigna Base is temporarily starting up. Please retry in a moment.".into(),
+                );
+            }
+            warming_model_id = Some(active_model.clone());
+            warming_fallback_note = Some(format_warming_fallback_note(&active_model));
+            engine_label_override = Some(format!("Eigna Base · {active_model} waking"));
+            active_model = DEFAULT_EIGNA_MODEL_ID.to_string();
+            active_uri = Some("eigna://base/eigna-base".to_string());
+            let fb_clamped = clamp_effort_for(reasoning_effort, EngineKind::Eigna, &active_model);
+            let mut fb_payload = json!({
+                "model": active_model,
+                "messages": messages,
+                "reasoning_effort": fb_clamped.wire_value(),
+                "stream": false,
+            });
+            if include_tools && round < MAX_PLUGIN_TOOL_ROUNDS {
+                fb_payload["tools"] = Value::Array(tool_schemas.clone());
+                fb_payload["tool_choice"] = Value::String("auto".into());
+            }
+            outcome = match post_fn(&active_model, active_uri.as_deref(), &fb_payload, None) {
+                Ok(o) => o,
+                Err(err) if include_tools && is_tools_unsupported_http_error(&err) => {
+                    include_tools = false;
+                    let plain_fb = json!({
+                        "model": active_model,
+                        "messages": messages,
+                        "reasoning_effort": fb_clamped.wire_value(),
+                        "stream": false,
+                    });
+                    post_fn(&active_model, active_uri.as_deref(), &plain_fb, None)?
+                }
+                Err(err) => return Err(err),
+            };
+            clear_stale_delegation |= outcome.cleared_stale_delegation;
+            if outcome.model_warming {
+                return Err(format!(
+                    "{model_id} is waking up in the background and Eigna Base is temporarily busy. Please retry in a moment."
+                ));
+            }
+        }
+
+        if outcome.tool_calls.is_empty() || round == MAX_PLUGIN_TOOL_ROUNDS {
+            let final_reasoning =
+                format_reasoning_with_plugin_traces(outcome.reasoning_content, &trace_lines);
+            let final_reply = if outcome.reply.trim().is_empty() && !trace_lines.is_empty() {
+                format!("Completed plugin actions:\n{}", trace_lines.join("\n"))
+            } else {
+                outcome.reply
+            };
+            return Ok(AcpBotTurnOutput {
+                thought_chunks: final_reasoning
+                    .as_deref()
+                    .map(|rc| split_acp_stream_chunks(rc, 240))
+                    .unwrap_or_default(),
+                message_chunks: split_acp_stream_chunks(&final_reply, 240),
+                tool_events,
+                warming_model_id,
+                warming_fallback_note,
+                clear_stale_delegation,
+                engine_label_override,
+                pending_approval,
+                refreshed_plugin_secrets: refreshed_secrets,
+                plugin_trace_lines: trace_lines,
+                ..Default::default()
+            });
+        }
+
+        messages.push(serialize_assistant_tool_calls_message(
+            &outcome.reply,
+            &outcome.tool_calls,
+        ));
+        run_plugin_tool_calls_round(
+            rt,
+            bot_id,
+            &outcome.tool_calls,
+            &mut messages,
+            &mut tool_events,
+            &mut trace_lines,
+            &mut refreshed_secrets,
+            &mut pending_approval,
+        );
+    }
+
+    unreachable!("loop returns at round == MAX_PLUGIN_TOOL_ROUNDS")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_openai_compat_with_plugins<F>(
+    model_id: &str,
+    outbound_system: Option<&str>,
+    outbound_history: &[ChatMessage],
+    bot_id: &str,
+    plugin_rt: Option<&mut PluginToolRuntimeSnapshot>,
+    cancel: &AtomicBool,
+    mut post_fn: F,
+) -> Result<AcpBotTurnOutput, String>
+where
+    F: FnMut(&Value) -> Result<ParsedChatReply, String>,
+{
+    let Some(rt) = plugin_rt else {
+        let payload = build_openai_payload(model_id, outbound_system, outbound_history);
+        let parsed = post_fn(&payload)?;
+        return Ok(AcpBotTurnOutput {
+            thought_chunks: parsed
+                .reasoning_content
+                .as_deref()
+                .map(|rc| split_acp_stream_chunks(rc, 240))
+                .unwrap_or_default(),
+            message_chunks: split_acp_stream_chunks(&parsed.content, 240),
+            ..Default::default()
+        });
+    };
+    let tool_schemas = rt.openai_tool_schemas();
+    if tool_schemas.is_empty() {
+        let payload = build_openai_payload(model_id, outbound_system, outbound_history);
+        let parsed = post_fn(&payload)?;
+        return Ok(AcpBotTurnOutput {
+            thought_chunks: parsed
+                .reasoning_content
+                .as_deref()
+                .map(|rc| split_acp_stream_chunks(rc, 240))
+                .unwrap_or_default(),
+            message_chunks: split_acp_stream_chunks(&parsed.content, 240),
+            ..Default::default()
+        });
+    }
+
+    let mut messages = build_plugin_messages_array(outbound_system, outbound_history);
+    let mut tool_events = Vec::new();
+    let mut trace_lines = Vec::new();
+    let mut refreshed_secrets = Vec::new();
+    let mut pending_approval: Option<ApprovalItem> = None;
+    let mut include_tools = true;
+
+    for round in 0..=MAX_PLUGIN_TOOL_ROUNDS {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Stopped by user.".into());
+        }
+        let mut payload = json!({
+            "model": model_id,
+            "messages": messages,
+            "stream": false,
+        });
+        if include_tools && round < MAX_PLUGIN_TOOL_ROUNDS {
+            payload["tools"] = Value::Array(tool_schemas.clone());
+            payload["tool_choice"] = Value::String("auto".into());
+        }
+        let parsed = match post_fn(&payload) {
+            Ok(p) => p,
+            Err(err) if round == 0 && include_tools && is_tools_unsupported_http_error(&err) => {
+                include_tools = false;
+                let plain = json!({
+                    "model": model_id,
+                    "messages": messages,
+                    "stream": false,
+                });
+                post_fn(&plain)?
+            }
+            Err(err) => return Err(err),
+        };
+        if parsed.tool_calls.is_empty() || round == MAX_PLUGIN_TOOL_ROUNDS {
+            let final_reasoning =
+                format_reasoning_with_plugin_traces(parsed.reasoning_content, &trace_lines);
+            let final_reply = if parsed.content.trim().is_empty() && !trace_lines.is_empty() {
+                format!("Completed plugin actions:\n{}", trace_lines.join("\n"))
+            } else {
+                parsed.content
+            };
+            return Ok(AcpBotTurnOutput {
+                thought_chunks: final_reasoning
+                    .as_deref()
+                    .map(|rc| split_acp_stream_chunks(rc, 240))
+                    .unwrap_or_default(),
+                message_chunks: split_acp_stream_chunks(&final_reply, 240),
+                tool_events,
+                pending_approval,
+                refreshed_plugin_secrets: refreshed_secrets,
+                plugin_trace_lines: trace_lines,
+                ..Default::default()
+            });
+        }
+        messages.push(serialize_assistant_tool_calls_message(
+            &parsed.content,
+            &parsed.tool_calls,
+        ));
+        run_plugin_tool_calls_round(
+            rt,
+            bot_id,
+            &parsed.tool_calls,
+            &mut messages,
+            &mut tool_events,
+            &mut trace_lines,
+            &mut refreshed_secrets,
+            &mut pending_approval,
+        );
+    }
+
+    unreachable!("loop returns at round == MAX_PLUGIN_TOOL_ROUNDS")
+}
+
 struct EignaChatPostOutcome {
     reply: String,
     reasoning_content: Option<String>,
+    tool_calls: Vec<OpenAiToolCall>,
     model_warming: bool,
     cleared_stale_delegation: bool,
 }
@@ -3608,6 +4201,7 @@ fn post_eigna_chat(
         return Ok(EignaChatPostOutcome {
             reply: String::new(),
             reasoning_content: None,
+            tool_calls: Vec::new(),
             model_warming: true,
             cleared_stale_delegation,
         });
@@ -3623,6 +4217,7 @@ fn post_eigna_chat(
                     return Ok(EignaChatPostOutcome {
                         reply: String::new(),
                         reasoning_content: None,
+                        tool_calls: Vec::new(),
                         model_warming: true,
                         cleared_stale_delegation,
                     });
@@ -3644,6 +4239,7 @@ fn post_eigna_chat(
     Ok(EignaChatPostOutcome {
         reply: parsed.content,
         reasoning_content: parsed.reasoning_content,
+        tool_calls: parsed.tool_calls,
         model_warming: false,
         cleared_stale_delegation,
     })
@@ -5418,6 +6014,7 @@ mod tests {
             cloud_quota: None,
             sandbox_endpoint: None,
             cloud_vm_context: None,
+            plugin_runtime: None,
         })
         .unwrap();
         assert!(res.reply.contains("Harnesses"));
@@ -5484,6 +6081,7 @@ mod tests {
                 cloud_quota: None,
                 sandbox_endpoint: None,
                 cloud_vm_context: None,
+                plugin_runtime: None,
             })
             .unwrap_err();
             assert!(
@@ -5752,6 +6350,7 @@ mod tests {
             cloud_quota: None,
             sandbox_endpoint: None,
             cloud_vm_context: None,
+            plugin_runtime: None,
         })
         .unwrap();
         assert_eq!(blocked_phi.engine_label, "Local Privacy Shield");
@@ -5796,6 +6395,7 @@ mod tests {
             cloud_quota: None,
             sandbox_endpoint: None,
             cloud_vm_context: None,
+            plugin_runtime: None,
         })
         .unwrap();
         assert_eq!(blocked_wipe.engine_label, "Local Privacy Shield");
@@ -5974,6 +6574,7 @@ mod tests {
             cloud_quota: None,
             sandbox_endpoint: None,
             cloud_vm_context: None,
+            plugin_runtime: None,
         };
         let err = execute_chat_via_acp(&blocked_req, &ext_cfg, &mut blocked_transport, &mut policy)
             .unwrap_err();
@@ -6025,6 +6626,7 @@ mod tests {
             cloud_quota: None,
             sandbox_endpoint: None,
             cloud_vm_context: None,
+            plugin_runtime: None,
         };
         let ext_res =
             execute_chat_via_acp(&ext_req, &ext_cfg, &mut ext_transport, &mut policy).unwrap();
@@ -6121,6 +6723,7 @@ mod tests {
             cloud_quota: None,
             sandbox_endpoint: None,
             cloud_vm_context: None,
+            plugin_runtime: None,
         };
         let int_res =
             execute_chat_via_acp(&int_req, &int_cfg, &mut pq_transport, &mut policy).unwrap();
@@ -6159,6 +6762,7 @@ mod tests {
             cloud_quota: Some(QuotaState::for_plan(CloudPlanTier::FreeLocal)),
             sandbox_endpoint: Some(cloud_endpoint.clone()),
             cloud_vm_context: None,
+            plugin_runtime: None,
         })
         .unwrap_err();
         assert!(free_err.contains("Pro Cloud"));
@@ -6183,6 +6787,7 @@ mod tests {
             cloud_quota: Some(zero_pro),
             sandbox_endpoint: Some(cloud_endpoint.clone()),
             cloud_vm_context: None,
+            plugin_runtime: None,
         })
         .unwrap_err();
         assert!(zero_err.contains("$0.00"));
@@ -6206,6 +6811,7 @@ mod tests {
             cloud_quota: Some(funded_pro),
             sandbox_endpoint: Some(cloud_endpoint),
             cloud_vm_context: None,
+            plugin_runtime: None,
         })
         .unwrap();
         assert_eq!(
@@ -7283,6 +7889,7 @@ mod tests {
             cloud_quota: None,
             sandbox_endpoint: None,
             cloud_vm_context: None,
+            plugin_runtime: None,
         };
 
         let eigna_res =
@@ -7353,6 +7960,7 @@ mod tests {
             cloud_quota: None,
             sandbox_endpoint: None,
             cloud_vm_context: None,
+            plugin_runtime: None,
         };
         let ext_res =
             execute_bot_turn_via_pq_acp_with_backend(&ext_api_req, |input, sys, hist, _cancel| {
@@ -7435,6 +8043,7 @@ mod tests {
                     cloud_quota: None,
                     sandbox_endpoint: None,
                     cloud_vm_context: None,
+                    plugin_runtime: None,
                 },
                 policy,
             }
@@ -7691,6 +8300,7 @@ mod tests {
                 model_kind: Some("coding".into()),
                 model_id: Some("eigna-coding-v1".into()),
             }),
+            plugin_runtime: None,
         };
 
         let res = execute_cloud_vm_acp_turn_with_transport(&req, &transport, |_, _| {
@@ -7836,6 +8446,7 @@ mod tests {
             cloud_quota: None,
             sandbox_endpoint: None,
             cloud_vm_context: None,
+            plugin_runtime: None,
         };
 
         let result = execute_bot_turn_via_pq_acp_with_backend(
@@ -7859,6 +8470,7 @@ mod tests {
                             Ok(EignaChatPostOutcome {
                                 reply: String::new(),
                                 reasoning_content: None,
+                                tool_calls: Vec::new(),
                                 model_warming: true,
                                 cleared_stale_delegation: false,
                             })
@@ -7868,6 +8480,7 @@ mod tests {
                             Ok(EignaChatPostOutcome {
                                 reply: "Here is the concise mutual NDA summary.".into(),
                                 reasoning_content: None,
+                                tool_calls: Vec::new(),
                                 model_warming: false,
                                 cleared_stale_delegation: false,
                             })
@@ -7924,6 +8537,7 @@ mod tests {
                     Ok(EignaChatPostOutcome {
                         reply: String::new(),
                         reasoning_content: None,
+                        tool_calls: Vec::new(),
                         model_warming: true,
                         cleared_stale_delegation: false,
                     })
@@ -7999,6 +8613,327 @@ mod tests {
         assert_eq!(
             extract_media_error_message(r#"{"error":"unauthorized"}"#, 401),
             crate::api::EIGNA_SESSION_EXPIRED_MSG
+        );
+    }
+
+    #[test]
+    fn executes_multi_round_gmail_plugin_tool_calls_and_retries_cleanly_on_400_tools_rejected() {
+        use crate::plugin_runtime::PluginApiEndpoints;
+        use crate::plugins::builtin_plugin_catalog;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Spawn local mock Gmail API server (handles search, metadata, draft).
+        let gmail_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gmail_addr = gmail_listener.local_addr().unwrap();
+        let gmail_thread = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut s, _)) = gmail_listener.accept() else {
+                    break;
+                };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut hdr_end = None;
+                let mut clen = 0usize;
+                while let Ok(n) = s.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if hdr_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            hdr_end = Some(pos + 4);
+                            let h = String::from_utf8_lossy(&raw[..pos]);
+                            for line in h.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        clen = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(e) = hdr_end {
+                        if raw.len() >= e + clen {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw);
+                let first = text.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("GET");
+                let path = parts.next().unwrap_or("/");
+                let resp_body =
+                    if method == "GET" && path.starts_with("/gmail/v1/users/me/messages?q=") {
+                        json!({ "messages": [{ "id": "m-scw-9", "threadId": "t-9" }] }).to_string()
+                    } else if method == "GET" && path.contains("/messages/m-scw-9") {
+                        json!({
+                            "id": "m-scw-9",
+                            "threadId": "t-9",
+                            "snippet": "Scaleway startup credits ready for activation",
+                            "payload": {
+                                "headers": [
+                                    { "name": "From", "value": "startups@scaleway.com" },
+                                    { "name": "Subject", "value": "Scaleway Credits" },
+                                    { "name": "Date", "value": "Tue, 8 Dec 2026 12:00:00 +0100" }
+                                ]
+                            }
+                        })
+                        .to_string()
+                    } else if method == "POST" && path == "/gmail/v1/users/me/drafts" {
+                        json!({
+                            "id": "draft-scw-77",
+                            "message": { "id": "msg-77", "threadId": "t-9" }
+                        })
+                        .to_string()
+                    } else {
+                        json!({ "error": "unexpected" }).to_string()
+                    };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        // 2. Spawn local mock Eigna gateway performing 2 tool rounds + final summary.
+        let gw_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_calls = Arc::new(AtomicUsize::new(0));
+        let gw_calls_srv = Arc::clone(&gw_calls);
+        let gw_thread = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut s, _)) = gw_listener.accept() else {
+                    break;
+                };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 8192];
+                let mut hdr_end = None;
+                let mut clen = 0usize;
+                while let Ok(n) = s.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if hdr_end.is_none() {
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            hdr_end = Some(pos + 4);
+                            let h = String::from_utf8_lossy(&raw[..pos]);
+                            for line in h.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        clen = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(e) = hdr_end {
+                        if raw.len() >= e + clen {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&raw);
+                let (_, body) = text.split_once("\r\n\r\n").unwrap_or(("", ""));
+                let parsed: Value = serde_json::from_str(body).unwrap();
+                let step = gw_calls_srv.fetch_add(1, Ordering::SeqCst);
+                let resp_body = match step {
+                    0 => {
+                        assert!(parsed["tools"].as_array().is_some_and(|a| a.len() == 3));
+                        json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "call_search_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "gmail_search",
+                                            "arguments": r#"{"query":"from:scaleway","max_results":5}"#
+                                        }
+                                    }]
+                                }
+                            }]
+                        })
+                        .to_string()
+                    }
+                    1 => {
+                        assert!(body.contains("Scaleway Credits"));
+                        json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "call_draft_2",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "gmail_create_draft",
+                                            "arguments": r#"{"to":"startups@scaleway.com","subject":"Re: Scaleway Credits","body":"Thanks! Ready to activate.","thread_id":"t-9"}"#
+                                        }
+                                    }]
+                                }
+                            }]
+                        })
+                        .to_string()
+                    }
+                    _ => {
+                        assert!(body.contains("draft-scw-77"));
+                        json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "Found 1 Scaleway Credits email and created draft draft-scw-77 in Gmail."
+                                }
+                            }]
+                        })
+                        .to_string()
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.flush();
+            }
+        });
+
+        let mut dir = builtin_plugin_catalog();
+        dir.apps
+            .iter_mut()
+            .find(|a| a.slug == "gmail")
+            .unwrap()
+            .enabled = true;
+        let mut secrets = SecretStore::default();
+        secrets.set_plugin_secret(
+            "gmail",
+            PluginSecretRecord {
+                oauth_client_id: Some("cid".into()),
+                access_token: Some("ya29.valid".into()),
+                refresh_token: Some("1//ref".into()),
+                expires_at_epoch_secs: Some(i64::MAX / 2),
+                account_label: Some("alex@acme.example".into()),
+                ..Default::default()
+            },
+        );
+        let rt = PluginToolRuntimeSnapshot::from_app(&dir, &[], &secrets).with_endpoints(
+            PluginApiEndpoints {
+                gmail_api_base: format!("http://127.0.0.1:{}", gmail_addr.port()),
+                ..Default::default()
+            },
+        );
+
+        let res = execute_chat(ChatExecutionRequest {
+            target: ExecutionTarget::EignaApi {
+                base_url: format!("http://127.0.0.1:{}", gw_addr.port()),
+                api_key: Some("eigna_sk_mock".into()),
+                session_cookie: None,
+                delegation_token: None,
+                model_id: "eigna-base".into(),
+                eigna_uri: Some("eigna://base/eigna-base".into()),
+            },
+            system_prompt: Some("Check Gmail and draft replies.".into()),
+            history: vec![ChatMessage {
+                id: "u-1".into(),
+                role: "user".into(),
+                content: "Check Scaleway emails and draft a reply".into(),
+                timestamp: "Now".into(),
+                engine_label: None,
+                routing_receipt: None,
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
+                attached_image_paths: Vec::new(),
+                reply_to: None,
+            }],
+            cancel: Arc::new(AtomicBool::new(false)),
+            eigna_only_mode: false,
+            restore_token_map: Vec::new(),
+            routing_receipt: None,
+            reasoning_effort: ReasoningEffort::Low,
+            speed_tier: SpeedTier::Standard,
+            coworker_id: Some("cw-general".into()),
+            workspace_cwd: Some(".".into()),
+            plugin_mcp_servers: Vec::new(),
+            sandbox_mode: SandboxRuntimeMode::LocalFree,
+            cloud_quota: None,
+            sandbox_endpoint: None,
+            cloud_vm_context: None,
+            plugin_runtime: Some(rt.clone()),
+        })
+        .expect("multi-round Gmail tool loop must succeed");
+
+        assert_eq!(gw_calls.load(Ordering::SeqCst), 3);
+        assert!(res.reply.contains("draft-scw-77"));
+        assert_eq!(res.plugin_trace_lines.len(), 2);
+        assert!(res.plugin_trace_lines[0].contains("gmail_search"));
+        assert!(res.plugin_trace_lines[1].contains("gmail_create_draft"));
+        assert!(res
+            .reasoning_content
+            .as_deref()
+            .is_some_and(|r| r.contains("Plugin tools executed:")));
+        gmail_thread.join().unwrap();
+        gw_thread.join().unwrap();
+
+        // 3. Verify graceful retry WITHOUT `tools` when an upstream model returns HTTP 400.
+        let mut rt_fallback = rt;
+        let cancel = AtomicBool::new(false);
+        let mut saw_tools_flags = Vec::new();
+        let fallback_out = execute_eigna_chat_with_plugins_and_warming(
+            "eigna-narrow-v1",
+            None,
+            None,
+            &[ChatMessage {
+                id: "u-2".into(),
+                role: "user".into(),
+                content: "Hello".into(),
+                timestamp: "Now".into(),
+                engine_label: None,
+                routing_receipt: None,
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
+                attached_image_paths: Vec::new(),
+                reply_to: None,
+            }],
+            ReasoningEffort::Low,
+            "cw-general",
+            Some(&mut rt_fallback),
+            &cancel,
+            |_model, _uri, payload, _folded| {
+                let has_tools = payload.get("tools").is_some();
+                saw_tools_flags.push(has_tools);
+                if has_tools {
+                    Err("HTTP 400: tools parameter not supported by this model".into())
+                } else {
+                    Ok(EignaChatPostOutcome {
+                        reply: "Answered cleanly without tools.".into(),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        model_warming: false,
+                        cleared_stale_delegation: false,
+                    })
+                }
+            },
+        )
+        .expect("must gracefully retry without tools on HTTP 400");
+        assert_eq!(saw_tools_flags, vec![true, false]);
+        assert_eq!(
+            fallback_out.message_chunks.concat(),
+            "Answered cleanly without tools."
         );
     }
 }

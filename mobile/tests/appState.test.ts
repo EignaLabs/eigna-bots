@@ -180,7 +180,8 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
     expect(forged.nextState.coworkers.length).toBe(state.coworkers.length + 1);
 
     state = loadMorePlugins(state);
-    expect(state.plugins).toHaveLength(12);
+    expect(state.plugins).toHaveLength(5);
+    expect(state.plugins.every((p) => !p.connected && !p.enabled)).toBe(true);
 
     const brands = [
       "github",

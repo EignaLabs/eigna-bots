@@ -1,5 +1,182 @@
+use crate::mcp_client::McpToolDescriptor;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+
+/// Authentication mechanism used by a real Eigna Bots plugin.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PluginAuthKind {
+    OAuth2Pkce,
+    ApiToken,
+    McpHttp,
+}
+
+/// Static definition of a built-in native plugin with real executable tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinPluginSpec {
+    pub slug: &'static str,
+    pub name: &'static str,
+    pub description: &'static str,
+    pub category: &'static str,
+    pub auth_kind: PluginAuthKind,
+    pub tool_names: &'static [&'static str],
+    pub token_placeholder: &'static str,
+    pub token_hint: &'static str,
+}
+
+pub const BUILTIN_PLUGINS: [BuiltinPluginSpec; 5] = [
+    BuiltinPluginSpec {
+        slug: "gmail",
+        name: "Gmail",
+        description: "Read inbox, search threads, inspect messages, and create ready-to-send Gmail drafts via Google OAuth2 PKCE.",
+        category: "communication",
+        auth_kind: PluginAuthKind::OAuth2Pkce,
+        tool_names: &["gmail_search", "gmail_read_message", "gmail_create_draft"],
+        token_placeholder: "",
+        token_hint: "Create a Desktop OAuth client in Google Cloud Console (APIs & Services > Credentials) with Gmail API enabled.",
+    },
+    BuiltinPluginSpec {
+        slug: "github",
+        name: "GitHub",
+        description: "Inspect repositories, issues, and pull requests via GitHub REST API.",
+        category: "developer",
+        auth_kind: PluginAuthKind::ApiToken,
+        tool_names: &["github_list_issues", "github_list_prs", "github_get_issue"],
+        token_placeholder: "ghp_... or github_pat_...",
+        token_hint: "Use a GitHub personal access token with read access to repositories, issues, and pull requests.",
+    },
+    BuiltinPluginSpec {
+        slug: "stripe",
+        name: "Stripe",
+        description: "Read customers and subscriptions via Stripe API.",
+        category: "finance",
+        auth_kind: PluginAuthKind::ApiToken,
+        tool_names: &["stripe_list_customers", "stripe_list_subscriptions"],
+        token_placeholder: "rk_live_... or sk_test_...",
+        token_hint: "Use a read-only Stripe restricted key (rk_live_... or rk_test_...).",
+    },
+    BuiltinPluginSpec {
+        slug: "slack",
+        name: "Slack",
+        description: "Read channels and recent messages via Slack Web API.",
+        category: "communication",
+        auth_kind: PluginAuthKind::ApiToken,
+        tool_names: &["slack_list_channels", "slack_read_channel"],
+        token_placeholder: "xoxb-...",
+        token_hint: "Use a Slack Bot token with channels:read and channels:history scopes.",
+    },
+    BuiltinPluginSpec {
+        slug: "linear",
+        name: "Linear",
+        description: "Query teams and issues via Linear GraphQL API.",
+        category: "developer",
+        auth_kind: PluginAuthKind::ApiToken,
+        tool_names: &["linear_list_issues"],
+        token_placeholder: "lin_api_...",
+        token_hint: "Create a personal API key in Linear (Settings > API).",
+    },
+];
+
+pub fn builtin_plugin_spec(slug: &str) -> Option<BuiltinPluginSpec> {
+    BUILTIN_PLUGINS
+        .iter()
+        .copied()
+        .find(|spec| spec.slug.eq_ignore_ascii_case(slug.trim()))
+}
+
+pub fn builtin_plugin_auth_kind(slug: &str) -> PluginAuthKind {
+    builtin_plugin_spec(slug)
+        .map(|s| s.auth_kind)
+        .unwrap_or(PluginAuthKind::ApiToken)
+}
+
+/// Builds the honest built-in plugin catalog with real tool counts and zero fake pagination.
+pub fn builtin_plugin_catalog() -> PluginDirectoryState {
+    let apps: Vec<DirectoryPluginApp> = BUILTIN_PLUGINS
+        .iter()
+        .map(|spec| DirectoryPluginApp {
+            slug: spec.slug.to_string(),
+            name: spec.name.to_string(),
+            description: spec.description.to_string(),
+            logo: None,
+            categories: vec![spec.category.to_string()],
+            action_count: spec.tool_names.len() as u32,
+            permission_count: Some(1),
+            scoped_action_count: Some(spec.tool_names.len() as u32),
+            enabled: false,
+        })
+        .collect();
+    let total = apps.len();
+    PluginDirectoryState {
+        apps,
+        total,
+        next_cursor: None,
+        query: String::new(),
+    }
+}
+
+/// Merges gateway-supplied org plugins into `dir` without duplicating existing slugs.
+pub fn merge_gateway_plugins(
+    dir: &mut PluginDirectoryState,
+    gateway_apps: Vec<DirectoryPluginApp>,
+) {
+    let mut seen: HashSet<String> = dir
+        .apps
+        .iter()
+        .map(|a| a.slug.to_ascii_lowercase())
+        .collect();
+    for app in gateway_apps {
+        if seen.insert(app.slug.to_ascii_lowercase()) {
+            dir.apps.push(app);
+        }
+    }
+    dir.total = dir.apps.len();
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+/// User-configured Streamable HTTP MCP plugin persisted in `state.pqc.json` (zero secrets).
+/// Optional bearer tokens live exclusively in `SecretStore::plugin_secrets` (`vault.pqc.json`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomMcpPlugin {
+    pub slug: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub endpoint_url: String,
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub discovered_tools: Vec<McpToolDescriptor>,
+    #[serde(default)]
+    pub last_checked: Option<String>,
+}
+
+/// Produces a stable, URL-safe plugin slug prefixed with `mcp-` for a custom MCP plugin.
+pub fn slugify_custom_mcp_name(name: &str) -> String {
+    let mut out = String::from("mcp-");
+    let mut prev_dash = true;
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.len() <= 4 {
+        "mcp-custom".to_string()
+    } else {
+        out.chars().take(40).collect()
+    }
+}
 
 /// Directory plugin entry returned by `GET /composio/apps`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

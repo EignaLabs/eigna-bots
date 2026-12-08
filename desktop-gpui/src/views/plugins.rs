@@ -1,16 +1,23 @@
 use crate::api::PluginItem;
 use crate::plugin_icons::{plugin_fallback_monogram, plugin_icon_for};
-use crate::plugins::{DirectoryPluginApp, PagedPluginsResponse};
+use crate::plugin_runtime::{
+    connected_plugins_count, plugin_connection_status, PluginConnectionStatus,
+};
+use crate::plugins::{
+    builtin_plugin_auth_kind, builtin_plugin_spec, DirectoryPluginApp, PluginAuthKind,
+};
 use crate::state::AppState;
+use crate::storage::SecretStore;
 use crate::theme::EignaBotsTheme;
 use crate::views::shell::EignaBotsShell;
-use gpui::{div, img, prelude::*, px, AnyElement, Context, FontWeight, ObjectFit, SharedString};
+use gpui::{
+    div, img, prelude::*, px, AnyElement, Context, FontWeight, MouseButton, ObjectFit, SharedString,
+};
 
-const FILTER_CHIPS: [(&str, &str); 5] = [
+const FILTER_CHIPS: [(&str, &str); 4] = [
     ("All", ""),
-    ("Developer", "developer"),
-    ("Productivity", "productivity"),
     ("Communication", "communication"),
+    ("Developer", "developer"),
     ("Finance", "finance"),
 ];
 
@@ -29,9 +36,18 @@ pub fn toggle_plugin_by_id(plugins: &mut [PluginItem], plugin_id: &str) -> Optio
     Some(format!("{} plugin {}", plugin.name, state_word))
 }
 
-/// Formats the paged plugin directory count header (`"{shown} of {total} plugins"`).
-pub fn format_plugin_directory_count(shown: usize, total: usize) -> String {
-    format!("{shown} of {total} plugins")
+/// Formats the honest plugin count summary header.
+pub fn format_plugin_directory_count(
+    builtin_count: usize,
+    custom_count: usize,
+    connected_count: usize,
+) -> String {
+    let custom_part = if custom_count == 1 {
+        "1 custom MCP".to_string()
+    } else {
+        format!("{custom_count} custom MCP")
+    };
+    format!("{builtin_count} built-in · {custom_part} · {connected_count} connected")
 }
 
 /// Filters directory plugins by case-insensitive substring match on name, description, or categories.
@@ -55,133 +71,27 @@ pub fn filter_directory_plugins<'a>(
         .collect()
 }
 
-/// Toggles enabled state of a directory plugin by slug and updates `state.status_banner`.
-pub fn toggle_directory_plugin_by_slug(state: &mut AppState, slug: &str) -> Option<String> {
+/// Toggles enabled state of a directory plugin ONLY when real credentials are present in PQ Vault.
+pub fn toggle_directory_plugin_by_slug(
+    state: &mut AppState,
+    secrets: &SecretStore,
+    slug: &str,
+) -> Option<String> {
+    if !secrets.has_plugin_credentials(slug) {
+        let msg = "Connect credentials first before enabling this plugin.".to_string();
+        state.status_banner = Some(msg.clone());
+        return Some(msg);
+    }
     let app = state
         .plugin_directory
         .apps
         .iter_mut()
         .find(|a| a.slug == slug)?;
     app.enabled = !app.enabled;
-    let state_word = if app.enabled { "enabled" } else { "disabled" };
+    let state_word = if app.enabled { "enabled" } else { "paused" };
     let msg = format!("{} plugin {}", app.name, state_word);
     state.status_banner = Some(msg.clone());
     Some(msg)
-}
-
-/// Offline fixture page 2 for pagination when no live server is attached.
-fn offline_second_page() -> PagedPluginsResponse {
-    PagedPluginsResponse {
-        apps: vec![
-            DirectoryPluginApp {
-                slug: "jira".into(),
-                name: "Jira".into(),
-                description: "Engineering tickets, boards and releases".into(),
-                logo: None,
-                categories: vec!["developer".into(), "productivity".into()],
-                action_count: 30,
-                permission_count: Some(3),
-                scoped_action_count: Some(30),
-                enabled: false,
-            },
-            DirectoryPluginApp {
-                slug: "hubspot".into(),
-                name: "HubSpot".into(),
-                description: "CRM accounts, contacts and deal pipeline".into(),
-                logo: None,
-                categories: vec!["communication".into(), "finance".into()],
-                action_count: 26,
-                permission_count: Some(3),
-                scoped_action_count: Some(26),
-                enabled: false,
-            },
-            DirectoryPluginApp {
-                slug: "stripe".into(),
-                name: "Stripe".into(),
-                description: "Invoices, refunds and subscription billing".into(),
-                logo: None,
-                categories: vec!["finance".into()],
-                action_count: 34,
-                permission_count: Some(3),
-                scoped_action_count: Some(34),
-                enabled: false,
-            },
-            DirectoryPluginApp {
-                slug: "figma".into(),
-                name: "Figma".into(),
-                description: "Design frames, tokens and comments".into(),
-                logo: None,
-                categories: vec!["productivity".into(), "developer".into()],
-                action_count: 16,
-                permission_count: Some(2),
-                scoped_action_count: Some(16),
-                enabled: false,
-            },
-            DirectoryPluginApp {
-                slug: "discord".into(),
-                name: "Discord".into(),
-                description: "Community channels, alerts and threads".into(),
-                logo: None,
-                categories: vec!["communication".into()],
-                action_count: 19,
-                permission_count: Some(2),
-                scoped_action_count: Some(19),
-                enabled: false,
-            },
-            DirectoryPluginApp {
-                slug: "postgres".into(),
-                name: "Postgres".into(),
-                description: "Read-only schema inspection and SQL queries".into(),
-                logo: None,
-                categories: vec!["developer".into(), "finance".into()],
-                action_count: 14,
-                permission_count: Some(2),
-                scoped_action_count: Some(14),
-                enabled: false,
-            },
-        ],
-        total: 12,
-        next_cursor: None,
-    }
-}
-
-/// Loads the next page of directory plugins using `GET /composio/apps?limit=...&cursor=...`
-/// when online, or appends the offline fixture page otherwise.
-pub fn load_more_plugins(state: &mut AppState) -> usize {
-    let Some(cursor) = state.plugin_directory.next_cursor.clone() else {
-        return 0;
-    };
-    let before = state.plugin_directory.apps.len();
-    let query_opt = if state.plugin_directory.query.trim().is_empty() {
-        None
-    } else {
-        Some(state.plugin_directory.query.as_str())
-    };
-
-    if state.health.ok {
-        match state.client.list_plugins_page(25, Some(&cursor), query_opt) {
-            Ok(page) => {
-                state.append_plugin_directory_page(page);
-            }
-            Err(err) => {
-                state.status_banner = Some(err);
-                return 0;
-            }
-        }
-    } else {
-        state.append_plugin_directory_page(offline_second_page());
-    }
-
-    let added = state.plugin_directory.apps.len().saturating_sub(before);
-    state.status_banner = Some(format!(
-        "Loaded {} more plugins ({}).",
-        added,
-        format_plugin_directory_count(
-            state.plugin_directory.apps.len(),
-            state.plugin_directory.total
-        )
-    ));
-    added
 }
 
 fn render_plugin_brand_tile(slug: &str, name: &str, theme: &EignaBotsTheme) -> AnyElement {
@@ -223,20 +133,13 @@ pub fn render_plugins(
     cx: &mut Context<EignaBotsShell>,
 ) -> AnyElement {
     let state = &shell.state;
+    let secrets = &shell.secrets;
     let filtered =
         filter_directory_plugins(&state.plugin_directory.apps, &state.plugin_directory.query);
-    let shown = filtered.len();
-    let total = state
-        .plugin_directory
-        .total
-        .max(state.plugin_directory.apps.len());
-    let enabled = state
-        .plugin_directory
-        .apps
-        .iter()
-        .filter(|a| a.enabled)
-        .count();
-    let has_more = state.plugin_directory.has_more();
+    let builtin_total = state.plugin_directory.apps.len();
+    let custom_total = state.custom_mcp_plugins.len();
+    let connected =
+        connected_plugins_count(&state.plugin_directory, &state.custom_mcp_plugins, secrets);
 
     let filter_pills: Vec<_> = FILTER_CHIPS
         .iter()
@@ -245,7 +148,7 @@ pub fn render_plugins(
             let active = state.plugin_directory.query.eq_ignore_ascii_case(query_val);
             let next_q = (*query_val).to_string();
             div()
-                .id(SharedString::from(format!("plugin-filter-{}", idx)))
+                .id(SharedString::from(format!("plugin-filter-{idx}")))
                 .px_3()
                 .py_1()
                 .rounded_full()
@@ -267,16 +170,182 @@ pub fn render_plugins(
     let cards: Vec<_> = filtered
         .into_iter()
         .map(|app| {
-            let slug = app.slug.clone();
-            let toggle_id = SharedString::from(format!("plugin-toggle-{}", app.slug));
-            let is_enabled = app.enabled;
+            let status = plugin_connection_status(app, secrets);
+            let status_pill = status.pill_label();
+            let (pill_bg, pill_ink) = match &status {
+                PluginConnectionStatus::Connected { enabled: true, .. } => {
+                    (theme.ok_bg, theme.ok_ink)
+                }
+                PluginConnectionStatus::Connected { enabled: false, .. } => {
+                    (theme.sunk, theme.soft)
+                }
+                PluginConnectionStatus::NeedsReconnect { .. } => (theme.warn_bg, theme.warn_ink),
+                PluginConnectionStatus::NotConnected => (theme.sunk, theme.muted),
+            };
+            let account_meta = match &status {
+                PluginConnectionStatus::Connected {
+                    account_label: Some(acc),
+                    ..
+                } => {
+                    if app.slug == "gmail" {
+                        Some(format!(
+                            "{acc} · Read-only + drafts (sending asks in Needs you)"
+                        ))
+                    } else {
+                        Some(format!("Signed in as {acc}"))
+                    }
+                }
+                PluginConnectionStatus::NeedsReconnect {
+                    account_label: Some(acc),
+                } => Some(format!("{acc} · Session expired, reconnect to refresh")),
+                _ => None,
+            };
+
+            let testing_this = state
+                .plugin_testing_slug
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&app.slug));
             let category_label = app
                 .categories
                 .first()
                 .cloned()
-                .unwrap_or_else(|| "company".into());
+                .unwrap_or_else(|| "plugin".into());
+
+            let slug_connect = app.slug.clone();
+            let slug_test = app.slug.clone();
+            let slug_toggle = app.slug.clone();
+            let slug_disconnect = app.slug.clone();
+
+            let actions_el: AnyElement = match &status {
+                PluginConnectionStatus::NotConnected => div()
+                    .id(SharedString::from(format!("plugin-connect-{}", app.slug)))
+                    .flex_shrink_0()
+                    .px_3p5()
+                    .py(px(6.0))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(theme.accent)
+                    .text_color(theme.accent_ink)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                        this.open_plugin_connect_modal(slug_connect.clone(), cx);
+                    }))
+                    .child("Connect")
+                    .into_any_element(),
+                PluginConnectionStatus::NeedsReconnect { .. } => div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("plugin-reconnect-{}", app.slug)))
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(theme.accent)
+                            .text_color(theme.accent_ink)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.open_plugin_connect_modal(slug_connect.clone(), cx);
+                            }))
+                            .child("Reconnect"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "plugin-disconnect-{}",
+                                app.slug
+                            )))
+                            .px_3()
+                            .py(px(6.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(theme.danger_bg)
+                            .text_color(theme.danger_ink)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.disconnect_builtin_plugin(slug_disconnect.clone(), cx);
+                            }))
+                            .child("Disconnect"),
+                    )
+                    .into_any_element(),
+                PluginConnectionStatus::Connected { enabled, .. } => {
+                    let is_enabled = *enabled;
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("plugin-test-{}", app.slug)))
+                                .px_2p5()
+                                .py(px(5.5))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.sunk)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.trigger_test_builtin_plugin(slug_test.clone(), cx);
+                                }))
+                                .child(if testing_this { "Testing…" } else { "Test" }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("plugin-toggle-{}", app.slug)))
+                                .px_2p5()
+                                .py(px(5.5))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if is_enabled { theme.ok_bg } else { theme.sunk })
+                                .border_1()
+                                .border_color(if is_enabled {
+                                    theme.ok_ink
+                                } else {
+                                    theme.line_strong
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_enabled { theme.ok_ink } else { theme.soft })
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.toggle_connected_builtin_plugin(slug_toggle.clone(), cx);
+                                }))
+                                .child(if is_enabled { "Disable" } else { "Enable" }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "plugin-disconnect-{}",
+                                    app.slug
+                                )))
+                                .px_2p5()
+                                .py(px(5.5))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.danger_bg)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.danger_ink)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.disconnect_builtin_plugin(slug_disconnect.clone(), cx);
+                                }))
+                                .child("Disconnect"),
+                        )
+                        .into_any_element()
+                }
+            };
 
             div()
+                .w_full()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -285,11 +354,15 @@ pub fn render_plugins(
                 .rounded_xl()
                 .bg(theme.surface)
                 .border_1()
-                .border_color(theme.line)
+                .border_color(if status.is_active() {
+                    theme.line_strong
+                } else {
+                    theme.line
+                })
                 .child(
                     div()
                         .flex()
-                        .items_center()
+                        .items_start()
                         .gap_3()
                         .flex_1()
                         .min_w_0()
@@ -298,19 +371,18 @@ pub fn render_plugins(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.0))
+                                .gap(px(4.0))
                                 .flex_1()
                                 .min_w_0()
                                 .child(
                                     div()
                                         .flex()
                                         .items_center()
-                                        .flex_wrap()
                                         .gap_2()
                                         .child(
                                             div()
                                                 .text_size(px(14.0))
-                                                .font_weight(FontWeight::MEDIUM)
+                                                .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme.ink)
                                                 .child(app.name.clone()),
                                         )
@@ -323,55 +395,227 @@ pub fn render_plugins(
                                                 .bg(theme.sunk)
                                                 .text_color(theme.soft)
                                                 .child(category_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.5))
+                                                .rounded_full()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .bg(pill_bg)
+                                                .text_color(pill_ink)
+                                                .child(status_pill),
                                         ),
                                 )
                                 .child(
                                     div()
                                         .text_size(px(12.5))
+                                        .line_height(px(17.5))
                                         .text_color(theme.soft)
                                         .child(app.description.clone()),
-                                ),
+                                )
+                                .when_some(account_meta, |el, meta| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .line_height(px(16.0))
+                                            .text_color(theme.muted)
+                                            .child(meta),
+                                    )
+                                }),
+                        ),
+                )
+                .child(actions_el)
+        })
+        .collect();
+
+    let custom_mcp_cards: Vec<_> = state
+        .custom_mcp_plugins
+        .iter()
+        .map(|mcp| {
+            let tool_count = mcp.discovered_tools.len();
+            let noun = if tool_count == 1 { "tool" } else { "tools" };
+            let pill = format!("Custom MCP · {tool_count} {noun}");
+            let tools_preview: String = mcp
+                .discovered_tools
+                .iter()
+                .take(4)
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let slug_test = mcp.slug.clone();
+            let slug_toggle = mcp.slug.clone();
+            let slug_remove = mcp.slug.clone();
+            let is_enabled = mcp.enabled;
+            let testing_this = state
+                .plugin_testing_slug
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(&mcp.slug));
+
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .p_3p5()
+                .rounded_xl()
+                .bg(theme.surface)
+                .border_1()
+                .border_color(if is_enabled {
+                    theme.line_strong
+                } else {
+                    theme.line
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap_3()
+                        .flex_1()
+                        .min_w_0()
+                        .child(render_plugin_brand_tile(&mcp.slug, &mcp.name, theme))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(14.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink)
+                                                .child(mcp.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.5))
+                                                .rounded_full()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .bg(if is_enabled {
+                                                    theme.ok_bg
+                                                } else {
+                                                    theme.sunk
+                                                })
+                                                .text_color(if is_enabled {
+                                                    theme.ok_ink
+                                                } else {
+                                                    theme.soft
+                                                })
+                                                .child(pill),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.soft)
+                                        .child(mcp.endpoint_url.clone()),
+                                )
+                                .when(!tools_preview.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.muted)
+                                            .child(format!("Tools: {tools_preview}")),
+                                    )
+                                }),
                         ),
                 )
                 .child(
                     div()
-                        .id(toggle_id)
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
                         .flex_shrink_0()
-                        .px_3()
-                        .py(px(6.0))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .border_1()
-                        .border_color(if is_enabled {
-                            theme.ok_ink
-                        } else {
-                            theme.line_strong
-                        })
-                        .bg(if is_enabled { theme.ok_bg } else { theme.sunk })
-                        .text_color(if is_enabled { theme.ok_ink } else { theme.soft })
-                        .on_click(cx.listener(move |this, _ev, _window, cx| {
-                            toggle_directory_plugin_by_slug(&mut this.state, &slug);
-                            this.persist_state();
-                            cx.notify();
-                        }))
-                        .child(if is_enabled { "Enabled" } else { "Enable" }),
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("mcp-test-{}", mcp.slug)))
+                                .px_2p5()
+                                .py(px(5.5))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.sunk)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.trigger_test_custom_mcp(slug_test.clone(), cx);
+                                }))
+                                .child(if testing_this { "Testing…" } else { "Test" }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("mcp-toggle-{}", mcp.slug)))
+                                .px_2p5()
+                                .py(px(5.5))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if is_enabled { theme.ok_bg } else { theme.sunk })
+                                .border_1()
+                                .border_color(if is_enabled {
+                                    theme.ok_ink
+                                } else {
+                                    theme.line_strong
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_enabled { theme.ok_ink } else { theme.soft })
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.toggle_custom_mcp_plugin(slug_toggle.clone(), cx);
+                                }))
+                                .child(if is_enabled { "Disable" } else { "Enable" }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("mcp-remove-{}", mcp.slug)))
+                                .px_2p5()
+                                .py(px(5.5))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.danger_bg)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.danger_ink)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.remove_custom_mcp_plugin(slug_remove.clone(), cx);
+                                }))
+                                .child("Remove"),
+                        ),
                 )
         })
         .collect();
+
+    let markets_badge = state
+        .markets_mcp_status
+        .clone()
+        .unwrap_or_else(|| "Not tested".into());
+    let markets_online = markets_badge.eq_ignore_ascii_case("online");
 
     div()
         .w_full()
         .flex()
         .flex_col()
         .gap_4()
+        // Header + `+ Add MCP Plugin` CTA
         .child(
             div()
                 .flex()
-                .items_end()
+                .items_center()
                 .justify_between()
-                .gap_4()
+                .flex_wrap()
+                .gap_3()
                 .child(
                     div()
                         .flex()
@@ -389,42 +633,101 @@ pub fn render_plugins(
                             div()
                                 .text_size(px(13.0))
                                 .text_color(theme.soft)
-                                .child(format!(
-                                    "{} · {} enabled",
-                                    format_plugin_directory_count(shown, total),
-                                    enabled
+                                .child(format_plugin_directory_count(
+                                    builtin_total,
+                                    custom_total,
+                                    connected,
                                 )),
                         ),
                 )
-                .when(!state.plugin_directory.query.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .id("plugin-clear-filter")
-                            .px_3()
-                            .py_1p5()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .bg(theme.sunk)
-                            .border_1()
-                            .border_color(theme.line)
-                            .text_xs()
-                            .text_color(theme.soft)
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.state.plugin_directory.query.clear();
-                                cx.notify();
-                            }))
-                            .child("Clear"),
-                    )
+                .child(
+                    div()
+                        .id("plugins-add-mcp-btn")
+                        .px_3p5()
+                        .py(px(7.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(theme.accent)
+                        .text_color(theme.accent_ink)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.open_add_mcp_modal(cx);
+                        }))
+                        .child("+ Add MCP Plugin"),
+                ),
+        )
+        // Category filter bar
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .children(filter_pills),
+        )
+        // Built-in real plugins list
+        .child(if cards.is_empty() {
+            div()
+                .p_5()
+                .rounded_xl()
+                .bg(theme.sunk)
+                .border_1()
+                .border_color(theme.line)
+                .text_size(px(13.0))
+                .text_color(theme.soft)
+                .child("No matching plugins.")
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .children(cards)
+                .into_any_element()
+        })
+        // Custom MCP Plugins section
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .pt_1()
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.ink)
+                        .child("Custom MCP Plugins"),
+                )
+                .child(if custom_mcp_cards.is_empty() {
+                    div()
+                        .p_3p5()
+                        .rounded_xl()
+                        .bg(theme.sunk)
+                        .border_1()
+                        .border_color(theme.line)
+                        .text_size(px(12.5))
+                        .text_color(theme.soft)
+                        .child("Add any Streamable HTTP MCP server to discover its tools and expose them to your Bots.")
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(custom_mcp_cards)
+                        .into_any_element()
                 }),
         )
-        // Local Markets MCP card with Eigna brand icon
+        // Local Markets MCP sidecar card
         .child(
             div()
                 .p_4()
                 .rounded_xl()
                 .bg(theme.surface)
                 .border_1()
-                .border_color(theme.line_strong)
+                .border_color(theme.line)
                 .flex()
                 .flex_col()
                 .gap_3()
@@ -456,7 +759,7 @@ pub fn render_plugins(
                                             div()
                                                 .text_size(px(12.5))
                                                 .text_color(theme.soft)
-                                                .child("Forecasts, risk checks, and trade drafts."),
+                                                .child("Local sidecar for forecasts, risk checks, and gated trade drafts."),
                                         ),
                                 ),
                         )
@@ -465,16 +768,19 @@ pub fn render_plugins(
                                 .px_2p5()
                                 .py(px(2.0))
                                 .rounded_full()
-                                .bg(theme.ok_bg)
+                                .bg(if markets_online {
+                                    theme.ok_bg
+                                } else {
+                                    theme.sunk
+                                })
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.ok_ink)
-                                .child(
-                                    state
-                                        .markets_mcp_status
-                                        .clone()
-                                        .unwrap_or_else(|| "Local".into()),
-                                ),
+                                .text_color(if markets_online {
+                                    theme.ok_ink
+                                } else {
+                                    theme.muted
+                                })
+                                .child(markets_badge),
                         ),
                 )
                 .child(
@@ -482,11 +788,7 @@ pub fn render_plugins(
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(shell.settings_markets_mcp_input.clone()),
-                        )
+                        .child(div().flex_1().child(shell.settings_markets_mcp_input.clone()))
                         .child(
                             div()
                                 .id("plugins-test-markets-mcp")
@@ -505,59 +807,435 @@ pub fn render_plugins(
                         ),
                 ),
         )
-        // Category filter bar
+        .into_any_element()
+}
+
+/// Renders the inline modal for connecting Gmail (Google OAuth2 PKCE) or an API-token plugin
+/// (GitHub, Stripe, Slack, Linear). All credentials are sealed strictly in PQ Vault (`0600`).
+pub fn render_plugin_connect_modal(
+    shell: &EignaBotsShell,
+    slug: &str,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let spec = builtin_plugin_spec(slug);
+    let display_name = spec.map(|s| s.name).unwrap_or(slug);
+    let hint = spec
+        .map(|s| s.token_hint)
+        .unwrap_or("Credentials are sealed locally in your post-quantum vault.");
+    let auth_kind = builtin_plugin_auth_kind(slug);
+    let busy = shell.state.plugin_connect_busy;
+    let status_text = shell.state.plugin_connect_status.clone();
+    let err_text = shell.state.plugin_connect_error.clone();
+    let slug_submit = slug.to_string();
+
+    div()
+        .id("plugin-connect-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(gpui::rgba(0x00000088))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _ev, _window, cx| {
+                this.close_plugin_connect_modal(cx);
+            }),
+        )
         .child(
             div()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap_2()
-                .children(filter_pills),
-        )
-        .child(if cards.is_empty() {
-            div()
+                .id("plugin-connect-card")
+                .w(px(460.0))
+                .max_w_full()
                 .p_5()
-                .rounded_xl()
-                .bg(theme.sunk)
+                .rounded(px(18.0))
+                .bg(theme.surface)
                 .border_1()
-                .border_color(theme.line)
-                .text_size(px(13.0))
-                .text_color(theme.soft)
-                .child("No matching plugins.")
-                .into_any_element()
-        } else {
-            div()
+                .border_color(theme.line_strong)
+                .shadow_lg()
                 .flex()
                 .flex_col()
-                .gap_2()
-                .children(cards)
-                .into_any_element()
-        })
-        // Load more
-        .when(has_more, |el| {
-            el.child(
-                div().w_full().flex().justify_center().pt_1().child(
+                .gap_3p5()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
                     div()
-                        .id("plugins-load-more-btn")
-                        .px_5()
-                        .py_2()
-                        .rounded_full()
-                        .cursor_pointer()
-                        .bg(theme.surface)
-                        .border_1()
-                        .border_color(theme.line_strong)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.ink)
-                        .hover(|s| s.bg(theme.sunk))
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            load_more_plugins(&mut this.state);
-                            cx.notify();
-                        }))
-                        .child("Load more"),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(render_plugin_brand_tile(slug, display_name, theme))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(16.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink)
+                                                .child(format!("Connect {display_name}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(theme.soft)
+                                                .child(if auth_kind == PluginAuthKind::OAuth2Pkce {
+                                                    "Google OAuth2 PKCE · Sealed in PQ Vault"
+                                                } else {
+                                                    "Live API verification · Sealed in PQ Vault"
+                                                }),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("plugin-connect-close")
+                                .px_2p5()
+                                .py_1()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.sunk)
+                                .text_xs()
+                                .text_color(theme.soft)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.close_plugin_connect_modal(cx);
+                                }))
+                                .child("Close"),
+                        ),
+                )
+                .when(auth_kind == PluginAuthKind::OAuth2Pkce, |el| {
+                    el.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(10.0))
+                            .bg(theme.ok_bg)
+                            .border_1()
+                            .border_color(theme.line)
+                            .text_size(px(12.0))
+                            .text_color(theme.ok_ink)
+                            .child("Safe scopes: gmail.readonly + gmail.compose. Bots can search, read, and create drafts, never send silently."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.ink)
+                                    .child("Google OAuth Client ID"),
+                            )
+                            .child(shell.plugin_oauth_client_id_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.ink)
+                                    .child("Google OAuth Client Secret (optional)"),
+                            )
+                            .child(shell.plugin_oauth_client_secret_input.clone()),
+                    )
+                })
+                .when(auth_kind == PluginAuthKind::ApiToken, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.ink)
+                                    .child(format!("{display_name} API Token")),
+                            )
+                            .child(shell.plugin_api_token_input.clone()),
+                    )
+                })
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(16.0))
+                        .text_color(theme.muted)
+                        .child(hint),
+                )
+                .when_some(status_text, |el, msg| {
+                    el.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(10.0))
+                            .bg(theme.info_bg)
+                            .text_xs()
+                            .text_color(theme.info_ink)
+                            .child(msg),
+                    )
+                })
+                .when_some(err_text, |el, msg| {
+                    el.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(10.0))
+                            .bg(theme.danger_bg)
+                            .text_xs()
+                            .text_color(theme.danger_ink)
+                            .child(msg),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .pt_1()
+                        .child(
+                            div()
+                                .id("plugin-connect-cancel")
+                                .px_3p5()
+                                .py_2()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.sunk)
+                                .border_1()
+                                .border_color(theme.line)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.soft)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.close_plugin_connect_modal(cx);
+                                }))
+                                .child("Cancel"),
+                        )
+                        .child(
+                            div()
+                                .id("plugin-connect-submit")
+                                .px_4()
+                                .py_2()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.accent)
+                                .text_color(theme.accent_ink)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    if !this.state.plugin_connect_busy {
+                                        this.submit_plugin_connect_modal(slug_submit.clone(), cx);
+                                    }
+                                }))
+                                .child(if busy {
+                                    if auth_kind == PluginAuthKind::OAuth2Pkce {
+                                        "Waiting for Google…"
+                                    } else {
+                                        "Verifying…"
+                                    }
+                                } else if auth_kind == PluginAuthKind::OAuth2Pkce {
+                                    "Connect with Google"
+                                } else {
+                                    "Connect & Test"
+                                }),
+                        ),
                 ),
-            )
-        })
+        )
+        .into_any_element()
+}
+
+/// Renders the modal for adding a real Streamable-HTTP Custom MCP Plugin (`tools/list` discovery).
+pub fn render_add_mcp_modal(
+    shell: &EignaBotsShell,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let busy = shell.state.add_mcp_busy;
+    let err_text = shell.state.add_mcp_error.clone();
+
+    div()
+        .id("add-mcp-backdrop")
+        .absolute()
+        .inset_0()
+        .bg(gpui::rgba(0x00000088))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _ev, _window, cx| {
+                this.close_add_mcp_modal(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("add-mcp-card")
+                .w(px(450.0))
+                .max_w_full()
+                .p_5()
+                .rounded(px(18.0))
+                .bg(theme.surface)
+                .border_1()
+                .border_color(theme.line_strong)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap_3p5()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(16.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink)
+                                        .child("Add MCP Plugin"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.soft)
+                                        .child("Discovers tools via Streamable HTTP JSON-RPC 2.0"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("add-mcp-close")
+                                .px_2p5()
+                                .py_1()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.sunk)
+                                .text_xs()
+                                .text_color(theme.soft)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.close_add_mcp_modal(cx);
+                                }))
+                                .child("Close"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .child("Plugin name"),
+                        )
+                        .child(shell.custom_mcp_name_input.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .child("MCP endpoint URL"),
+                        )
+                        .child(shell.custom_mcp_url_input.clone()),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .child("Bearer token (optional, sealed in PQ Vault)"),
+                        )
+                        .child(shell.custom_mcp_token_input.clone()),
+                )
+                .when_some(err_text, |el, msg| {
+                    el.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(10.0))
+                            .bg(theme.danger_bg)
+                            .text_xs()
+                            .text_color(theme.danger_ink)
+                            .child(msg),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap_2()
+                        .pt_1()
+                        .child(
+                            div()
+                                .id("add-mcp-cancel")
+                                .px_3p5()
+                                .py_2()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.sunk)
+                                .border_1()
+                                .border_color(theme.line)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.soft)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.close_add_mcp_modal(cx);
+                                }))
+                                .child("Cancel"),
+                        )
+                        .child(
+                            div()
+                                .id("add-mcp-submit")
+                                .px_4()
+                                .py_2()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.accent)
+                                .text_color(theme.accent_ink)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    if !this.state.add_mcp_busy {
+                                        this.submit_add_mcp_modal(cx);
+                                    }
+                                }))
+                                .child(if busy { "Discovering…" } else { "Test & Add" }),
+                        ),
+                ),
+        )
         .into_any_element()
 }
 
@@ -565,6 +1243,7 @@ pub fn render_plugins(
 mod tests {
     use super::*;
     use crate::state::AppState;
+    use crate::storage::PluginSecretRecord;
 
     fn sample_plugins() -> Vec<PluginItem> {
         vec![
@@ -602,33 +1281,54 @@ mod tests {
     }
 
     #[test]
-    fn toggle_unknown_plugin_returns_none() {
-        let mut plugins = sample_plugins();
-        assert_eq!(toggle_plugin_by_id(&mut plugins, "plg-missing"), None);
-        assert_eq!(enabled_plugins_count(&plugins), 1);
-    }
-
-    #[test]
-    fn directory_pagination_count_and_filtering_work() {
+    fn honest_plugin_directory_refuses_enabling_without_real_credentials() {
         let mut state = AppState::bootstrap();
+        let mut secrets = SecretStore::default();
+
+        // Five real built-in plugins, zero fake page 2, zero connected initially.
+        assert_eq!(state.plugin_directory.apps.len(), 5);
+        assert!(!state.plugin_directory.has_more());
         assert_eq!(
-            format_plugin_directory_count(
-                state.plugin_directory.apps.len(),
-                state.plugin_directory.total
-            ),
-            "6 of 12 plugins"
+            format_plugin_directory_count(5, 0, 0),
+            "5 built-in · 0 custom MCP · 0 connected"
         );
-        assert!(state.plugin_directory.has_more());
 
         let dev_only = filter_directory_plugins(&state.plugin_directory.apps, "developer");
-        assert_eq!(dev_only.len(), 2);
+        assert_eq!(dev_only.len(), 2); // GitHub + Linear
 
-        let added = load_more_plugins(&mut state);
-        assert_eq!(added, 6);
-        assert_eq!(state.plugin_directory.apps.len(), 12);
-        assert!(!state.plugin_directory.has_more());
+        // Cannot toggle Gmail on without credentials in PQ Vault.
+        let refused = toggle_directory_plugin_by_slug(&mut state, &secrets, "gmail").unwrap();
+        assert!(refused.contains("Connect credentials"));
+        assert!(
+            !state
+                .plugin_directory
+                .apps
+                .iter()
+                .find(|a| a.slug == "gmail")
+                .unwrap()
+                .enabled
+        );
 
-        let msg = toggle_directory_plugin_by_slug(&mut state, "stripe");
-        assert_eq!(msg.as_deref(), Some("Stripe plugin enabled"));
+        // Once sealed in PQ Vault, Gmail can be toggled cleanly.
+        secrets.set_plugin_secret(
+            "gmail",
+            PluginSecretRecord {
+                access_token: Some("ya29.test".into()),
+                refresh_token: Some("1//ref".into()),
+                account_label: Some("alex@acme.example".into()),
+                ..Default::default()
+            },
+        );
+        let toggled = toggle_directory_plugin_by_slug(&mut state, &secrets, "gmail").unwrap();
+        assert_eq!(toggled, "Gmail plugin enabled");
+        assert!(
+            state
+                .plugin_directory
+                .apps
+                .iter()
+                .find(|a| a.slug == "gmail")
+                .unwrap()
+                .enabled
+        );
     }
 }

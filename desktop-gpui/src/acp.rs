@@ -17,6 +17,7 @@ use crate::local_detect::enriched_path_env;
 use crate::mcp_client::is_capital_mutating_tool_name;
 use crate::pq_vault::{PQ_KEM_ALG, PQ_SIG_ALG};
 use crate::privacy_shield::{evaluate_forbidden_actions, restore_tokens, scan_prompt, Sensitivity};
+use crate::storage::PluginSecretRecord;
 use eigna_protocol::{
     open_envelope, seal_envelope, EignaEnvelope, EignaIdentity, EignaPublicIdentity, EignaUri,
     SUITE_ID_V1,
@@ -1866,6 +1867,9 @@ pub struct AcpBotTurnOutput {
     pub extra_handoffs: Vec<BotHandoffEvent>,
     pub engine_label_override: Option<String>,
     pub cloud_vm_exec_used: bool,
+    pub pending_approval: Option<ApprovalItem>,
+    pub refreshed_plugin_secrets: Vec<(String, PluginSecretRecord)>,
+    pub plugin_trace_lines: Vec<String>,
 }
 
 impl Default for AcpBotTurnOutput {
@@ -1882,12 +1886,15 @@ impl Default for AcpBotTurnOutput {
             extra_handoffs: Vec::new(),
             engine_label_override: None,
             cloud_vm_exec_used: false,
+            pending_approval: None,
+            refreshed_plugin_secrets: Vec::new(),
+            plugin_trace_lines: Vec::new(),
         }
     }
 }
 
 /// Side-channel metadata captured from the Bot's latest ACP turn (media assets, warming state,
-/// delegated sub-agent handoffs, and Cloud microVM execution flag).
+/// delegated sub-agent handoffs, plugin tool traces, and Cloud microVM execution flag).
 #[derive(Debug, Clone, Default)]
 pub struct AcpBotTurnMeta {
     pub generated_media: Option<GeneratedMediaAsset>,
@@ -1897,6 +1904,9 @@ pub struct AcpBotTurnMeta {
     pub extra_handoffs: Vec<BotHandoffEvent>,
     pub engine_label_override: Option<String>,
     pub cloud_vm_exec_used: bool,
+    pub pending_approval: Option<ApprovalItem>,
+    pub refreshed_plugin_secrets: Vec<(String, PluginSecretRecord)>,
+    pub plugin_trace_lines: Vec<String>,
 }
 
 /// Splits UTF-8 text into bounded streaming chunks without breaking multi-byte characters.
@@ -2227,6 +2237,9 @@ where
                             extra_handoffs: output.extra_handoffs,
                             engine_label_override: output.engine_label_override,
                             cloud_vm_exec_used: output.cloud_vm_exec_used,
+                            pending_approval: output.pending_approval,
+                            refreshed_plugin_secrets: output.refreshed_plugin_secrets,
+                            plugin_trace_lines: output.plugin_trace_lines,
                         });
 
                         if let Some(id) = req_id {
@@ -3911,6 +3924,7 @@ mod tests {
                     extra_handoffs: Vec::new(),
                     engine_label_override: None,
                     cloud_vm_exec_used: true,
+                    ..Default::default()
                 })
             },
         )

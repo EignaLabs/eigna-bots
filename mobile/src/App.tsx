@@ -2609,12 +2609,20 @@ const AppShell: React.FC<{
           <PluginsScreen
             state={state}
             onTogglePlugin={(slug) =>
-              setState((prev) => ({
-                ...prev,
-                plugins: prev.plugins.map((p) =>
-                  p.slug === slug ? { ...p, enabled: !p.enabled } : p
-                ),
-              }))
+              setState((prev) => {
+                const target = prev.plugins.find((p) => p.slug === slug);
+                if (!target?.connected) {
+                  return {
+                    ...prev,
+                    statusBanner:
+                      "Connect and configure plugins securely in Eigna Bots Desktop (Settings -> Plugins).",
+                  };
+                }
+                return {
+                  ...prev,
+                  statusBanner: `${target.name} is connected via Desktop PQ Vault.`,
+                };
+              })
             }
             onSetCategoryFilter={(cat) =>
               setState((prev) => ({ ...prev, pluginCategoryFilter: cat }))
@@ -2790,12 +2798,20 @@ const AppShell: React.FC<{
               }))
             }
             onTogglePlugin={(slug) =>
-              setState((prev) => ({
-                ...prev,
-                plugins: prev.plugins.map((p) =>
-                  p.slug === slug ? { ...p, enabled: !p.enabled } : p
-                ),
-              }))
+              setState((prev) => {
+                const target = prev.plugins.find((p) => p.slug === slug);
+                if (!target?.connected) {
+                  return {
+                    ...prev,
+                    statusBanner:
+                      "Connect and configure plugins securely in Eigna Bots Desktop (Settings -> Plugins).",
+                  };
+                }
+                return {
+                  ...prev,
+                  statusBanner: `${target.name} is connected via Desktop PQ Vault.`,
+                };
+              })
             }
             onSetPluginCategoryFilter={(cat) =>
               setState((prev) => ({ ...prev, pluginCategoryFilter: cat }))
