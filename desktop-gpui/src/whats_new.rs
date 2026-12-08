@@ -112,6 +112,17 @@ pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
 
 pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
     ReleaseChangelogEntry {
+        version: "0.17.1",
+        date: "2026-12-08",
+        kind: ReleaseKind::Fix,
+        title: "Windows Native GUI Subsystem & Fullscreen Interactive VM Screen",
+        bullets: &[
+            "Configured the Windows desktop release binary with the native GUI subsystem and hidden background subprocess windows so launching Eigna Bots never opens or flashes a stray terminal window.",
+            "Added prominent Fullscreen buttons across the Cloud VM Screen toolbar, floating viewport corner, and bottom bar beside Take over, upgrading the expanded VM workspace to 96% x 94% with letterbox-aware click accuracy.",
+            "Added a fullscreen expand and exit toggle with aspect-fit touch mapping to the Mobile Eigna Cloud Screen sheet.",
+        ],
+    },
+    ReleaseChangelogEntry {
         version: "0.17.0",
         date: "2026-12-08",
         kind: ReleaseKind::Feature,
@@ -294,6 +305,15 @@ mod tests {
         assert!(!should_show_feature_modal("0.17.0", None, false, true));
 
         // Patch release -> FALSE even when signed in and unseen
+        assert!(!is_feature_release("0.17.1"));
+        assert!(!should_show_feature_modal("0.17.1", None, true, true));
+        assert!(!should_show_feature_modal(
+            "0.17.1",
+            Some("0.17.0"),
+            true,
+            true
+        ));
+        assert!(active_spotlight_for("0.17.1").is_none());
         assert!(!should_show_feature_modal("0.16.1", None, true, true));
         assert!(!should_show_feature_modal(
             "0.16.1",
@@ -302,10 +322,12 @@ mod tests {
             true
         ));
         assert!(!should_show_feature_modal("0.13.2", None, true, true));
-        assert_eq!(RELEASE_CHANGELOG[0].version, "0.17.0");
-        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[1].version, "0.16.1");
-        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[0].version, "0.17.1");
+        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[1].version, "0.17.0");
+        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[2].version, "0.16.1");
+        assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Fix);
 
         // Already seen -> FALSE
         assert!(!should_show_feature_modal(

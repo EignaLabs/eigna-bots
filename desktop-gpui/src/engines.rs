@@ -2317,7 +2317,9 @@ fn probe_cli_stdout(
     enriched_path: &str,
     timeout: Duration,
 ) -> Option<String> {
-    let mut child = Command::new(binary)
+    let mut cmd = Command::new(binary);
+    crate::permissions::configure_background_command(&mut cmd);
+    let mut child = cmd
         .args(args)
         .env("PATH", enriched_path)
         .stdin(Stdio::null())

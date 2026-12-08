@@ -1,7 +1,10 @@
+import fs from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   clearCloudVmFiles,
   CloudVmApiError,
+  containFitRect,
   CYBERSECURITY_CLOUD_BLOCKED_MSG,
   deleteCloudVm,
   deleteCloudVmIfExists,
@@ -17,6 +20,7 @@ import {
   provisionCloudVm,
   runCloudVmTerminal,
   sanitizeCloudVmProviderOutput,
+  scaleCloudVmPointerContain,
   sendCloudVmInput,
   syncCloudVmVault,
   validateVaultSecretKey,
@@ -724,5 +728,60 @@ describe("cloudVms client & fail-closed cybersecurity guard", () => {
       })
     ).rejects.toMatchObject({ status: 403, code: "cloud_vm_forbidden_for_model_kind" });
     expect(blockedCalls).toBe(0);
+  });
+
+  it("maps aspect-fitted VM screen touches accurately across normal and fullscreen viewports", () => {
+    // Exact aspect match (16:9 inside 640x360)
+    expect(scaleCloudVmPointerContain(320, 180, 640, 360, 1280, 720)).toEqual({
+      x: 640,
+      y: 360,
+    });
+
+    // Wide pillarboxed container (1200x600 hosting 1280x800 -> image drawn at x=[120..1080])
+    expect(containFitRect(1200, 600, 1280, 800)).toEqual({
+      offsetX: 120,
+      offsetY: 0,
+      drawWidth: 960,
+      drawHeight: 600,
+    });
+    expect(scaleCloudVmPointerContain(600, 300, 1200, 600, 1280, 800)).toEqual({
+      x: 640,
+      y: 400,
+    });
+    expect(scaleCloudVmPointerContain(120, 0, 1200, 600, 1280, 800)).toEqual({
+      x: 0,
+      y: 0,
+    });
+    expect(scaleCloudVmPointerContain(1080, 600, 1200, 600, 1280, 800)).toEqual({
+      x: 1279,
+      y: 799,
+    });
+    expect(scaleCloudVmPointerContain(40, 300, 1200, 600, 1280, 800)).toBeNull();
+    expect(scaleCloudVmPointerContain(1150, 300, 1200, 600, 1280, 800)).toBeNull();
+
+    // Tall letterboxed phone fullscreen viewport (390x620 hosting 1280x800 -> draw 390x243.75 at y=188.125)
+    const phoneRect = containFitRect(390, 620, 1280, 800);
+    expect(phoneRect).not.toBeNull();
+    expect(phoneRect!.offsetX).toBeCloseTo(0, 5);
+    expect(phoneRect!.drawWidth).toBeCloseTo(390, 5);
+    expect(phoneRect!.drawHeight).toBeCloseTo(243.75, 5);
+    expect(scaleCloudVmPointerContain(195, 310, 390, 620, 1280, 800)).toEqual({
+      x: 640,
+      y: 400,
+    });
+    // Dead top/bottom letterbox bars return null
+    expect(scaleCloudVmPointerContain(195, 20, 390, 620, 1280, 800)).toBeNull();
+    expect(scaleCloudVmPointerContain(195, 600, 390, 620, 1280, 800)).toBeNull();
+    expect(scaleCloudVmPointerContain(10, 10, 0, 620, 1280, 800)).toBeNull();
+
+    // CloudVmSheet exposes the fullscreen toggle button and uses letterbox-aware scaling
+    const sheetSrc = fs.readFileSync(
+      path.resolve(__dirname, "../src/components/CloudVmSheet.tsx"),
+      "utf8"
+    );
+    expect(sheetSrc).toContain("cloud-vm-screen-fullscreen-btn");
+    expect(sheetSrc).toContain("⤢ Fullscreen");
+    expect(sheetSrc).toContain("⤡ Exit");
+    expect(sheetSrc).toContain("scaleCloudVmPointerContain");
   });
 });

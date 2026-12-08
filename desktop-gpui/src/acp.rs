@@ -1576,6 +1576,7 @@ impl StdioAcpTransport {
         bot_id: Option<&str>,
     ) -> Result<Self, String> {
         let mut cmd = Command::new(program);
+        crate::permissions::configure_background_command(&mut cmd);
         cmd.args(args)
             .env("PATH", enriched_path_env())
             .stdin(Stdio::piped())

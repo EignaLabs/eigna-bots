@@ -215,12 +215,25 @@ pub fn open_command_spec(target: &str, os: &str) -> (&'static str, Vec<String>) 
     }
 }
 
+/// Prevents Windows from spawning or flashing a stray console window when launching background
+/// helper subprocesses from the native GUI executable (`CREATE_NO_WINDOW = 0x0800_0000`).
+pub fn configure_background_command(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Opens a URL or local filesystem path using the platform's default opener
 /// (`open` on macOS, `xdg-open` on Linux, `cmd /C start` on Windows).
 pub fn open_target(target: &str) -> Result<(), String> {
     let (program, args) = open_command_spec(target, std::env::consts::OS);
-    std::process::Command::new(program)
-        .args(&args)
+    let mut cmd = std::process::Command::new(program);
+    configure_background_command(&mut cmd);
+    cmd.args(&args)
         .spawn()
         .map(|_| ())
         .map_err(|err| format!("Could not open {target} via {program}: {err}"))
@@ -245,8 +258,9 @@ pub fn reveal_path_command_spec(path: &str, os: &str) -> (&'static str, Vec<Stri
 /// Reveals a local file in Finder (macOS), Explorer (Windows), or default file manager (Linux).
 pub fn reveal_path_in_file_manager(path: &str) -> Result<(), String> {
     let (program, args) = reveal_path_command_spec(path, std::env::consts::OS);
-    std::process::Command::new(program)
-        .args(&args)
+    let mut cmd = std::process::Command::new(program);
+    configure_background_command(&mut cmd);
+    cmd.args(&args)
         .spawn()
         .map(|_| ())
         .map_err(|err| format!("Could not reveal {path} via {program}: {err}"))
@@ -262,8 +276,9 @@ pub fn quick_look_command_spec(path: &str, os: &str) -> (&'static str, Vec<Strin
 /// Previews/opens a local media file using the OS default handler (never `qlmanage -p`).
 pub fn quick_look_target(path: &str) -> Result<(), String> {
     let (program, args) = quick_look_command_spec(path, std::env::consts::OS);
-    std::process::Command::new(program)
-        .args(&args)
+    let mut cmd = std::process::Command::new(program);
+    configure_background_command(&mut cmd);
+    cmd.args(&args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -567,5 +582,32 @@ mod tests {
         assert_ne!(program, "qlmanage");
         assert_eq!(program, "open");
         assert_eq!(args, vec!["/tmp/studio-clip.mp4".to_string()]);
+    }
+
+    #[test]
+    fn configure_background_command_and_windows_gui_subsystem_prevent_console_window() {
+        let mut cmd = std::process::Command::new("eigna-helper");
+        cmd.arg("--check");
+        let configured = configure_background_command(&mut cmd);
+        assert_eq!(configured.get_program(), "eigna-helper");
+        let args: Vec<&std::ffi::OsStr> = configured.get_args().collect();
+        assert_eq!(args, vec![std::ffi::OsStr::new("--check")]);
+
+        let main_rs = include_str!("main.rs");
+        let first_line = main_rs.lines().next().unwrap_or("").trim();
+        assert_eq!(
+            first_line, r#"#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]"#,
+            "main.rs must opt into the native Windows GUI subsystem in release builds"
+        );
+
+        let nsi = include_str!("../scripts/eigna-bots.nsi");
+        assert!(
+            nsi.contains(r#"$INSTDIR\eigna-bots-desktop.exe"#),
+            "NSIS installer must target eigna-bots-desktop.exe directly"
+        );
+        assert!(
+            !nsi.to_ascii_lowercase().contains("cmd.exe"),
+            "NSIS shortcuts must never wrap the GUI binary in cmd.exe"
+        );
     }
 }

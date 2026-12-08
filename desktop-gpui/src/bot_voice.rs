@@ -795,8 +795,9 @@ fn spawn_native_wav_player(wav_path: &Path) -> Result<Child, String> {
     {
         let escaped = wav_path.to_string_lossy().replace('\'', "''");
         let script = format!("(New-Object Media.SoundPlayer '{escaped}').PlaySync()");
-        Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        let mut cmd = Command::new("powershell");
+        crate::permissions::configure_background_command(&mut cmd);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -879,6 +880,7 @@ pub fn record_mic_wav_clip(duration_secs: u32) -> Result<(String, Vec<u8>), Stri
                 .into(),
         );
     };
+    crate::permissions::configure_background_command(&mut cmd);
 
     let mut child = cmd
         .spawn()
@@ -992,7 +994,9 @@ fn convert_audio_to_wav_if_possible(input: &Path) -> Option<Vec<u8>> {
     }
 
     if let Some(ffmpeg) = resolve_command_path("ffmpeg") {
-        let ok = Command::new(ffmpeg)
+        let mut cmd = Command::new(ffmpeg);
+        crate::permissions::configure_background_command(&mut cmd);
+        let ok = cmd
             .env("PATH", enriched_path_env())
             .arg("-y")
             .arg("-i")
@@ -1061,7 +1065,9 @@ pub fn pick_audio_file_native() -> Result<Option<PathBuf>, String> {
     #[cfg(target_os = "windows")]
     {
         let script = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.OpenFileDialog; $f.Filter = 'Audio Files|*.wav;*.m4a;*.mp3;*.flac;*.ogg'; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.FileName }";
-        let output = Command::new("powershell")
+        let mut cmd = Command::new("powershell");
+        crate::permissions::configure_background_command(&mut cmd);
+        let output = cmd
             .args(["-NoProfile", "-Command", script])
             .output()
             .map_err(|e| format!("Could not open file chooser: {e}"))?;

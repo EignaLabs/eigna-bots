@@ -2,7 +2,7 @@ use crate::api::{BotGroup, CoWorker, GeneratedMediaKind, HandoffStatus};
 use crate::avatar::{derive_coworker_bot_dna, image_for_coworker};
 use crate::cloud_vms::{
     format_vm_file_size, join_vm_path, map_gpui_key_to_vm_input, parent_vm_path,
-    sanitize_cloud_vm_output, scale_screen_pointer, CloudVmInputPayload,
+    sanitize_cloud_vm_output, scale_screen_pointer_contain, CloudVmInputPayload,
 };
 use crate::engines::VideoAspectPreset;
 use crate::permissions::open_target;
@@ -470,6 +470,113 @@ fn render_pause_cloud_vm_button(
             this.trigger_pause_cloud_vm(cw_id.clone(), cx);
         }))
         .child("Pause")
+        .into_any_element()
+}
+
+fn render_vm_fullscreen_pill(
+    id: &'static str,
+    compact: bool,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let base = div()
+        .id(id)
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .rounded_full()
+        .cursor_pointer()
+        .bg(theme.canvas)
+        .border_1()
+        .border_color(theme.line_strong)
+        .hover(|s| s.bg(theme.surface_3).border_color(theme.accent))
+        .flex()
+        .items_center()
+        .gap_1()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.ink);
+    let sized = if compact {
+        base.px_2().py(px(2.5)).text_size(px(10.5))
+    } else {
+        base.px_2p5().py(px(3.5)).text_size(px(11.0))
+    };
+    sized
+        .on_click(cx.listener(|this, _ev, window, cx| {
+            this.state.right_panel_tab = BotPanelTab::Screen;
+            this.state.vm_modal_expanded = true;
+            if this.state.right_panel_takeover {
+                this.vm_screen_focus.focus(window);
+            }
+            cx.notify();
+        }))
+        .child(
+            svg()
+                .path("icons/maximize-2.svg")
+                .size(px(if compact { 10.5 } else { 11.5 }))
+                .flex_shrink_0()
+                .text_color(theme.ink),
+        )
+        .child("Fullscreen")
+        .into_any_element()
+}
+
+fn render_floating_viewport_fullscreen_btn(
+    id: &'static str,
+    dark_overlay: bool,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    div()
+        .id(id)
+        .absolute()
+        .top_2()
+        .right_2()
+        .size(px(28.0))
+        .rounded_md()
+        .cursor_pointer()
+        .bg(if dark_overlay {
+            rgba(0x10141ee0)
+        } else {
+            theme.canvas
+        })
+        .border_1()
+        .border_color(if dark_overlay {
+            rgba(0xffffff38)
+        } else {
+            theme.line_strong
+        })
+        .hover(|s| {
+            if dark_overlay {
+                s.bg(rgba(0x1c2333f2)).border_color(theme.accent)
+            } else {
+                s.bg(theme.surface_3).border_color(theme.accent)
+            }
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        // Prevent clicks on the overlay expand button from forwarding into the VM framebuffer.
+        .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(cx.listener(|this, _ev, window, cx| {
+            cx.stop_propagation();
+            this.state.right_panel_tab = BotPanelTab::Screen;
+            this.state.vm_modal_expanded = true;
+            if this.state.right_panel_takeover {
+                this.vm_screen_focus.focus(window);
+            }
+            cx.notify();
+        }))
+        .child(
+            svg()
+                .path("icons/maximize-2.svg")
+                .size(px(13.5))
+                .text_color(if dark_overlay {
+                    rgb(0xF1F5F9)
+                } else {
+                    theme.ink
+                }),
+        )
         .into_any_element()
 }
 
@@ -2183,6 +2290,12 @@ pub fn render_bot_right_panel(
                                                 cx,
                                             );
                                         }),
+                                    ))
+                                    .child(render_vm_fullscreen_pill(
+                                        "bot-panel-vm-toolbar-fullscreen",
+                                        true,
+                                        theme,
+                                        cx,
                                     )),
                             )
                             .child(render_pause_cloud_vm_button(
@@ -2214,7 +2327,7 @@ pub fn render_bot_right_panel(
                                     if let Some(bounds) = *bounds_for_click.borrow() {
                                         let local_x = f32::from(ev.position.x - bounds.left());
                                         let local_y = f32::from(ev.position.y - bounds.top());
-                                        if let Some((vx, vy)) = scale_screen_pointer(
+                                        if let Some((vx, vy)) = scale_screen_pointer_contain(
                                             local_x,
                                             local_y,
                                             f32::from(bounds.size.width),
@@ -2253,7 +2366,7 @@ pub fn render_bot_right_panel(
                                                 as i32,
                                         };
                                         if dy != 0 {
-                                            if let Some((vx, vy)) = scale_screen_pointer(
+                                            if let Some((vx, vy)) = scale_screen_pointer_contain(
                                                 local_x,
                                                 local_y,
                                                 f32::from(bounds.size.width),
@@ -2295,7 +2408,7 @@ pub fn render_bot_right_panel(
                             .child(if let Some(frame) = frame_opt {
                                 img(frame)
                                     .size_full()
-                                    .object_fit(ObjectFit::Fill)
+                                    .object_fit(ObjectFit::Contain)
                                     .into_any_element()
                             } else {
                                 div()
@@ -2364,7 +2477,7 @@ pub fn render_bot_right_panel(
                                     div()
                                         .absolute()
                                         .top_2()
-                                        .right_2()
+                                        .left_2()
                                         .px_2()
                                         .py(px(2.0))
                                         .rounded_full()
@@ -2377,6 +2490,12 @@ pub fn render_bot_right_panel(
                                         .child("Take over · Click & type"),
                                 )
                             })
+                            .child(render_floating_viewport_fullscreen_btn(
+                                "bot-panel-viewport-fullscreen",
+                                true,
+                                theme,
+                                cx,
+                            ))
                             .when_some(screen_title, |el, title| {
                                 el.child(
                                     div()
@@ -2466,34 +2585,70 @@ pub fn render_bot_right_panel(
                             )
                             .child(
                                 div()
-                                    .px_2()
-                                    .py(px(1.5))
-                                    .rounded_full()
-                                    .bg(if takeover {
-                                        theme.info_bg
-                                    } else if is_cloud && cloud_awake {
-                                        theme.ok_bg
-                                    } else {
-                                        theme.surface_2
-                                    })
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if takeover {
-                                        theme.info_ink
-                                    } else if is_cloud && cloud_awake {
-                                        theme.ok_ink
-                                    } else {
-                                        theme.muted
-                                    })
-                                    .child(if takeover {
-                                        "Manual control"
-                                    } else if is_carrying_turn {
-                                        "Live"
-                                    } else if is_cloud && cloud_awake {
-                                        "Awake"
-                                    } else {
-                                        "Synced"
-                                    }),
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py(px(1.5))
+                                            .rounded_full()
+                                            .bg(if takeover {
+                                                theme.info_bg
+                                            } else if is_cloud && cloud_awake {
+                                                theme.ok_bg
+                                            } else {
+                                                theme.surface_2
+                                            })
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if takeover {
+                                                theme.info_ink
+                                            } else if is_cloud && cloud_awake {
+                                                theme.ok_ink
+                                            } else {
+                                                theme.muted
+                                            })
+                                            .child(if takeover {
+                                                "Manual control"
+                                            } else if is_carrying_turn {
+                                                "Live"
+                                            } else if is_cloud && cloud_awake {
+                                                "Awake"
+                                            } else {
+                                                "Synced"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("bot-panel-preview-viewport-fullscreen")
+                                            .size(px(24.0))
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .bg(theme.canvas)
+                                            .border_1()
+                                            .border_color(theme.line_strong)
+                                            .hover(|s| {
+                                                s.bg(theme.surface_3).border_color(theme.accent)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                                this.state.right_panel_tab = BotPanelTab::Screen;
+                                                this.state.vm_modal_expanded = true;
+                                                if this.state.right_panel_takeover {
+                                                    this.vm_screen_focus.focus(window);
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path("icons/maximize-2.svg")
+                                                    .size(px(12.5))
+                                                    .text_color(theme.ink),
+                                            ),
+                                    ),
                             ),
                     )
                     .child(
@@ -2552,6 +2707,7 @@ pub fn render_bot_right_panel(
                     .into_any_element()
             } else {
                 div()
+                    .relative()
                     .w_full()
                     .min_h(px(184.0))
                     .p_5()
@@ -2561,6 +2717,12 @@ pub fn render_bot_right_panel(
                     .items_center()
                     .justify_center()
                     .gap_2p5()
+                    .child(render_floating_viewport_fullscreen_btn(
+                        "bot-panel-idle-viewport-fullscreen",
+                        false,
+                        theme,
+                        cx,
+                    ))
                     .child(
                         div()
                             .size(px(56.0))
@@ -2673,67 +2835,83 @@ pub fn render_bot_right_panel(
                             format!("{cw_name} has control.")
                         }),
                 )
-                .child(if has_live_surface {
+                .child(
                     div()
-                        .id("bot-panel-takeover-btn")
                         .flex_shrink_0()
-                        .px_2p5()
-                        .py(px(3.5))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .bg(if takeover { theme.accent } else { theme.canvas })
-                        .border_1()
-                        .border_color(if takeover {
-                            theme.accent
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(render_vm_fullscreen_pill(
+                            "bot-panel-ctl-fullscreen-btn",
+                            false,
+                            theme,
+                            cx,
+                        ))
+                        .child(if has_live_surface {
+                            div()
+                                .id("bot-panel-takeover-btn")
+                                .flex_shrink_0()
+                                .px_2p5()
+                                .py(px(3.5))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if takeover { theme.accent } else { theme.canvas })
+                                .border_1()
+                                .border_color(if takeover {
+                                    theme.accent
+                                } else {
+                                    theme.line_strong
+                                })
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if takeover {
+                                    theme.accent_ink
+                                } else {
+                                    theme.ink
+                                })
+                                .on_click(cx.listener(|this, _ev, window, cx| {
+                                    this.state.right_panel_takeover =
+                                        !this.state.right_panel_takeover;
+                                    if this.state.right_panel_takeover {
+                                        this.vm_screen_focus.focus(window);
+                                    }
+                                    this.state.status_banner = Some(
+                                        if this.state.right_panel_takeover {
+                                            "You have control. Click or type directly on the live microVM screen."
+                                                .into()
+                                        } else {
+                                            "Returned control to the Bot.".into()
+                                        },
+                                    );
+                                    cx.notify();
+                                }))
+                                .child(if takeover { "Give back" } else { "Take over" })
+                                .into_any_element()
                         } else {
-                            theme.line_strong
-                        })
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if takeover {
-                            theme.accent_ink
-                        } else {
-                            theme.ink
-                        })
-                        .on_click(cx.listener(|this, _ev, window, cx| {
-                            this.state.right_panel_takeover = !this.state.right_panel_takeover;
-                            if this.state.right_panel_takeover {
-                                this.vm_screen_focus.focus(window);
-                            }
-                            this.state.status_banner = Some(if this.state.right_panel_takeover {
-                                "You have control. Click or type directly on the live microVM screen."
-                                    .into()
-                            } else {
-                                "Returned control to the Bot.".into()
-                            });
-                            cx.notify();
-                        }))
-                        .child(if takeover { "Give back" } else { "Take over" })
-                        .into_any_element()
-                } else {
-                    div()
-                        .id("bot-panel-ctl-wake-btn")
-                        .flex_shrink_0()
-                        .px_2p5()
-                        .py(px(3.5))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .bg(theme.canvas)
-                        .border_1()
-                        .border_color(theme.line_strong)
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.ink)
-                        .on_click(cx.listener(move |this, _ev, _window, cx| {
-                            if is_cloud {
-                                this.trigger_wake_cloud_vm(cw_id_wake_ctl.clone(), cx);
-                            } else {
-                                this.trigger_wake_shared_vm(cx);
-                            }
-                        }))
-                        .child("Wake now")
-                        .into_any_element()
-                });
+                            div()
+                                .id("bot-panel-ctl-wake-btn")
+                                .flex_shrink_0()
+                                .px_2p5()
+                                .py(px(3.5))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.canvas)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    if is_cloud {
+                                        this.trigger_wake_cloud_vm(cw_id_wake_ctl.clone(), cx);
+                                    } else {
+                                        this.trigger_wake_shared_vm(cx);
+                                    }
+                                }))
+                                .child("Wake now")
+                                .into_any_element()
+                        }),
+                );
 
             let pending_approvals = state.pending_approvals_for_conversation(conv_id);
             let approval_cards: Vec<_> = pending_approvals
@@ -4826,14 +5004,17 @@ pub fn render_bot_right_panel(
                             el.child(
                                 div()
                                     .id("bot-panel-vm-expand")
-                                    .size(px(26.0))
+                                    .size(px(28.0))
                                     .rounded_md()
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(theme.surface_2))
+                                    .bg(theme.surface_2)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .hover(|s| s.bg(theme.surface_3).border_color(theme.accent))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    .on_click(cx.listener(|this, _ev, window, cx| {
                                         if matches!(
                                             this.state.right_panel_tab,
                                             BotPanelTab::Conversations | BotPanelTab::Routines
@@ -4844,13 +5025,16 @@ pub fn render_bot_right_panel(
                                             this.sync_vault_row_inputs(cx);
                                         }
                                         this.state.vm_modal_expanded = true;
+                                        if this.state.right_panel_takeover {
+                                            this.vm_screen_focus.focus(window);
+                                        }
                                         cx.notify();
                                     }))
                                     .child(
                                         svg()
                                             .path("icons/maximize-2.svg")
-                                            .size(px(13.5))
-                                            .text_color(theme.muted),
+                                            .size(px(14.0))
+                                            .text_color(theme.ink),
                                     ),
                             )
                         })
@@ -4892,7 +5076,7 @@ pub fn render_bot_right_panel(
         .into_any_element()
 }
 
-/// Renders the large centered Expanded VM Workspace modal (`~88% x ~86%` viewport) with full
+/// Renders the large centered Expanded VM Workspace modal (`96% x 94%` viewport) with full
 /// interactive `Screen`, `Terminal`, `Files` (including `Clear VM files`), and `Vault` tabs.
 pub fn render_vm_expanded_modal(
     shell: &EignaBotsShell,
@@ -5059,7 +5243,7 @@ pub fn render_vm_expanded_modal(
                 let vm_h = live_screen
                     .map(|s| s.height)
                     .filter(|&h| h > 0)
-                    .unwrap_or(720);
+                    .unwrap_or(800);
                 let frame_opt = live_screen.and_then(|s| s.frame.clone());
                 let screen_loading = live_screen.is_some_and(|s| s.loading);
                 let screen_err = live_screen.and_then(|s| s.last_error.clone());
@@ -5071,14 +5255,14 @@ pub fn render_vm_expanded_modal(
                     div()
                         .id(id)
                         .px_2p5()
-                        .py(px(3.5))
+                        .py(px(3.0))
                         .rounded_full()
                         .cursor_pointer()
                         .bg(theme.canvas)
                         .border_1()
                         .border_color(theme.line)
                         .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
-                        .text_xs()
+                        .text_size(px(11.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.ink)
                         .child(label)
@@ -5088,26 +5272,27 @@ pub fn render_vm_expanded_modal(
                     .w_full()
                     .flex_1()
                     .min_h_0()
-                    .rounded(px(14.0))
+                    .rounded(px(12.0))
                     .overflow_hidden()
                     .bg(theme.canvas)
                     .border_1()
                     .border_color(if takeover { theme.accent } else { theme.line })
                     .flex()
                     .flex_col()
-                    // URL + quick action strip
+                    // Compact URL + quick action strip
                     .child(
                         div()
                             .w_full()
-                            .px_3()
-                            .py_2()
+                            .px_2p5()
+                            .py_1p5()
+                            .flex_shrink_0()
                             .bg(theme.surface_2)
                             .border_b_1()
                             .border_color(theme.hairline_subtle)
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_2p5()
+                            .gap_2()
                             .child(
                                 div()
                                     .flex_1()
@@ -5234,7 +5419,7 @@ pub fn render_vm_expanded_modal(
                             .relative()
                             .w_full()
                             .flex_1()
-                            .min_h(px(440.0))
+                            .min_h_0()
                             .overflow_hidden()
                             .bg(rgb(0x0b0e14))
                             .track_focus(&shell.vm_screen_focus)
@@ -5249,7 +5434,7 @@ pub fn render_vm_expanded_modal(
                                     if let Some(bounds) = *bounds_click.borrow() {
                                         let local_x = f32::from(ev.position.x - bounds.left());
                                         let local_y = f32::from(ev.position.y - bounds.top());
-                                        if let Some((vx, vy)) = scale_screen_pointer(
+                                        if let Some((vx, vy)) = scale_screen_pointer_contain(
                                             local_x,
                                             local_y,
                                             f32::from(bounds.size.width),
@@ -5288,7 +5473,7 @@ pub fn render_vm_expanded_modal(
                                                 as i32,
                                         };
                                         if dy != 0 {
-                                            if let Some((vx, vy)) = scale_screen_pointer(
+                                            if let Some((vx, vy)) = scale_screen_pointer_contain(
                                                 local_x,
                                                 local_y,
                                                 f32::from(bounds.size.width),
@@ -5330,7 +5515,7 @@ pub fn render_vm_expanded_modal(
                             .child(if let Some(frame) = frame_opt {
                                 img(frame)
                                     .size_full()
-                                    .object_fit(ObjectFit::Fill)
+                                    .object_fit(ObjectFit::Contain)
                                     .into_any_element()
                             } else {
                                 div()
@@ -5390,32 +5575,15 @@ pub fn render_vm_expanded_modal(
                                 )
                                 .absolute()
                                 .inset_0(),
-                            )
-                            .when(takeover, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .top_3()
-                                        .right_3()
-                                        .px_2p5()
-                                        .py(px(3.0))
-                                        .rounded_full()
-                                        .bg(rgba(0x10141ed8))
-                                        .border_1()
-                                        .border_color(theme.accent)
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xE6EEF9))
-                                        .child("Take over · Click & type"),
-                                )
-                            }),
+                            ),
                     )
-                    // Bottom control strip
+                    // Compact bottom control strip (keeps 100% of the VM framebuffer unobstructed)
                     .child(
                         div()
                             .w_full()
-                            .px_4()
-                            .py_2p5()
+                            .px_3()
+                            .py_1p5()
+                            .flex_shrink_0()
                             .bg(theme.surface_2)
                             .border_t_1()
                             .border_color(theme.hairline_subtle)
@@ -5425,19 +5593,45 @@ pub fn render_vm_expanded_modal(
                             .gap_2()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(theme.soft)
-                                    .child(if takeover {
-                                        "You have control. Click, scroll, or type directly inside the VM display."
-                                    } else {
-                                        "Live Chromium & Linux desktop stream · Click Take over to interact directly."
-                                    }),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(takeover, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_2()
+                                                .py(px(1.5))
+                                                .rounded_full()
+                                                .bg(theme.ok_bg)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ok_ink)
+                                                .child("Take over · Click & type"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme.soft)
+                                            .child(if takeover {
+                                                format!("You have control ({vm_w}×{vm_h}). Click, scroll, or type directly inside the VM display.")
+                                            } else {
+                                                format!("Live Chromium & Linux desktop ({vm_w}×{vm_h}) · Click Take over to interact directly.")
+                                            }),
+                                    ),
                             )
                             .child(
                                 div()
                                     .id("vm-modal-takeover-btn")
+                                    .flex_shrink_0()
                                     .px_3()
-                                    .py_1()
+                                    .py(px(3.5))
                                     .rounded_full()
                                     .cursor_pointer()
                                     .bg(if takeover { theme.accent } else { theme.canvas })
@@ -5944,9 +6138,9 @@ pub fn render_vm_expanded_modal(
         .child(
             div()
                 .id("vm-expanded-modal-card")
-                .w(relative(0.88))
-                .h(relative(0.86))
-                .rounded(px(18.0))
+                .w(relative(0.96))
+                .h(relative(0.94))
+                .rounded(px(16.0))
                 .bg(theme.surface_1)
                 .border_1()
                 .border_color(theme.line_strong)
@@ -5957,11 +6151,11 @@ pub fn render_vm_expanded_modal(
                 .on_click(|_ev, _window, cx| {
                     cx.stop_propagation();
                 })
-                // Header: Bot identity + status | Tabs | Collapse & Close
+                // Compact single-row header: Bot identity + status | Tabs | Exit fullscreen & Close
                 .child(
                     div()
-                        .h(px(56.0))
-                        .px_4()
+                        .h(px(46.0))
+                        .px_3p5()
                         .flex_shrink_0()
                         .bg(theme.surface_2)
                         .border_b_1()
@@ -5974,11 +6168,11 @@ pub fn render_vm_expanded_modal(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap_2p5()
+                                .gap_2()
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .size(px(28.0))
+                                        .size(px(24.0))
                                         .flex_shrink_0()
                                         .rounded_full()
                                         .overflow_hidden()
@@ -5994,7 +6188,7 @@ pub fn render_vm_expanded_modal(
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_sm()
+                                        .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.ink)
                                         .child(cw_name),
@@ -6002,19 +6196,19 @@ pub fn render_vm_expanded_modal(
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .px_2p5()
-                                        .py(px(2.0))
+                                        .px_2()
+                                        .py(px(1.5))
                                         .rounded_full()
                                         .bg(status_bg)
                                         .flex()
                                         .items_center()
                                         .gap_1()
-                                        .text_size(px(11.0))
+                                        .text_size(px(10.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(status_ink)
                                         .when(show_dot, |el| {
                                             el.child(
-                                                div().size(px(5.5)).rounded_full().bg(status_ink),
+                                                div().size(px(5.0)).rounded_full().bg(status_ink),
                                             )
                                         })
                                         .child(status_label),
@@ -6026,17 +6220,24 @@ pub fn render_vm_expanded_modal(
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap_1()
+                                .gap_1p5()
                                 .child(
                                     div()
                                         .id("vm-expanded-modal-collapse")
-                                        .size(px(28.0))
-                                        .rounded_md()
+                                        .px_2p5()
+                                        .py(px(3.5))
+                                        .rounded_full()
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(theme.surface_3))
+                                        .bg(theme.canvas)
+                                        .border_1()
+                                        .border_color(theme.line_strong)
+                                        .hover(|s| s.bg(theme.surface_3).border_color(theme.accent))
                                         .flex()
                                         .items_center()
-                                        .justify_center()
+                                        .gap_1()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
                                         .on_click(cx.listener(|this, _ev, _window, cx| {
                                             this.state.vm_modal_expanded = false;
                                             cx.notify();
@@ -6044,14 +6245,15 @@ pub fn render_vm_expanded_modal(
                                         .child(
                                             svg()
                                                 .path("icons/minimize-2.svg")
-                                                .size(px(14.0))
-                                                .text_color(theme.soft),
-                                        ),
+                                                .size(px(12.0))
+                                                .text_color(theme.ink),
+                                        )
+                                        .child("Exit fullscreen"),
                                 )
                                 .child(
                                     div()
                                         .id("vm-expanded-modal-close")
-                                        .size(px(28.0))
+                                        .size(px(26.0))
                                         .rounded_md()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(theme.surface_3))
@@ -6068,18 +6270,30 @@ pub fn render_vm_expanded_modal(
                                 ),
                         ),
                 )
-                // Modal body
-                .child(
+                // Modal body (non-scrolling flex-1 for Screen so live VM canvas fills 100% height)
+                .child(if active_tab == BotPanelTab::Screen {
+                    div()
+                        .id("vm-expanded-modal-body")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .child(modal_body)
+                        .into_any_element()
+                } else {
                     div()
                         .id("vm-expanded-modal-body")
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
-                        .p_5()
+                        .p_4()
                         .flex()
                         .flex_col()
-                        .child(modal_body),
-                ),
+                        .child(modal_body)
+                        .into_any_element()
+                }),
         )
         .into_any_element()
 }

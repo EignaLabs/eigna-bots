@@ -98,6 +98,17 @@ export const FEATURE_SPOTLIGHTS: readonly FeatureSpotlight[] = [
 
 export const RELEASE_CHANGELOG: readonly ReleaseChangelogEntry[] = [
   {
+    version: "0.17.1",
+    date: "2026-12-08",
+    kind: "fix",
+    title: "Windows Native GUI Subsystem & Fullscreen Interactive VM Screen",
+    bullets: [
+      "Configured the Windows desktop release binary with the native GUI subsystem and hidden background subprocess windows so launching Eigna Bots never opens or flashes a stray terminal window.",
+      "Added prominent Fullscreen buttons across the Cloud VM Screen toolbar, floating viewport corner, and bottom bar beside Take over, upgrading the expanded VM workspace to 96% x 94% with letterbox-aware click accuracy.",
+      "Added a fullscreen expand and exit toggle with aspect-fit touch mapping to the Mobile Eigna Cloud Screen sheet.",
+    ],
+  },
+  {
     version: "0.17.0",
     date: "2026-12-08",
     kind: "feature",

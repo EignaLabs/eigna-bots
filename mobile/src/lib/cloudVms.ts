@@ -12,6 +12,81 @@ export const MAX_USER_VAULT_VALUE_CHARS = 8192;
 export const CYBERSECURITY_CLOUD_BLOCKED_MSG =
   "Cybersecurity models run locally or on a dedicated GPU only (Cloud microVMs disabled for safety).";
 
+export interface ContainFitRect {
+  offsetX: number;
+  offsetY: number;
+  drawWidth: number;
+  drawHeight: number;
+}
+
+/**
+ * Computes the centered image rectangle where a `vmWidth x vmHeight` framebuffer renders under
+ * `resizeMode="contain"` inside a `renderedWidth x renderedHeight` viewport.
+ */
+export function containFitRect(
+  renderedWidth: number,
+  renderedHeight: number,
+  vmWidth: number,
+  vmHeight: number
+): ContainFitRect | null {
+  if (
+    !Number.isFinite(renderedWidth) ||
+    !Number.isFinite(renderedHeight) ||
+    !Number.isFinite(vmWidth) ||
+    !Number.isFinite(vmHeight) ||
+    renderedWidth <= 1 ||
+    renderedHeight <= 1 ||
+    vmWidth <= 0 ||
+    vmHeight <= 0
+  ) {
+    return null;
+  }
+  const scale = Math.min(renderedWidth / vmWidth, renderedHeight / vmHeight);
+  if (!Number.isFinite(scale) || scale <= 0) {
+    return null;
+  }
+  const drawWidth = vmWidth * scale;
+  const drawHeight = vmHeight * scale;
+  return {
+    offsetX: (renderedWidth - drawWidth) * 0.5,
+    offsetY: (renderedHeight - drawHeight) * 0.5,
+    drawWidth,
+    drawHeight,
+  };
+}
+
+/**
+ * Letterbox-aware pointer scaling matching Desktop `scale_screen_pointer_contain`.
+ * Returns `null` if the tap landed inside dead letterbox bars outside the contained VM screen.
+ */
+export function scaleCloudVmPointerContain(
+  localX: number,
+  localY: number,
+  renderedWidth: number,
+  renderedHeight: number,
+  vmWidth: number,
+  vmHeight: number
+): { x: number; y: number } | null {
+  const rect = containFitRect(renderedWidth, renderedHeight, vmWidth, vmHeight);
+  if (!rect) return null;
+  if (
+    localX < rect.offsetX ||
+    localX > rect.offsetX + rect.drawWidth ||
+    localY < rect.offsetY ||
+    localY > rect.offsetY + rect.drawHeight
+  ) {
+    return null;
+  }
+  const nx = Math.max(0, Math.min(1, (localX - rect.offsetX) / rect.drawWidth));
+  const ny = Math.max(0, Math.min(1, (localY - rect.offsetY) / rect.drawHeight));
+  const maxX = Math.max(0, vmWidth - 1);
+  const maxY = Math.max(0, vmHeight - 1);
+  return {
+    x: Math.round(nx * maxX),
+    y: Math.round(ny * maxY),
+  };
+}
+
 export type CloudVmRemotePowerState =
   | "provisioning"
   | "awake"

@@ -4424,6 +4424,7 @@ fn run_local_cli(
     let enriched_path = enriched_path_env();
 
     let mut cmd = Command::new(&binary);
+    crate::permissions::configure_background_command(&mut cmd);
     cmd.args(&args)
         .env("PATH", enriched_path)
         .stdin(Stdio::null())
@@ -5107,7 +5108,9 @@ pub fn collect_extracted_video_frames(frames_dir: &std::path::Path) -> Vec<Strin
 
 #[cfg(not(test))]
 fn run_media_helper_bounded(bin: &std::path::Path, args: &[&str], timeout_secs: u64) -> bool {
-    let Ok(mut child) = std::process::Command::new(bin)
+    let mut cmd = std::process::Command::new(bin);
+    crate::permissions::configure_background_command(&mut cmd);
+    let Ok(mut child) = cmd
         .args(args)
         .env("PATH", crate::local_detect::enriched_path_env())
         .stdin(Stdio::null())

@@ -16,6 +16,7 @@ describe("whatsNew strict SemVer spotlight gate", () => {
     expect(isFeatureRelease("v0.16.0")).toBe(true);
     expect(isFeatureRelease("1.0.0")).toBe(true);
 
+    expect(isFeatureRelease("0.17.1")).toBe(false);
     expect(isFeatureRelease("0.16.1")).toBe(false);
     expect(isFeatureRelease("0.13.2")).toBe(false);
     expect(isFeatureRelease("0.13.1")).toBe(false);
@@ -30,6 +31,8 @@ describe("whatsNew strict SemVer spotlight gate", () => {
     expect(shouldShowFeatureModal("0.16.0", null, true, true)).toBe(true);
     expect(shouldShowFeatureModal("0.16.0", "0.15.0", true, true)).toBe(true);
     expect(shouldShowFeatureModal("0.17.0", null, false, true)).toBe(false);
+    expect(shouldShowFeatureModal("0.17.1", null, true, true)).toBe(false);
+    expect(shouldShowFeatureModal("0.17.1", "0.17.0", true, true)).toBe(false);
     expect(shouldShowFeatureModal("0.16.1", null, true, true)).toBe(false);
     expect(shouldShowFeatureModal("0.16.1", "0.16.0", true, true)).toBe(false);
     expect(shouldShowFeatureModal("0.13.2", null, true, true)).toBe(false);
@@ -44,10 +47,13 @@ describe("whatsNew strict SemVer spotlight gate", () => {
     expect(activeSpotlightFor("0.17.0")?.highlights.length).toBe(3);
     expect(activeSpotlightFor("0.16.0")?.version).toBe("0.16.0");
     expect(activeSpotlightFor("v0.16.0")?.highlights.length).toBeGreaterThanOrEqual(3);
+    expect(activeSpotlightFor("0.17.1")).toBeNull();
     expect(activeSpotlightFor("0.16.1")).toBeNull();
     expect(activeSpotlightFor("0.13.2")).toBeNull();
-    expect(RELEASE_CHANGELOG[0].version).toBe("0.17.0");
-    expect(RELEASE_CHANGELOG[0].kind).toBe("feature");
+    expect(RELEASE_CHANGELOG[0].version).toBe("0.17.1");
+    expect(RELEASE_CHANGELOG[0].kind).toBe("fix");
+    expect(RELEASE_CHANGELOG[1].version).toBe("0.17.0");
+    expect(RELEASE_CHANGELOG[1].kind).toBe("feature");
 
     // Spotlight hero PNG asset exists and is a valid PNG.
     const heroPath = path.resolve(__dirname, "../assets/whats-new-hero.png");

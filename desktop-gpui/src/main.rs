@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use eigna_bots_desktop::pq_vault::install_pq_tls_provider;
 use eigna_bots_desktop::theme::{load_brand_fonts, EmbeddedAssets};
 use eigna_bots_desktop::views::shell::EignaBotsShell;

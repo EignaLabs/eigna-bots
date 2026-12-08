@@ -1452,8 +1452,8 @@ pub fn sync_cloud_vm_vault(
     sync_cloud_vm_vault_with_transport(gateway_url, auth, bot_id, secrets, &transport)
 }
 
-/// Scales a pointer position inside the rendered live viewport (`rendered_w x rendered_h`) into
-/// integer pixel coordinates `(0..vm_width, 0..vm_height)` inside the remote microVM framebuffer.
+/// Scales a pointer position inside a fill-stretched live viewport (`rendered_w x rendered_h`)
+/// into integer pixel coordinates `(0..vm_width, 0..vm_height)` inside the remote microVM framebuffer.
 pub fn scale_screen_pointer(
     local_x: f32,
     local_y: f32,
@@ -1470,6 +1470,64 @@ pub fn scale_screen_pointer(
     let max_x = vm_width.saturating_sub(1) as f32;
     let max_y = vm_height.saturating_sub(1) as f32;
     Some(((nx * max_x).round() as i32, (ny * max_y).round() as i32))
+}
+
+/// Computes the centered `(offset_x, offset_y, draw_w, draw_h)` rectangle where a
+/// `vm_width x vm_height` framebuffer renders under `ObjectFit::Contain` inside
+/// `rendered_w x rendered_h`. Matches GPUI's `ObjectFit::Contain` geometry exactly.
+pub fn contain_fit_rect(
+    rendered_w: f32,
+    rendered_h: f32,
+    vm_width: u32,
+    vm_height: u32,
+) -> Option<(f32, f32, f32, f32)> {
+    if rendered_w <= 1.0 || rendered_h <= 1.0 || vm_width == 0 || vm_height == 0 {
+        return None;
+    }
+    let src_w = vm_width as f32;
+    let src_h = vm_height as f32;
+    let scale = (rendered_w / src_w).min(rendered_h / src_h);
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let draw_w = src_w * scale;
+    let draw_h = src_h * scale;
+    let offset_x = (rendered_w - draw_w) * 0.5;
+    let offset_y = (rendered_h - draw_h) * 0.5;
+    Some((offset_x, offset_y, draw_w, draw_h))
+}
+
+/// Letterbox-aware pointer scaling for `ObjectFit::Contain` VM viewports.
+///
+/// Maps `(local_x, local_y)` against the actual centered image rectangle inside
+/// `rendered_w x rendered_h` so clicks hit exact VM framebuffer pixels even when the
+/// container is wider or taller than the VM screen. Clicks inside dead letterbox bars
+/// outside the image return `None` rather than mis-clicking the VM edge.
+pub fn scale_screen_pointer_contain(
+    local_x: f32,
+    local_y: f32,
+    rendered_w: f32,
+    rendered_h: f32,
+    vm_width: u32,
+    vm_height: u32,
+) -> Option<(i32, i32)> {
+    let (offset_x, offset_y, draw_w, draw_h) =
+        contain_fit_rect(rendered_w, rendered_h, vm_width, vm_height)?;
+    if local_x < offset_x
+        || local_x > offset_x + draw_w
+        || local_y < offset_y
+        || local_y > offset_y + draw_h
+    {
+        return None;
+    }
+    scale_screen_pointer(
+        local_x - offset_x,
+        local_y - offset_y,
+        draw_w,
+        draw_h,
+        vm_width,
+        vm_height,
+    )
 }
 
 /// Decodes a base64 JPEG/PNG screenshot from `/v1/cloud-vms/{bot_id}/screen` into a GPU-ready
@@ -2221,6 +2279,68 @@ mod tests {
         );
         assert_eq!(
             scale_screen_pointer(10.0, 10.0, 0.0, 200.0, 1280, 720),
+            None
+        );
+
+        // Letterbox-aware ObjectFit::Contain pointer mapping:
+        // 1. Exact aspect match (16:9 in 640x360)
+        assert_eq!(
+            scale_screen_pointer_contain(320.0, 180.0, 640.0, 360.0, 1280, 720),
+            Some((640, 360))
+        );
+        // 2. Wide pillarboxed container (1200x600 hosting 1280x800 -> image drawn at x=[120..1080], y=[0..600])
+        assert_eq!(
+            contain_fit_rect(1200.0, 600.0, 1280, 800),
+            Some((120.0, 0.0, 960.0, 600.0))
+        );
+        assert_eq!(
+            scale_screen_pointer_contain(600.0, 300.0, 1200.0, 600.0, 1280, 800),
+            Some((640, 400))
+        );
+        assert_eq!(
+            scale_screen_pointer_contain(120.0, 0.0, 1200.0, 600.0, 1280, 800),
+            Some((0, 0))
+        );
+        assert_eq!(
+            scale_screen_pointer_contain(1080.0, 600.0, 1200.0, 600.0, 1280, 800),
+            Some((1279, 799))
+        );
+        // Dead pillarbox bars outside the image must not fire clicks into the VM.
+        assert_eq!(
+            scale_screen_pointer_contain(40.0, 300.0, 1200.0, 600.0, 1280, 800),
+            None
+        );
+        assert_eq!(
+            scale_screen_pointer_contain(1150.0, 300.0, 1200.0, 600.0, 1280, 800),
+            None
+        );
+        // 3. Tall letterboxed container (640x600 hosting 1280x720 -> image drawn at x=[0..640], y=[120..480])
+        assert_eq!(
+            contain_fit_rect(640.0, 600.0, 1280, 720),
+            Some((0.0, 120.0, 640.0, 360.0))
+        );
+        assert_eq!(
+            scale_screen_pointer_contain(320.0, 300.0, 640.0, 600.0, 1280, 720),
+            Some((640, 360))
+        );
+        assert_eq!(
+            scale_screen_pointer_contain(0.0, 120.0, 640.0, 600.0, 1280, 720),
+            Some((0, 0))
+        );
+        assert_eq!(
+            scale_screen_pointer_contain(640.0, 480.0, 640.0, 600.0, 1280, 720),
+            Some((1279, 719))
+        );
+        assert_eq!(
+            scale_screen_pointer_contain(320.0, 40.0, 640.0, 600.0, 1280, 720),
+            None
+        );
+        assert_eq!(
+            scale_screen_pointer_contain(320.0, 560.0, 640.0, 600.0, 1280, 720),
+            None
+        );
+        assert_eq!(
+            scale_screen_pointer_contain(10.0, 10.0, 0.0, 600.0, 1280, 720),
             None
         );
 

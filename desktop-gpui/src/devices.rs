@@ -615,7 +615,9 @@ pub fn detect_runtime_network_ips() -> DetectedNetworkIps {
     }
     #[cfg(target_os = "windows")]
     {
-        if let Ok(out) = std::process::Command::new("ipconfig").output() {
+        let mut cmd = std::process::Command::new("ipconfig");
+        crate::permissions::configure_background_command(&mut cmd);
+        if let Ok(out) = cmd.output() {
             if out.status.success() {
                 return parse_interface_ips(&String::from_utf8_lossy(&out.stdout));
             }

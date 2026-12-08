@@ -382,6 +382,7 @@ fn run_vm_command_with_env(
     };
 
     let mut cmd = Command::new(&bin);
+    crate::permissions::configure_background_command(&mut cmd);
     cmd.args(&argv)
         .env("PATH", enriched_path_env())
         .stdin(Stdio::null())
@@ -714,6 +715,7 @@ pub fn run_shell_in_dir_with_env(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    crate::permissions::configure_background_command(&mut cmd);
     apply_vault_env_to_command(&mut cmd, vault_secrets);
 
     let mut child = cmd

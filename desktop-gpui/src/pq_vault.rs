@@ -384,7 +384,9 @@ impl VaultKeyStore for OsKeychainStore {
             }
             let protected_b64 = fs::read_to_string(&dpapi_path)
                 .map_err(|e| format!("Failed reading DPAPI vault blob: {e}"))?;
-            let mut child = std::process::Command::new("powershell")
+            let mut cmd = std::process::Command::new("powershell");
+            crate::permissions::configure_background_command(&mut cmd);
+            let mut child = cmd
                 .args([
                     "-NoProfile",
                     "-NonInteractive",
@@ -486,7 +488,9 @@ impl VaultKeyStore for OsKeychainStore {
 
         #[cfg(target_os = "windows")]
         {
-            let mut child = std::process::Command::new("powershell")
+            let mut cmd = std::process::Command::new("powershell");
+            crate::permissions::configure_background_command(&mut cmd);
+            let mut child = cmd
                 .args([
                     "-NoProfile",
                     "-NonInteractive",

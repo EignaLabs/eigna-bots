@@ -22,6 +22,7 @@ import {
   CloudVmTerminalResult,
   CloudVmView,
   OPEN_ZED_VM_COMMAND,
+  scaleCloudVmPointerContain,
 } from "../lib/cloudVms";
 import { ConversationSummary } from "../lib/appState";
 import {
@@ -152,6 +153,7 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
   const [screenLoading, setScreenLoading] = useState(false);
   const [openingZed, setOpeningZed] = useState(false);
   const [screenError, setScreenError] = useState<string | null>(null);
+  const [screenFullscreen, setScreenFullscreen] = useState(false);
   const [viewportSize, setViewportSize] = useState({ width: 0, height: 0 });
   const [lastTapPct, setLastTapPct] = useState<{ x: number; y: number } | null>(
     null
@@ -176,6 +178,7 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
   useEffect(() => {
     setScreen(null);
     setScreenError(null);
+    setScreenFullscreen(false);
     setTermLog([]);
     setTermError(null);
     setTermCwd("/workspace");
@@ -190,7 +193,10 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
   }, [botId, groupId]);
 
   useEffect(() => {
-    if (!visible) return;
+    if (!visible) {
+      setScreenFullscreen(false);
+      return;
+    }
     if (
       initialTab &&
       (vmTabsEnabled || initialTab === "routines" || initialTab === "chats")
@@ -200,6 +206,12 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
       setTab("routines");
     }
   }, [visible, initialTab, vmTabsEnabled]);
+
+  useEffect(() => {
+    if (tab !== "screen" && screenFullscreen) {
+      setScreenFullscreen(false);
+    }
+  }, [tab, screenFullscreen]);
 
   const loadFiles = useCallback(
     async (subpath?: string) => {
@@ -354,19 +366,20 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
     if (typeof lx !== "number" || typeof ly !== "number") return;
     const targetW = screen.width || CLOUD_VM_SCREEN_WIDTH;
     const targetH = screen.height || CLOUD_VM_SCREEN_HEIGHT;
-    const x = Math.max(
-      0,
-      Math.min(targetW, Math.round((lx / viewportSize.width) * targetW))
+    const mapped = scaleCloudVmPointerContain(
+      lx,
+      ly,
+      viewportSize.width,
+      viewportSize.height,
+      targetW,
+      targetH
     );
-    const y = Math.max(
-      0,
-      Math.min(targetH, Math.round((ly / viewportSize.height) * targetH))
-    );
+    if (!mapped) return;
     setLastTapPct({
       x: Math.max(0, Math.min(100, (lx / viewportSize.width) * 100)),
       y: Math.max(0, Math.min(100, (ly / viewportSize.height) * 100)),
     });
-    void handleSendQuickInput({ action: "click", x, y, button: 1 });
+    void handleSendQuickInput({ action: "click", x: mapped.x, y: mapped.y, button: 1 });
   };
 
   const handleTypeSubmit = async () => {
@@ -425,6 +438,308 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
       ? screen.image_b64
       : `data:image/jpeg;base64,${screen.image_b64}`
     : null;
+  const isScreenFullscreen = screenFullscreen && tab === "screen";
+
+  const screenTabContent = (
+    <>
+      {/* URL navigation bar */}
+      <View style={styles.urlRow}>
+        <TextInput
+          value={urlInput}
+          onChangeText={setUrlInput}
+          placeholder="https://eigna.ai"
+          placeholderTextColor={theme.muted}
+          autoCapitalize="none"
+          autoCorrect={false}
+          keyboardType="url"
+          returnKeyType="go"
+          onSubmitEditing={() => {
+            void handleNavigate();
+          }}
+          style={[
+            styles.urlInput,
+            {
+              backgroundColor: theme.canvas,
+              borderColor: theme.line,
+              color: theme.ink,
+            },
+          ]}
+        />
+        <Pressable
+          accessibilityRole="button"
+          disabled={screenLoading}
+          onPress={() => {
+            void handleNavigate();
+          }}
+          style={[styles.smallPrimaryBtn, { backgroundColor: theme.accent }]}
+        >
+          <Text style={[styles.smallBtnText, { color: theme.accentInk }]}>
+            Go
+          </Text>
+        </Pressable>
+      </View>
+
+      {/* Screen toolbar: Refresh, Open Zed, and prominent Fullscreen / Exit toggle */}
+      <View style={styles.screenToolbarRow}>
+        <View style={styles.screenToolbarLeft}>
+          <Pressable
+            accessibilityRole="button"
+            disabled={screenLoading}
+            onPress={() => {
+              void loadScreen();
+            }}
+            style={[
+              styles.smallGhostBtn,
+              { backgroundColor: theme.surface2, borderColor: theme.line },
+            ]}
+          >
+            <Text style={[styles.smallBtnText, { color: theme.ink }]}>
+              Refresh
+            </Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            disabled={openingZed || screenLoading}
+            onPress={() => {
+              void handleOpenZed();
+            }}
+            style={[
+              styles.smallGhostBtn,
+              {
+                backgroundColor: theme.infoBg,
+                borderColor: theme.infoInk,
+                opacity: openingZed ? 0.65 : 1,
+              },
+            ]}
+          >
+            <Text style={[styles.smallBtnText, { color: theme.infoInk }]}>
+              {openingZed ? "Opening..." : "Open Zed"}
+            </Text>
+          </Pressable>
+        </View>
+        <Pressable
+          testID="cloud-vm-screen-fullscreen-btn"
+          accessibilityRole="button"
+          accessibilityLabel={
+            isScreenFullscreen
+              ? "Exit fullscreen VM screen"
+              : "Expand VM screen to fullscreen"
+          }
+          onPress={() => setScreenFullscreen((prev) => !prev)}
+          style={[
+            styles.fullscreenToggleBtn,
+            {
+              backgroundColor: isScreenFullscreen ? theme.accent : theme.surface2,
+              borderColor: isScreenFullscreen ? theme.accent : theme.lineStrong,
+            },
+          ]}
+        >
+          <Text
+            style={[
+              styles.smallBtnText,
+              { color: isScreenFullscreen ? theme.accentInk : theme.ink },
+            ]}
+          >
+            {isScreenFullscreen ? "⤡ Exit" : "⤢ Fullscreen"}
+          </Text>
+        </Pressable>
+      </View>
+
+      {/* Live interactive browser screen */}
+      <View
+        style={[
+          isScreenFullscreen ? styles.viewportCardFullscreen : styles.viewportCard,
+          { backgroundColor: theme.canvas, borderColor: theme.lineStrong },
+        ]}
+      >
+        {imageUri ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="Tap Cloud VM screen to click"
+            onLayout={handleScreenLayout}
+            onPress={handleScreenTap}
+            style={styles.viewportTouch}
+          >
+            <Image
+              source={{ uri: imageUri }}
+              style={styles.viewportImg}
+              resizeMode="contain"
+            />
+            {lastTapPct ? (
+              <View
+                pointerEvents="none"
+                style={[
+                  styles.tapMarker,
+                  {
+                    left: `${lastTapPct.x}%`,
+                    top: `${lastTapPct.y}%`,
+                    borderColor: theme.infoInk,
+                  },
+                ]}
+              />
+            ) : null}
+            {screenLoading ? (
+              <View style={styles.loadingOverlay}>
+                <ActivityIndicator color="#ffffff" size="small" />
+              </View>
+            ) : null}
+          </Pressable>
+        ) : (
+          <View style={styles.emptyViewport}>
+            {screenLoading ? (
+              <>
+                <ActivityIndicator color={theme.ink} size="small" />
+                <Text style={[styles.emptyText, { color: theme.soft }]}>
+                  Capturing live Eigna Cloud desktop...
+                </Text>
+              </>
+            ) : (
+              <>
+                <Text style={[styles.emptyTitle, { color: theme.ink }]}>
+                  {isAwake
+                    ? "Live Eigna Cloud browser ready"
+                    : "Eigna Cloud is asleep"}
+                </Text>
+                <Text style={[styles.emptyText, { color: theme.muted }]}>
+                  Tap below to load the Chromium screen and interact by tap.
+                </Text>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    void (isAwake ? loadScreen() : handleWakeAndRefresh());
+                  }}
+                  style={[
+                    styles.emptyCta,
+                    { backgroundColor: theme.accent },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.emptyCtaText,
+                      { color: theme.accentInk },
+                    ]}
+                  >
+                    {isAwake ? "Load screen" : "Wake & load screen"}
+                  </Text>
+                </Pressable>
+              </>
+            )}
+          </View>
+        )}
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={
+            isScreenFullscreen
+              ? "Collapse fullscreen VM screen"
+              : "Expand VM screen to fullscreen"
+          }
+          onPress={() => setScreenFullscreen((prev) => !prev)}
+          style={[
+            styles.floatingExpandBtn,
+            {
+              backgroundColor: imageUri ? "rgba(16,20,30,0.88)" : theme.surface2,
+              borderColor: imageUri ? "rgba(255,255,255,0.28)" : theme.lineStrong,
+            },
+          ]}
+        >
+          <Text
+            style={[
+              styles.floatingExpandText,
+              { color: imageUri ? "#F1F5F9" : theme.ink },
+            ]}
+          >
+            {isScreenFullscreen ? "⤡" : "⤢"}
+          </Text>
+        </Pressable>
+      </View>
+
+      <Text style={[styles.hintText, { color: theme.muted }]}>
+        {screen?.title
+          ? `${screen.title} · Tap image to click (${screen.width}x${screen.height})`
+          : "Tap anywhere on the screenshot to click inside the Eigna Cloud browser."}
+      </Text>
+
+      {/* Type & quick keys */}
+      <View style={styles.urlRow}>
+        <TextInput
+          value={typeInput}
+          onChangeText={setTypeInput}
+          placeholder="Type text into focused field..."
+          placeholderTextColor={theme.muted}
+          returnKeyType="send"
+          onSubmitEditing={() => {
+            void handleTypeSubmit();
+          }}
+          style={[
+            styles.urlInput,
+            {
+              backgroundColor: theme.canvas,
+              borderColor: theme.line,
+              color: theme.ink,
+            },
+          ]}
+        />
+        <Pressable
+          accessibilityRole="button"
+          disabled={screenLoading || !typeInput}
+          onPress={() => {
+            void handleTypeSubmit();
+          }}
+          style={[
+            styles.smallGhostBtn,
+            { backgroundColor: theme.surface2, borderColor: theme.line },
+          ]}
+        >
+          <Text style={[styles.smallBtnText, { color: theme.ink }]}>
+            Type
+          </Text>
+        </Pressable>
+      </View>
+
+      <View style={styles.quickKeysRow}>
+        {(
+          [
+            { label: "Enter", payload: { action: "key", key: "Return" } },
+            { label: "Back", payload: { action: "key", key: "alt+Left" } },
+            { label: "Reload", payload: { action: "key", key: "F5" } },
+            {
+              label: "Scroll ↓",
+              payload: { action: "scroll", x: 640, y: 400, delta_y: 5 },
+            },
+            {
+              label: "Scroll ↑",
+              payload: { action: "scroll", x: 640, y: 400, delta_y: -5 },
+            },
+          ] as Array<{ label: string; payload: CloudVmInputPayload }>
+        ).map((item) => (
+          <Pressable
+            key={item.label}
+            accessibilityRole="button"
+            disabled={screenLoading}
+            onPress={() => {
+              void handleSendQuickInput(item.payload);
+            }}
+            style={[
+              styles.keyPill,
+              { backgroundColor: theme.surface2, borderColor: theme.line },
+            ]}
+          >
+            <Text style={[styles.keyPillText, { color: theme.soft }]}>
+              {item.label}
+            </Text>
+          </Pressable>
+        ))}
+      </View>
+
+      {screenError ? (
+        <View style={[styles.errorBox, { backgroundColor: theme.dangerBg }]}>
+          <Text style={[styles.errorText, { color: theme.dangerInk }]}>
+            {screenError}
+          </Text>
+        </View>
+      ) : null}
+    </>
+  );
 
   return (
     <Modal
@@ -437,6 +752,7 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
         <View
           style={[
             styles.sheet,
+            isScreenFullscreen && styles.sheetFullscreen,
             { backgroundColor: theme.surface, borderColor: theme.lineStrong },
           ]}
         >
@@ -533,310 +849,74 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
             </View>
           </View>
 
-          {/* Tabs: Screen | Terminal | Files | Vault | Routines | Chats (or Routines | Chats for Groups/Local Bots) */}
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            style={[styles.tabScroll, { borderBottomColor: theme.line }]}
-            contentContainerStyle={styles.tabRow}
-          >
-            {(vmTabsEnabled
-              ? ([
-                  { id: "screen" as const, label: "Screen" },
-                  { id: "terminal" as const, label: "Terminal" },
-                  { id: "files" as const, label: "Files" },
-                  { id: "vault" as const, label: "Vault" },
-                  { id: "routines" as const, label: "Routines" },
-                  { id: "chats" as const, label: "Chats" },
-                ] as const)
-              : ([
-                  { id: "routines" as const, label: "Routines" },
-                  { id: "chats" as const, label: "Chats" },
-                ] as const)
-            ).map((item) => {
-              const active = tab === item.id;
-              return (
-                <Pressable
-                  key={item.id}
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected: active }}
-                  onPress={() => setTab(item.id)}
-                  style={[
-                    styles.tabBtn,
-                    active
-                      ? {
-                          backgroundColor: theme.accent,
-                          borderColor: theme.accent,
-                        }
-                      : {
-                          backgroundColor: theme.surface2,
-                          borderColor: theme.line,
-                        },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.tabBtnText,
-                      { color: active ? theme.accentInk : theme.soft },
-                    ]}
-                  >
-                    {item.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-
-          {tab === "screen" ? (
+          {/* Tabs: Screen | Terminal | Files | Vault | Routines | Chats (hidden during fullscreen Screen mode) */}
+          {!isScreenFullscreen ? (
             <ScrollView
-              style={styles.bodyScroll}
-              contentContainerStyle={styles.bodyContent}
-              keyboardShouldPersistTaps="handled"
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              style={[styles.tabScroll, { borderBottomColor: theme.line }]}
+              contentContainerStyle={styles.tabRow}
             >
-              {/* URL navigation bar */}
-              <View style={styles.urlRow}>
-                <TextInput
-                  value={urlInput}
-                  onChangeText={setUrlInput}
-                  placeholder="https://eigna.ai"
-                  placeholderTextColor={theme.muted}
-                  autoCapitalize="none"
-                  autoCorrect={false}
-                  keyboardType="url"
-                  returnKeyType="go"
-                  onSubmitEditing={() => {
-                    void handleNavigate();
-                  }}
-                  style={[
-                    styles.urlInput,
-                    {
-                      backgroundColor: theme.canvas,
-                      borderColor: theme.line,
-                      color: theme.ink,
-                    },
-                  ]}
-                />
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={screenLoading}
-                  onPress={() => {
-                    void handleNavigate();
-                  }}
-                  style={[styles.smallPrimaryBtn, { backgroundColor: theme.accent }]}
-                >
-                  <Text
-                    style={[styles.smallBtnText, { color: theme.accentInk }]}
-                  >
-                    Go
-                  </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={screenLoading}
-                  onPress={() => {
-                    void loadScreen();
-                  }}
-                  style={[
-                    styles.smallGhostBtn,
-                    { backgroundColor: theme.surface2, borderColor: theme.line },
-                  ]}
-                >
-                  <Text style={[styles.smallBtnText, { color: theme.ink }]}>
-                    Refresh
-                  </Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={openingZed || screenLoading}
-                  onPress={() => {
-                    void handleOpenZed();
-                  }}
-                  style={[
-                    styles.smallGhostBtn,
-                    {
-                      backgroundColor: theme.infoBg,
-                      borderColor: theme.infoInk,
-                      opacity: openingZed ? 0.65 : 1,
-                    },
-                  ]}
-                >
-                  <Text style={[styles.smallBtnText, { color: theme.infoInk }]}>
-                    {openingZed ? "Opening..." : "Open Zed"}
-                  </Text>
-                </Pressable>
-              </View>
-
-              {/* Live interactive browser screen */}
-              <View
-                style={[
-                  styles.viewportCard,
-                  { backgroundColor: theme.canvas, borderColor: theme.lineStrong },
-                ]}
-              >
-                {imageUri ? (
+              {(vmTabsEnabled
+                ? ([
+                    { id: "screen" as const, label: "Screen" },
+                    { id: "terminal" as const, label: "Terminal" },
+                    { id: "files" as const, label: "Files" },
+                    { id: "vault" as const, label: "Vault" },
+                    { id: "routines" as const, label: "Routines" },
+                    { id: "chats" as const, label: "Chats" },
+                  ] as const)
+                : ([
+                    { id: "routines" as const, label: "Routines" },
+                    { id: "chats" as const, label: "Chats" },
+                  ] as const)
+              ).map((item) => {
+                const active = tab === item.id;
+                return (
                   <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="Tap Cloud VM screen to click"
-                    onLayout={handleScreenLayout}
-                    onPress={handleScreenTap}
-                    style={styles.viewportTouch}
-                  >
-                    <Image
-                      source={{ uri: imageUri }}
-                      style={styles.viewportImg}
-                      resizeMode="contain"
-                    />
-                    {lastTapPct ? (
-                      <View
-                        pointerEvents="none"
-                        style={[
-                          styles.tapMarker,
-                          {
-                            left: `${lastTapPct.x}%`,
-                            top: `${lastTapPct.y}%`,
-                            borderColor: theme.infoInk,
-                          },
-                        ]}
-                      />
-                    ) : null}
-                    {screenLoading ? (
-                      <View style={styles.loadingOverlay}>
-                        <ActivityIndicator color="#ffffff" size="small" />
-                      </View>
-                    ) : null}
-                  </Pressable>
-                ) : (
-                  <View style={styles.emptyViewport}>
-                    {screenLoading ? (
-                      <>
-                        <ActivityIndicator color={theme.ink} size="small" />
-                        <Text style={[styles.emptyText, { color: theme.soft }]}>
-                          Capturing live Eigna Cloud desktop...
-                        </Text>
-                      </>
-                    ) : (
-                      <>
-                        <Text style={[styles.emptyTitle, { color: theme.ink }]}>
-                          {isAwake
-                            ? "Live Eigna Cloud browser ready"
-                            : "Eigna Cloud is asleep"}
-                        </Text>
-                        <Text style={[styles.emptyText, { color: theme.muted }]}>
-                          Tap below to load the Chromium screen and interact by tap.
-                        </Text>
-                        <Pressable
-                          accessibilityRole="button"
-                          onPress={() => {
-                            void (isAwake ? loadScreen() : handleWakeAndRefresh());
-                          }}
-                          style={[
-                            styles.emptyCta,
-                            { backgroundColor: theme.accent },
-                          ]}
-                        >
-                          <Text
-                            style={[
-                              styles.emptyCtaText,
-                              { color: theme.accentInk },
-                            ]}
-                          >
-                            {isAwake ? "Load screen" : "Wake & load screen"}
-                          </Text>
-                        </Pressable>
-                      </>
-                    )}
-                  </View>
-                )}
-              </View>
-
-              <Text style={[styles.hintText, { color: theme.muted }]}>
-                {screen?.title
-                  ? `${screen.title} · Tap image to click (${screen.width}x${screen.height})`
-                  : "Tap anywhere on the screenshot to click inside the Eigna Cloud browser."}
-              </Text>
-
-              {/* Type & quick keys */}
-              <View style={styles.urlRow}>
-                <TextInput
-                  value={typeInput}
-                  onChangeText={setTypeInput}
-                  placeholder="Type text into focused field..."
-                  placeholderTextColor={theme.muted}
-                  returnKeyType="send"
-                  onSubmitEditing={() => {
-                    void handleTypeSubmit();
-                  }}
-                  style={[
-                    styles.urlInput,
-                    {
-                      backgroundColor: theme.canvas,
-                      borderColor: theme.line,
-                      color: theme.ink,
-                    },
-                  ]}
-                />
-                <Pressable
-                  accessibilityRole="button"
-                  disabled={screenLoading || !typeInput}
-                  onPress={() => {
-                    void handleTypeSubmit();
-                  }}
-                  style={[
-                    styles.smallGhostBtn,
-                    { backgroundColor: theme.surface2, borderColor: theme.line },
-                  ]}
-                >
-                  <Text style={[styles.smallBtnText, { color: theme.ink }]}>
-                    Type
-                  </Text>
-                </Pressable>
-              </View>
-
-              <View style={styles.quickKeysRow}>
-                {(
-                  [
-                    { label: "Enter", payload: { action: "key", key: "Return" } },
-                    { label: "Back", payload: { action: "key", key: "alt+Left" } },
-                    { label: "Reload", payload: { action: "key", key: "F5" } },
-                    {
-                      label: "Scroll ↓",
-                      payload: { action: "scroll", x: 640, y: 400, delta_y: 5 },
-                    },
-                    {
-                      label: "Scroll ↑",
-                      payload: { action: "scroll", x: 640, y: 400, delta_y: -5 },
-                    },
-                  ] as Array<{ label: string; payload: CloudVmInputPayload }>
-                ).map((item) => (
-                  <Pressable
-                    key={item.label}
-                    accessibilityRole="button"
-                    disabled={screenLoading}
-                    onPress={() => {
-                      void handleSendQuickInput(item.payload);
-                    }}
+                    key={item.id}
+                    accessibilityRole="tab"
+                    accessibilityState={{ selected: active }}
+                    onPress={() => setTab(item.id)}
                     style={[
-                      styles.keyPill,
-                      { backgroundColor: theme.surface2, borderColor: theme.line },
+                      styles.tabBtn,
+                      active
+                        ? {
+                            backgroundColor: theme.accent,
+                            borderColor: theme.accent,
+                          }
+                        : {
+                            backgroundColor: theme.surface2,
+                            borderColor: theme.line,
+                          },
                     ]}
                   >
-                    <Text style={[styles.keyPillText, { color: theme.soft }]}>
+                    <Text
+                      style={[
+                        styles.tabBtnText,
+                        { color: active ? theme.accentInk : theme.soft },
+                      ]}
+                    >
                       {item.label}
                     </Text>
                   </Pressable>
-                ))}
-              </View>
-
-              {screenError ? (
-                <View
-                  style={[styles.errorBox, { backgroundColor: theme.dangerBg }]}
-                >
-                  <Text style={[styles.errorText, { color: theme.dangerInk }]}>
-                    {screenError}
-                  </Text>
-                </View>
-              ) : null}
+                );
+              })}
             </ScrollView>
+          ) : null}
+
+          {tab === "screen" ? (
+            isScreenFullscreen ? (
+              <View style={styles.fullscreenScreenRoot}>{screenTabContent}</View>
+            ) : (
+              <ScrollView
+                style={styles.bodyScroll}
+                contentContainerStyle={styles.bodyContent}
+                keyboardShouldPersistTaps="handled"
+              >
+                {screenTabContent}
+              </ScrollView>
+            )
           ) : tab === "terminal" ? (
             <View style={styles.terminalRoot}>
               <View style={styles.termTopRow}>
@@ -1568,6 +1648,38 @@ const styles = StyleSheet.create({
     borderBottomWidth: 0,
     overflow: "hidden",
   },
+  sheetFullscreen: {
+    height: "100%",
+    maxHeight: "100%",
+    maxWidth: "100%",
+    borderTopLeftRadius: 0,
+    borderTopRightRadius: 0,
+    borderWidth: 0,
+    paddingTop: 12,
+  },
+  fullscreenScreenRoot: {
+    flex: 1,
+    padding: 12,
+    gap: 8,
+  },
+  screenToolbarRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  screenToolbarLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  fullscreenToggleBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
   header: {
     flexDirection: "row",
     alignItems: "center",
@@ -1705,6 +1817,32 @@ const styles = StyleSheet.create({
     borderRadius: RADII.md,
     borderWidth: 1,
     overflow: "hidden",
+    position: "relative",
+  },
+  viewportCardFullscreen: {
+    width: "100%",
+    flex: 1,
+    minHeight: 280,
+    borderRadius: RADII.md,
+    borderWidth: 1,
+    overflow: "hidden",
+    position: "relative",
+  },
+  floatingExpandBtn: {
+    position: "absolute",
+    top: 8,
+    right: 8,
+    width: 32,
+    height: 32,
+    borderRadius: 8,
+    borderWidth: 1,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  floatingExpandText: {
+    fontFamily: FONTS.semibold,
+    fontSize: 15,
+    lineHeight: 17,
   },
   viewportTouch: {
     flex: 1,

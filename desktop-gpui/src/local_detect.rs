@@ -282,7 +282,9 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 fn probe_cli_version(binary: &Path, enriched_path: &str, timeout: Duration) -> Option<String> {
-    let mut child = Command::new(binary)
+    let mut cmd = Command::new(binary);
+    crate::permissions::configure_background_command(&mut cmd);
+    let mut child = cmd
         .arg("--version")
         .env("PATH", enriched_path)
         .stdin(Stdio::null())
