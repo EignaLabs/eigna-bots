@@ -1105,6 +1105,17 @@ pub struct CoWorker {
     pub is_orchestrator: bool,
     #[serde(default = "default_true_pinned")]
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_id: Option<String>,
+    #[serde(default = "default_true_pinned")]
+    pub inherit_host_skills: bool,
+}
+
+impl CoWorker {
+    /// Returns this Bot's permanently assigned voice ID, defaulting to `eigna-aria` when unset.
+    pub fn effective_voice_id(&self) -> &str {
+        crate::bot_voice::resolve_bot_voice_id(self.voice_id.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

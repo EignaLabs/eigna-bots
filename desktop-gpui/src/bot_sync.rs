@@ -962,6 +962,14 @@ pub fn merge_synced_bots_snapshot(
                 local_cw.custom_avatar_b64 = remote_cw.custom_avatar_b64.clone();
                 changed = true;
             }
+            if local_cw.voice_id != remote_cw.voice_id {
+                local_cw.voice_id = remote_cw.voice_id.clone();
+                changed = true;
+            }
+            if local_cw.inherit_host_skills != remote_cw.inherit_host_skills {
+                local_cw.inherit_host_skills = remote_cw.inherit_host_skills;
+                changed = true;
+            }
             if local_cw.system_prompt != remote_cw.system_prompt {
                 local_cw.system_prompt = remote_cw.system_prompt.clone();
                 changed = true;
@@ -1676,6 +1684,8 @@ mod tests {
             host_device_id: None,
             is_orchestrator: false,
             pinned: true,
+            voice_id: Some("eigna-atlas".into()),
+            inherit_host_skills: true,
         }
     }
 
@@ -1794,6 +1804,8 @@ mod tests {
             host_device_id: None,
             is_orchestrator: false,
             pinned: true,
+            voice_id: None,
+            inherit_host_skills: true,
         });
         let mba_snap = BotSyncSnapshot::from_state(&mba);
 
@@ -1899,6 +1911,8 @@ mod tests {
             host_device_id: Some("dev-macbook-air".into()),
             is_orchestrator: false,
             pinned: true,
+            voice_id: None,
+            inherit_host_skills: true,
         });
         let group_res = mba
             .create_bot_group(
@@ -2331,6 +2345,8 @@ mod tests {
                     host_device_id: None,
                     is_orchestrator: true,
                     pinned: true,
+                    voice_id: None,
+                    inherit_host_skills: true,
                 },
                 CoWorker {
                     id: "cw-video-maker".into(),
@@ -2351,6 +2367,8 @@ mod tests {
                     host_device_id: None,
                     is_orchestrator: false,
                     pinned: true,
+                    voice_id: Some("eigna-atlas".into()),
+                    inherit_host_skills: true,
                 },
             ],
             groups: Vec::new(),

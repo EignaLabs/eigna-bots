@@ -1749,6 +1749,8 @@ pub fn render_settings_with_tab(
                         this.sync_vault_row_inputs(cx);
                     } else if tab == SettingsTab::Theming {
                         this.sync_theming_inputs(cx);
+                    } else if tab == SettingsTab::Voices {
+                        this.trigger_refresh_bot_voices(cx);
                     }
                     cx.notify();
                 }))
@@ -1788,6 +1790,12 @@ pub fn render_settings_with_tab(
             "settings-tab-theming",
             "Theming".into(),
             SettingsTab::Theming,
+            cx,
+        ))
+        .child(tab_button(
+            "settings-tab-voices",
+            "Voices".into(),
+            SettingsTab::Voices,
             cx,
         ))
         .child(tab_button(
@@ -2227,7 +2235,33 @@ pub fn render_settings_with_tab(
                                     .child(upd_badge_label),
                             ),
                     )
-                    .child(action_btn),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("settings-open-release-notes")
+                                    .px_3p5()
+                                    .py(px(6.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.surface_2)
+                                    .border_1()
+                                    .border_color(theme.line_strong)
+                                    .hover(|s| s.bg(theme.surface_3))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.ink)
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.state.changelog_modal_open = true;
+                                        cx.notify();
+                                    }))
+                                    .child("Release notes"),
+                            )
+                            .child(action_btn),
+                    ),
             )
             .child(div().text_xs().text_color(theme.soft).child(upd_summary))
     };
@@ -2282,6 +2316,7 @@ pub fn render_settings_with_tab(
             ))
             .into_any_element(),
         SettingsTab::Theming => render_theming_tab(shell, theme, cx),
+        SettingsTab::Voices => render_voices_tab(shell, theme, cx),
         SettingsTab::SharedVm => computer::render_computer(shell, theme, cx),
         SettingsTab::Imports => imports::render_imports(&shell.state, theme, cx),
     };
@@ -3031,6 +3066,498 @@ fn render_theming_tab(
                                 ),
                         ),
                 ),
+        )
+        .into_any_element()
+}
+
+fn render_voices_tab(
+    shell: &EignaBotsShell,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let state = &shell.state;
+    let voices = if state.available_voices.is_empty() {
+        crate::bot_voice::builtin_bot_voices()
+    } else {
+        state.available_voices.clone()
+    };
+    let previewing = state.voice_previewing_id.as_deref();
+    let sample_bytes_len = state.voice_clone_sample_bytes.as_ref().map(Vec::len);
+    let can_clone = !state.voice_cloning
+        && !state.voice_clone_recording
+        && sample_bytes_len.is_some_and(|n| n >= crate::bot_voice::MIN_CLONE_AUDIO_BYTES);
+
+    let voice_rows: Vec<AnyElement> = voices
+        .iter()
+        .map(|voice| {
+            let vid = voice.id.clone();
+            let is_playing = previewing == Some(voice.id.as_str());
+            let is_cloned = voice.is_cloned();
+            let (origin_bg, origin_ink, origin_label) = if is_cloned {
+                (theme.info_bg, theme.info_ink, "Cloned")
+            } else {
+                (theme.sunk, theme.soft, "Built-in")
+            };
+            div()
+                .p_3p5()
+                .rounded_xl()
+                .bg(theme.surface_2)
+                .border_1()
+                .border_color(if is_playing {
+                    theme.accent
+                } else {
+                    theme.hairline_subtle
+                })
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .size(px(36.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(if is_cloned { theme.info_bg } else { theme.sunk })
+                                .border_1()
+                                .border_color(theme.line)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    svg()
+                                        .path("icons/audio-lines.svg")
+                                        .size(px(16.0))
+                                        .text_color(if is_cloned {
+                                            theme.info_ink
+                                        } else {
+                                            theme.ink
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink)
+                                                .child(voice.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.5))
+                                                .rounded_full()
+                                                .bg(origin_bg)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(origin_ink)
+                                                .child(origin_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted)
+                                                .child(voice.language.clone()),
+                                        ),
+                                )
+                                .child(div().text_xs().text_color(theme.soft).child(
+                                    if voice.description.is_empty() {
+                                        "Studio Bot voice".to_string()
+                                    } else {
+                                        voice.description.clone()
+                                    },
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "settings-voice-preview-{}",
+                            voice.id
+                        )))
+                        .flex_shrink_0()
+                        .px_3()
+                        .py(px(5.5))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(if is_playing {
+                            theme.accent
+                        } else {
+                            theme.surface_1
+                        })
+                        .border_1()
+                        .border_color(if is_playing {
+                            theme.accent
+                        } else {
+                            theme.line_strong
+                        })
+                        .hover(|s| if is_playing { s } else { s.bg(theme.surface_3) })
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if is_playing {
+                            theme.accent_ink
+                        } else {
+                            theme.ink
+                        })
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            if is_playing {
+                                this.stop_bot_voice_playback(cx);
+                            } else {
+                                this.trigger_preview_voice(vid.clone(), cx);
+                            }
+                        }))
+                        .child(
+                            svg()
+                                .path(if is_playing {
+                                    "icons/volume-x.svg"
+                                } else {
+                                    "icons/volume-2.svg"
+                                })
+                                .size(px(13.0))
+                                .text_color(if is_playing {
+                                    theme.accent_ink
+                                } else {
+                                    theme.soft
+                                }),
+                        )
+                        .child(if is_playing { "Stop" } else { "Preview" }),
+                )
+                .into_any_element()
+        })
+        .collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_4()
+        // Available Voices Catalog
+        .child(
+            div()
+                .p_5()
+                .rounded_xl()
+                .bg(theme.surface_1)
+                .border_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_col()
+                .gap_3p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink)
+                                        .child("Bot Voices"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.soft)
+                                        .child("Built-in studio voices and private cloned voices available to every Bot in your workspace."),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-voices-refresh")
+                                .px_3()
+                                .py(px(5.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .hover(|s| s.bg(theme.surface_3))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.trigger_refresh_bot_voices(cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .path("icons/refresh-cw.svg")
+                                        .size(px(12.0))
+                                        .text_color(theme.soft),
+                                )
+                                .child(if state.voices_loading {
+                                    "Refreshing…"
+                                } else {
+                                    "Refresh"
+                                }),
+                        ),
+                )
+                .when_some(state.voices_error.as_ref(), |el, err| {
+                    el.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(theme.danger_bg)
+                            .text_xs()
+                            .text_color(theme.danger_ink)
+                            .child(err.clone()),
+                    )
+                })
+                .child(div().flex().flex_col().gap_2().children(voice_rows)),
+        )
+        // Clone Your Voice Studio Card
+        .child(
+            div()
+                .p_5()
+                .rounded_xl()
+                .bg(theme.surface_1)
+                .border_1()
+                .border_color(theme.line)
+                .flex()
+                .flex_col()
+                .gap_3p5()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child("Clone your voice"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.soft)
+                                .child("Record 8 seconds on your microphone or upload a clean .wav, .m4a, or .mp3 sample to assign to any Bot."),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(210.0))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.soft)
+                                        .child("Voice name"),
+                                )
+                                .child(shell.voice_clone_name_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(260.0))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.soft)
+                                        .child("Reference transcript (optional)"),
+                                )
+                                .child(shell.voice_clone_ref_text_input.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("settings-voice-record-mic")
+                                        .px_3p5()
+                                        .py(px(6.5))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(if state.voice_clone_recording {
+                                            theme.danger_bg
+                                        } else {
+                                            theme.surface_2
+                                        })
+                                        .border_1()
+                                        .border_color(if state.voice_clone_recording {
+                                            theme.danger_ink
+                                        } else {
+                                            theme.line_strong
+                                        })
+                                        .hover(|s| s.bg(theme.surface_3))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if state.voice_clone_recording {
+                                            theme.danger_ink
+                                        } else {
+                                            theme.ink
+                                        })
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            if !this.state.voice_clone_recording {
+                                                this.trigger_record_voice_sample(cx);
+                                            }
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path("icons/mic.svg")
+                                                .size(px(13.0))
+                                                .text_color(if state.voice_clone_recording {
+                                                    theme.danger_ink
+                                                } else {
+                                                    theme.soft
+                                                }),
+                                        )
+                                        .child(if state.voice_clone_recording {
+                                            "Recording (8s)…"
+                                        } else {
+                                            "Record mic (8s)"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-voice-upload-file")
+                                        .px_3p5()
+                                        .py(px(6.5))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.surface_2)
+                                        .border_1()
+                                        .border_color(theme.line_strong)
+                                        .hover(|s| s.bg(theme.surface_3))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.trigger_pick_voice_sample_file(cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path("icons/paperclip.svg")
+                                                .size(px(13.0))
+                                                .text_color(theme.soft),
+                                        )
+                                        .child("Upload audio file"),
+                                )
+                                .when_some(
+                                    state.voice_clone_sample_name.as_ref().zip(sample_bytes_len),
+                                    |row, (fname, byte_len)| {
+                                        let kb = (byte_len / 1024).max(1);
+                                        row.child(
+                                            div()
+                                                .px_2p5()
+                                                .py(px(3.5))
+                                                .rounded_full()
+                                                .bg(theme.ok_bg)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ok_ink)
+                                                .child(format!("{fname} · {kb} KB ready")),
+                                        )
+                                    },
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-voice-clone-submit")
+                                .px_4()
+                                .py(px(7.0))
+                                .rounded_full()
+                                .when(can_clone, |b| b.cursor_pointer())
+                                .bg(if can_clone {
+                                    theme.accent
+                                } else {
+                                    theme.surface_2
+                                })
+                                .text_color(if can_clone {
+                                    theme.accent_ink
+                                } else {
+                                    theme.muted
+                                })
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    if can_clone {
+                                        this.trigger_clone_owner_voice(cx);
+                                    }
+                                }))
+                                .child(if state.voice_cloning {
+                                    "Cloning…"
+                                } else {
+                                    "Clone voice"
+                                }),
+                        ),
+                )
+                .when_some(state.voice_clone_notice.as_ref(), |el, note| {
+                    el.child(
+                        div()
+                            .px_3()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(theme.ok_bg)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.ok_ink)
+                            .child(note.clone()),
+                    )
+                }),
         )
         .into_any_element()
 }

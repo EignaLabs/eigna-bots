@@ -103,6 +103,8 @@ pub struct PersistedAppState {
     pub org_brand_theme: Option<BrandThemePalette>,
     #[serde(default = "default_true")]
     pub use_org_brand_theme: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_feature_modal_version: Option<String>,
 }
 
 fn default_schema_version() -> u32 {
@@ -895,6 +897,8 @@ mod tests {
                 host_device_id: None,
                 is_orchestrator: true,
                 pinned: true,
+                voice_id: None,
+                inherit_host_skills: true,
             }],
             conversations: vec![ConversationSummary {
                 id: "conv-1".into(),
@@ -971,6 +975,7 @@ mod tests {
             deleted_group_ids: Vec::new(),
             org_brand_theme: None,
             use_org_brand_theme: true,
+            last_seen_feature_modal_version: None,
         };
 
         save_state_to_dir(&dir, &persisted).unwrap();
@@ -1405,6 +1410,7 @@ mod tests {
             deleted_group_ids: Vec::new(),
             org_brand_theme: None,
             use_org_brand_theme: true,
+            last_seen_feature_modal_version: None,
         })
         .unwrap();
         assert!(!state_json.contains("userVaultSecrets"));

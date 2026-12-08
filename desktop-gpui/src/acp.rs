@@ -1565,6 +1565,16 @@ impl StdioAcpTransport {
         cwd: &str,
         vault_secrets: &std::collections::BTreeMap<String, String>,
     ) -> Result<Self, String> {
+        Self::spawn_with_env_and_bot(program, args, cwd, vault_secrets, None)
+    }
+
+    pub fn spawn_with_env_and_bot(
+        program: &Path,
+        args: &[String],
+        cwd: &str,
+        vault_secrets: &std::collections::BTreeMap<String, String>,
+        bot_id: Option<&str>,
+    ) -> Result<Self, String> {
         let mut cmd = Command::new(program);
         cmd.args(args)
             .env("PATH", enriched_path_env())
@@ -1572,6 +1582,14 @@ impl StdioAcpTransport {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         crate::vm_runtime::apply_vault_env_to_command(&mut cmd, vault_secrets);
+        if let Some(id) = bot_id {
+            if let Ok(dirs) = crate::bot_skills::ensure_bot_capability_dirs_for_bot(id) {
+                for (k, v) in crate::bot_skills::bot_capability_env_vars(&dirs.workspace_dir, true)
+                {
+                    cmd.env(k, v);
+                }
+            }
+        }
         if !cwd.trim().is_empty() && Path::new(cwd).is_dir() {
             cmd.current_dir(cwd);
         }

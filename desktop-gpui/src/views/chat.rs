@@ -3849,54 +3849,59 @@ pub fn render_chat(
                     .gap_1p5()
                     .child(
                         div().w_full().min_w_0().flex().justify_end().child(
-                            div().max_w(relative(0.86)).min_w_0().child(
-                                div()
-                                    .max_w(px(CHAT_USER_BUBBLE_MAX_WIDTH))
-                                    .min_w_0()
-                                    .px_4()
-                                    .py_3()
-                                    .rounded(px(16.0))
-                                    .bg(theme.surface_2)
-                                    .border_1()
-                                    .border_color(theme.hairline_subtle)
-                                    .text_color(theme.ink)
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .when_some(msg.reply_to.as_ref(), |bubble, quote| {
-                                        bubble.child(render_reply_quote_chip(quote, theme))
-                                    })
-                                    .when(!user_image_thumbs.is_empty(), |bubble| {
-                                        bubble.child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .gap_2()
-                                                .children(user_image_thumbs),
-                                        )
-                                    })
-                                    .when(!safe_text.trim().is_empty(), |bubble| {
-                                        bubble.child(
-                                            div()
-                                                .max_w_full()
-                                                .cursor_text()
-                                                .text_sm()
-                                                .line_height(px(21.0))
-                                                .child(SelectableMessageText::new(
-                                                    idx,
-                                                    &safe_text,
-                                                    false,
-                                                    true,
-                                                    user_sel_chars,
-                                                    theme.ink.into(),
-                                                    theme.ink.into(),
-                                                    theme.surface_3.into(),
-                                                    selection_bg,
-                                                    shell.chat_text_layouts.clone(),
-                                                )),
-                                        )
-                                    }),
-                            ),
+                            div()
+                                .max_w(relative(0.86))
+                                .min_w_0()
+                                .flex()
+                                .justify_end()
+                                .child(
+                                    div()
+                                        .max_w(px(CHAT_USER_BUBBLE_MAX_WIDTH))
+                                        .min_w_0()
+                                        .px_4()
+                                        .py_3()
+                                        .rounded(px(16.0))
+                                        .bg(theme.surface_2)
+                                        .border_1()
+                                        .border_color(theme.hairline_subtle)
+                                        .text_color(theme.ink)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .when_some(msg.reply_to.as_ref(), |bubble, quote| {
+                                            bubble.child(render_reply_quote_chip(quote, theme))
+                                        })
+                                        .when(!user_image_thumbs.is_empty(), |bubble| {
+                                            bubble.child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap_2()
+                                                    .children(user_image_thumbs),
+                                            )
+                                        })
+                                        .when(!safe_text.trim().is_empty(), |bubble| {
+                                            bubble.child(
+                                                div()
+                                                    .max_w_full()
+                                                    .cursor_text()
+                                                    .text_sm()
+                                                    .line_height(px(21.0))
+                                                    .child(SelectableMessageText::new(
+                                                        idx,
+                                                        &safe_text,
+                                                        false,
+                                                        true,
+                                                        user_sel_chars,
+                                                        theme.ink.into(),
+                                                        theme.ink.into(),
+                                                        theme.surface_3.into(),
+                                                        selection_bg,
+                                                        shell.chat_text_layouts.clone(),
+                                                    )),
+                                            )
+                                        }),
+                                ),
                         ),
                     )
                     // Subtle right-aligned vector icon Reply & Copy actions below the user bubble
@@ -4307,6 +4312,7 @@ pub fn render_chat(
                             theme.muted
                         };
                         let save_tip_label = if is_saved { "Saved" } else { "Save" };
+                        let speak_copy_text = copy_text.clone();
 
                         div()
                             .flex()
@@ -4377,6 +4383,72 @@ pub fn render_chat(
                                             copy_icon_color,
                                             false,
                                         )),
+                                )
+                            })
+                            .when(bot_has_copyable_text, |row| {
+                                let is_speaking =
+                                    state.speaking_message_id.as_deref() == Some(msg.id.as_str());
+                                let speak_msg_id = msg.id.clone();
+                                let speak_bot_id = msg
+                                    .sender_bot_id
+                                    .clone()
+                                    .unwrap_or_else(|| cw_id.to_string());
+                                let speak_text = speak_copy_text.clone();
+                                let speak_tip = if is_speaking {
+                                    "Stop voice"
+                                } else {
+                                    "Play voice"
+                                };
+                                let speak_color = if is_speaking {
+                                    theme.info_ink
+                                } else {
+                                    theme.muted
+                                };
+                                row.child(
+                                    div()
+                                        .id(SharedString::from(format!("msg-speak-{}", msg.id)))
+                                        .size(px(26.0))
+                                        .rounded(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .bg(if is_speaking {
+                                            theme.info_bg
+                                        } else {
+                                            gpui::rgba(0x00000000)
+                                        })
+                                        .text_color(speak_color)
+                                        .hover(|s| s.bg(theme.sunk).text_color(theme.ink))
+                                        .tooltip(move |_window, cx| {
+                                            cx.new(|_| ActionIconTooltip {
+                                                label: SharedString::from(speak_tip),
+                                                theme: tip_theme,
+                                            })
+                                            .into()
+                                        })
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            if is_speaking {
+                                                this.stop_bot_voice_playback(cx);
+                                            } else {
+                                                this.trigger_speak_assistant_message(
+                                                    speak_msg_id.clone(),
+                                                    speak_bot_id.clone(),
+                                                    speak_text.clone(),
+                                                    cx,
+                                                );
+                                            }
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(if is_speaking {
+                                                    "icons/volume-x.svg"
+                                                } else {
+                                                    "icons/volume-2.svg"
+                                                })
+                                                .size(px(14.0))
+                                                .text_color(speak_color),
+                                        ),
                                 )
                             })
                             .child(
@@ -6140,6 +6212,7 @@ pub fn render_chat(
                 .min_w_0()
                 .w_full()
                 .overflow_y_scroll()
+                .overflow_x_hidden()
                 .flex()
                 .flex_col()
                 .items_center()
@@ -7022,14 +7095,316 @@ pub fn render_chat(
                         theme,
                         cx,
                     );
-                    let duplex_talk_btn = active_caps.audio_duplex_live.then(|| {
-                        render_duplex_eigna_talk_button(
-                            "chat",
-                            state.live_duplex_active,
-                            theme,
-                            cx,
-                        )
-                    });
+                    let duplex_active = state.duplex_voice_active || state.live_duplex_active;
+                    let duplex_talk_btn = Some(render_duplex_eigna_talk_button(
+                        "chat",
+                        duplex_active,
+                        theme,
+                        cx,
+                    ));
+                    let active_voice_label = state.coworker_voice_display_name(cw_id);
+                    let duplex_muted = state.duplex_voice_muted;
+                    let active_duplex_banner: Option<AnyElement> =
+                        state.duplex_voice_active.then(|| {
+                            let wave_ink = theme.ok_ink;
+                            let wave_mark = div().flex().items_center().justify_center().with_animation(
+                                ElementId::Name(SharedString::from("chat-duplex-banner-wave")),
+                                Animation::new(Duration::from_millis(760)).repeat(),
+                                move |slot, delta| {
+                                    let frame_count = EIGNA_VOICE_FRAME_PATHS.len();
+                                    let frame_idx =
+                                        ((delta * frame_count as f32) as usize) % frame_count;
+                                    slot.child(
+                                        svg()
+                                            .path(EIGNA_VOICE_FRAME_PATHS[frame_idx])
+                                            .w(px(12.0))
+                                            .h(px(18.0))
+                                            .text_color(wave_ink),
+                                    )
+                                },
+                            );
+                            div()
+                                .w_full()
+                                .mb_2()
+                                .px_3p5()
+                                .py_2()
+                                .rounded(px(14.0))
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.ok_ink)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(wave_mark)
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink)
+                                                .child("Duplex Voice live"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("chat-duplex-voice-pill")
+                                                .px_2p5()
+                                                .py(px(2.5))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(theme.ok_bg)
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ok_ink)
+                                                .on_click(cx.listener(
+                                                    |this, _ev, _window, cx| {
+                                                        this.state.route =
+                                                            crate::state::Route::Settings;
+                                                        this.state.settings_tab =
+                                                            SettingsTab::Voices;
+                                                        this.trigger_refresh_bot_voices(cx);
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child(format!("Speaking as: {active_voice_label}")),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .id("chat-duplex-mute-btn")
+                                                .px_2p5()
+                                                .py(px(4.0))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(theme.surface_1)
+                                                .border_1()
+                                                .border_color(theme.line_strong)
+                                                .hover(|s| s.bg(theme.surface_3))
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ink)
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.state.duplex_voice_muted =
+                                                        !this.state.duplex_voice_muted;
+                                                    if this.state.duplex_voice_muted {
+                                                        this.stop_bot_voice_playback(cx);
+                                                    } else {
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(
+                                                    svg()
+                                                        .path(if duplex_muted {
+                                                            "icons/volume-x.svg"
+                                                        } else {
+                                                            "icons/volume-2.svg"
+                                                        })
+                                                        .size(px(12.5))
+                                                        .text_color(theme.soft),
+                                                )
+                                                .child(if duplex_muted { "Muted" } else { "Mute" }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("chat-duplex-stop-btn")
+                                                .px_2p5()
+                                                .py(px(4.0))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(theme.danger_bg)
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.danger_ink)
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.stop_duplex_voice_mode(cx);
+                                                }))
+                                                .child("Stop"),
+                                        ),
+                                )
+                                .into_any_element()
+                        });
+
+                    // Compact `/` Slash-Command & Skill Autocomplete Palette above the composer
+                    let slash_draft_text = shell.chat_composer.read(cx).text().to_string();
+                    let slash_palette: Option<AnyElement> =
+                        if slash_draft_text.trim_start().starts_with('/') {
+                            let inherit_host = active_cw.map(|c| c.inherit_host_skills).unwrap_or(true);
+                            let bound_harness_kind = state
+                                .coworker_engine_bindings
+                                .iter()
+                                .find(|b| b.agent_id == cw_id)
+                                .and_then(|b| b.engine_account_id.as_deref())
+                                .and_then(|aid| state.engine_accounts.iter().find(|a| a.id == aid))
+                                .map(|acc| acc.kind);
+                            let cap_snap = crate::bot_skills::ensure_bot_capability_dirs_for_bot(cw_id)
+                                .ok()
+                                .map(|dirs| {
+                                    crate::bot_skills::discover_bot_capabilities(
+                                        &dirs.workspace_dir,
+                                        bound_harness_kind,
+                                        inherit_host,
+                                    )
+                                })
+                                .unwrap_or_default();
+                            let matches = crate::bot_skills::filter_slash_capabilities(
+                                &cap_snap,
+                                &slash_draft_text,
+                                7,
+                            );
+                            if matches.is_empty() {
+                                None
+                            } else {
+                                let selected_idx = state
+                                    .slash_palette_selected_idx
+                                    .min(matches.len().saturating_sub(1));
+                                let rows: Vec<AnyElement> = matches
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, cap)| {
+                                        let is_sel = i == selected_idx;
+                                        let trigger_insert = format!("{} ", cap.slash_trigger);
+                                        let badge = cap.scope.badge_label();
+                                        let is_bot = cap.scope.is_bot_owned();
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "slash-cap-item-{i}-{}",
+                                                cap.slug
+                                            )))
+                                            .w_full()
+                                            .px_3()
+                                            .py(px(6.5))
+                                            .rounded(px(9.0))
+                                            .cursor_pointer()
+                                            .bg(if is_sel {
+                                                theme.surface_3
+                                            } else {
+                                                gpui::rgba(0x00000000)
+                                            })
+                                            .hover(|s| s.bg(theme.surface_3))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2p5()
+                                            .on_click(cx.listener(
+                                                move |this, _ev, window, cx| {
+                                                    this.chat_composer.update(cx, |input, cx| {
+                                                        input.set_text(trigger_insert.clone(), cx);
+                                                    });
+                                                    let composer = this.chat_composer.clone();
+                                                    composer.read(cx).focus(window);
+                                                    this.state.slash_palette_selected_idx = 0;
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .font_family(
+                                                                crate::theme::ui_mono_font_family(),
+                                                            )
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(theme.ink)
+                                                            .child(cap.slash_trigger),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .flex_1()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .text_color(theme.soft)
+                                                            .child(if cap.description.is_empty() {
+                                                                cap.title
+                                                            } else {
+                                                                cap.description
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px_2()
+                                                    .py(px(1.5))
+                                                    .rounded_full()
+                                                    .bg(if is_bot {
+                                                        theme.info_bg
+                                                    } else {
+                                                        theme.sunk
+                                                    })
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if is_bot {
+                                                        theme.info_ink
+                                                    } else {
+                                                        theme.muted
+                                                    })
+                                                    .child(badge),
+                                            )
+                                            .into_any_element()
+                                    })
+                                    .collect();
+                                Some(
+                                    div()
+                                        .w_full()
+                                        .mb_2()
+                                        .p_2()
+                                        .rounded(px(14.0))
+                                        .bg(theme.surface_2)
+                                        .border_1()
+                                        .border_color(theme.line_strong)
+                                        .shadow_md()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .px_2p5()
+                                                .py_1()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.muted)
+                                                        .child("Commands & Skills"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(theme.muted)
+                                                        .child("Click or press Enter"),
+                                                ),
+                                        )
+                                        .children(rows)
+                                        .into_any_element(),
+                                )
+                            }
+                        } else {
+                            None
+                        };
                     let capabilities_caption = render_model_capabilities_caption(
                         &active_caps,
                         theme,
@@ -7089,6 +7464,8 @@ pub fn render_chat(
                         .flex()
                         .flex_col()
                         .items_center()
+                        .when_some(slash_palette, |el, palette| el.child(palette))
+                        .when_some(active_duplex_banner, |el, banner| el.child(banner))
                         .child(
                             div()
                                 .id("chat-composer-card")

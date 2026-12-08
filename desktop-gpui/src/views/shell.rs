@@ -250,6 +250,13 @@ pub struct EignaBotsShell {
     pub theming_primary_input: Entity<TextInput>,
     pub theming_accent_input: Entity<TextInput>,
     pub theming_bg_input: Entity<TextInput>,
+    // v0.16.0 Voice Cloning & Per-Bot Skills/Commands inputs + native WAV playback controller
+    pub voice_clone_name_input: Entity<TextInput>,
+    pub voice_clone_ref_text_input: Entity<TextInput>,
+    pub bot_skill_name_input: Entity<TextInput>,
+    pub bot_skill_body_input: Entity<TextInput>,
+    pub(crate) bot_voice_player: crate::bot_voice::BotVoicePlayer,
+    voice_play_run_id: u64,
     // Full-conversation drag-to-select state & per-frame painted text layout registry
     pub chat_selection: ChatSelectionState,
     pub chat_selection_focus: FocusHandle,
@@ -377,7 +384,9 @@ fn parse_start_theme() -> Option<ThemeMode> {
     }
 }
 
+#[cfg(test)]
 const LIVE_DUPLEX_SELECTED_BANNER: &str = "Live Duplex voice mode selected. Attach an audio clip or use text while real-time mic streaming finishes connecting.";
+#[cfg(test)]
 const LIVE_DUPLEX_OFF_BANNER: &str = "Live Duplex voice mode turned off.";
 const DICTATION_SELECTED_BANNER: &str =
     "Audio transcription uses /v1/audio/transcriptions. Attach a .wav or .mp3 clip.";
@@ -418,10 +427,15 @@ impl EignaBotsShell {
         // Strict Mandatory Sign-In & Workspace Approval Gate: lock the app until signed in & approved.
         if !state.is_hq_approved() {
             state.route = Route::Onboarding;
-        } else if let Some((route, settings_tab)) = parse_start_route() {
-            state.route = route;
-            if let Some(tab) = settings_tab {
-                state.settings_tab = tab;
+        } else {
+            if state.should_show_whats_new_modal() {
+                state.whats_new_modal_open = true;
+            }
+            if let Some((route, settings_tab)) = parse_start_route() {
+                state.route = route;
+                if let Some(tab) = settings_tab {
+                    state.settings_tab = tab;
+                }
             }
         }
         if let Some(theme) = parse_start_theme() {
@@ -598,15 +612,33 @@ impl EignaBotsShell {
             cx.subscribe(&chat_composer, |this, _, event, cx| match event {
                 TextInputEvent::Changed(text) => {
                     this.state.composer_draft = text.clone();
+                    this.state.slash_palette_selected_idx = 0;
                     cx.notify();
                 }
                 TextInputEvent::Submit(text) => {
+                    if this.try_apply_slash_palette_selection(text, cx) {
+                        return;
+                    }
                     this.send_chat_message(text.clone(), cx);
                 }
                 TextInputEvent::ImagePasted(payload) => {
                     this.handle_composer_image_pasted(payload.clone(), cx);
                 }
-                TextInputEvent::Blur | TextInputEvent::HistoryUp | TextInputEvent::HistoryDown => {}
+                TextInputEvent::HistoryUp => {
+                    if this.state.composer_draft.trim_start().starts_with('/') {
+                        this.state.slash_palette_selected_idx =
+                            this.state.slash_palette_selected_idx.saturating_sub(1);
+                        cx.notify();
+                    }
+                }
+                TextInputEvent::HistoryDown => {
+                    if this.state.composer_draft.trim_start().starts_with('/') {
+                        this.state.slash_palette_selected_idx =
+                            this.state.slash_palette_selected_idx.saturating_add(1);
+                        cx.notify();
+                    }
+                }
+                TextInputEvent::Blur => {}
             }),
         );
 
@@ -754,6 +786,35 @@ impl EignaBotsShell {
                 .compact(true)
                 .min_height(30.0)
         });
+        let voice_clone_name_input = cx.new(|cx| {
+            TextInput::new("settings-voice-clone-name", "Omar", cx)
+                .compact(true)
+                .min_height(30.0)
+        });
+        let voice_clone_ref_text_input = cx.new(|cx| {
+            TextInput::new(
+                "settings-voice-clone-ref-text",
+                "Optional transcript of what you said in the clip",
+                cx,
+            )
+            .compact(true)
+            .min_height(30.0)
+        });
+        let bot_skill_name_input = cx.new(|cx| {
+            TextInput::new("bot-skill-name-input", "deploy-check", cx)
+                .compact(true)
+                .min_height(28.0)
+        });
+        let bot_skill_body_input = cx.new(|cx| {
+            TextInput::new(
+                "bot-skill-body-input",
+                "Short instructions or checklist for this Bot",
+                cx,
+            )
+            .multiline(true)
+            .compact(true)
+            .min_height(46.0)
+        });
         let vm_screen_focus = cx.focus_handle();
         let chat_selection_focus = cx.focus_handle();
 
@@ -883,6 +944,12 @@ impl EignaBotsShell {
             theming_primary_input,
             theming_accent_input,
             theming_bg_input,
+            voice_clone_name_input,
+            voice_clone_ref_text_input,
+            bot_skill_name_input,
+            bot_skill_body_input,
+            bot_voice_player: crate::bot_voice::BotVoicePlayer::default(),
+            voice_play_run_id: 0,
             chat_selection: ChatSelectionState::default(),
             chat_selection_focus,
             chat_text_layouts: Rc::new(RefCell::new(Vec::new())),
@@ -917,6 +984,7 @@ impl EignaBotsShell {
         if shell.state.is_hq_approved() {
             shell.trigger_sync_eigna_session_on_startup(cx);
             shell.trigger_fetch_org_brand_theme(cx);
+            shell.trigger_refresh_bot_voices(cx);
             shell.trigger_pull_user_vault_secrets(cx);
             shell.trigger_inspect_shared_vm(cx);
             shell.trigger_register_zk_public_key(cx);
@@ -1005,6 +1073,8 @@ impl EignaBotsShell {
             host_device_id: Some("dev-macbook-air-fx".into()),
             is_orchestrator: false,
             pinned: true,
+            voice_id: None,
+            inherit_host_skills: true,
         });
         state.coworkers.push(CoWorker {
             id: "cw-cloud-fixture".into(),
@@ -1025,6 +1095,8 @@ impl EignaBotsShell {
             host_device_id: None,
             is_orchestrator: false,
             pinned: true,
+            voice_id: None,
+            inherit_host_skills: true,
         });
 
         let mut vm_screens: HashMap<String, CloudVmLiveScreenState> = HashMap::new();
@@ -1420,6 +1492,262 @@ impl EignaBotsShell {
             state.right_panel_open = false;
             state.status_banner = None;
             fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+        } else if scenario == "whats-new-modal" {
+            state.route = Route::Chat;
+            state.right_panel_open = false;
+            state.status_banner = None;
+            state.last_seen_feature_modal_version = None;
+            state.whats_new_modal_open = true;
+            state.changelog_modal_open = false;
+        } else if scenario == "changelog-modal" {
+            state.route = Route::Chat;
+            state.right_panel_open = false;
+            state.status_banner = None;
+            state.whats_new_modal_open = false;
+            state.changelog_modal_open = true;
+        } else if scenario == "settings-voices" {
+            state.route = Route::Settings;
+            state.settings_tab = SettingsTab::Voices;
+            state.right_panel_open = false;
+            state.status_banner = None;
+            state.available_voices = vec![
+                crate::bot_voice::BotVoiceProfile {
+                    id: crate::bot_voice::BUILTIN_VOICE_ARIA.into(),
+                    name: "Aria".into(),
+                    origin: "builtin".into(),
+                    language: "Multilingual".into(),
+                    description: "Warm, articulate studio voice".into(),
+                },
+                crate::bot_voice::BotVoiceProfile {
+                    id: crate::bot_voice::BUILTIN_VOICE_ATLAS.into(),
+                    name: "Atlas".into(),
+                    origin: "builtin".into(),
+                    language: "Multilingual".into(),
+                    description: "Calm, grounded studio baritone".into(),
+                },
+                crate::bot_voice::BotVoiceProfile {
+                    id: "eigna-org-a1b2c3d4e5f6-omar-fx01".into(),
+                    name: "Omar".into(),
+                    origin: "cloned".into(),
+                    language: "Multilingual".into(),
+                    description: "Custom organization voice".into(),
+                },
+            ];
+            state.voice_clone_sample_name = Some("omar-voice-8s.wav".into());
+            state.voice_clone_sample_bytes = Some(vec![0x52u8; 256 * 1024]);
+        } else if scenario == "chat-duplex-slash" {
+            state.route = Route::Chat;
+            state.selected_coworker_id = "cw-coding-fixture".into();
+            state.active_group_id = None;
+            state.right_panel_open = false;
+            state.status_banner = None;
+            let omar_voice_id = "eigna-org-a1b2c3d4e5f6-omar-fx01".to_string();
+            state.available_voices = vec![
+                crate::bot_voice::BotVoiceProfile {
+                    id: crate::bot_voice::BUILTIN_VOICE_ARIA.into(),
+                    name: "Aria".into(),
+                    origin: "builtin".into(),
+                    language: "Multilingual".into(),
+                    description: "Warm, articulate studio voice".into(),
+                },
+                crate::bot_voice::BotVoiceProfile {
+                    id: crate::bot_voice::BUILTIN_VOICE_ATLAS.into(),
+                    name: "Atlas".into(),
+                    origin: "builtin".into(),
+                    language: "Multilingual".into(),
+                    description: "Calm, grounded studio baritone".into(),
+                },
+                crate::bot_voice::BotVoiceProfile {
+                    id: omar_voice_id.clone(),
+                    name: "Omar".into(),
+                    origin: "cloned".into(),
+                    language: "Multilingual".into(),
+                    description: "Custom organization voice".into(),
+                },
+            ];
+            state.set_coworker_voice("cw-coding-fixture", Some(omar_voice_id));
+            state.duplex_voice_active = true;
+            state.composer_draft = "/".into();
+            if let Ok(dirs) =
+                crate::bot_skills::ensure_bot_capability_dirs_for_bot("cw-coding-fixture")
+            {
+                let _ = crate::bot_skills::create_bot_command(
+                    &dirs.workspace_dir,
+                    "release-check",
+                    "Verify checksums, notarization, and manifests before release",
+                    "Check release artifacts and manifests.",
+                );
+                let _ = crate::bot_skills::create_bot_skill(
+                    &dirs.workspace_dir,
+                    "rust-audit",
+                    "Audit Rust crates for clippy warnings and offline test hygiene",
+                    "Inspect unsafe blocks and offline mocks.",
+                );
+            }
+            let duplex_conv = state.create_conversation(
+                "cw-coding-fixture",
+                Some("Duplex Voice & Slash Commands".into()),
+            );
+            state.selected_conversation_id = duplex_conv.clone();
+            state.messages_by_conversation.insert(
+                duplex_conv,
+                vec![
+                    ChatMessage {
+                        id: "fx-dv-1".into(),
+                        role: "user".into(),
+                        content: "Give me a quick spoken update on the v0.16.0 release checklist."
+                            .into(),
+                        timestamp: "17:10".into(),
+                        engine_label: None,
+                        routing_receipt: None,
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: None,
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                    ChatMessage {
+                        id: "fx-dv-2".into(),
+                        role: "assistant".into(),
+                        content: "All unit suites are green, voice cloning is live in Settings, and the Cloud VM screen toolbar now opens Zed directly."
+                            .into(),
+                        timestamp: "17:10".into(),
+                        engine_label: Some("Duplex Voice · Omar".into()),
+                        routing_receipt: Some("kata-voice-duplex-v1".into()),
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: Some("cw-coding-fixture".into()),
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                ],
+            );
+        } else if scenario == "models-create-bot" {
+            state.route = Route::Models;
+            state.right_panel_open = false;
+            state.status_banner = None;
+            state.models = vec![
+                crate::api::ModelItem {
+                    id: "eigna-base".into(),
+                    name: "Eigna Base".into(),
+                    kind: "general".into(),
+                    tier: crate::api::EignaModelTier::Base,
+                    version: "v2.4".into(),
+                    status: "ready".into(),
+                    auto_learning_units: 0,
+                    auto_learning_target: 100,
+                    business: None,
+                    variant: None,
+                    pack_kind: None,
+                    readiness: None,
+                    missing: Vec::new(),
+                    serving_state: None,
+                    protocol_uri: Some("eigna://base".into()),
+                    capabilities: None,
+                },
+                crate::api::ModelItem {
+                    id: "eigna-pathology-v1".into(),
+                    name: "Pathology Triage v1".into(),
+                    kind: "pathology".into(),
+                    tier: crate::api::EignaModelTier::Company,
+                    version: "v1.2".into(),
+                    status: "ready".into(),
+                    auto_learning_units: 64,
+                    auto_learning_target: 100,
+                    business: None,
+                    variant: None,
+                    pack_kind: None,
+                    readiness: None,
+                    missing: Vec::new(),
+                    serving_state: None,
+                    protocol_uri: Some("eigna://acme/pathology-v1".into()),
+                    capabilities: None,
+                },
+                crate::api::ModelItem {
+                    id: "eigna-coding-v1".into(),
+                    name: "Eigna Coding Specialist".into(),
+                    kind: "coding".into(),
+                    tier: crate::api::EignaModelTier::Company,
+                    version: "v3.1".into(),
+                    status: "ready".into(),
+                    auto_learning_units: 88,
+                    auto_learning_target: 100,
+                    business: None,
+                    variant: None,
+                    pack_kind: None,
+                    readiness: None,
+                    missing: Vec::new(),
+                    serving_state: None,
+                    protocol_uri: Some("eigna://acme/coding-v1".into()),
+                    capabilities: None,
+                },
+                crate::api::ModelItem {
+                    id: "eigna-media-studio-video-v1".into(),
+                    name: "Video & Voice Studio".into(),
+                    kind: "media".into(),
+                    tier: crate::api::EignaModelTier::Custom,
+                    version: "v1.0".into(),
+                    status: "ready".into(),
+                    auto_learning_units: 0,
+                    auto_learning_target: 100,
+                    business: None,
+                    variant: None,
+                    pack_kind: None,
+                    readiness: None,
+                    missing: Vec::new(),
+                    serving_state: None,
+                    protocol_uri: Some("eigna://acme/media-studio-v1".into()),
+                    capabilities: None,
+                },
+            ];
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+        } else if scenario == "chat-long-wrap" {
+            state.route = Route::Chat;
+            state.selected_coworker_id = "cw-cloud-fixture".into();
+            state.active_group_id = None;
+            state.right_panel_open = true;
+            state.right_panel_tab = BotPanelTab::Screen;
+            state.status_banner = None;
+            let wrap_conv =
+                state.create_conversation("cw-cloud-fixture", Some("Pathology Triage".into()));
+            state.selected_conversation_id = wrap_conv.clone();
+            state.messages_by_conversation.insert(
+                wrap_conv,
+                vec![
+                    ChatMessage {
+                        id: "fx-wrap-1".into(),
+                        role: "user".into(),
+                        content: "Triage slide test_001 from this morning's pathology batch. Give me the urgency tier, QC status, top attention ROIs with micrometer coordinates, and the recommended pathologist review action."
+                            .into(),
+                        timestamp: "16:12".into(),
+                        engine_label: None,
+                        routing_receipt: None,
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: None,
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                    ChatMessage {
+                        id: "fx-wrap-2".into(),
+                        role: "assistant".into(),
+                        content: "Slide test_001 is triaged as High Urgency (Tier 1) with QC Status: Passed (usable tissue area 94.2%, zero out-of-focus regions).\n\nTop Attention ROIs:\n1. ROI #1 (x: 14,820 um, y: 22,410 um, 512x512 um) hyperchromatic nuclear crowding (0.94).\n2. ROI #2 (x: 15,340 um, y: 21,980 um, 512x512 um) infiltrating margin with desmoplastic stroma (0.89).\n3. ROI #3 (x: 16,110 um, y: 23,040 um, 512x512 um) focal cribriform nests near inked margin (0.84).\n\nThe recommended pathologist review action is to prioritize the case at the top of the review worklist and inspect ROI #1 through ROI #3 at 20x/40x magnification to confirm architectural grading, assess margin proximity, and order confirmatory immunohistochemistry if indicated."
+                            .into(),
+                        timestamp: "16:12".into(),
+                        engine_label: Some("Pathology Triage v1".into()),
+                        routing_receipt: Some("Eigna Private · eigna-pathology-v1".into()),
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: Some("cw-cloud-fixture".into()),
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                ],
+            );
         } else if scenario == "badges-showcase" || scenario == "settings-security" {
             state.route = Route::Settings;
             state.settings_tab = SettingsTab::General;
@@ -1662,10 +1990,15 @@ impl EignaBotsShell {
             root_focus,
             search_input: make_input("fx-search", "Search", cx),
             chat_composer: cx.new(|cx| {
-                TextInput::new("fx-chat-composer", "Message ACP Release Crew...", cx)
-                    .multiline(true)
-                    .borderless(true)
-                    .min_height(32.0)
+                let mut input =
+                    TextInput::new("fx-chat-composer", "Message ACP Release Crew...", cx)
+                        .multiline(true)
+                        .borderless(true)
+                        .min_height(32.0);
+                if scenario == "chat-duplex-slash" {
+                    input = input.with_initial("/");
+                }
+                input
             }),
             home_composer: make_input("fx-home", "Message...", cx),
             engine_endpoint_input: make_input("fx-ep", "Endpoint", cx),
@@ -1798,6 +2131,41 @@ impl EignaBotsShell {
                     .compact(true)
                     .min_height(30.0)
             }),
+            voice_clone_name_input: cx.new(|cx| {
+                let mut input = TextInput::new("fx-voice-clone-name", "Omar", cx)
+                    .compact(true)
+                    .min_height(30.0);
+                if scenario == "settings-voices" {
+                    input = input.with_initial("Omar Studio");
+                }
+                input
+            }),
+            voice_clone_ref_text_input: cx.new(|cx| {
+                TextInput::new(
+                    "fx-voice-clone-ref-text",
+                    "Optional transcript of what you said in the clip",
+                    cx,
+                )
+                .compact(true)
+                .min_height(30.0)
+            }),
+            bot_skill_name_input: cx.new(|cx| {
+                TextInput::new("fx-bot-skill-name", "deploy-check", cx)
+                    .compact(true)
+                    .min_height(28.0)
+            }),
+            bot_skill_body_input: cx.new(|cx| {
+                TextInput::new(
+                    "fx-bot-skill-body",
+                    "Short instructions or checklist for this Bot",
+                    cx,
+                )
+                .multiline(true)
+                .compact(true)
+                .min_height(46.0)
+            }),
+            bot_voice_player: crate::bot_voice::BotVoicePlayer::default(),
+            voice_play_run_id: 0,
             chat_selection,
             chat_selection_focus,
             chat_text_layouts: Rc::new(RefCell::new(Vec::new())),
@@ -2379,6 +2747,10 @@ impl EignaBotsShell {
                             shell.sync_brand_theme_global(cx);
                             shell.sync_theming_inputs(cx);
                             shell.trigger_fetch_org_brand_theme(cx);
+                            shell.trigger_refresh_bot_voices(cx);
+                            if shell.state.should_show_whats_new_modal() {
+                                shell.state.whats_new_modal_open = true;
+                            }
                             shell.trigger_pull_user_vault_secrets(cx);
                             shell.trigger_inspect_shared_vm(cx);
                             shell.trigger_register_zk_public_key(cx);
@@ -2517,6 +2889,7 @@ impl EignaBotsShell {
                             if model_count == 1 { "model" } else { "models" }
                         ));
                         shell.trigger_fetch_org_brand_theme(cx);
+                        shell.trigger_refresh_bot_voices(cx);
                         shell.trigger_register_zk_public_key(cx);
                         shell.trigger_pull_and_reconcile_bots_sync(false, cx);
                         shell.trigger_sync_cloud_vms(cx);
@@ -3386,6 +3759,10 @@ impl EignaBotsShell {
             &self.theming_primary_input,
             &self.theming_accent_input,
             &self.theming_bg_input,
+            &self.voice_clone_name_input,
+            &self.voice_clone_ref_text_input,
+            &self.bot_skill_name_input,
+            &self.bot_skill_body_input,
             &self.vm_url_input,
             &self.vm_terminal_input,
         ]
@@ -3538,6 +3915,8 @@ impl EignaBotsShell {
                 .outfit
                 .id
                 .to_string();
+        self.state.edit_bot_voice_id = Some(cw.effective_voice_id().to_string());
+        self.state.edit_bot_inherit_host_skills = cw.inherit_host_skills;
         self.state.edit_bot_custom_avatar_b64 = cw.custom_avatar_b64;
         self.state.edit_bot_prompt_yours_open = false;
         self.state.edit_bot_avatar_generating = false;
@@ -3574,6 +3953,11 @@ impl EignaBotsShell {
         ) {
             Ok(_) => {
                 let clean = next_name.trim().to_string();
+                let next_voice = self.state.edit_bot_voice_id.clone();
+                let next_inherit = self.state.edit_bot_inherit_host_skills;
+                self.state.set_coworker_voice(&bot_id, next_voice);
+                self.state
+                    .set_coworker_inherit_host_skills(&bot_id, next_inherit);
                 self.state.edit_bot_modal_id = None;
                 self.state.edit_bot_prompt_yours_open = false;
                 self.state.edit_bot_avatar_error = None;
@@ -5324,19 +5708,569 @@ impl EignaBotsShell {
     }
 
     pub fn toggle_live_duplex_action(&mut self, cx: &mut Context<Self>) {
-        let caps = self.state.active_composer_capabilities();
-        match self.state.toggle_live_duplex(&caps) {
-            Ok(true) => {
-                self.state.status_banner = Some(LIVE_DUPLEX_SELECTED_BANNER.into());
+        let active = self.state.toggle_bot_duplex_voice();
+        if active {
+            let bot_id = self.state.selected_coworker_id.clone();
+            let voice_name = self.state.coworker_voice_display_name(&bot_id);
+            self.state.status_banner =
+                Some(format!("Duplex Voice active · Speaking as {voice_name}."));
+        } else {
+            self.bot_voice_player.stop();
+            self.state.speaking_message_id = None;
+            self.state.status_banner = Some("Duplex Voice stopped.".into());
+        }
+        cx.notify();
+    }
+
+    pub fn stop_duplex_voice_mode(&mut self, cx: &mut Context<Self>) {
+        self.state.duplex_voice_active = false;
+        self.state.live_duplex_active = false;
+        self.state.duplex_voice_muted = false;
+        self.bot_voice_player.stop();
+        self.state.speaking_message_id = None;
+        self.state.voice_previewing_id = None;
+        self.state.status_banner = Some("Duplex Voice stopped.".into());
+        cx.notify();
+    }
+
+    pub fn stop_bot_voice_playback(&mut self, cx: &mut Context<Self>) {
+        self.voice_play_run_id = self.voice_play_run_id.wrapping_add(1);
+        self.bot_voice_player.stop();
+        self.state.voice_previewing_id = None;
+        self.state.speaking_message_id = None;
+        cx.notify();
+    }
+
+    pub fn trigger_refresh_bot_voices(&mut self, cx: &mut Context<Self>) {
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            return;
+        }
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        self.state.voices_loading = true;
+        self.state.voices_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::bot_voice::fetch_bot_voices(&gateway_url, &auth) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.voices_loading = false;
+                match res {
+                    Ok(voices) => {
+                        shell.state.available_voices = voices;
+                        shell.state.voices_error = None;
+                    }
+                    Err(err) => {
+                        if is_eigna_session_expired_error(&err) {
+                            shell.expire_eigna_session(cx);
+                            return;
+                        }
+                        shell.state.voices_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_preview_voice(&mut self, voice_id: String, cx: &mut Context<Self>) {
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            self.state.status_banner = Some("Sign in to preview Bot voices.".into());
+            cx.notify();
+            return;
+        }
+        self.voice_play_run_id = self.voice_play_run_id.wrapping_add(1);
+        let run_id = self.voice_play_run_id;
+        self.bot_voice_player.stop();
+        self.state.speaking_message_id = None;
+        self.state.voice_previewing_id = Some(voice_id.clone());
+        self.state.voices_error = None;
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::bot_voice::synthesize_bot_speech(
+                        &gateway_url,
+                        &auth,
+                        crate::bot_voice::DEFAULT_VOICE_PREVIEW_LINE,
+                        Some(&voice_id),
+                        None,
+                        None,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.voice_play_run_id != run_id {
+                    return;
+                }
+                match res {
+                    Ok(speech) => {
+                        if let Err(err) = shell.bot_voice_player.play_b64_wav(&speech.audio_b64) {
+                            shell.state.voice_previewing_id = None;
+                            shell.state.voices_error = Some(err);
+                        } else {
+                            let label = crate::bot_voice::voice_display_name(
+                                Some(&speech.voice_id),
+                                &shell.state.available_voices,
+                            );
+                            shell.state.status_banner =
+                                Some(format!("Playing voice preview: {label}."));
+                            shell.schedule_voice_playback_watch(run_id, cx);
+                        }
+                    }
+                    Err(err) => {
+                        shell.state.voice_previewing_id = None;
+                        if is_eigna_session_expired_error(&err) {
+                            shell.expire_eigna_session(cx);
+                            return;
+                        }
+                        shell.state.voices_error = Some(err.clone());
+                        shell.state.status_banner = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_speak_assistant_message(
+        &mut self,
+        msg_id: String,
+        bot_id: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            self.state.status_banner = Some("Sign in to play Bot voice replies.".into());
+            cx.notify();
+            return;
+        }
+        let voice_id = self.state.coworker_voice_id(&bot_id).to_string();
+        let voice_label = self.state.coworker_voice_display_name(&bot_id);
+        self.voice_play_run_id = self.voice_play_run_id.wrapping_add(1);
+        let run_id = self.voice_play_run_id;
+        self.bot_voice_player.stop();
+        self.state.voice_previewing_id = None;
+        self.state.speaking_message_id = Some(msg_id);
+        self.state.status_banner = Some(format!("Synthesizing reply in {voice_label}'s voice…"));
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::bot_voice::synthesize_bot_speech(
+                        &gateway_url,
+                        &auth,
+                        &text,
+                        Some(&voice_id),
+                        None,
+                        None,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.voice_play_run_id != run_id {
+                    return;
+                }
+                match res {
+                    Ok(speech) => {
+                        if let Err(err) = shell.bot_voice_player.play_b64_wav(&speech.audio_b64) {
+                            shell.state.speaking_message_id = None;
+                            shell.state.status_banner = Some(err);
+                        } else {
+                            shell.state.status_banner =
+                                Some(format!("Speaking reply as {voice_label}."));
+                            shell.schedule_voice_playback_watch(run_id, cx);
+                        }
+                    }
+                    Err(err) => {
+                        shell.state.speaking_message_id = None;
+                        if is_eigna_session_expired_error(&err) {
+                            shell.expire_eigna_session(cx);
+                            return;
+                        }
+                        shell.state.status_banner = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn schedule_voice_playback_watch(&self, run_id: u64, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let keep = this
+                .update(cx, |shell, cx| {
+                    if shell.voice_play_run_id != run_id {
+                        return false;
+                    }
+                    if !shell.bot_voice_player.is_playing() {
+                        shell.state.voice_previewing_id = None;
+                        shell.state.speaking_message_id = None;
+                        cx.notify();
+                        return false;
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
             }
-            Ok(false) => {
-                self.state.status_banner = Some(LIVE_DUPLEX_OFF_BANNER.into());
+        })
+        .detach();
+    }
+
+    pub fn trigger_record_voice_sample(&mut self, cx: &mut Context<Self>) {
+        self.state.voice_clone_recording = true;
+        self.state.voices_error = None;
+        self.state.voice_clone_notice = None;
+        self.state.status_banner = Some("Recording 8-second microphone sample…".into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::bot_voice::record_mic_wav_clip(8) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.voice_clone_recording = false;
+                match res {
+                    Ok((fname, bytes)) => {
+                        let kb = (bytes.len() / 1024).max(1);
+                        shell.state.voice_clone_sample_name = Some(fname.clone());
+                        shell.state.voice_clone_sample_bytes = Some(bytes);
+                        shell.state.voice_clone_notice = Some(format!(
+                            "Recorded {fname} ({kb} KB). Enter a voice name and click Clone voice."
+                        ));
+                        shell.state.status_banner = Some("Voice clip recorded.".into());
+                    }
+                    Err(err) => {
+                        shell.state.voices_error = Some(err.clone());
+                        shell.state.status_banner = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_pick_voice_sample_file(&mut self, cx: &mut Context<Self>) {
+        self.state.voices_error = None;
+        self.state.voice_clone_notice = None;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some(path) = crate::bot_voice::pick_audio_file_native()? else {
+                        return Ok(None);
+                    };
+                    crate::bot_voice::load_voice_sample_from_path(&path).map(Some)
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(Some((fname, bytes))) => {
+                        let kb = (bytes.len() / 1024).max(1);
+                        shell.state.voice_clone_sample_name = Some(fname.clone());
+                        shell.state.voice_clone_sample_bytes = Some(bytes);
+                        shell.state.voice_clone_notice = Some(format!(
+                            "Loaded {fname} ({kb} KB). Click Clone voice to register it."
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        shell.state.voices_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_clone_owner_voice(&mut self, cx: &mut Context<Self>) {
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            self.state.voices_error = Some("Sign in with your Eigna account first.".into());
+            cx.notify();
+            return;
+        }
+        let name = self
+            .voice_clone_name_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            self.state.voices_error = Some("Enter a voice name (for example Omar).".into());
+            cx.notify();
+            return;
+        }
+        let Some(sample_bytes) = self.state.voice_clone_sample_bytes.clone() else {
+            self.state.voices_error =
+                Some("Record a microphone clip or upload an audio file first.".into());
+            cx.notify();
+            return;
+        };
+        let ref_text = {
+            let t = self
+                .voice_clone_ref_text_input
+                .read(cx)
+                .text()
+                .trim()
+                .to_string();
+            (!t.is_empty()).then_some(t)
+        };
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        self.state.voice_cloning = true;
+        self.state.voices_error = None;
+        self.state.voice_clone_notice = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::bot_voice::clone_owner_voice(
+                        &gateway_url,
+                        &auth,
+                        &name,
+                        &sample_bytes,
+                        ref_text.as_deref(),
+                        None,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.voice_cloning = false;
+                match res {
+                    Ok(profile) => {
+                        let cloned_name = profile.name.clone();
+                        shell.state.upsert_voice_profile(profile);
+                        shell.state.voice_clone_sample_name = None;
+                        shell.state.voice_clone_sample_bytes = None;
+                        shell
+                            .voice_clone_name_input
+                            .update(cx, |i, cx| i.clear(cx));
+                        shell
+                            .voice_clone_ref_text_input
+                            .update(cx, |i, cx| i.clear(cx));
+                        shell.state.voice_clone_notice = Some(format!(
+                            "Cloned voice \"{cloned_name}\" is now available to every Bot in your workspace."
+                        ));
+                        shell.state.status_banner =
+                            Some(format!("Cloned voice \"{cloned_name}\" ready."));
+                    }
+                    Err(err) => {
+                        if is_eigna_session_expired_error(&err) {
+                            shell.expire_eigna_session(cx);
+                            return;
+                        }
+                        shell.state.voices_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_new_bot_for_model(
+        &mut self,
+        model_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((suggested_name, suggested_role)) = self.state.open_forge_for_model(&model_id) {
+            self.forge_name_input
+                .update(cx, |i, cx| i.set_text(suggested_name, cx));
+            self.forge_role_input
+                .update(cx, |i, cx| i.set_text(suggested_role, cx));
+            self.forge_instructions_input
+                .update(cx, |i, cx| i.clear(cx));
+            let name_input = self.forge_name_input.clone();
+            name_input.read(cx).focus(window);
+            cx.notify();
+        }
+    }
+
+    pub fn trigger_open_zed_in_cloud_vm(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        if coworker_uses_cybersecurity_model(&self.state, &bot_id) {
+            self.state.status_banner = Some(CYBERSECURITY_CLOUD_BLOCKED_MSG.into());
+            cx.notify();
+            return;
+        }
+        if !self.state.cloud_quota.plan.allows_cloud() {
+            self.state.open_cloud_subscribe_modal();
+            cx.notify();
+            return;
+        }
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            self.state.status_banner =
+                Some("Sign in with your Eigna account to open Zed in this Cloud microVM.".into());
+            cx.notify();
+            return;
+        }
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let bot_id_req = bot_id.clone();
+        self.state.status_banner = Some("Opening Zed editor inside Cloud VM…".into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    run_cloud_vm_terminal(
+                        &gateway_url,
+                        &auth,
+                        &bot_id_req,
+                        "eigna-vm-ctl zed",
+                        Some(DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(term_res) => {
+                        if let Some(vm) = term_res.vm {
+                            shell.state.apply_single_cloud_vm(vm);
+                        }
+                        shell.state.status_banner =
+                            Some("Launched Zed inside Cloud microVM.".into());
+                        shell.trigger_fetch_cloud_vm_screen(bot_id.clone(), false, cx);
+                    }
+                    Err(err) => {
+                        let err_str = err.to_string();
+                        if is_eigna_session_expired_error(&err_str) {
+                            shell.expire_eigna_session(cx);
+                            return;
+                        }
+                        shell.state.status_banner = Some(format!("Open Zed failed: {err_str}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn open_bot_skills_folder(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        match crate::bot_skills::ensure_bot_capability_dirs_for_bot(&bot_id) {
+            Ok(dirs) => {
+                let target = dirs.workspace_dir.to_string_lossy().to_string();
+                let _ = crate::permissions::open_target(&target);
+                self.state.status_banner = Some(format!("Opened Bot workspace folder ({target})."));
             }
             Err(err) => {
                 self.state.status_banner = Some(err);
             }
         }
         cx.notify();
+    }
+
+    pub fn save_inline_bot_capability(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        let raw_name = self.bot_skill_name_input.read(cx).text().to_string();
+        let raw_body = self.bot_skill_body_input.read(cx).text().to_string();
+        let is_cmd = self.state.bot_skill_creator_is_command;
+        let ws = match crate::bot_skills::ensure_bot_capability_dirs_for_bot(&bot_id) {
+            Ok(dirs) => dirs.workspace_dir,
+            Err(err) => {
+                self.state.bot_skill_creator_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let created = if is_cmd {
+            crate::bot_skills::create_bot_command(&ws, &raw_name, "", &raw_body)
+        } else {
+            crate::bot_skills::create_bot_skill(&ws, &raw_name, "", &raw_body)
+        };
+        match created {
+            Ok(path) => {
+                self.bot_skill_name_input.update(cx, |i, cx| i.clear(cx));
+                self.bot_skill_body_input.update(cx, |i, cx| i.clear(cx));
+                self.state.bot_skill_creator_open = false;
+                self.state.bot_skill_creator_error = None;
+                self.state.bot_skills_revision = self.state.bot_skills_revision.wrapping_add(1);
+                let kind_word = if is_cmd { "command" } else { "skill" };
+                self.state.status_banner =
+                    Some(format!("Saved Bot {kind_word} at {}.", path.display()));
+            }
+            Err(err) => {
+                self.state.bot_skill_creator_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn try_apply_slash_palette_selection(
+        &mut self,
+        submitted: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let trimmed = submitted.trim_start();
+        if !trimmed.starts_with('/') || trimmed.contains(' ') || trimmed.contains('\n') {
+            return false;
+        }
+        let cw_id = self.state.selected_coworker_id.clone();
+        let inherit_host = self
+            .state
+            .coworker_by_id(&cw_id)
+            .map(|c| c.inherit_host_skills)
+            .unwrap_or(true);
+        let bound_harness_kind = self
+            .state
+            .coworker_engine_bindings
+            .iter()
+            .find(|b| b.agent_id == cw_id)
+            .and_then(|b| b.engine_account_id.as_deref())
+            .and_then(|aid| self.state.engine_accounts.iter().find(|a| a.id == aid))
+            .map(|acc| acc.kind);
+        let Ok(dirs) = crate::bot_skills::ensure_bot_capability_dirs_for_bot(&cw_id) else {
+            return false;
+        };
+        let snap = crate::bot_skills::discover_bot_capabilities(
+            &dirs.workspace_dir,
+            bound_harness_kind,
+            inherit_host,
+        );
+        let matches = crate::bot_skills::filter_slash_capabilities(&snap, trimmed, 7);
+        if matches.is_empty() {
+            return false;
+        }
+        let idx = self
+            .state
+            .slash_palette_selected_idx
+            .min(matches.len().saturating_sub(1));
+        let chosen = &matches[idx];
+        // If user already typed the exact slash command, let Enter send it directly.
+        if trimmed.eq_ignore_ascii_case(&chosen.slash_trigger) {
+            return false;
+        }
+        let insert_text = format!("{} ", chosen.slash_trigger);
+        self.chat_composer
+            .update(cx, |input, cx| input.set_text(insert_text, cx));
+        self.state.slash_palette_selected_idx = 0;
+        cx.notify();
+        true
     }
 
     pub fn toggle_dictation_action(&mut self, cx: &mut Context<Self>) {
@@ -5718,6 +6652,136 @@ impl EignaBotsShell {
         self.state.composer_plus_menu_open = false;
         self.persist_state();
         self.trigger_push_bots_sync(cx);
+
+        // Live Duplex Bot Voice dispatch (`POST /v1/bots/voice/duplex`) using this Bot's permanent
+        // assigned `voice_id` and automatically playing the synthesized WAV reply.
+        if self.state.duplex_voice_active && !raw_prompt.starts_with('/') {
+            let auth = self.cloud_gateway_auth();
+            if auth.has_credentials() {
+                let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+                let bot_name = self
+                    .state
+                    .coworker_by_id(&cw_id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| "Eigna Bot".into());
+                let voice_id = self.state.coworker_voice_id(&cw_id).to_string();
+                let voice_label = self.state.coworker_voice_display_name(&cw_id);
+                let instructions = self
+                    .state
+                    .coworker_by_id(&cw_id)
+                    .and_then(|c| c.system_prompt.clone());
+                let history = self.state.messages_for(&conv_id).to_vec();
+                if let Ok(duplex_req) = crate::bot_voice::build_duplex_voice_request(
+                    &bot_name,
+                    instructions.as_deref(),
+                    Some(&voice_id),
+                    None,
+                    &history,
+                ) {
+                    let run_id = self.active_run_id;
+                    let conv_id_bg = conv_id.clone();
+                    let sender_bot_bg = cw_id.clone();
+                    self.state.thinking = true;
+                    self.state.status_banner = Some(format!(
+                        "Duplex Voice turn with {bot_name} ({voice_label})…"
+                    ));
+                    cx.notify();
+
+                    cx.spawn(async move |this, cx| {
+                        let outcome = cx
+                            .background_executor()
+                            .spawn(async move {
+                                crate::bot_voice::run_duplex_voice_turn(
+                                    &gateway_url,
+                                    &auth,
+                                    &duplex_req,
+                                )
+                            })
+                            .await;
+                        let _ = this.update(cx, |shell, cx| {
+                            if shell.active_run_id != run_id {
+                                return;
+                            }
+                            shell.state.ack_turn_started(&conv_id_bg);
+                            shell.state.mark_turn_stopped();
+                            let next_num = shell.state.messages_for(&conv_id_bg).len() + 1;
+                            match outcome {
+                                Ok(res) => {
+                                    let spoken_voice = crate::bot_voice::voice_display_name(
+                                        Some(&res.voice_id),
+                                        &shell.state.available_voices,
+                                    );
+                                    let msg = ChatMessage {
+                                        id: format!("m-{next_num}"),
+                                        role: "assistant".into(),
+                                        content: res.text.clone(),
+                                        timestamp: "Just now".into(),
+                                        engine_label: Some(format!(
+                                            "Duplex Voice · {spoken_voice}"
+                                        )),
+                                        routing_receipt: Some(res.model.clone()),
+                                        reasoning_content: None,
+                                        handoffs: Vec::new(),
+                                        sender_bot_id: Some(sender_bot_bg),
+                                        generated_media: None,
+                                        attached_image_paths: Vec::new(),
+                                        reply_to: None,
+                                    };
+                                    let msg_id_play = msg.id.clone();
+                                    shell.state.push_message(&conv_id_bg, msg);
+                                    if !shell.state.duplex_voice_muted
+                                        && !res.audio_b64.trim().is_empty()
+                                    {
+                                        shell.voice_play_run_id =
+                                            shell.voice_play_run_id.wrapping_add(1);
+                                        let play_run_id = shell.voice_play_run_id;
+                                        if shell
+                                            .bot_voice_player
+                                            .play_b64_wav(&res.audio_b64)
+                                            .is_ok()
+                                        {
+                                            shell.state.speaking_message_id = Some(msg_id_play);
+                                            shell.schedule_voice_playback_watch(play_run_id, cx);
+                                        }
+                                    }
+                                    shell.state.status_banner =
+                                        Some(format!("Spoke reply as {spoken_voice}."));
+                                }
+                                Err(err) => {
+                                    if is_eigna_session_expired_error(&err) {
+                                        shell.expire_eigna_session(cx);
+                                        return;
+                                    }
+                                    shell.state.status_banner = Some(err.clone());
+                                    shell.state.push_message(
+                                        &conv_id_bg,
+                                        ChatMessage {
+                                            id: format!("m-{next_num}"),
+                                            role: "assistant".into(),
+                                            content: format!("Voice error: {err}"),
+                                            timestamp: "Just now".into(),
+                                            engine_label: Some("Duplex Voice".into()),
+                                            routing_receipt: None,
+                                            reasoning_content: None,
+                                            handoffs: Vec::new(),
+                                            sender_bot_id: Some(sender_bot_bg),
+                                            generated_media: None,
+                                            attached_image_paths: Vec::new(),
+                                            reply_to: None,
+                                        },
+                                    );
+                                }
+                            }
+                            shell.persist_state();
+                            shell.trigger_push_bots_sync(cx);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                    return;
+                }
+            }
+        }
 
         let account = self
             .effective_engine_account_for_conversation(&conv_id)
@@ -10564,6 +11628,8 @@ impl Render for EignaBotsShell {
             div()
                 .flex_1()
                 .min_h_0()
+                .min_w_0()
+                .w_full()
                 .overflow_hidden()
                 .child(main_view)
                 .into_any_element()
@@ -11216,32 +12282,56 @@ impl Render for EignaBotsShell {
                                             .child("Retry")
                                             .into_any_element(),
                                         UpdateState::Idle | UpdateState::UpToDate { .. } => div()
-                                            .id("sidebar-update-trigger-btn")
-                                            .px_2p5()
+                                            .px_2()
                                             .py_1()
                                             .rounded_lg()
-                                            .cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(theme.surface_2).text_color(theme.ink)
-                                            })
                                             .flex()
                                             .items_center()
                                             .justify_between()
+                                            .gap_1()
                                             .text_size(px(11.0))
                                             .text_color(theme.muted)
-                                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                this.state.update_modal_open = true;
-                                                this.state.user_menu_open = false;
-                                                this.trigger_check_for_updates(true, cx);
-                                            }))
                                             .child(
                                                 div()
+                                                    .id("sidebar-version-changelog-btn")
+                                                    .px_1p5()
+                                                    .py(px(1.5))
+                                                    .rounded_md()
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme.surface_2).text_color(theme.ink)
+                                                    })
                                                     .font_family(
                                                         crate::theme::ui_mono_font_family(),
                                                     )
+                                                    .on_click(cx.listener(
+                                                        |this, _ev, _window, cx| {
+                                                            this.state.changelog_modal_open = true;
+                                                            this.state.user_menu_open = false;
+                                                            cx.notify();
+                                                        },
+                                                    ))
                                                     .child(format!("v{CURRENT_APP_VERSION}")),
                                             )
-                                            .child("Check updates")
+                                            .child(
+                                                div()
+                                                    .id("sidebar-update-trigger-btn")
+                                                    .px_1p5()
+                                                    .py(px(1.5))
+                                                    .rounded_md()
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme.surface_2).text_color(theme.ink)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        |this, _ev, _window, cx| {
+                                                            this.state.update_modal_open = true;
+                                                            this.state.user_menu_open = false;
+                                                            this.trigger_check_for_updates(true, cx);
+                                                        },
+                                                    ))
+                                                    .child("Check updates"),
+                                            )
                                             .into_any_element(),
                                     })
                                     // Bottom User row: opens upward mini dropdown menu (Settings, Updates, Appearance, Sign out)
@@ -13745,6 +14835,98 @@ impl Render for EignaBotsShell {
                                                 .child(self.edit_bot_role_input.clone()),
                                         ),
                                 )
+                                // Voice selector (Aria, Atlas, + org cloned voices with Preview & + Clone voice)
+                                .child(forge::render_voice_picker_row(
+                                    forge::VoicePickerTarget::EditBot,
+                                    self.state
+                                        .edit_bot_voice_id
+                                        .as_deref()
+                                        .unwrap_or(crate::bot_voice::DEFAULT_BOT_VOICE_ID),
+                                    &self.state.available_voices,
+                                    self.state.voice_previewing_id.as_deref(),
+                                    &theme,
+                                    cx,
+                                ))
+                                // Skills & Commands inheritance toggle + Open folder shortcut
+                                .child({
+                                    let inherit_now = self.state.edit_bot_inherit_host_skills;
+                                    let open_skills_id = edit_bot_id.clone();
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .id("edit-bot-inherit-skills-toggle")
+                                                .px_2p5()
+                                                .py(px(4.0))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(if inherit_now {
+                                                    theme.ok_bg
+                                                } else {
+                                                    theme.surface_1
+                                                })
+                                                .border_1()
+                                                .border_color(if inherit_now {
+                                                    theme.ok_ink
+                                                } else {
+                                                    theme.line_strong
+                                                })
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if inherit_now {
+                                                    theme.ok_ink
+                                                } else {
+                                                    theme.muted
+                                                })
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.state.edit_bot_inherit_host_skills =
+                                                        !this.state.edit_bot_inherit_host_skills;
+                                                    cx.notify();
+                                                }))
+                                                .child(if inherit_now {
+                                                    "Inherit host & harness skills: On"
+                                                } else {
+                                                    "Inherit host & harness skills: Off"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("edit-bot-open-skills-folder")
+                                                .px_2p5()
+                                                .py(px(4.0))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(theme.surface_1)
+                                                .border_1()
+                                                .border_color(theme.line_strong)
+                                                .hover(|s| s.bg(theme.surface_3))
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ink)
+                                                .on_click(cx.listener(
+                                                    move |this, _ev, _window, cx| {
+                                                        this.open_bot_skills_folder(
+                                                            open_skills_id.clone(),
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(
+                                                    svg()
+                                                        .path("icons/folder.svg")
+                                                        .size(px(12.0))
+                                                        .text_color(theme.soft),
+                                                )
+                                                .child("Skills folder"),
+                                        )
+                                })
                                 // Footer: bottom-left Delete Bot (disabled for Orchestrator), right Cancel + Save
                                 .child(
                                     div()
@@ -14127,6 +15309,509 @@ impl Render for EignaBotsShell {
                     )
                 },
             )
+            // Compact "What's New" Feature Spotlight Modal (Minor/Major ONLY, NEVER behind login gate)
+            .when_some(
+                if self.state.whats_new_modal_open && self.state.is_hq_approved() {
+                    crate::whats_new::active_spotlight_for(CURRENT_APP_VERSION)
+                } else {
+                    None
+                },
+                |el, spotlight| {
+                    let hero_img = crate::theme::embedded_media_image(spotlight.hero_asset_path);
+                    let highlight_rows: Vec<AnyElement> = spotlight
+                        .highlights
+                        .iter()
+                        .map(|h| {
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap_2p5()
+                                .child(
+                                    div()
+                                        .mt(px(1.5))
+                                        .size(px(24.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(7.0))
+                                        .bg(theme.surface_1)
+                                        .border_1()
+                                        .border_color(theme.hairline_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            svg()
+                                                .path(h.icon_path)
+                                                .size(px(13.0))
+                                                .text_color(theme.ink),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink)
+                                                .child(h.title),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .line_height(px(16.0))
+                                                .text_color(theme.soft)
+                                                .child(h.detail),
+                                        ),
+                                )
+                                .into_any_element()
+                        })
+                        .collect();
+
+                    el.child(
+                        div()
+                            .id("whats-new-modal-backdrop")
+                            .absolute()
+                            .inset_0()
+                            .bg(rgba(0x0b0c0e88))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .p_6()
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.state.dismiss_whats_new_modal();
+                                this.persist_state();
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .id("whats-new-modal-card")
+                                    .w(px(470.0))
+                                    .max_w_full()
+                                    .p_4()
+                                    .rounded(px(20.0))
+                                    .bg(theme.surface_2)
+                                    .border_1()
+                                    .border_color(theme.line_strong)
+                                    .shadow_lg()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3p5()
+                                    .on_click(|_ev, _window, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    // Rounded Hero Visual Banner
+                                    .when_some(hero_img, |card, img_arc| {
+                                        card.child(
+                                            div()
+                                                .relative()
+                                                .w_full()
+                                                .h(px(206.0))
+                                                .rounded(px(14.0))
+                                                .overflow_hidden()
+                                                .bg(gpui::rgb(0x090b0d))
+                                                .border_1()
+                                                .border_color(theme.hairline_subtle)
+                                                .child(
+                                                    img(img_arc)
+                                                        .size_full()
+                                                        .object_fit(ObjectFit::Cover),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("whats-new-modal-close")
+                                                        .absolute()
+                                                        .top(px(10.0))
+                                                        .right(px(10.0))
+                                                        .size(px(26.0))
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .bg(rgba(0x0b0c0eb8))
+                                                        .border_1()
+                                                        .border_color(rgba(0xffffff24))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .on_click(cx.listener(
+                                                            |this, _ev, _window, cx| {
+                                                                this.state
+                                                                    .dismiss_whats_new_modal();
+                                                                this.persist_state();
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/x.svg")
+                                                                .size(px(13.0))
+                                                                .text_color(gpui::rgb(0xf4f5f6)),
+                                                        ),
+                                                ),
+                                        )
+                                    })
+                                    // Version Pill & Concise Headline
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .px_2p5()
+                                                            .py(px(2.5))
+                                                            .rounded_full()
+                                                            .bg(theme.info_bg)
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(theme.info_ink)
+                                                            .child(spotlight.eyebrow),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(17.5))
+                                                    .line_height(px(23.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.ink)
+                                                    .child(spotlight.headline),
+                                            ),
+                                    )
+                                    // 4 Crisp 1-line Feature Highlights
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2p5()
+                                            .children(highlight_rows),
+                                    )
+                                    // Footer: View changelog | Try Voices + Got it
+                                    .child(
+                                        div()
+                                            .pt_3()
+                                            .border_t_1()
+                                            .border_color(theme.hairline_subtle)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .id("whats-new-view-changelog")
+                                                    .px_3()
+                                                    .py(px(6.0))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(theme.surface_1)
+                                                    .border_1()
+                                                    .border_color(theme.line_strong)
+                                                    .hover(|s| s.bg(theme.surface_3))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.ink)
+                                                    .on_click(cx.listener(
+                                                        |this, _ev, _window, cx| {
+                                                            this.state.dismiss_whats_new_modal();
+                                                            this.state.changelog_modal_open = true;
+                                                            this.persist_state();
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child("View changelog"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .id("whats-new-try-voices")
+                                                            .px_3()
+                                                            .py(px(6.0))
+                                                            .rounded_full()
+                                                            .cursor_pointer()
+                                                            .bg(theme.surface_1)
+                                                            .border_1()
+                                                            .border_color(theme.line_strong)
+                                                            .hover(|s| s.bg(theme.surface_3))
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme.ink)
+                                                            .on_click(cx.listener(
+                                                                |this, _ev, _window, cx| {
+                                                                    this.state
+                                                                        .dismiss_whats_new_modal();
+                                                                    this.state.route =
+                                                                        Route::Settings;
+                                                                    this.state.settings_tab =
+                                                                        SettingsTab::Voices;
+                                                                    this.persist_state();
+                                                                    this.trigger_refresh_bot_voices(
+                                                                        cx,
+                                                                    );
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child("Try Voices"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("whats-new-got-it")
+                                                            .px_4()
+                                                            .py(px(6.0))
+                                                            .rounded_full()
+                                                            .cursor_pointer()
+                                                            .bg(theme.accent)
+                                                            .text_color(theme.accent_ink)
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .on_click(cx.listener(
+                                                                |this, _ev, _window, cx| {
+                                                                    this.state
+                                                                        .dismiss_whats_new_modal();
+                                                                    this.persist_state();
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(spotlight.primary_cta_label),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
+                    )
+                },
+            )
+            // Full Release Changelog Modal (Features + Patch Hotfixes in chronological order)
+            .when(self.state.changelog_modal_open, |el| {
+                let entries: Vec<AnyElement> = crate::whats_new::RELEASE_CHANGELOG
+                    .iter()
+                    .map(|entry| {
+                        let is_feature = entry.kind == crate::whats_new::ReleaseKind::Feature;
+                        let (badge_bg, badge_ink) = if is_feature {
+                            (theme.info_bg, theme.info_ink)
+                        } else {
+                            (theme.sunk, theme.soft)
+                        };
+                        let bullets: Vec<AnyElement> = entry
+                            .bullets
+                            .iter()
+                            .map(|b| {
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .mt(px(6.0))
+                                            .size(px(4.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(theme.muted),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .line_height(px(18.0))
+                                            .text_color(theme.soft)
+                                            .child(*b),
+                                    )
+                                    .into_any_element()
+                            })
+                            .collect();
+
+                        div()
+                            .p_3p5()
+                            .rounded_xl()
+                            .bg(theme.surface_1)
+                            .border_1()
+                            .border_color(theme.hairline_subtle)
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .font_family(
+                                                        crate::theme::ui_mono_font_family(),
+                                                    )
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.ink)
+                                                    .child(format!("v{}", entry.version)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(1.5))
+                                                    .rounded_full()
+                                                    .bg(badge_bg)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(badge_ink)
+                                                    .child(entry.kind.badge_label()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted)
+                                            .child(entry.date),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.ink)
+                                    .child(entry.title),
+                            )
+                            .child(div().flex().flex_col().gap_1().children(bullets))
+                            .into_any_element()
+                    })
+                    .collect();
+
+                el.child(
+                    div()
+                        .id("changelog-modal-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x0b0c0e88))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_6()
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.state.changelog_modal_open = false;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .id("changelog-modal-card")
+                                .w(px(540.0))
+                                .max_w_full()
+                                .max_h(px(640.0))
+                                .p_5()
+                                .rounded(px(20.0))
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .gap_3p5()
+                                .on_click(|_ev, _window, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(16.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.ink)
+                                                        .child("Release Changelog"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted)
+                                                        .child(format!(
+                                                            "Eigna Bots v{CURRENT_APP_VERSION} · Feature releases and patch fixes"
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("changelog-modal-close")
+                                                .size(px(28.0))
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme.surface_3))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.state.changelog_modal_open = false;
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    svg()
+                                                        .path("icons/x.svg")
+                                                        .size(px(14.0))
+                                                        .text_color(theme.muted),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("changelog-modal-scroll")
+                                        .flex_1()
+                                        .min_h_0()
+                                        .overflow_y_scroll()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2p5()
+                                        .children(entries),
+                                )
+                                .child(
+                                    div()
+                                        .pt_2p5()
+                                        .border_t_1()
+                                        .border_color(theme.hairline_subtle)
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .child(
+                                            div()
+                                                .id("changelog-modal-done")
+                                                .px_4()
+                                                .py(px(6.0))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(theme.accent)
+                                                .text_color(theme.accent_ink)
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.state.changelog_modal_open = false;
+                                                    cx.notify();
+                                                }))
+                                                .child("Done"),
+                                        ),
+                                ),
+                        ),
+                )
+            })
     }
 }
 

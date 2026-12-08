@@ -3297,6 +3297,8 @@ mod tests {
             host_device_id: None,
             is_orchestrator,
             pinned: true,
+            voice_id: None,
+            inherit_host_skills: true,
         }
     }
 

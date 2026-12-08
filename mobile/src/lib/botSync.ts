@@ -68,6 +68,8 @@ export interface DesktopCoWorkerWire {
   host_device_id?: string | null;
   is_orchestrator: boolean;
   pinned: boolean;
+  voice_id?: string | null;
+  inherit_host_skills?: boolean;
 }
 
 /** Wire shape matching `desktop-gpui/src/api.rs` `BotGroup` (`camelCase`). */
@@ -987,6 +989,8 @@ function sanitizeSyncedCoworkerWire(cw: DesktopCoWorkerWire): DesktopCoWorkerWir
     ...(cw.host_device_id ? { host_device_id: cw.host_device_id } : {}),
     is_orchestrator: Boolean(cw.is_orchestrator),
     pinned: cw.pinned ?? true,
+    ...(cw.voice_id && cw.voice_id.trim() ? { voice_id: cw.voice_id.trim() } : {}),
+    inherit_host_skills: cw.inherit_host_skills ?? true,
   };
 }
 
@@ -1162,6 +1166,8 @@ function mobileCoworkerToWire(cw: CoWorker): DesktopCoWorkerWire {
     ...(cw.hostDeviceId ? { host_device_id: cw.hostDeviceId } : {}),
     is_orchestrator: isOrchestrator,
     pinned: isOrchestrator ? true : (cw.pinned ?? true),
+    ...(cw.voiceId && cw.voiceId.trim() ? { voice_id: cw.voiceId.trim() } : {}),
+    inherit_host_skills: cw.inheritHostSkills ?? true,
   };
   return wire;
 }
@@ -1206,6 +1212,8 @@ function wireCoworkerToMobile(
     hostDeviceId: wire.host_device_id ?? null,
     isOrchestrator,
     pinned: isOrchestrator ? true : (wire.pinned ?? true),
+    ...(wire.voice_id && wire.voice_id.trim() ? { voiceId: wire.voice_id.trim() } : {}),
+    inheritHostSkills: wire.inherit_host_skills ?? true,
   };
 }
 
@@ -1657,6 +1665,14 @@ export function mergeSyncedSnapshotIntoAppState(
             ? remoteCw.host_device_id
             : localCw.hostDeviceId,
         pinned: immutable ? true : converted.pinned,
+        voiceId:
+          remoteCw.voice_id !== undefined
+            ? remoteCw.voice_id?.trim() || null
+            : localCw.voiceId ?? null,
+        inheritHostSkills:
+          remoteCw.inherit_host_skills !== undefined
+            ? Boolean(remoteCw.inherit_host_skills)
+            : localCw.inheritHostSkills ?? true,
       };
       if (JSON.stringify(updated) !== JSON.stringify(localCw)) {
         nextCoworkers[existingIdx] = updated;

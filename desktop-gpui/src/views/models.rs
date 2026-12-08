@@ -17,14 +17,15 @@ pub fn auto_learning_percent(units: u32, target: u32) -> u32 {
 
 fn render_model_card(
     model: &ModelItem,
-    is_selected: bool,
+    bound_bots: &[&crate::api::CoWorker],
     theme: &EignaBotsTheme,
     cx: &mut Context<EignaBotsShell>,
 ) -> AnyElement {
     let ratio = auto_learning_ratio(model.auto_learning_units, model.auto_learning_target);
     let percent = auto_learning_percent(model.auto_learning_units, model.auto_learning_target);
     let mid = model.id.clone();
-    let mname = model.name.clone();
+    let first_bound_bot_id = bound_bots.first().map(|b| b.id.clone());
+    let bound_count = bound_bots.len();
 
     let (status_label, status_bg, status_ink) = match model.status.as_str() {
         "ready" => ("Ready", theme.ok_bg, theme.ok_ink),
@@ -41,8 +42,8 @@ fn render_model_card(
         .rounded_xl()
         .bg(theme.surface)
         .border_1()
-        .border_color(if is_selected {
-            theme.accent
+        .border_color(if bound_count > 0 {
+            theme.line_strong
         } else {
             theme.line
         })
@@ -110,34 +111,48 @@ fn render_model_card(
                                 .text_color(status_ink)
                                 .child(status_label),
                         )
+                        .when_some(first_bound_bot_id, |row, bot_id| {
+                            let label = if bound_count == 1 {
+                                "Open Bot".to_string()
+                            } else {
+                                format!("{bound_count} Bots")
+                            };
+                            row.child(
+                                div()
+                                    .id(SharedString::from(format!("open-model-bot-{}", model.id)))
+                                    .px_2p5()
+                                    .py(px(4.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.sunk)
+                                    .border_1()
+                                    .border_color(theme.line_strong)
+                                    .hover(|s| s.bg(theme.surface_3))
+                                    .text_color(theme.ink)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        this.open_bot_workspace(&bot_id, cx);
+                                    }))
+                                    .child(label),
+                            )
+                        })
                         .child(
                             div()
-                                .id(SharedString::from(format!("select-model-{}", model.id)))
+                                .id(SharedString::from(format!("create-bot-model-{}", model.id)))
                                 .px_3()
                                 .py(px(4.0))
                                 .rounded_full()
                                 .cursor_pointer()
-                                .bg(if is_selected {
-                                    theme.ok_bg
-                                } else {
-                                    theme.accent
-                                })
-                                .text_color(if is_selected {
-                                    theme.ok_ink
-                                } else {
-                                    theme.accent_ink
-                                })
+                                .bg(theme.accent)
+                                .text_color(theme.accent_ink)
+                                .hover(|s| s.opacity(0.92))
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                    this.state.select_model(Some(mid.clone()));
-                                    this.state.warming_model_id = None;
-                                    this.persist_state();
-                                    this.state.status_banner =
-                                        Some(format!("Selected Eigna model {mname}."));
-                                    cx.notify();
+                                .on_click(cx.listener(move |this, _ev, window, cx| {
+                                    this.open_new_bot_for_model(mid.clone(), window, cx);
                                 }))
-                                .child(if is_selected { "Selected" } else { "Use" }),
+                                .child("Create Bot"),
                         ),
                 ),
         )
@@ -213,8 +228,8 @@ pub fn render_models(
         let cards: Vec<AnyElement> = group
             .iter()
             .map(|m| {
-                let selected = state.selected_model_id.as_deref() == Some(m.id.as_str());
-                render_model_card(m, selected, theme, cx)
+                let bound = state.bots_bound_to_model(&m.id);
+                render_model_card(m, &bound, theme, cx)
             })
             .collect();
         tier_sections.push(
@@ -571,5 +586,95 @@ mod tests {
 
         assert_eq!(auto_learning_ratio(40, 0), 0.0);
         assert_eq!(auto_learning_percent(40, 0), 0);
+    }
+
+    #[test]
+    fn create_bot_from_model_prebinds_new_bot_and_derives_specialist_identity() {
+        use crate::api::EignaModelTier;
+        use crate::state::{AppState, ForgeBindingChoice, Route};
+
+        let mut state = AppState::bootstrap();
+        state.models = vec![
+            ModelItem {
+                id: "eigna-pathology-v1".into(),
+                name: "Pathology Triage v1".into(),
+                kind: "pathology".into(),
+                tier: EignaModelTier::Company,
+                version: "v1.0".into(),
+                status: "ready".into(),
+                auto_learning_units: 0,
+                auto_learning_target: 100,
+                business: None,
+                variant: None,
+                pack_kind: None,
+                readiness: None,
+                missing: Vec::new(),
+                serving_state: None,
+                protocol_uri: None,
+                capabilities: None,
+            },
+            ModelItem {
+                id: "eigna-media-studio-video-v1".into(),
+                name: "Video & Voice Studio".into(),
+                kind: "media".into(),
+                tier: EignaModelTier::Company,
+                version: "v1.0".into(),
+                status: "ready".into(),
+                auto_learning_units: 0,
+                auto_learning_target: 100,
+                business: None,
+                variant: None,
+                pack_kind: None,
+                readiness: None,
+                missing: Vec::new(),
+                serving_state: None,
+                protocol_uri: None,
+                capabilities: None,
+            },
+            ModelItem {
+                id: "eigna-crypto-sec-v1".into(),
+                name: "Crypto Guard".into(),
+                kind: "security".into(),
+                tier: EignaModelTier::Custom,
+                version: "v1.0".into(),
+                status: "ready".into(),
+                auto_learning_units: 0,
+                auto_learning_target: 100,
+                business: None,
+                variant: None,
+                pack_kind: None,
+                readiness: None,
+                missing: Vec::new(),
+                serving_state: None,
+                protocol_uri: None,
+                capabilities: None,
+            },
+        ];
+
+        let (name, role) = state
+            .open_forge_for_model("eigna-pathology-v1")
+            .expect("must prebind existing model");
+        assert_eq!(state.route, Route::Forge);
+        assert_eq!(
+            state.forge_binding_choice,
+            ForgeBindingChoice::EignaPrivate {
+                model_id: Some("eigna-pathology-v1".into())
+            }
+        );
+        assert_eq!(name, "Pathology Specialist");
+        assert!(role.to_ascii_lowercase().contains("pathology"));
+
+        let (media_name, _) = AppState::suggested_bot_identity_for_model(&state.models[1]);
+        assert_eq!(media_name, "Video & Voice Studio");
+
+        let (sec_name, _) = AppState::suggested_bot_identity_for_model(&state.models[2]);
+        assert_eq!(sec_name, "Cryptography & Security");
+
+        // Creating the pre-bound Bot links it so Models shows an "Open Bot" chip.
+        let created =
+            crate::views::forge::forge_coworker_with_binding(&mut state, &name, &role, "");
+        let bound = state.bots_bound_to_model("eigna-pathology-v1");
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].id, created.id);
     }
 }

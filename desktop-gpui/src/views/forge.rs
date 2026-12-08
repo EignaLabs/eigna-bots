@@ -732,7 +732,14 @@ pub fn forge_coworker_with_binding(
         host_device_id,
         is_orchestrator: false,
         pinned: true,
+        voice_id: state
+            .forge_voice_id
+            .clone()
+            .filter(|v| !v.trim().is_empty()),
+        inherit_host_skills: true,
     };
+    let _ = crate::bot_skills::ensure_bot_capability_dirs_for_bot(&new_id);
+    state.forge_voice_id = Some(crate::bot_voice::DEFAULT_BOT_VOICE_ID.into());
     state.forge_custom_avatar_b64 = None;
     state.forge_prompt_yours_open = false;
     state.forge_avatar_error = None;
@@ -775,6 +782,181 @@ pub fn forge_coworker_with_binding(
     }
 
     coworker
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoicePickerTarget {
+    Forge,
+    EditBot,
+    BotPanel(String),
+}
+
+/// Reusable compact Bot voice picker (`Aria`, `Atlas`, + org cloned voices) with 1-click Preview
+/// speaker button and `+ Clone voice` shortcut (`Settings -> Voices`).
+pub fn render_voice_picker_row(
+    target: VoicePickerTarget,
+    selected_voice_id: &str,
+    voices: &[crate::bot_voice::BotVoiceProfile],
+    previewing_voice_id: Option<&str>,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let prefix = match &target {
+        VoicePickerTarget::Forge => "forge-voice".to_string(),
+        VoicePickerTarget::EditBot => "edit-bot-voice".to_string(),
+        VoicePickerTarget::BotPanel(id) => format!("panel-voice-{id}"),
+    };
+    let catalog: Vec<crate::bot_voice::BotVoiceProfile> = if voices.is_empty() {
+        crate::bot_voice::builtin_bot_voices()
+    } else {
+        voices.to_vec()
+    };
+    let active_id = crate::bot_voice::resolve_bot_voice_id(Some(selected_voice_id)).to_string();
+    let preview_id = active_id.clone();
+    let is_previewing_active = previewing_voice_id == Some(active_id.as_str());
+
+    let pills: Vec<AnyElement> = catalog
+        .iter()
+        .map(|voice| {
+            let vid = voice.id.clone();
+            let is_sel = vid == active_id;
+            let target_click = target.clone();
+            div()
+                .id(SharedString::from(format!("{prefix}-opt-{}", voice.id)))
+                .px_2p5()
+                .py(px(4.0))
+                .rounded_full()
+                .cursor_pointer()
+                .bg(if is_sel { theme.accent } else { theme.sunk })
+                .border_1()
+                .border_color(if is_sel {
+                    theme.accent
+                } else {
+                    theme.line_strong
+                })
+                .hover(|s| if is_sel { s } else { s.bg(theme.surface_3) })
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if is_sel { theme.accent_ink } else { theme.ink })
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    match &target_click {
+                        VoicePickerTarget::Forge => {
+                            this.state.forge_voice_id = Some(vid.clone());
+                        }
+                        VoicePickerTarget::EditBot => {
+                            this.state.edit_bot_voice_id = Some(vid.clone());
+                        }
+                        VoicePickerTarget::BotPanel(bot_id) => {
+                            if this.state.set_coworker_voice(bot_id, Some(vid.clone())) {
+                                this.persist_state();
+                                this.trigger_push_bots_sync(cx);
+                            }
+                        }
+                    }
+                    cx.notify();
+                }))
+                .child(voice.display_label())
+                .into_any_element()
+        })
+        .collect();
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.soft)
+                        .child("Voice"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{prefix}-preview-btn")))
+                                .px_2()
+                                .py(px(2.5))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if is_previewing_active {
+                                    theme.info_bg
+                                } else {
+                                    theme.surface_1
+                                })
+                                .border_1()
+                                .border_color(theme.line)
+                                .hover(|s| s.bg(theme.surface_3))
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_previewing_active {
+                                    theme.info_ink
+                                } else {
+                                    theme.ink
+                                })
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.trigger_preview_voice(preview_id.clone(), cx);
+                                }))
+                                .child(svg().path("icons/volume-2.svg").size(px(11.5)).text_color(
+                                    if is_previewing_active {
+                                        theme.info_ink
+                                    } else {
+                                        theme.soft
+                                    },
+                                ))
+                                .child(if is_previewing_active {
+                                    "Playing…"
+                                } else {
+                                    "Preview"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{prefix}-clone-shortcut")))
+                                .px_2()
+                                .py(px(2.5))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.surface_1)
+                                .border_1()
+                                .border_color(theme.line)
+                                .hover(|s| s.bg(theme.surface_3))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.soft)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.state.edit_bot_modal_id = None;
+                                    this.state.route = crate::state::Route::Settings;
+                                    this.state.settings_tab = crate::state::SettingsTab::Voices;
+                                    this.trigger_refresh_bot_voices(cx);
+                                    cx.notify();
+                                }))
+                                .child("+ Clone voice"),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_1p5()
+                .children(pills),
+        )
+        .into_any_element()
 }
 
 /// Bot Forge: build real Bots with custom name, role, system instructions,
@@ -1716,6 +1898,18 @@ pub fn render_forge(
                                         .child(shell.forge_role_input.clone()),
                                 ),
                         )
+                        // Voice selector (Aria, Atlas, + org cloned voices with Preview & + Clone voice)
+                        .child(render_voice_picker_row(
+                            VoicePickerTarget::Forge,
+                            state
+                                .forge_voice_id
+                                .as_deref()
+                                .unwrap_or(crate::bot_voice::DEFAULT_BOT_VOICE_ID),
+                            &state.available_voices,
+                            state.voice_previewing_id.as_deref(),
+                            theme,
+                            cx,
+                        ))
                         // Runtime selector: This computer · Free vs Eigna Cloud · Isolated VM
                         .child({
                             let is_local = state.forge_runtime_mode == SandboxRuntimeMode::LocalFree;

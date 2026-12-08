@@ -1043,6 +1043,85 @@ pub fn gemini_generate_url(endpoint: &str, model_id: &str) -> String {
     }
 }
 
+const MAX_CHAT_IMAGE_ATTACHMENTS: usize = 4;
+const MAX_CHAT_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+fn detect_image_mime(path: &std::path::Path, bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("image/gif");
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("webp") => Some("image/webp"),
+        Some("gif") => Some("image/gif"),
+        _ => None,
+    }
+}
+
+/// Serializes a user message as a plain string when text-only, or as an OpenAI-standard
+/// multimodal content array (`text` + `image_url` data URIs) when images are attached.
+pub fn build_user_message_content(text: &str, attached_image_paths: &[String]) -> Value {
+    if attached_image_paths.is_empty() {
+        return Value::String(text.to_string());
+    }
+    let mut image_parts: Vec<Value> = Vec::new();
+    for raw_path in attached_image_paths.iter().take(MAX_CHAT_IMAGE_ATTACHMENTS) {
+        let p = std::path::Path::new(raw_path.trim());
+        if !p.is_file() {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(p) else {
+            continue;
+        };
+        if meta.len() == 0 || meta.len() as usize > MAX_CHAT_IMAGE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(p) else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_CHAT_IMAGE_BYTES {
+            continue;
+        }
+        let Some(mime) = detect_image_mime(p, &bytes) else {
+            continue;
+        };
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        image_parts.push(json!({
+            "type": "image_url",
+            "image_url": {
+                "url": format!("data:{mime};base64,{b64}")
+            }
+        }));
+    }
+    if image_parts.is_empty() {
+        return Value::String(text.to_string());
+    }
+    let prompt_text = if text.trim().is_empty() {
+        "Analyze the attached image.".to_string()
+    } else {
+        text.to_string()
+    };
+    let mut parts = Vec::with_capacity(image_parts.len() + 1);
+    parts.push(json!({ "type": "text", "text": prompt_text }));
+    parts.extend(image_parts);
+    Value::Array(parts)
+}
+
 pub fn build_openai_payload(
     model_id: &str,
     system_prompt: Option<&str>,
@@ -1065,9 +1144,16 @@ pub fn build_openai_payload(
             "assistant" => "assistant",
             _ => continue,
         };
-        if !msg.content.trim().is_empty() {
-            messages.push(json!({ "role": role, "content": msg.content }));
+        let has_images = role == "user" && !msg.attached_image_paths.is_empty();
+        if msg.content.trim().is_empty() && !has_images {
+            continue;
         }
+        let content = if role == "user" {
+            build_user_message_content(&msg.content, &msg.attached_image_paths)
+        } else {
+            Value::String(msg.content.clone())
+        };
+        messages.push(json!({ "role": role, "content": content }));
     }
     json!({
         "model": model_id,
@@ -1098,18 +1184,29 @@ pub fn build_openai_payload_folded_system(
             "assistant" => "assistant",
             _ => continue,
         };
-        if msg.content.trim().is_empty() {
+        let has_images = role == "user" && !msg.attached_image_paths.is_empty();
+        if msg.content.trim().is_empty() && !has_images {
             continue;
         }
-        let content = if role == "user" && !folded {
+        let text_for_turn = if role == "user" && !folded {
             folded = true;
             if let Some(sys) = sys_clean {
-                format!("Role context: {sys}\n\n{}", msg.content)
+                let body = if msg.content.trim().is_empty() {
+                    "Analyze the attached image."
+                } else {
+                    msg.content.as_str()
+                };
+                format!("Role context: {sys}\n\n{body}")
             } else {
                 msg.content.clone()
             }
         } else {
             msg.content.clone()
+        };
+        let content = if role == "user" {
+            build_user_message_content(&text_for_turn, &msg.attached_image_paths)
+        } else {
+            Value::String(text_for_turn)
         };
         messages.push(json!({ "role": role, "content": content }));
     }
@@ -2735,11 +2832,12 @@ fn try_run_local_cli_via_acp(
         let Some(binary) = resolve_command_path(&cmd) else {
             continue;
         };
-        let Ok(mut transport) = StdioAcpTransport::spawn_with_env(
+        let Ok(mut transport) = StdioAcpTransport::spawn_with_env_and_bot(
             &binary,
             &args,
             &session_cfg.cwd,
             &req.user_vault_secrets,
+            Some(coworker_id),
         ) else {
             continue;
         };
@@ -3182,6 +3280,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 req.reasoning_effort,
                 req.speed_tier,
                 &req.user_vault_secrets,
+                req.coworker_id.as_deref(),
                 &req.cancel,
             )?;
             let from_bot_id = req.coworker_id.as_deref().unwrap_or("cw-general");
@@ -3235,11 +3334,12 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 &cwd,
                 req.plugin_mcp_servers.clone(),
             )?;
-            let mut transport = StdioAcpTransport::spawn_with_env(
+            let mut transport = StdioAcpTransport::spawn_with_env_and_bot(
                 &binary,
                 &args,
                 &session_cfg.cwd,
                 &req.user_vault_secrets,
+                Some(coworker_id),
             )?;
             let mut policy = DefaultAcpPermissionPolicy::SafeWorkspaceReadOnly;
             let acp_req = ChatExecutionRequest {
@@ -4302,6 +4402,7 @@ fn run_local_cli(
     effort: ReasoningEffort,
     speed_tier: SpeedTier,
     user_vault_secrets: &std::collections::BTreeMap<String, String>,
+    coworker_id: Option<&str>,
     cancel: &Arc<AtomicBool>,
 ) -> Result<String, String> {
     let binary = resolve_command_path(command)
@@ -4329,6 +4430,13 @@ fn run_local_cli(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     crate::vm_runtime::apply_vault_env_to_command(&mut cmd, user_vault_secrets);
+    if let Some(bot_id) = coworker_id {
+        if let Ok(dirs) = crate::bot_skills::ensure_bot_capability_dirs_for_bot(bot_id) {
+            for (k, v) in crate::bot_skills::bot_capability_env_vars(&dirs.workspace_dir, true) {
+                cmd.env(k, v);
+            }
+        }
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start `{command}`: {e}"))?;
@@ -8969,5 +9077,89 @@ mod tests {
             fallback_out.message_chunks.concat(),
             "Answered cleanly without tools."
         );
+    }
+
+    #[test]
+    fn build_eigna_payload_and_folded_serialize_attached_images_as_multimodal_data_uris() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let png_path = std::env::temp_dir().join(format!("eigna-biopsy-{nanos}.png"));
+        // Minimal valid PNG signature + payload bytes for offline MIME + base64 verification.
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01";
+        std::fs::write(&png_path, png_bytes).unwrap();
+        let path_str = png_path.to_string_lossy().to_string();
+
+        let history = vec![
+            ChatMessage {
+                id: "u-img-1".into(),
+                role: "user".into(),
+                content: "Classify this biopsy tile.".into(),
+                timestamp: "Now".into(),
+                engine_label: None,
+                routing_receipt: None,
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
+                attached_image_paths: vec![path_str.clone()],
+                reply_to: None,
+            },
+            ChatMessage {
+                id: "u-img-only".into(),
+                role: "user".into(),
+                content: "".into(),
+                timestamp: "Now".into(),
+                engine_label: None,
+                routing_receipt: None,
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
+                attached_image_paths: vec![path_str],
+                reply_to: None,
+            },
+        ];
+
+        let expected_b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+        let expected_uri = format!("data:image/png;base64,{expected_b64}");
+
+        let payload = build_eigna_payload(
+            "eigna-pathology-v1",
+            Some("You are a pathology triage assistant."),
+            &history,
+            ReasoningEffort::Medium,
+        );
+        let msgs = payload["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        let first_parts = msgs[1]["content"].as_array().unwrap();
+        assert_eq!(first_parts[0]["type"], "text");
+        assert_eq!(first_parts[0]["text"], "Classify this biopsy tile.");
+        assert_eq!(first_parts[1]["type"], "image_url");
+        assert_eq!(first_parts[1]["image_url"]["url"], expected_uri);
+
+        // Image-only user turn must NOT be dropped and gets default prompt text.
+        let second_parts = msgs[2]["content"].as_array().unwrap();
+        assert_eq!(second_parts[0]["type"], "text");
+        assert_eq!(second_parts[0]["text"], "Analyze the attached image.");
+        assert_eq!(second_parts[1]["image_url"]["url"], expected_uri);
+
+        let folded = build_eigna_payload_folded_system(
+            "eigna-pathology-v1",
+            Some("You are a pathology triage assistant."),
+            &history,
+            ReasoningEffort::Medium,
+        );
+        let folded_msgs = folded["messages"].as_array().unwrap();
+        assert_eq!(folded_msgs.len(), 2);
+        let folded_parts = folded_msgs[0]["content"].as_array().unwrap();
+        assert!(folded_parts[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Role context: You are a pathology triage assistant."));
+        assert_eq!(folded_parts[1]["image_url"]["url"], expected_uri);
+
+        let _ = std::fs::remove_file(&png_path);
     }
 }

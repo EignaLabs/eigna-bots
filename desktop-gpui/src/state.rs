@@ -274,17 +274,19 @@ pub enum SettingsTab {
     Plugins,
     Vault,
     Theming,
+    Voices,
     SharedVm,
     Imports,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 7] = [
+    pub const ALL: [SettingsTab; 8] = [
         Self::General,
         Self::Devices,
         Self::Plugins,
         Self::Vault,
         Self::Theming,
+        Self::Voices,
         Self::SharedVm,
         Self::Imports,
     ];
@@ -296,6 +298,7 @@ impl SettingsTab {
             Self::Plugins => "Plugins",
             Self::Vault => "Vault",
             Self::Theming => "Theming",
+            Self::Voices => "Voices",
             Self::SharedVm => "Shared VM",
             Self::Imports => "Imports",
         }
@@ -849,6 +852,32 @@ pub struct AppState {
     pub theming_error: Option<String>,
     pub theming_notice: Option<String>,
     pub theming_draft: BrandThemePalette,
+    // v0.16.0 Duplex Bot Voice, Owner Voice Cloning & Per-Bot Persistent Voice
+    pub available_voices: Vec<crate::bot_voice::BotVoiceProfile>,
+    pub voices_loading: bool,
+    pub voices_error: Option<String>,
+    pub voice_cloning: bool,
+    pub voice_clone_recording: bool,
+    pub voice_clone_sample_name: Option<String>,
+    pub voice_clone_sample_bytes: Option<Vec<u8>>,
+    pub voice_clone_notice: Option<String>,
+    pub voice_previewing_id: Option<String>,
+    pub speaking_message_id: Option<String>,
+    pub duplex_voice_active: bool,
+    pub duplex_voice_muted: bool,
+    pub forge_voice_id: Option<String>,
+    pub edit_bot_voice_id: Option<String>,
+    pub edit_bot_inherit_host_skills: bool,
+    // v0.16.0 Per-Bot skills/ + commands/ inline creator & slash palette
+    pub bot_skill_creator_open: bool,
+    pub bot_skill_creator_is_command: bool,
+    pub bot_skill_creator_error: Option<String>,
+    pub bot_skills_revision: u64,
+    pub slash_palette_selected_idx: usize,
+    // v0.16.0 Minor/Major What's New Feature Spotlight Modal & Full Changelog Viewer
+    pub last_seen_feature_modal_version: Option<String>,
+    pub whats_new_modal_open: bool,
+    pub changelog_modal_open: bool,
 }
 
 impl AppState {
@@ -1128,6 +1157,29 @@ impl AppState {
                 accent: "#dfe3e6".into(),
                 bg: "#ffffff".into(),
             },
+            available_voices: crate::bot_voice::builtin_bot_voices(),
+            voices_loading: false,
+            voices_error: None,
+            voice_cloning: false,
+            voice_clone_recording: false,
+            voice_clone_sample_name: None,
+            voice_clone_sample_bytes: None,
+            voice_clone_notice: None,
+            voice_previewing_id: None,
+            speaking_message_id: None,
+            duplex_voice_active: false,
+            duplex_voice_muted: false,
+            forge_voice_id: Some(crate::bot_voice::DEFAULT_BOT_VOICE_ID.into()),
+            edit_bot_voice_id: None,
+            edit_bot_inherit_host_skills: true,
+            bot_skill_creator_open: false,
+            bot_skill_creator_is_command: false,
+            bot_skill_creator_error: None,
+            bot_skills_revision: 0,
+            slash_palette_selected_idx: 0,
+            last_seen_feature_modal_version: None,
+            whats_new_modal_open: false,
+            changelog_modal_open: false,
         }
     }
 
@@ -1671,6 +1723,7 @@ impl AppState {
         self.deleted_group_ids = saved.deleted_group_ids;
         self.org_brand_theme = saved.org_brand_theme.and_then(|t| t.validated().ok());
         self.use_org_brand_theme = saved.use_org_brand_theme;
+        self.last_seen_feature_modal_version = saved.last_seen_feature_modal_version;
         if let Some(ref palette) = self.org_brand_theme {
             self.theming_draft = palette.clone();
         }
@@ -1745,6 +1798,7 @@ impl AppState {
             deleted_group_ids: self.deleted_group_ids.clone(),
             org_brand_theme: self.org_brand_theme.clone(),
             use_org_brand_theme: self.use_org_brand_theme,
+            last_seen_feature_modal_version: self.last_seen_feature_modal_version.clone(),
         }
     }
 
@@ -4023,6 +4077,249 @@ impl AppState {
         self.update_coworker(coworker_id, Some(new_name), None, None)
     }
 
+    /// Persists a Bot's assigned Duplex Voice ID (`eigna-aria`, `eigna-atlas`, or org cloned voice).
+    pub fn set_coworker_voice(&mut self, coworker_id: &str, voice_id: Option<String>) -> bool {
+        let Some(cw) = self.coworkers.iter_mut().find(|c| c.id == coworker_id) else {
+            return false;
+        };
+        let clean = voice_id
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        if cw.voice_id != clean {
+            cw.voice_id = clean;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Toggles whether a Bot inherits host and harness skills & slash commands alongside its own.
+    pub fn set_coworker_inherit_host_skills(&mut self, coworker_id: &str, inherit: bool) -> bool {
+        let Some(cw) = self.coworkers.iter_mut().find(|c| c.id == coworker_id) else {
+            return false;
+        };
+        if cw.inherit_host_skills != inherit {
+            cw.inherit_host_skills = inherit;
+            self.bot_skills_revision = self.bot_skills_revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resolves a Bot's permanent voice ID, falling back to `eigna-aria`.
+    pub fn coworker_voice_id(&self, coworker_id: &str) -> &str {
+        self.coworker_by_id(coworker_id)
+            .map(CoWorker::effective_voice_id)
+            .unwrap_or(crate::bot_voice::DEFAULT_BOT_VOICE_ID)
+    }
+
+    /// Human-readable voice name for a Bot (`Aria`, `Atlas`, or cloned name like `Omar`).
+    pub fn coworker_voice_display_name(&self, coworker_id: &str) -> String {
+        let vid = self.coworker_voice_id(coworker_id);
+        crate::bot_voice::voice_display_name(Some(vid), &self.available_voices)
+    }
+
+    /// Inserts or updates a voice profile in `available_voices`, preserving built-ins first.
+    pub fn upsert_voice_profile(&mut self, voice: crate::bot_voice::BotVoiceProfile) {
+        if let Some(existing) = self.available_voices.iter_mut().find(|v| v.id == voice.id) {
+            *existing = voice;
+        } else {
+            self.available_voices.push(voice);
+        }
+    }
+
+    /// Toggles Live Duplex Voice mode for the currently active Bot (works for EVERY Bot).
+    pub fn toggle_bot_duplex_voice(&mut self) -> bool {
+        self.duplex_voice_active = !self.duplex_voice_active;
+        if self.duplex_voice_active {
+            self.voice_dictation_active = false;
+            self.duplex_voice_muted = false;
+        }
+        self.duplex_voice_active
+    }
+
+    /// Derives a crisp suggested Bot `(Name, Role)` when clicking `Create Bot` on a `Models` card.
+    pub fn suggested_bot_identity_for_model(model: &ModelItem) -> (String, String) {
+        let kind_lc = model.kind.trim().to_ascii_lowercase();
+        let name_lc = model.name.trim().to_ascii_lowercase();
+        let id_lc = model.id.trim().to_ascii_lowercase();
+        if kind_lc.contains("patholog")
+            || name_lc.contains("patholog")
+            || id_lc.contains("patholog")
+        {
+            return (
+                "Pathology Specialist".into(),
+                "Digital pathology triage & ROI analysis".into(),
+            );
+        }
+        if kind_lc.contains("media")
+            || kind_lc.contains("video")
+            || name_lc.contains("video")
+            || name_lc.contains("voice")
+        {
+            return (
+                "Video & Voice Studio".into(),
+                "Creative video, image, and studio voice production".into(),
+            );
+        }
+        if kind_lc.contains("biomed")
+            || kind_lc.contains("medicine")
+            || kind_lc.contains("clinical")
+            || name_lc.contains("xray")
+        {
+            return (
+                "Medical Imaging Specialist".into(),
+                "Clinical imaging & diagnostic review".into(),
+            );
+        }
+        if kind_lc.contains("cyber") || kind_lc.contains("security") || name_lc.contains("crypto") {
+            return (
+                "Cryptography & Security".into(),
+                "Security reviews, hardening & cryptography".into(),
+            );
+        }
+        if kind_lc.contains("coding") || kind_lc.contains("code") {
+            return (
+                "Code Specialist".into(),
+                "Engineering, architecture & code reviews".into(),
+            );
+        }
+        if kind_lc.contains("finance") || kind_lc.contains("business") {
+            return (
+                "Finance Analyst".into(),
+                "Financial modeling, reporting & strategy".into(),
+            );
+        }
+        if kind_lc.contains("legal") {
+            return (
+                "Legal Counsel".into(),
+                "Contract review, compliance & policy analysis".into(),
+            );
+        }
+        let base_name = model.name.trim();
+        let suggested_name = if base_name.is_empty() {
+            "Specialist Bot".to_string()
+        } else if base_name.to_ascii_lowercase().contains("bot")
+            || base_name.to_ascii_lowercase().contains("specialist")
+        {
+            base_name.to_string()
+        } else {
+            format!("{base_name} Specialist")
+        };
+        let suggested_role = if model.kind.trim().is_empty() {
+            format!("Dedicated specialist powered by {base_name}")
+        } else {
+            format!("{} specialist powered by {base_name}", model.kind.trim())
+        };
+        (suggested_name, suggested_role)
+    }
+
+    /// Returns all Bots currently bound to `model_id` (either via `coworker_engine_bindings` or `CoWorker.model_id`).
+    pub fn bots_bound_to_model(&self, model_id: &str) -> Vec<&CoWorker> {
+        let clean = model_id.trim();
+        if clean.is_empty() {
+            return Vec::new();
+        }
+        self.coworkers
+            .iter()
+            .filter(|cw| {
+                let bound_override = self
+                    .coworker_engine_bindings
+                    .iter()
+                    .find(|b| b.agent_id == cw.id)
+                    .and_then(|b| b.model_override.as_deref());
+                bound_override == Some(clean) || cw.model_id.as_deref() == Some(clean)
+            })
+            .collect()
+    }
+
+    /// Opens `New Bot` pre-bound to `model_id` and returns the suggested `(Name, Role)` to prefill.
+    pub fn open_forge_for_model(&mut self, model_id: &str) -> Option<(String, String)> {
+        let model = self.models.iter().find(|m| m.id == model_id)?.clone();
+        let suggested = Self::suggested_bot_identity_for_model(&model);
+        let eigna_acc_id = self
+            .engine_accounts
+            .iter()
+            .find(|a| a.id == EIGNA_ACCOUNT_ENGINE_ID || a.kind == EngineKind::Eigna)
+            .map(|a| a.id.clone());
+        self.forge_selected_engine_id = eigna_acc_id;
+        self.forge_binding_choice = ForgeBindingChoice::EignaPrivate {
+            model_id: Some(model.id.clone()),
+        };
+        self.forge_specialist_request = None;
+        self.forge_advanced_open = false;
+        self.forge_prompt_yours_open = false;
+        self.route = Route::Forge;
+        Some(suggested)
+    }
+
+    /// Returns true when the bot is a Coding Bot (for Cloud VM Zed awareness).
+    pub fn is_coding_bot(&self, bot_id: &str) -> bool {
+        let Some(cw) = self.coworker_by_id(bot_id) else {
+            return false;
+        };
+        let combined = format!(
+            "{} {} {}",
+            cw.name,
+            cw.role,
+            cw.model_id.as_deref().unwrap_or("")
+        )
+        .to_ascii_lowercase();
+        if combined.contains("cod")
+            || combined.contains("engineer")
+            || combined.contains("dev")
+            || combined.contains("software")
+            || combined.contains("program")
+            || combined.contains("rust")
+            || combined.contains("python")
+            || combined.contains("typescript")
+        {
+            return true;
+        }
+        let (kind, _) = self.coworker_model_kind_and_id(bot_id);
+        if kind
+            .as_deref()
+            .is_some_and(|k| k.to_ascii_lowercase().contains("cod"))
+        {
+            return true;
+        }
+        self.coworker_engine_bindings
+            .iter()
+            .find(|b| b.agent_id == bot_id)
+            .and_then(|b| b.engine_account_id.as_deref())
+            .and_then(|aid| self.engine_accounts.iter().find(|a| a.id == aid))
+            .is_some_and(|acc| {
+                matches!(
+                    acc.kind,
+                    EngineKind::ClaudeCode
+                        | EngineKind::Codex
+                        | EngineKind::Antigravity
+                        | EngineKind::Cursor
+                        | EngineKind::OpenCode
+                )
+            })
+    }
+
+    /// Returns true ONLY when the current app version is an unseen Minor/Major feature release
+    /// and the user is signed in (NEVER triggers behind the mandatory login gate or on patches).
+    pub fn should_show_whats_new_modal(&self) -> bool {
+        let ver = crate::updater::CURRENT_APP_VERSION;
+        crate::whats_new::should_show_feature_modal(
+            ver,
+            self.last_seen_feature_modal_version.as_deref(),
+            self.is_hq_approved(),
+            crate::whats_new::active_spotlight_for(ver).is_some(),
+        )
+    }
+
+    /// Dismisses the What's New spotlight modal and records the current version as seen.
+    pub fn dismiss_whats_new_modal(&mut self) {
+        self.whats_new_modal_open = false;
+        self.last_seen_feature_modal_version =
+            Some(crate::updater::CURRENT_APP_VERSION.to_string());
+    }
+
     pub fn mark_message_saved(&mut self, msg_id: &str) {
         self.saved_message_ids.insert(msg_id.to_string());
     }
@@ -4658,6 +4955,8 @@ impl AppState {
             host_device_id: Some(self.current_device.device_id.clone()),
             is_orchestrator: false,
             pinned: true,
+            voice_id: None,
+            inherit_host_skills: true,
         };
         self.coworkers.push(coworker.clone());
         self.refresh_local_device_hosted_bots();
@@ -4994,6 +5293,35 @@ impl AppState {
                 "You are running inside an isolated Eigna Cloud microVM (/workspace). To run a workspace shell check inside your isolated microVM, include [CLOUD_EXEC: {\"command\": \"...\"}]."
                     .to_string(),
             );
+            if self.is_coding_bot(bot_id) {
+                parts.push(
+                    "Open-source Zed editor is pre-installed in this Cloud VM (`zed /workspace` or `zed <file>`) so when editing code visually the user can watch live on Screen."
+                        .to_string(),
+                );
+            }
+        }
+
+        if let Some(cw) = self.coworker_by_id(bot_id) {
+            if let Ok(dirs) = crate::bot_skills::ensure_bot_capability_dirs_for_bot(bot_id) {
+                let bound_harness_kind = self
+                    .coworker_engine_bindings
+                    .iter()
+                    .find(|b| b.agent_id == bot_id)
+                    .and_then(|b| b.engine_account_id.as_deref())
+                    .and_then(|aid| self.engine_accounts.iter().find(|a| a.id == aid))
+                    .map(|acc| acc.kind);
+                let cap_snap = crate::bot_skills::discover_bot_capabilities(
+                    &dirs.workspace_dir,
+                    bound_harness_kind,
+                    cw.inherit_host_skills,
+                );
+                if let Some(cap_section) = crate::bot_skills::format_bot_capabilities_prompt_section(
+                    &cap_snap,
+                    &dirs.workspace_dir,
+                ) {
+                    parts.push(cap_section);
+                }
+            }
         }
 
         if parts.is_empty() {
@@ -5397,6 +5725,8 @@ impl AppState {
             host_device_id: Some(self.current_device.device_id.clone()),
             is_orchestrator: false,
             pinned: true,
+            voice_id: None,
+            inherit_host_skills: true,
         };
         self.coworkers.push(coworker.clone());
         self.refresh_local_device_hosted_bots();
@@ -5795,6 +6125,8 @@ fn default_coworkers() -> Vec<CoWorker> {
         host_device_id: None,
         is_orchestrator: true,
         pinned: true,
+        voice_id: None,
+        inherit_host_skills: true,
     }]
 }
 
@@ -5930,6 +6262,7 @@ mod tests {
                 "Plugins",
                 "Vault",
                 "Theming",
+                "Voices",
                 "Shared VM",
                 "Imports"
             ]
@@ -6565,6 +6898,8 @@ mod tests {
             host_device_id: None,
             is_orchestrator: false,
             pinned: true,
+            voice_id: None,
+            inherit_host_skills: true,
         });
         persisted.conversations.push(ConversationSummary {
             id: "conv-legacy-coding".into(),
@@ -7138,6 +7473,8 @@ mod tests {
             host_device_id: None,
             is_orchestrator: false,
             pinned: true,
+            voice_id: None,
+            inherit_host_skills: true,
         };
 
         let mut persisted = AppState::bootstrap().to_persisted();
@@ -8653,6 +8990,8 @@ mod tests {
             host_device_id: None,
             is_orchestrator: false,
             pinned: true,
+            voice_id: None,
+            inherit_host_skills: true,
         });
 
         let account = EignaAccount {
@@ -9022,6 +9361,8 @@ mod tests {
             host_device_id: None,
             is_orchestrator: false,
             pinned: true,
+            voice_id: None,
+            inherit_host_skills: true,
         };
         state.coworkers.push(bot);
         state.set_coworker_engine(
@@ -9169,6 +9510,8 @@ mod tests {
             host_device_id: None,
             is_orchestrator: false,
             pinned: true,
+            voice_id: None,
+            inherit_host_skills: true,
         });
         state.set_coworker_engine(
             "cw-video-maker",

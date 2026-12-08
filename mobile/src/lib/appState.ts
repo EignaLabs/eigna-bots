@@ -305,6 +305,24 @@ export interface CoWorker {
   hostDeviceId?: string | null;
   isOrchestrator?: boolean;
   pinned?: boolean;
+  voiceId?: string | null;
+  inheritHostSkills?: boolean;
+}
+
+export const DEFAULT_BOT_VOICE_ID = "eigna-aria";
+
+export function displayVoiceLabelForBot(voiceId?: string | null): string {
+  const clean = voiceId?.trim() || DEFAULT_BOT_VOICE_ID;
+  if (clean === "eigna-aria") return "Aria";
+  if (clean === "eigna-atlas") return "Atlas";
+  const parts = clean.split("-").filter(Boolean);
+  if (parts.length >= 2) {
+    const candidate = parts[parts.length - 2];
+    if (candidate && candidate !== "org") {
+      return candidate.charAt(0).toUpperCase() + candidate.slice(1);
+    }
+  }
+  return "Custom";
 }
 
 export interface ConversationSummary {

@@ -1407,6 +1407,294 @@ pub fn render_bot_right_panel(
                         ),
                 )
             })
+            // Bot Voice selector (Aria, Atlas, + org cloned voices with Preview & + Clone voice)
+            .child({
+                let active_voice = active_cw
+                    .map(CoWorker::effective_voice_id)
+                    .unwrap_or(crate::bot_voice::DEFAULT_BOT_VOICE_ID);
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme.hairline_subtle)
+                    .child(crate::views::forge::render_voice_picker_row(
+                        crate::views::forge::VoicePickerTarget::BotPanel(cw_id.clone()),
+                        active_voice,
+                        &state.available_voices,
+                        state.voice_previewing_id.as_deref(),
+                        theme,
+                        cx,
+                    ))
+            })
+            // Bot Skills & Commands section (counts, Inherit toggle, + New skill / + New command, Open folder)
+            .child({
+                let inherit_host = active_cw.map(|c| c.inherit_host_skills).unwrap_or(true);
+                let bound_harness_kind = state
+                    .coworker_engine_bindings
+                    .iter()
+                    .find(|b| b.agent_id == cw_id)
+                    .and_then(|b| b.engine_account_id.as_deref())
+                    .and_then(|aid| state.engine_accounts.iter().find(|a| a.id == aid))
+                    .map(|acc| acc.kind);
+                let cap_snap = crate::bot_skills::ensure_bot_capability_dirs_for_bot(&cw_id)
+                    .ok()
+                    .map(|dirs| {
+                        crate::bot_skills::discover_bot_capabilities(
+                            &dirs.workspace_dir,
+                            bound_harness_kind,
+                            inherit_host,
+                        )
+                    })
+                    .unwrap_or_default();
+                let bot_skill_count = cap_snap.bot_owned_count();
+                let inherited_count = cap_snap.inherited_count();
+                let cw_id_toggle = cw_id.clone();
+                let cw_id_open = cw_id.clone();
+                let cw_id_save = cw_id.clone();
+                let creator_open = state.bot_skill_creator_open;
+                let creator_is_cmd = state.bot_skill_creator_is_command;
+                let creator_err = state.bot_skill_creator_error.clone();
+
+                div()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(theme.hairline_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.soft)
+                                            .child("Skills & Commands"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.muted)
+                                            .child(format!(
+                                                "{bot_skill_count} Bot skills · {inherited_count} host/harness skills"
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("bot-panel-open-skills-dir-{cw_id}")))
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.canvas)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .hover(|s| s.bg(theme.surface_3))
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.ink)
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        this.open_bot_skills_folder(cw_id_open.clone(), cx);
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path("icons/folder.svg")
+                                            .size(px(11.0))
+                                            .text_color(theme.soft),
+                                    )
+                                    .child("Open folder"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("bot-panel-inherit-skills-{cw_id}")))
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(if inherit_host {
+                                        theme.ok_bg
+                                    } else {
+                                        theme.surface_1
+                                    })
+                                    .border_1()
+                                    .border_color(if inherit_host {
+                                        theme.ok_ink
+                                    } else {
+                                        theme.line
+                                    })
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if inherit_host {
+                                        theme.ok_ink
+                                    } else {
+                                        theme.muted
+                                    })
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        if this
+                                            .state
+                                            .set_coworker_inherit_host_skills(&cw_id_toggle, !inherit_host)
+                                        {
+                                            this.persist_state();
+                                            this.trigger_push_bots_sync(cx);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(if inherit_host {
+                                        "Inherit host & harness skills: On"
+                                    } else {
+                                        "Inherit host & harness skills: Off"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("bot-panel-new-skill-{cw_id}")))
+                                            .px_2()
+                                            .py(px(3.0))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(theme.canvas)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .hover(|s| s.bg(theme.surface_3))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.ink)
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.state.bot_skill_creator_open = true;
+                                                this.state.bot_skill_creator_is_command = false;
+                                                this.state.bot_skill_creator_error = None;
+                                                cx.notify();
+                                            }))
+                                            .child("+ New skill"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("bot-panel-new-cmd-{cw_id}")))
+                                            .px_2()
+                                            .py(px(3.0))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(theme.canvas)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .hover(|s| s.bg(theme.surface_3))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.ink)
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.state.bot_skill_creator_open = true;
+                                                this.state.bot_skill_creator_is_command = true;
+                                                this.state.bot_skill_creator_error = None;
+                                                cx.notify();
+                                            }))
+                                            .child("+ New command"),
+                                    ),
+                            ),
+                    )
+                    .when(creator_open, |el| {
+                        el.child(
+                            div()
+                                .p_2p5()
+                                .rounded_lg()
+                                .bg(theme.canvas)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink)
+                                        .child(if creator_is_cmd {
+                                            "New Bot command (commands/<name>.md)"
+                                        } else {
+                                            "New Bot skill (skills/<name>/SKILL.md)"
+                                        }),
+                                )
+                                .child(shell.bot_skill_name_input.clone())
+                                .child(shell.bot_skill_body_input.clone())
+                                .when_some(creator_err, |inner, err| {
+                                    inner.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.danger_ink)
+                                            .child(err),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .id("bot-panel-skill-cancel")
+                                                .px_2p5()
+                                                .py(px(3.5))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(theme.surface_2)
+                                                .text_size(px(10.5))
+                                                .text_color(theme.soft)
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.state.bot_skill_creator_open = false;
+                                                    this.state.bot_skill_creator_error = None;
+                                                    cx.notify();
+                                                }))
+                                                .child("Cancel"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("bot-panel-skill-save")
+                                                .px_3()
+                                                .py(px(3.5))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(theme.accent)
+                                                .text_color(theme.accent_ink)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                    this.save_inline_bot_capability(
+                                                        cw_id_save.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("Save"),
+                                        ),
+                                ),
+                        )
+                    })
+            })
             .child({
                 let cw_id_clear_files = cw_id.clone();
                 let cw_id_prompt = cw_id.clone();
@@ -1770,6 +2058,41 @@ pub fn render_bot_right_panel(
                                             }),
                                         ),
                                     )
+                                    .child({
+                                        let cw_id_zed = cw_id.clone();
+                                        div()
+                                            .id("bot-panel-vm-zed")
+                                            .px_2()
+                                            .py(px(2.5))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(theme.canvas)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .hover(|s| {
+                                                s.bg(theme.surface_3)
+                                                    .border_color(theme.line_strong)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.ink)
+                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                this.trigger_open_zed_in_cloud_vm(
+                                                    cw_id_zed.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path("icons/code.svg")
+                                                    .size(px(11.0))
+                                                    .text_color(theme.soft),
+                                            )
+                                            .child("Open Zed")
+                                    })
                                     .child(quick_pill("bot-panel-vm-refresh", "Refresh").on_click(
                                         cx.listener(move |this, _ev, _window, cx| {
                                             this.trigger_fetch_cloud_vm_screen(
@@ -4317,6 +4640,41 @@ pub fn render_vm_expanded_modal(
                                             );
                                         }),
                                     ))
+                                    .child({
+                                        let cw_id_zed = cw_id.clone();
+                                        div()
+                                            .id("vm-modal-open-zed")
+                                            .px_2()
+                                            .py(px(2.5))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(theme.canvas)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .hover(|s| {
+                                                s.bg(theme.surface_3)
+                                                    .border_color(theme.line_strong)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.ink)
+                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                this.trigger_open_zed_in_cloud_vm(
+                                                    cw_id_zed.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path("icons/code.svg")
+                                                    .size(px(11.5))
+                                                    .text_color(theme.soft),
+                                            )
+                                            .child("Open Zed")
+                                    })
                                     .child(quick_pill("vm-modal-refresh", "Refresh").on_click(
                                         cx.listener(move |this, _ev, _window, cx| {
                                             this.trigger_fetch_cloud_vm_screen(

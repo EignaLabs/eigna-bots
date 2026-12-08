@@ -65,6 +65,8 @@ const ICON_CHEVRON_RIGHT_SVG: &[u8] = include_bytes!("../assets/icons/chevron-ri
 const ICON_CHEVRON_DOWN_SVG: &[u8] = include_bytes!("../assets/icons/chevron-down.svg");
 const ICON_CHEVRON_UP_SVG: &[u8] = include_bytes!("../assets/icons/chevron-up.svg");
 const ICON_TRASH_2_SVG: &[u8] = include_bytes!("../assets/icons/trash-2.svg");
+const ICON_CODE_SVG: &[u8] = include_bytes!("../assets/icons/code.svg");
+const ICON_X_SVG: &[u8] = include_bytes!("../assets/icons/x.svg");
 const ICON_EIGNA_MARK_SVG: &[u8] = include_bytes!("../assets/icons/eigna-mark.svg");
 const ICON_EIGNA_VOICE_0_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voice-0.svg");
 const ICON_EIGNA_VOICE_1_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voice-1.svg");
@@ -90,8 +92,15 @@ pub const EIGNA_VOICE_FRAME_PATHS: [&str; 8] = [
     "icons/eigna-voice-7.svg",
 ];
 
+/// Embedded What's New feature spotlight hero banner PNGs served through `EmbeddedAssets`.
+pub const WHATS_NEW_V0_16_0_HERO_PATH: &str = "whats-new/v0.16.0-hero.png";
+const WHATS_NEW_V0_16_0_HERO_PNG: &[u8] = include_bytes!("../assets/whats-new/v0.16.0-hero.png");
+
+pub const EMBEDDED_MEDIA_ASSETS: [(&str, &[u8]); 1] =
+    [(WHATS_NEW_V0_16_0_HERO_PATH, WHATS_NEW_V0_16_0_HERO_PNG)];
+
 /// Embedded vector SVG icons served to GPUI `svg().path(...)` without filesystem dependencies.
-pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 49] = [
+pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 51] = [
     ("icons/settings.svg", ICON_SETTINGS_SVG),
     ("icons/laptop.svg", ICON_LAPTOP_SVG),
     ("icons/refresh-cw.svg", ICON_REFRESH_CW_SVG),
@@ -132,6 +141,8 @@ pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 49] = [
     ("icons/chevron-down.svg", ICON_CHEVRON_DOWN_SVG),
     ("icons/chevron-up.svg", ICON_CHEVRON_UP_SVG),
     ("icons/trash-2.svg", ICON_TRASH_2_SVG),
+    ("icons/code.svg", ICON_CODE_SVG),
+    ("icons/x.svg", ICON_X_SVG),
     ("icons/eigna-mark.svg", ICON_EIGNA_MARK_SVG),
     ("icons/eigna-voice-0.svg", ICON_EIGNA_VOICE_0_SVG),
     ("icons/eigna-voice-1.svg", ICON_EIGNA_VOICE_1_SVG),
@@ -151,6 +162,7 @@ impl AssetSource for EmbeddedAssets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         Ok(EMBEDDED_SVG_ICONS
             .iter()
+            .chain(EMBEDDED_MEDIA_ASSETS.iter())
             .find(|(asset_path, _)| *asset_path == path)
             .map(|(_, bytes)| Cow::Borrowed(*bytes)))
     }
@@ -159,6 +171,7 @@ impl AssetSource for EmbeddedAssets {
         let prefix = path.trim_end_matches('/');
         Ok(EMBEDDED_SVG_ICONS
             .iter()
+            .chain(EMBEDDED_MEDIA_ASSETS.iter())
             .filter_map(|(asset_path, _)| {
                 if prefix.is_empty()
                     || asset_path.starts_with(&format!("{prefix}/"))
@@ -171,6 +184,19 @@ impl AssetSource for EmbeddedAssets {
             })
             .collect())
     }
+}
+
+/// Returns an in-memory `gpui::Image` for an embedded What's New hero PNG asset path.
+pub fn embedded_media_image(path: &str) -> Option<std::sync::Arc<gpui::Image>> {
+    EMBEDDED_MEDIA_ASSETS
+        .iter()
+        .find(|(asset_path, _)| *asset_path == path)
+        .map(|(_, bytes)| {
+            std::sync::Arc::new(gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                bytes.to_vec(),
+            ))
+        })
 }
 
 /// User-selectable UI typography preference persisted in `state.json`.
@@ -1187,6 +1213,8 @@ mod tests {
             "icons/chevron-down.svg",
             "icons/chevron-up.svg",
             "icons/trash-2.svg",
+            "icons/code.svg",
+            "icons/x.svg",
         ];
 
         for path in expected_paths {

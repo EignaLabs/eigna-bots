@@ -1579,6 +1579,8 @@ Unknown adapter Tailscale:
             host_device_id: host_device_id.map(str::to_string),
             is_orchestrator: false,
             pinned: true,
+            voice_id: None,
+            inherit_host_skills: true,
         }
     }
 

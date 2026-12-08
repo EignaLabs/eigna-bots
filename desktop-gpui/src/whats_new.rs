@@ -1,0 +1,306 @@
+//! Strict SemVer "What's New" Feature Spotlight Modal gate (Minor `x.Y.0` and Major `X.0.0`
+//! releases ONLY) and chronological Release Changelog catalog.
+//!
+//! Patch hotfixes (`x.y.Z` where `Z > 0`) MUST NEVER trigger the modal and appear exclusively in
+//! the full Release Changelog viewer.
+
+use crate::theme::WHATS_NEW_V0_16_0_HERO_PATH;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeatureHighlight {
+    pub icon_path: &'static str,
+    pub title: &'static str,
+    pub detail: &'static str,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeatureSpotlight {
+    pub version: &'static str,
+    pub eyebrow: &'static str,
+    pub headline: &'static str,
+    pub summary: &'static str,
+    pub hero_asset_path: &'static str,
+    pub primary_cta_label: &'static str,
+    pub highlights: &'static [FeatureHighlight],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseKind {
+    Feature,
+    Fix,
+}
+
+impl ReleaseKind {
+    pub fn badge_label(self) -> &'static str {
+        match self {
+            Self::Feature => "Feature",
+            Self::Fix => "Fix",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleaseChangelogEntry {
+    pub version: &'static str,
+    pub date: &'static str,
+    pub kind: ReleaseKind,
+    pub title: &'static str,
+    pub bullets: &'static [&'static str],
+}
+
+const V0_16_0_HIGHLIGHTS: &[FeatureHighlight] = &[
+    FeatureHighlight {
+        icon_path: "icons/audio-lines.svg",
+        title: "Duplex Bot Voice & Voice Cloning",
+        detail: "Speak live with Aria, Atlas, or clone your own voice per Bot in Settings.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/terminal.svg",
+        title: "Bot Skills, Commands & / Autocomplete",
+        detail: "Every Bot owns skills/ and commands/ folders and inherits host harness tools.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/bot.svg",
+        title: "Models to Create Bot",
+        detail: "Launch a pre-bound specialist Bot directly from any model card.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/code.svg",
+        title: "Open Zed inside Cloud VMs",
+        detail: "Launch open-source Zed right from the Cloud VM Screen toolbar.",
+    },
+];
+
+pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[FeatureSpotlight {
+    version: "0.16.0",
+    eyebrow: "v0.16.0 · What's new",
+    headline: "Duplex Bot Voice, Skills & Zed in Cloud VMs",
+    summary: "Every Bot can now speak in its own persistent voice, run private skills and host slash commands, and open Zed live on Screen.",
+    hero_asset_path: WHATS_NEW_V0_16_0_HERO_PATH,
+    primary_cta_label: "Got it",
+    highlights: V0_16_0_HIGHLIGHTS,
+}];
+
+pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
+    ReleaseChangelogEntry {
+        version: "0.16.0",
+        date: "2026-12-08",
+        kind: ReleaseKind::Feature,
+        title: "Duplex Bot Voice, Skills, Models Create Bot & Open Zed",
+        bullets: &[
+            "Added full-duplex Bot Voice mode with built-in Aria and Atlas voices, owner voice cloning in Settings -> Voices, per-Bot persistent voice selection, and message Read Aloud.",
+            "Added per-Bot skills/ and commands/ workspace folders with host and harness discovery and a compact / slash-command autocomplete palette in chat.",
+            "Replaced Use with Create Bot on every Models card to launch a pre-bound specialist Bot in one click.",
+            "Added an Open Zed action to both the side panel and expanded Cloud VM Screen toolbars.",
+            "Added the Minor/Major What's New feature spotlight modal and full Release Changelog viewer.",
+        ],
+    },
+    ReleaseChangelogEntry {
+        version: "0.15.0",
+        date: "2026-12-08",
+        kind: ReleaseKind::Feature,
+        title: "Bot Studio UX, Expanded VM Modal, PQ Vault & Brand Theming",
+        bullets: &[
+            "Decluttered New Bot with a horizontal Look carousel and Prompt yours custom AI avatars.",
+            "Added Edit Bot and Delete Bot modal with full cross-device sync.",
+            "Added the expanded centered Cloud VM workspace modal and Clear VM files action.",
+            "Added the per-user encrypted PQ Vault tab and live Organization Brand Theming in Settings -> Theming.",
+        ],
+    },
+    ReleaseChangelogEntry {
+        version: "0.14.0",
+        date: "2026-12-08",
+        kind: ReleaseKind::Feature,
+        title: "Real Plugins, Gmail OAuth2 PKCE & 24/7 Routines",
+        bullets: &[
+            "Added real Plugin connections with native Gmail OAuth2 PKCE and custom MCP server discovery.",
+            "Wired Bot tool-calling loops across enabled plugins and 24/7 Routine schedules.",
+        ],
+    },
+    ReleaseChangelogEntry {
+        version: "0.13.2",
+        date: "2026-12-08",
+        kind: ReleaseKind::Fix,
+        title: "Mandatory Sign-In Gate & Callback Polish",
+        bullets: &[
+            "Enforced the mandatory Sign-In gate whenever a session credential is missing or expired.",
+            "Polished the pure black Eigna sign-in callback page and fixed Settings security card overflow.",
+        ],
+    },
+    ReleaseChangelogEntry {
+        version: "0.13.1",
+        date: "2026-12-08",
+        kind: ReleaseKind::Fix,
+        title: "Session Auth, Model Reconciliation & VM Cleanup",
+        bullets: &[
+            "Prioritized live session authentication and cross-org model reconciliation on sync.",
+            "Protected the Orchestrator Bot as immutable and ensured complete local and Cloud VM cleanup on Bot delete.",
+        ],
+    },
+];
+
+/// Parses a `MAJOR.MINOR.PATCH` SemVer string (with optional leading `v` or prerelease tag).
+pub fn parse_semver(version: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = version.trim().trim_start_matches('v');
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let patch = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Normalizes a version string to canonical `MAJOR.MINOR.PATCH` form without a leading `v`.
+pub fn normalize_version_str(version: &str) -> String {
+    version.trim().trim_start_matches('v').to_string()
+}
+
+/// Returns `true` ONLY for Minor (`x.Y.0`) and Major (`X.0.0`) feature releases (`patch == 0`).
+/// Patch releases and hotfixes (`x.y.Z` where `Z > 0`) strictly return `false`.
+pub fn is_feature_release(version: &str) -> bool {
+    matches!(parse_semver(version), Some((_, _, 0)))
+}
+
+/// Pure gate deciding whether to display the compact "What's New" Feature Spotlight modal.
+///
+/// Never triggers when logged out (behind the mandatory login gate), never triggers for patch
+/// hotfixes, never triggers without a matching spotlight entry, and never repeats once seen.
+pub fn should_show_feature_modal(
+    current_version: &str,
+    last_seen: Option<&str>,
+    is_logged_in: bool,
+    has_spotlight: bool,
+) -> bool {
+    if !is_logged_in || !has_spotlight || !is_feature_release(current_version) {
+        return false;
+    }
+    let current_norm = normalize_version_str(current_version);
+    !matches!(last_seen.map(normalize_version_str), Some(seen) if seen == current_norm)
+}
+
+/// Returns the curated feature spotlight for `version` if `version` is a Minor/Major release.
+pub fn active_spotlight_for(version: &str) -> Option<&'static FeatureSpotlight> {
+    if !is_feature_release(version) {
+        return None;
+    }
+    let norm = normalize_version_str(version);
+    FEATURE_SPOTLIGHTS.iter().find(|s| s.version == norm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::EmbeddedAssets;
+    use gpui::AssetSource;
+
+    #[test]
+    fn is_feature_release_allows_minor_and_major_and_blocks_all_patch_hotfixes() {
+        assert!(is_feature_release("0.16.0"));
+        assert!(is_feature_release("v0.16.0"));
+        assert!(is_feature_release("1.0.0"));
+        assert!(is_feature_release("2.4.0"));
+
+        assert!(!is_feature_release("0.16.1"));
+        assert!(!is_feature_release("v0.16.2"));
+        assert!(!is_feature_release("0.13.2"));
+        assert!(!is_feature_release("0.13.1"));
+        assert!(!is_feature_release("1.0.1"));
+        assert!(!is_feature_release("invalid"));
+    }
+
+    #[test]
+    fn should_show_feature_modal_enforces_login_semver_spotlight_and_seen_version_gates() {
+        // Minor unseen while signed in with spotlight -> TRUE
+        assert!(should_show_feature_modal("0.16.0", None, true, true));
+        assert!(should_show_feature_modal(
+            "0.16.0",
+            Some("0.15.0"),
+            true,
+            true
+        ));
+        assert!(should_show_feature_modal(
+            "1.0.0",
+            Some("0.16.0"),
+            true,
+            true
+        ));
+
+        // Logged out (mandatory login gate) -> FALSE
+        assert!(!should_show_feature_modal("0.16.0", None, false, true));
+
+        // Patch release -> FALSE even when signed in and unseen
+        assert!(!should_show_feature_modal("0.16.1", None, true, true));
+        assert!(!should_show_feature_modal("0.13.2", None, true, true));
+
+        // Already seen -> FALSE
+        assert!(!should_show_feature_modal(
+            "0.16.0",
+            Some("0.16.0"),
+            true,
+            true
+        ));
+        assert!(!should_show_feature_modal(
+            "0.16.0",
+            Some("v0.16.0"),
+            true,
+            true
+        ));
+
+        // Missing spotlight definition -> FALSE
+        assert!(!should_show_feature_modal("0.17.0", None, true, false));
+    }
+
+    #[test]
+    fn active_spotlight_v0_16_0_hero_asset_is_embedded_and_copy_is_compliant() {
+        let spotlight = active_spotlight_for("0.16.0").expect("v0.16.0 spotlight must exist");
+        assert!(active_spotlight_for("0.16.1").is_none());
+
+        let assets = EmbeddedAssets;
+        let hero_bytes = assets
+            .load(spotlight.hero_asset_path)
+            .expect("asset source error")
+            .expect("v0.16.0 hero png must be embedded");
+        assert!(hero_bytes.starts_with(b"\x89PNG"));
+
+        for h in spotlight.highlights {
+            assert!(
+                assets.load(h.icon_path).unwrap().is_some(),
+                "missing highlight icon {}",
+                h.icon_path
+            );
+        }
+
+        // Copy compliance: zero forbidden product terms, zero double dashes.
+        let mut all_copy: Vec<&str> = vec![
+            spotlight.eyebrow,
+            spotlight.headline,
+            spotlight.summary,
+            spotlight.primary_cta_label,
+        ];
+        for h in spotlight.highlights {
+            all_copy.push(h.title);
+            all_copy.push(h.detail);
+        }
+        for entry in RELEASE_CHANGELOG {
+            all_copy.push(entry.title);
+            all_copy.extend(entry.bullets.iter().copied());
+        }
+        for line in all_copy {
+            let lc = line.to_ascii_lowercase();
+            assert!(!lc.contains("beta"), "forbidden 'beta' in: {line}");
+            assert!(!lc.contains("coworker"), "forbidden 'coworker' in: {line}");
+            assert!(
+                !lc.contains("connector"),
+                "forbidden 'connector' in: {line}"
+            );
+            assert!(
+                !lc.contains("integration"),
+                "forbidden 'integration' in: {line}"
+            );
+            assert!(!line.contains("--"), "forbidden '--' in: {line}");
+        }
+    }
+}

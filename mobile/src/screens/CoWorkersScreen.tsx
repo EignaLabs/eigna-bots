@@ -5,6 +5,7 @@ import { HarnessAvatarBadge } from "../components/HarnessBrandIcon";
 import {
   AppState,
   botPlacementDisplayLabel,
+  displayVoiceLabelForBot,
   effectiveModelLabelForCoworker,
   isImmutableOrchestratorBot,
   resolvedHarnessKindForCoworker,
@@ -179,6 +180,19 @@ export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
                       style={[styles.enginePillText, { color: theme.soft }]}
                     >
                       {effectiveModelLabelForCoworker(state, cw.id)}
+                    </Text>
+                  </View>
+                  <View
+                    style={[
+                      styles.enginePill,
+                      { backgroundColor: theme.sunk, borderColor: theme.line },
+                    ]}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.enginePillText, { color: theme.muted }]}
+                    >
+                      Voice: {displayVoiceLabelForBot(cw.voiceId)}
                     </Text>
                   </View>
                   <Pressable

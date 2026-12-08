@@ -696,6 +696,61 @@ pub struct SelectableTextLayout {
     lines: Vec<WrappedLine>,
     line_height: Pixels,
     wrap_width: Option<Pixels>,
+    max_line_width: Pixels,
+}
+
+/// Resolves the target wrap constraint for `SelectableMessageText::request_layout`.
+///
+/// - Definite `known_dimensions.width` or `AvailableSpace::Definite(w)` yields `Some(w.max(16px))`.
+/// - `AvailableSpace::MinContent` NEVER returns `None` (unwrapped 1400px single line!) so Taffy
+///   cannot inflate flex/scroll parents wider than the viewport.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WrapProbeMode {
+    MinContent,
+    Definite(Pixels),
+    MaxContent,
+}
+
+pub fn resolve_wrap_probe_mode(
+    known_width: Option<Pixels>,
+    available_width: AvailableSpace,
+) -> WrapProbeMode {
+    if let Some(w) = known_width {
+        return WrapProbeMode::Definite(w.max(px(16.0)));
+    }
+    match available_width {
+        AvailableSpace::Definite(w) => WrapProbeMode::Definite(w.max(px(16.0))),
+        AvailableSpace::MinContent => WrapProbeMode::MinContent,
+        AvailableSpace::MaxContent => WrapProbeMode::MaxContent,
+    }
+}
+
+/// Decides whether `prepaint` must re-shape `SelectableMessageText` to its final `bounds.width`.
+///
+/// Re-shapes BOTH full-width assistant messages (`!shrink_to_fit`) and shrink-to-fit user bubbles
+/// (`shrink_to_fit`) whenever the final painted width is tighter than the measured wrap width or
+/// narrower than the longest shaped line (preventing right-edge clipping in narrow split panes).
+pub fn should_reshape_for_bounds(
+    shrink_to_fit: bool,
+    prev_wrap_width: Option<Pixels>,
+    max_line_width: Pixels,
+    bounds_width: Pixels,
+) -> bool {
+    if bounds_width <= px(0.0) {
+        return false;
+    }
+    match prev_wrap_width {
+        None => !shrink_to_fit || max_line_width > bounds_width + px(0.5),
+        Some(prev) => {
+            if shrink_to_fit {
+                (bounds_width + px(1.0) < prev && max_line_width > bounds_width + px(0.5))
+                    || max_line_width > bounds_width + px(0.5)
+            } else {
+                (f32::from(prev) - f32::from(bounds_width)).abs() > 1.0
+                    || max_line_width > bounds_width + px(0.5)
+            }
+        }
+    }
 }
 
 /// Custom GPUI text element rendering selectable, wrappable chat message text with inline Markdown.
@@ -807,11 +862,28 @@ impl Element for SelectableMessageText {
         let layout_id = window.request_measured_layout(
             style,
             move |known_dimensions, available_space, window, _cx| {
-                let container_width = known_dimensions.width.or(match available_space.width {
-                    AvailableSpace::Definite(w) => Some(w),
-                    _ => None,
-                });
-                let wrap_width = container_width.map(|w| w.max(px(16.0)));
+                let probe = resolve_wrap_probe_mode(known_dimensions.width, available_space.width);
+
+                // Never return an unwrapped 1400px single-line width on MinContent probes:
+                // that causes Taffy to inflate flex/scroll ancestors wider than the chat column
+                // and clip long assistant paragraphs at the right edge.
+                if matches!(probe, WrapProbeMode::MinContent) {
+                    if !shrink_to_fit {
+                        return size(px(0.0), line_height);
+                    }
+                    // For shrink-to-fit bubbles, preserve a sensible non-zero minimum so Taffy
+                    // never collapses the bubble to a 1-char column while still allowing wrapping.
+                    let min_w = px(if display_shared.is_empty() { 0.0 } else { 48.0 });
+                    return size(min_w, line_height);
+                }
+
+                let container_width = match probe {
+                    WrapProbeMode::Definite(w) => Some(w),
+                    WrapProbeMode::MaxContent | WrapProbeMode::MinContent => None,
+                };
+                // Subtract 1px safety epsilon from wrap_width so glyph rounding never triggers
+                // an extra wrap at paint time that mismatches Taffy's committed height.
+                let wrap_width = container_width.map(|w| (w - px(1.0)).max(px(16.0)));
 
                 let lines = window
                     .text_system()
@@ -828,26 +900,36 @@ impl Element for SelectableMessageText {
                         max_line_width = sz.width;
                     }
                 }
-                let measured_height = total_height.max(line_height);
-                // Add 1px safety epsilon for shrink-to-fit bubbles so the last glyph never re-wraps.
+                let measured_height = total_height.ceil().max(line_height);
                 let natural_w = if max_line_width > px(0.0) {
-                    max_line_width + px(1.0)
+                    (max_line_width + px(2.0)).ceil()
                 } else {
                     px(0.0)
                 };
                 let measured_width = if shrink_to_fit {
                     container_width
-                        .map(|cw| natural_w.min(cw))
+                        .map(|cw| natural_w.min(cw.floor().max(px(16.0))))
                         .unwrap_or(natural_w)
                 } else {
                     container_width.unwrap_or(natural_w)
                 };
 
-                *slot_for_measure.borrow_mut() = Some(SelectableTextLayout {
-                    lines,
-                    line_height,
-                    wrap_width,
-                });
+                // Only commit Definite (or first) layouts into the slot so a later MaxContent probe
+                // cannot clobber a tighter Definite wrapped layout.
+                let mut guard = slot_for_measure.borrow_mut();
+                let should_store = match (&*guard, wrap_width) {
+                    (None, _) => true,
+                    (Some(_), Some(_)) => true,
+                    (Some(prev), None) => prev.wrap_width.is_none(),
+                };
+                if should_store {
+                    *guard = Some(SelectableTextLayout {
+                        lines,
+                        line_height,
+                        wrap_width,
+                        max_line_width,
+                    });
+                }
 
                 size(measured_width, measured_height)
             },
@@ -865,38 +947,63 @@ impl Element for SelectableMessageText {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        let mut layout = layout_slot.borrow_mut().take()?;
+        let mut layout = layout_slot
+            .borrow_mut()
+            .take()
+            .unwrap_or(SelectableTextLayout {
+                lines: Vec::new(),
+                line_height: window.text_style().line_height.to_pixels(
+                    window
+                        .text_style()
+                        .font_size
+                        .to_pixels(window.rem_size())
+                        .into(),
+                    window.rem_size(),
+                ),
+                wrap_width: None,
+                max_line_width: px(0.0),
+            });
 
-        // Re-shape strictly to final painted bounds if Taffy passed a looser width during measure.
-        if bounds.size.width > px(0.0) {
-            let needs_reshape = match layout.wrap_width {
-                None => true,
-                Some(prev) => (f32::from(prev) - f32::from(bounds.size.width)).abs() > 1.5,
-            };
-            if needs_reshape && !self.shrink_to_fit {
-                let text_style = window.text_style();
-                let font_size = text_style.font_size.to_pixels(window.rem_size());
-                let base_font = text_style.font();
-                let runs = build_styled_runs(
-                    &self.parsed,
-                    self.selection_bytes.clone(),
-                    &base_font,
-                    self.text_color,
-                    self.code_color,
-                    self.code_bg,
-                    self.selection_bg,
-                );
-                let target_wrap = Some(bounds.size.width.max(px(16.0)));
-                if let Ok(lines) = window.text_system().shape_text(
-                    SharedString::from(self.parsed.display_text.clone()),
-                    font_size,
-                    &runs,
-                    target_wrap,
-                    None,
-                ) {
-                    layout.lines = lines.into_vec();
-                    layout.wrap_width = target_wrap;
+        // Re-shape strictly to final painted bounds whenever the painted box is narrower than
+        // the measured wrap width (for BOTH assistant messages and shrink-to-fit user bubbles).
+        if should_reshape_for_bounds(
+            self.shrink_to_fit,
+            layout.wrap_width,
+            layout.max_line_width,
+            bounds.size.width,
+        ) || (layout.lines.is_empty() && !self.parsed.display_text.is_empty())
+        {
+            let text_style = window.text_style();
+            let font_size = text_style.font_size.to_pixels(window.rem_size());
+            let base_font = text_style.font();
+            let runs = build_styled_runs(
+                &self.parsed,
+                self.selection_bytes.clone(),
+                &base_font,
+                self.text_color,
+                self.code_color,
+                self.code_bg,
+                self.selection_bg,
+            );
+            let target_wrap = Some((bounds.size.width - px(1.0)).max(px(16.0)));
+            if let Ok(lines) = window.text_system().shape_text(
+                SharedString::from(self.parsed.display_text.clone()),
+                font_size,
+                &runs,
+                target_wrap,
+                None,
+            ) {
+                let vec = lines.into_vec();
+                let mut max_w = px(0.0);
+                for line in &vec {
+                    let w = line.size(layout.line_height).width;
+                    if w > max_w {
+                        max_w = w;
+                    }
                 }
+                layout.lines = vec;
+                layout.wrap_width = target_wrap;
+                layout.max_line_width = max_w;
             }
         }
 
@@ -1084,5 +1191,54 @@ mod tests {
             cursor = span.byte_range.end;
         }
         assert_eq!(cursor, parsed.display_text.len());
+    }
+
+    #[test]
+    fn wrap_probe_never_unwraps_on_min_content_and_reshapes_when_bounds_tighten() {
+        assert_eq!(
+            resolve_wrap_probe_mode(None, AvailableSpace::MinContent),
+            WrapProbeMode::MinContent
+        );
+        assert_eq!(
+            resolve_wrap_probe_mode(None, AvailableSpace::MaxContent),
+            WrapProbeMode::MaxContent
+        );
+        assert_eq!(
+            resolve_wrap_probe_mode(None, AvailableSpace::Definite(px(420.0))),
+            WrapProbeMode::Definite(px(420.0))
+        );
+        assert_eq!(
+            resolve_wrap_probe_mode(Some(px(360.0)), AvailableSpace::MinContent),
+            WrapProbeMode::Definite(px(360.0))
+        );
+
+        // Assistant text must reshape whenever final bounds differ from measured wrap width.
+        assert!(should_reshape_for_bounds(false, None, px(900.0), px(460.0)));
+        assert!(should_reshape_for_bounds(
+            false,
+            Some(px(620.0)),
+            px(610.0),
+            px(460.0)
+        ));
+        assert!(!should_reshape_for_bounds(
+            false,
+            Some(px(460.0)),
+            px(440.0),
+            px(460.0)
+        ));
+
+        // User shrink-to-fit bubbles MUST also reshape if painted bounds tighten below max_line_width.
+        assert!(should_reshape_for_bounds(
+            true,
+            Some(px(640.0)),
+            px(520.0),
+            px(410.0)
+        ));
+        assert!(!should_reshape_for_bounds(
+            true,
+            Some(px(410.0)),
+            px(240.0),
+            px(242.0)
+        ));
     }
 }
