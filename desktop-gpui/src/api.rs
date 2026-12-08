@@ -30,7 +30,7 @@ pub const EIGNA_PROTOCOL_HEADER: &str = eigna_protocol::HEADER_PROTOCOL;
 pub const EIGNA_PROTOCOL_HEADER_VALUE: &str = "eigna/1";
 pub const EIGNA_URI_HEADER: &str = "X-Eigna-Uri";
 pub const EIGNA_SESSION_EXPIRED_MSG: &str =
-    "Your Eigna session expired. Click Sign in again to reconnect.";
+    "Your Eigna session expired. Sign in with Eigna to continue.";
 
 /// Returns `true` when an Eigna gateway error represents an expired/unauthorized session (`401`).
 pub fn is_eigna_session_expired_error(err: &str) -> bool {

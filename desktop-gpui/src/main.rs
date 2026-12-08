@@ -52,7 +52,15 @@ fn main() {
             } else {
                 1240.0
             };
-            let bounds = Bounds::centered(None, size(px(win_w), px(820.0)), cx);
+            let win_h = if fixture_mode {
+                std::env::var("EIGNA_BOTS_FIXTURE_HEIGHT")
+                    .ok()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .unwrap_or(820.0)
+            } else {
+                820.0
+            };
+            let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
             #[cfg(target_os = "macos")]
             let window_background = WindowBackgroundAppearance::Blurred;
             #[cfg(not(target_os = "macos"))]

@@ -722,6 +722,7 @@ pub struct AppState {
     pub settings_tab: SettingsTab,
     // v0.4.0 workspace approval gate, model warming fallback, org switcher, and reusable Shared VM
     pub hq_entitlement_verified: bool,
+    pub has_live_eigna_session: bool,
     pub warming_model_id: Option<String>,
     pub warming_fallback_notes: HashMap<String, String>,
     pub cloud_vm_terminals: HashMap<String, CloudVmTerminalSession>,
@@ -795,9 +796,53 @@ pub struct AppState {
 
 impl AppState {
     /// Returns true ONLY when the user holds a verified workspace-approved Eigna account
-    /// (live 200 handoff exchange or cryptographically verified `eigna-protocol` offline receipt).
+    /// with a live, non-expired session credential. Any missing session cookie or
+    /// `401 Unauthorized` expiration immediately locks the entire workspace back
+    /// to the mandatory Sign-In screen.
     pub fn is_hq_approved(&self) -> bool {
-        self.hq_entitlement_verified && self.eigna_account.as_ref().is_some_and(|acc| acc.approved)
+        !self.session_expired
+            && self.hq_entitlement_verified
+            && self.has_live_eigna_session
+            && self.eigna_account.as_ref().is_some_and(|acc| acc.approved)
+    }
+
+    /// Hydrates startup authentication state from persisted account metadata and the
+    /// PQ-sealed vault. Offline use is permitted ONLY when both a live session cookie
+    /// and a verified offline entitlement receipt exist. A cached account without a
+    /// live session cookie immediately marks the session expired and locks on Sign-In.
+    pub fn hydrate_startup_auth(&mut self, entitlement_verified: bool, has_session_cookie: bool) {
+        if self.eigna_account.is_some() {
+            if entitlement_verified && has_session_cookie {
+                self.hq_entitlement_verified = true;
+                self.has_live_eigna_session = true;
+                self.session_expired = false;
+            } else {
+                self.hq_entitlement_verified = false;
+                self.has_live_eigna_session = false;
+                self.session_expired = true;
+                self.route = Route::Onboarding;
+            }
+        } else {
+            self.hq_entitlement_verified = false;
+            self.has_live_eigna_session = false;
+            self.session_expired = false;
+            self.route = Route::Onboarding;
+        }
+    }
+
+    /// Immediately locks the workspace back to the mandatory Sign-In gate when a
+    /// gateway call returns `401 Unauthorized` or a stored session is missing/revoked,
+    /// preserving local Bots and conversations so signing in again restores everything.
+    pub fn mark_eigna_session_expired(&mut self, banner: Option<String>) {
+        self.session_expired = true;
+        self.hq_entitlement_verified = false;
+        self.has_live_eigna_session = false;
+        self.stop_inline_video_playback();
+        self.close_all_popovers();
+        self.route = Route::Onboarding;
+        if let Some(msg) = banner {
+            self.status_banner = Some(msg);
+        }
     }
 
     /// Creates a clean, honest first-run state with zero mock company data,
@@ -929,6 +974,7 @@ impl AppState {
             onboarding_completed: false,
             settings_tab: SettingsTab::General,
             hq_entitlement_verified: false,
+            has_live_eigna_session: false,
             warming_model_id: None,
             warming_fallback_notes: HashMap::new(),
             cloud_vm_terminals: HashMap::new(),
@@ -1113,9 +1159,17 @@ impl AppState {
                 .as_ref()
                 .and_then(|prev| prev.company_id.clone());
         }
+        let approved = account.approved;
         let account_changed = self.eigna_account.as_ref() != Some(&account);
         self.eigna_account = Some(account);
+        self.hq_entitlement_verified = approved;
+        self.has_live_eigna_session = approved;
         self.session_expired = false;
+        if !approved {
+            self.stop_inline_video_playback();
+            self.close_all_popovers();
+            self.route = Route::Onboarding;
+        }
         let plan_changed = self.sync_cloud_plan_from_session(maybe_plan);
         (account_changed, plan_changed)
     }
@@ -3317,6 +3371,7 @@ impl AppState {
         }
         self.eigna_account = Some(account);
         self.hq_entitlement_verified = approved;
+        self.has_live_eigna_session = approved;
         self.eigna_sign_in_state = EignaSignInState::Idle;
         self.session_expired = false;
         self.onboarding_completed = approved;
@@ -3328,6 +3383,7 @@ impl AppState {
         self.clear_revealed_pq_secret();
         self.eigna_account = None;
         self.hq_entitlement_verified = false;
+        self.has_live_eigna_session = false;
         self.onboarding_completed = false;
         self.eigna_sign_in_state = EignaSignInState::Idle;
         self.session_expired = false;
@@ -8403,17 +8459,99 @@ mod tests {
             memberships: Vec::new(),
         };
 
-        // Mark expired on 401 -> in-place apply_eigna_sign_in clears flag and keeps all Bots!
-        state.session_expired = true;
+        // Mark expired on 401 -> immediately locks workspace on mandatory Sign-In gate,
+        // and in-place apply_eigna_sign_in clears flag, unlocks Home, and keeps all Bots!
+        state.apply_eigna_sign_in(account.clone(), Vec::new());
+        assert!(state.is_hq_approved());
+        state.route = Route::Home;
+        state.user_menu_open = true;
+        state.playing_video_msg_id = Some("m-vid".into());
+
+        state.mark_eigna_session_expired(None);
+        assert!(state.session_expired);
+        assert!(!state.is_hq_approved());
+        assert_eq!(state.route, Route::Onboarding);
+        assert!(!state.user_menu_open);
+        assert!(state.playing_video_msg_id.is_none());
+
         state.apply_eigna_sign_in(account.clone(), Vec::new());
         assert!(!state.session_expired);
+        assert!(state.is_hq_approved());
         assert!(state.coworker_by_id("cw-video").is_some());
 
-        // Mark expired again -> successful session sync clears flag too!
+        // Setting session_expired = true directly MUST also fail-closed is_hq_approved().
         state.session_expired = true;
+        assert!(!state.is_hq_approved());
         state.apply_synced_eigna_session(account, Some(CloudPlanTier::Unlimited));
         assert!(!state.session_expired);
+        assert!(state.is_hq_approved());
         assert_eq!(state.cloud_quota.plan, CloudPlanTier::Unlimited);
+    }
+
+    #[test]
+    fn mandatory_login_gate_locks_fresh_missing_cookie_and_401_while_allowing_offline_valid_session(
+    ) {
+        // 1. Fresh state (eigna_account: None) -> strictly locked on Sign-In gate.
+        let mut fresh = AppState::bootstrap();
+        fresh.hydrate_startup_auth(false, false);
+        assert!(!fresh.is_hq_approved());
+        assert!(!fresh.session_expired);
+        assert_eq!(fresh.route, Route::Onboarding);
+
+        let approved_account = EignaAccount {
+            user_id: "usr-alex".into(),
+            email: "alex@acme.example".into(),
+            name: Some("Alex".into()),
+            org_id: "org-personal".into(),
+            org_slug: "acme-studio".into(),
+            org_name: "Acme Studio".into(),
+            role: "owner".into(),
+            approved: true,
+            company_id: Some("co-1".into()),
+            memberships: Vec::new(),
+        };
+
+        // 2. Cached approved account + valid receipt + MISSING session_cookie -> LOCKS on Sign-In!
+        let mut missing_cookie = AppState::bootstrap();
+        missing_cookie.eigna_account = Some(approved_account.clone());
+        missing_cookie.onboarding_completed = true;
+        missing_cookie.route = Route::Home;
+        missing_cookie.hydrate_startup_auth(true, false);
+        assert!(!missing_cookie.is_hq_approved());
+        assert!(missing_cookie.session_expired);
+        assert_eq!(missing_cookie.route, Route::Onboarding);
+
+        // 3. Cached approved account + live session_cookie + valid receipt -> unlocks for offline use.
+        let mut offline_ok = AppState::bootstrap();
+        offline_ok.eigna_account = Some(approved_account.clone());
+        offline_ok.route = Route::Home;
+        offline_ok.hydrate_startup_auth(true, true);
+        assert!(offline_ok.is_hq_approved());
+        assert!(!offline_ok.session_expired);
+        assert_eq!(offline_ok.route, Route::Home);
+
+        // 4. Genuine offline network error does NOT satisfy is_eigna_session_expired_error -> stays unlocked!
+        assert!(!crate::api::is_eigna_session_expired_error(
+            "dns error: failed to lookup address information"
+        ));
+        assert!(!crate::api::is_eigna_session_expired_error(
+            "Eigna session returned an error (HTTP 503)."
+        ));
+        assert!(offline_ok.is_hq_approved());
+
+        // 5. Receiving 401 Unauthorized -> immediately locks back to mandatory Sign-In gate.
+        assert!(crate::api::is_eigna_session_expired_error(
+            "GET /v1/bots/sync failed (HTTP 401)"
+        ));
+        offline_ok.mark_eigna_session_expired(None);
+        assert!(!offline_ok.is_hq_approved());
+        assert!(offline_ok.session_expired);
+        assert_eq!(offline_ok.route, Route::Onboarding);
+
+        // 6. Completing fresh Eigna sign-in handoff -> clears session_expired and unlocks Home.
+        offline_ok.apply_eigna_sign_in(approved_account, Vec::new());
+        assert!(offline_ok.is_hq_approved());
+        assert!(!offline_ok.session_expired);
     }
 
     #[test]

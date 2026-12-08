@@ -57,10 +57,12 @@ import {
   effectiveBindingForConversation,
   effectiveModelLabelForConversation,
   formatPromptWithReply,
+  isWorkspaceUnlocked,
   loadCoworkerPreferences,
   loadMorePlugins,
   loadUiFontPreference,
   markLearningObservationFeedback,
+  markSessionExpired,
   openBotGroup,
   openBotWorkspace,
   reasoningEffortForCoworker,
@@ -139,6 +141,7 @@ import {
   fetchEignaSessionWithPlan,
   generatePkceS256,
   HANDOFF_POLL_INTERVAL_MS,
+  isEignaSessionExpiredError,
   normalizeGatewayUrl,
   ReasoningEffort,
   reasoningEffortLabel,
@@ -202,6 +205,8 @@ function applyLocalVisualQaScene(base: AppState, scene: string): AppState {
   const approvedBase: AppState = {
     ...base,
     hqApproved: true,
+    sessionExpired: false,
+    sessionCookie: "__Host-eigna=fixture",
     account: fx.account,
     models: fx.models,
     selectedModelId: fx.models[0].id,
@@ -408,6 +413,13 @@ const AppShell: React.FC<{
     };
   };
 
+  const handleSessionExpired = () => {
+    stopPolling();
+    setCloudVmSheetOpen(false);
+    clearApprovedEntitlement(store).catch(() => {});
+    setState((prev) => markSessionExpired(prev));
+  };
+
   const syncCloudVmsNow = async (opts?: {
     silent?: boolean;
     stateOverride?: AppState;
@@ -415,11 +427,15 @@ const AppShell: React.FC<{
     if (qaScene) return;
     const cur = opts?.stateOverride ?? stateRef.current;
     const auth = cloudAuthFor(cur);
-    if (!cur.hqApproved || (!auth.sessionCookie && !auth.apiKey)) return;
+    if (!isWorkspaceUnlocked(cur) || (!auth.sessionCookie && !auth.apiKey)) return;
     try {
       const vms = await listCloudVms(cur.gatewayUrl, auth);
       setState((prev) => applySyncedCloudVms(prev, vms));
     } catch (err) {
+      if (isEignaSessionExpiredError(err)) {
+        handleSessionExpired();
+        return;
+      }
       if (opts?.silent) return;
       if (err instanceof CloudVmApiError && (err.status === 402 || err.status === 503)) {
         return;
@@ -456,7 +472,11 @@ const AppShell: React.FC<{
           lastBotSyncAt: new Date().toISOString(),
         };
       });
-    } catch {
+    } catch (err) {
+      if (isEignaSessionExpiredError(err)) {
+        handleSessionExpired();
+        return;
+      }
       // Offline edits stay safe locally and reconcile automatically on the next sync tick.
     }
   };
@@ -545,6 +565,10 @@ const AppShell: React.FC<{
       }
       await syncCloudVmsNow({ silent: !opts?.manual });
     } catch (err) {
+      if (isEignaSessionExpiredError(err)) {
+        handleSessionExpired();
+        return;
+      }
       if (opts?.manual) {
         setState((prev) => ({
           ...prev,
@@ -914,6 +938,11 @@ const AppShell: React.FC<{
         );
       }
     } catch (err) {
+      if (isEignaSessionExpiredError(err)) {
+        closeCloudSubscribeModal();
+        handleSessionExpired();
+        return;
+      }
       setCloudSubscribeStatus(
         err instanceof Error
           ? `Could not refresh plan right now (${err.message}).`
@@ -1028,17 +1057,24 @@ const AppShell: React.FC<{
           return {
             ...withPrefs,
             hqApproved: true,
+            sessionExpired: false,
             offlineCachedEntitlement: gate.offlineCached,
             account: gate.account,
             sessionCookie: gate.sessionCookie,
             apiKey: storedKey,
           };
         }
-        return storedKey ? { ...withPrefs, apiKey: storedKey } : withPrefs;
+        return {
+          ...withPrefs,
+          hqApproved: false,
+          sessionExpired: Boolean(gate.state === "locked" && gate.reason),
+          sessionCookie: null,
+          apiKey: storedKey ?? withPrefs.apiKey,
+        };
       });
 
       // Silently refresh session + cloud_plan on launch so paid/unlimited plans unlock
-      // automatically and expired grants downgrade cleanly (offline-safe).
+      // automatically, expired grants downgrade cleanly, and 401 locks immediately (offline-safe).
       if (gate.state === "approved" && gate.sessionCookie) {
         try {
           const { account, cloudPlan } = await fetchEignaSessionWithPlan(
@@ -1046,6 +1082,10 @@ const AppShell: React.FC<{
             gate.sessionCookie
           );
           if (!mounted) return;
+          if (!account.approved) {
+            handleSessionExpired();
+            return;
+          }
           let launchSyncState: AppState | null = null;
           setState((prev) => {
             const mergedAccount =
@@ -1053,7 +1093,7 @@ const AppShell: React.FC<{
                 ? { ...account, companyId: prev.account.companyId }
                 : account;
             const next = syncCloudPlanFromSession(
-              { ...prev, account: mergedAccount },
+              { ...prev, account: mergedAccount, sessionExpired: false },
               cloudPlan
             ).nextState;
             launchSyncState = next;
@@ -1062,8 +1102,13 @@ const AppShell: React.FC<{
           if (launchSyncState) {
             void syncBotsAndCloudNow({ manual: false, stateOverride: launchSyncState });
           }
-        } catch {
-          // Offline startup stays quiet and keeps cached entitlement.
+        } catch (err) {
+          if (!mounted) return;
+          if (isEignaSessionExpiredError(err)) {
+            handleSessionExpired();
+            return;
+          }
+          // Offline startup stays quiet and keeps cached entitlement when sessionCookie is intact.
         }
       } else if (gate.state === "approved" && storedKey) {
         void syncBotsAndCloudNow({ manual: false });
@@ -1358,6 +1403,10 @@ const AppShell: React.FC<{
         };
       });
     } catch (err) {
+      if (isEignaSessionExpiredError(err)) {
+        handleSessionExpired();
+        return;
+      }
       setState((prev) => ({
         ...prev,
         statusBanner: err instanceof Error ? err.message : "Could not sync models.",
@@ -1381,7 +1430,8 @@ const AppShell: React.FC<{
           kind: "waiting",
           handoffId: started.handoffId,
           authorizationUrl: started.authorizationUrl,
-          detail: "Checking approval status every 2 seconds.",
+          detail:
+            "Opened app.eigna.ai in your browser. Finish signing in to unlock Eigna Bots.",
         },
       }));
 
@@ -1438,6 +1488,7 @@ const AppShell: React.FC<{
                 {
                   ...prev,
                   hqApproved: true,
+                  sessionExpired: false,
                   offlineCachedEntitlement: false,
                   account: syncedAccount,
                   sessionCookie: gate.sessionCookie,
@@ -1463,12 +1514,24 @@ const AppShell: React.FC<{
             setState((prev) => ({
               ...prev,
               hqApproved: false,
+              sessionExpired: false,
               account: null,
               sessionCookie: null,
               signInState: {
                 kind: "not_approved",
                 code: gate.code,
                 message: gate.message,
+              },
+            }));
+          } else {
+            stopPolling();
+            setState((prev) => ({
+              ...prev,
+              hqApproved: false,
+              sessionCookie: null,
+              signInState: {
+                kind: "error",
+                message: gate.reason ?? "Sign-in did not complete. Tap Sign in with Eigna to try again.",
               },
             }));
           }
@@ -1505,6 +1568,7 @@ const AppShell: React.FC<{
     setState((prev) => ({
       ...prev,
       hqApproved: false,
+      sessionExpired: false,
       offlineCachedEntitlement: false,
       account: null,
       sessionCookie: null,
@@ -1578,6 +1642,10 @@ const AppShell: React.FC<{
         void handleSyncDevices(false);
       }, 0);
     } catch (err) {
+      if (isEignaSessionExpiredError(err)) {
+        handleSessionExpired();
+        return;
+      }
       setState((prev) => ({
         ...prev,
         statusBanner:
@@ -1923,6 +1991,10 @@ const AppShell: React.FC<{
         ]);
       }
     } catch (err) {
+      if (isEignaSessionExpiredError(err)) {
+        handleSessionExpired();
+        return;
+      }
       const errMsg =
         err instanceof Error ? err.message : "Could not reach api.eigna.ai.";
       const fallbackReply = {
@@ -2078,8 +2150,9 @@ const AppShell: React.FC<{
     });
   };
 
-  // Strict Workspace Approval Gate (P0): unapproved sessions stay locked on OnboardingScreen.
-  if (!state.hqApproved) {
+  // Strict Mandatory Sign-In & Workspace Approval Gate (P0): unapproved or expired sessions
+  // stay strictly locked on OnboardingScreen with zero Home/sidebar access behind it.
+  if (!isWorkspaceUnlocked(state)) {
     return (
       <SafeAreaView
         style={[styles.safeRoot, { backgroundColor: theme.canvas }]}

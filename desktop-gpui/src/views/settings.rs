@@ -93,6 +93,7 @@ pub fn render_settings_with_tab(
         div()
             .flex_1()
             .min_w(px(260.0))
+            .overflow_hidden()
             .flex()
             .items_center()
             .justify_between()
@@ -103,9 +104,21 @@ pub fn render_settings_with_tab(
             .bg(theme.surface_2)
             .border_1()
             .border_color(theme.hairline_subtle)
-            .child(div().text_xs().text_color(theme.muted).child(label))
             .child(
                 div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(theme.muted)
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_right()
                     .font_family(crate::theme::ui_mono_font_family())
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
@@ -180,7 +193,7 @@ pub fn render_settings_with_tab(
                 .gap_2()
                 .child(security_spec_row(
                     "Local chats",
-                    "Encrypted local chats (state.pqc.json)".into(),
+                    "Encrypted · state.pqc.json".into(),
                 ))
                 .child(security_spec_row(
                     "Vault key",
@@ -2201,19 +2214,39 @@ pub fn render_settings_with_tab(
     };
 
     let tab_body: AnyElement = match active_tab {
-        SettingsTab::General => div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(account_and_eigna_card)
-            .child(cloud_credits_card)
-            .child(privacy_card)
-            .child(appearance_card)
-            .child(updates_card)
-            .child(render_harnesses_section(shell, theme, cx))
-            .child(pq_security_card)
-            .child(permissions_card)
-            .into_any_element(),
+        SettingsTab::General => {
+            #[cfg(debug_assertions)]
+            if std::env::var("EIGNA_BOTS_FIXTURE_SCENARIO").as_deref() == Ok("settings-security") {
+                return div()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(740.0))
+                            .max_w_full()
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(pq_security_card)
+                            .child(permissions_card),
+                    )
+                    .into_any_element();
+            }
+            div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(account_and_eigna_card)
+                .child(cloud_credits_card)
+                .child(privacy_card)
+                .child(appearance_card)
+                .child(updates_card)
+                .child(render_harnesses_section(shell, theme, cx))
+                .child(pq_security_card)
+                .child(permissions_card)
+                .into_any_element()
+        }
         SettingsTab::Devices => devices::render_devices(shell, theme, cx),
         SettingsTab::Plugins => plugins::render_plugins(shell, theme, cx),
         SettingsTab::SharedVm => computer::render_computer(shell, theme, cx),

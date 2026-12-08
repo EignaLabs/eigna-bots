@@ -15,17 +15,33 @@ pub const PLAN_B_POLL_INTERVAL_MS: u64 = 3_000;
 /// Listener and wait loop slice interval.
 pub const CALLBACK_SLICE_MS: u64 = 100;
 
-const SUCCESS_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+pub const SUCCESS_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<meta name=\"color-scheme\" content=\"dark\">\
 <title>Eigna Bots</title>\
-<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;\
-background:#f2f3f5;color:#0d0e10;font-family:-apple-system,BlinkMacSystemFont,sans-serif;}\
-.card{max-width:360px;padding:28px 32px;border-radius:16px;background:#fff;\
-border:1px solid rgba(13,14,16,.12);text-align:center;}\
-h1{margin:0 0 8px;font-size:18px;font-weight:600;}\
-p{margin:0;font-size:14px;line-height:1.5;color:#525760;}</style></head>\
-<body><div class=\"card\"><h1>Eigna Bots</h1>\
-<p>Signed in to Eigna Bots \u{2014} you can close this tab.</p></div></body></html>";
+<style>html,body{margin:0;padding:0;width:100%;min-height:100vh;background:#000000;color:#ffffff;\
+font-family:-apple-system,BlinkMacSystemFont,\"Inter\",\"SF Pro Text\",sans-serif;\
+-webkit-font-smoothing:antialiased;}\
+body{display:flex;align-items:center;justify-content:center;}\
+.wrap{display:flex;flex-direction:column;align-items:center;justify-content:center;\
+text-align:center;padding:32px 24px;max-width:420px;gap:18px;}\
+.mark{width:48px;height:72px;color:#ffffff;\
+filter:drop-shadow(0 0 28px rgba(255,255,255,0.16));}\
+.title{margin:4px 0 0;font-size:22px;line-height:1.25;font-weight:600;letter-spacing:-0.02em;color:#ffffff;}\
+.sub{margin:0;font-size:14px;line-height:1.55;color:#8e939c;}</style></head>\
+<body><main class=\"wrap\">\
+<svg class=\"mark\" xmlns=\"http://www.w3.org/2000/svg\" width=\"48\" height=\"72\" viewBox=\"0 0 433.01 651.8\" fill=\"currentColor\" aria-label=\"Eigna Bots logo\">\
+<path d=\"M120.76 25.9L216.51 51.8L312.25 25.9L216.51 0Z\"/>\
+<path d=\"M48.96 125.9L216.51 151.18L384.06 125.9L216.51 100.62Z\"/>\
+<path d=\"M11.71 225.9L216.51 251.09L421.31 225.9L216.51 200.71Z\"/>\
+<path d=\"M0 325.9L216.51 351.07L433.01 325.9L216.51 300.73Z\"/>\
+<path d=\"M11.71 425.9L216.51 451.09L421.31 425.9L216.51 400.71Z\"/>\
+<path d=\"M48.96 525.9L216.51 551.18L384.06 525.9L216.51 500.62Z\"/>\
+<path d=\"M120.76 625.9L216.51 651.8L312.25 625.9L216.51 600Z\"/>\
+</svg>\
+<h1 class=\"title\">Eigna Bots</h1>\
+<p class=\"sub\">Signed in. You can close this tab and return to the app.</p>\
+</main></body></html>";
 
 const BAD_REQUEST_RESPONSE: &str = "HTTP/1.1 400 Bad Request\r\n\
 Content-Type: text/plain; charset=utf-8\r\n\
@@ -256,9 +272,13 @@ mod tests {
                 "expected 200 OK, got: {ok_resp}"
             );
             assert!(ok_resp.contains("Cache-Control: no-store"));
-            assert!(ok_resp.contains("Signed in to Eigna Bots"));
-            assert!(ok_resp.contains("you can close this tab."));
+            assert!(ok_resp.contains("background:#000000"));
+            assert!(ok_resp.contains("<svg"));
+            assert!(ok_resp.contains("viewBox=\"0 0 433.01 651.8\""));
+            assert!(ok_resp.contains("Eigna Bots"));
+            assert!(ok_resp.contains("Signed in. You can close this tab and return to the app."));
             assert!(!ok_resp.contains("--"));
+            assert!(!ok_resp.contains('\u{2014}'));
 
             rx.recv_timeout(Duration::from_secs(1))
                 .expect("signal must fire immediately");

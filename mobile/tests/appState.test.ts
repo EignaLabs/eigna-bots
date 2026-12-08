@@ -30,9 +30,11 @@ import {
   inlineVideoDimensions,
   isOrchestratorBot,
   isTestVmEnabled,
+  isWorkspaceUnlocked,
   loadCoworkerPreferences,
   loadMorePlugins,
   loadUiFontPreference,
+  markSessionExpired,
   markConversationUnread,
   MAX_DELETED_BOT_TOMBSTONES,
   MAX_REPLY_PREVIEW_CHARS,
@@ -917,5 +919,63 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
     });
     expect(bloated.deletedBotIds).toHaveLength(MAX_DELETED_BOT_TOMBSTONES);
     expect(bloated.deletedBotIds[bloated.deletedBotIds.length - 1]).toBe("cw-old-159");
+  });
+
+  it("enforces mandatory login gate across fresh, missing cookie, 401 expiration, and fresh sign-in", () => {
+    const fresh = createInitialAppState();
+    expect(isWorkspaceUnlocked(fresh)).toBe(false);
+    expect(fresh.sessionExpired).toBe(false);
+
+    const approvedAccount = {
+      userId: "usr-1",
+      email: "alex@acme.example",
+      name: "Alex",
+      role: "owner",
+      orgId: "org-1",
+      orgSlug: "acme-studio",
+      orgName: "Acme Studio",
+      companyId: "co-1",
+      approved: true,
+      memberships: [],
+    };
+
+    // Cached account with hqApproved=true but MISSING sessionCookie MUST remain locked!
+    const missingCookie = {
+      ...fresh,
+      hqApproved: true,
+      account: approvedAccount,
+      sessionCookie: null,
+    };
+    expect(isWorkspaceUnlocked(missingCookie)).toBe(false);
+
+    // Valid approved session with live cookie unlocks Home.
+    const unlocked = {
+      ...missingCookie,
+      sessionCookie: "__Host-eigna=live_tok",
+      drawerOpen: true,
+      companySwitcherOpen: true,
+      thinking: true,
+    };
+    expect(isWorkspaceUnlocked(unlocked)).toBe(true);
+
+    // 401 expiration locks immediately, clears menus/cookie, and sets sessionExpired=true.
+    const expired = markSessionExpired(unlocked);
+    expect(isWorkspaceUnlocked(expired)).toBe(false);
+    expect(expired.sessionExpired).toBe(true);
+    expect(expired.hqApproved).toBe(false);
+    expect(expired.sessionCookie).toBeNull();
+    expect(expired.drawerOpen).toBe(false);
+    expect(expired.companySwitcherOpen).toBe(false);
+    expect(expired.thinking).toBe(false);
+
+    // Completing fresh sign-in clears sessionExpired and unlocks again.
+    const reauthed = {
+      ...expired,
+      hqApproved: true,
+      sessionExpired: false,
+      account: approvedAccount,
+      sessionCookie: "__Host-eigna=fresh_tok",
+    };
+    expect(isWorkspaceUnlocked(reauthed)).toBe(true);
   });
 });

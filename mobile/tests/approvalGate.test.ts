@@ -4,7 +4,11 @@ import {
   clearApprovedEntitlement,
   restoreApprovedEntitlement,
 } from "../src/lib/approvalGate";
-import type { EignaAccount } from "../src/lib/gatewayApi";
+import {
+  EIGNA_SESSION_EXPIRED_MSG,
+  isEignaSessionExpiredError,
+  type EignaAccount,
+} from "../src/lib/gatewayApi";
 import { MemoryStore } from "../src/lib/storage";
 
 const APPROVED_ACCOUNT: EignaAccount = {
@@ -101,5 +105,40 @@ describe("Strict HQ Whitelist / Approval Gate (P0)", () => {
     await clearApprovedEntitlement(store);
     expect((await restoreApprovedEntitlement(store)).state).toBe("locked");
     expect(await store.getItem("eigna_session_cookie")).toBeNull();
+  });
+
+  it("locks on Sign-In when receipt exists without a live session_cookie or handoff omits cookie", async () => {
+    const store = new MemoryStore();
+
+    // Handoff without a session cookie MUST fail closed (never unlock).
+    const noCookieHandoff = await applyHandoffOutcomeToGate(store, {
+      kind: "complete",
+      account: APPROVED_ACCOUNT,
+      sessionCookie: null,
+    });
+    expect(noCookieHandoff.state).toBe("locked");
+    expect((await restoreApprovedEntitlement(store)).state).toBe("locked");
+
+    // Valid sign-in seals both receipt and session cookie.
+    const ok = await applyHandoffOutcomeToGate(store, {
+      kind: "complete",
+      account: APPROVED_ACCOUNT,
+      sessionCookie: "__Host-eigna=valid_cookie",
+    });
+    expect(ok.state).toBe("approved");
+
+    // Deleting only the session cookie while leaving the valid receipt MUST lock with expired notice.
+    await store.deleteItem("eigna_session_cookie");
+    const missingCookie = await restoreApprovedEntitlement(store);
+    expect(missingCookie).toEqual({
+      state: "locked",
+      reason: EIGNA_SESSION_EXPIRED_MSG,
+    });
+
+    // 401/unauthorized triggers session expiration; offline network errors do NOT.
+    expect(isEignaSessionExpiredError(new Error("Eigna session returned HTTP 401."))).toBe(true);
+    expect(isEignaSessionExpiredError({ status: 401, code: "unauthorized" })).toBe(true);
+    expect(isEignaSessionExpiredError(new Error("Network request failed"))).toBe(false);
+    expect(isEignaSessionExpiredError(new Error("Eigna session returned HTTP 503."))).toBe(false);
   });
 });

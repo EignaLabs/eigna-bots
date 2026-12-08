@@ -420,6 +420,7 @@ export interface AppState {
   companySwitcherOpen: boolean;
   userMenuOpen: boolean;
   hqApproved: boolean;
+  sessionExpired: boolean;
   offlineCachedEntitlement: boolean;
   account: EignaAccount | null;
   sessionCookie: string | null;
@@ -470,6 +471,34 @@ export interface AppState {
   cloudVmsByBotId: Record<string, CloudVmView>;
 }
 
+export function isWorkspaceUnlocked(
+  state: Pick<AppState, "hqApproved" | "sessionExpired" | "account" | "sessionCookie">
+): boolean {
+  return (
+    state.hqApproved &&
+    !state.sessionExpired &&
+    Boolean(state.account?.approved) &&
+    Boolean(state.sessionCookie?.trim())
+  );
+}
+
+export function markSessionExpired(state: AppState): AppState {
+  return {
+    ...state,
+    hqApproved: false,
+    sessionExpired: true,
+    sessionCookie: null,
+    offlineCachedEntitlement: false,
+    drawerOpen: false,
+    companySwitcherOpen: false,
+    userMenuOpen: false,
+    thinking: false,
+    mediaGenProgress: null,
+    activeMediaGen: null,
+    statusBanner: null,
+  };
+}
+
 export function createInitialAppState(): AppState {
   const initialCoworkers = DEFAULT_COWORKERS.map((c) => ({ ...c }));
   const currentDevice = createDefaultLocalMobileDevice({
@@ -495,6 +524,7 @@ export function createInitialAppState(): AppState {
     companySwitcherOpen: false,
     userMenuOpen: false,
     hqApproved: false,
+    sessionExpired: false,
     offlineCachedEntitlement: false,
     account: null,
     sessionCookie: null,

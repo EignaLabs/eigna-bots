@@ -11,6 +11,8 @@ pub const ACCESS_DENIED_TITLE: &str = "Access Denied";
 pub const ACCESS_DENIED_DEFAULT_BODY: &str =
     "This account does not have access yet. Join the waitlist to request early access.";
 pub const LOGIN_SUBTITLE: &str = "AI of your own, Bots of your own";
+pub const SESSION_EXPIRED_NOTICE: &str =
+    "Your Eigna session expired. Sign in with Eigna to continue.";
 
 pub fn sanitize_access_denied_copy(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -156,7 +158,7 @@ pub fn render_onboarding(
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(theme.ink)
                                     .text_center()
-                                    .child("Finish sign-in in your browser"),
+                                    .child("Waiting for browser sign-in..."),
                             )
                             .child(
                                 div()
@@ -192,11 +194,12 @@ pub fn render_onboarding(
                                     .font_weight(FontWeight::MEDIUM)
                                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                                         if let Err(err) = open_target(&reopen_url) {
-                                            this.state.status_banner = Some(err);
+                                            this.state.eigna_sign_in_state =
+                                                EignaSignInState::Error(err);
                                             cx.notify();
                                         }
                                     }))
-                                    .child("Open again"),
+                                    .child("Open browser again"),
                             )
                             .child(
                                 div()
@@ -312,13 +315,33 @@ pub fn render_onboarding(
                     EignaSignInState::Error(msg) => Some(msg.clone()),
                     _ => None,
                 };
+                let show_expired_notice = state.session_expired && err_msg.is_none();
                 div()
-                    .w(px(360.0))
+                    .w(px(380.0))
                     .max_w_full()
                     .flex()
                     .flex_col()
                     .items_center()
                     .gap_3()
+                    .when(show_expired_notice, |el| {
+                        el.child(
+                            div()
+                                .id("onboarding-session-expired-notice")
+                                .w_full()
+                                .px_4()
+                                .py_2p5()
+                                .rounded_xl()
+                                .bg(theme.warn_bg)
+                                .border_1()
+                                .border_color(theme.warn_ink)
+                                .text_xs()
+                                .line_height(px(18.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.warn_ink)
+                                .text_center()
+                                .child(SESSION_EXPIRED_NOTICE),
+                        )
+                    })
                     .when_some(err_msg, |el, msg| {
                         el.child(
                             div()
@@ -355,7 +378,7 @@ pub fn render_onboarding(
                             .child(if is_starting {
                                 "Opening browser..."
                             } else {
-                                "Sign in →"
+                                "Sign in with Eigna"
                             }),
                     )
                     .into_any_element()

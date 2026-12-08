@@ -5912,8 +5912,10 @@ pub fn render_chat(
                                 .child(
                                     div()
                                         .min_w_0()
-                                        .max_w(px(116.0))
-                                        .truncate()
+                                        .max_w(px(136.0))
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(theme.ink)

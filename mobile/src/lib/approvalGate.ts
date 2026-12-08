@@ -1,5 +1,6 @@
 import {
   base64UrlEncode,
+  EIGNA_SESSION_EXPIRED_MSG,
   EignaAccount,
   HandoffExchangeOutcome,
 } from "./gatewayApi";
@@ -137,11 +138,20 @@ export async function applyHandoffOutcomeToGate(
     };
   }
 
-  await sealApprovedEntitlement(store, outcome.account, outcome.sessionCookie, nowMs);
+  const cleanCookie = (outcome.sessionCookie ?? "").trim();
+  if (!cleanCookie) {
+    await clearApprovedEntitlement(store);
+    return {
+      state: "locked",
+      reason: "Sign-in did not return an active session. Tap Sign in with Eigna to try again.",
+    };
+  }
+
+  await sealApprovedEntitlement(store, outcome.account, cleanCookie, nowMs);
   return {
     state: "approved",
     account: outcome.account,
-    sessionCookie: outcome.sessionCookie,
+    sessionCookie: cleanCookie,
     offlineCached: false,
   };
 }
@@ -237,7 +247,13 @@ export async function restoreApprovedEntitlement(
       return { state: "locked", reason: null };
     }
 
-    const sessionCookie = await store.getItem(KEY_SESSION_COOKIE);
+    const sessionCookie = (await store.getItem(KEY_SESSION_COOKIE))?.trim() ?? "";
+    if (!sessionCookie) {
+      return {
+        state: "locked",
+        reason: EIGNA_SESSION_EXPIRED_MSG,
+      };
+    }
     return {
       state: "approved",
       account: parsed.account,

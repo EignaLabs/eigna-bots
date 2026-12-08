@@ -17,6 +17,40 @@ export const EIGNA_WAITLIST_URL = "https://eigna.ai/waitlist";
 export const ACCESS_DENIED_TITLE = "Access Denied";
 export const ACCESS_DENIED_DEFAULT_BODY =
   "This account does not have access yet. Join the waitlist at eigna.ai/waitlist.";
+export const EIGNA_SESSION_EXPIRED_MSG =
+  "Your Eigna session expired. Sign in with Eigna to continue.";
+
+export function isEignaSessionExpiredError(err: unknown): boolean {
+  if (err && typeof err === "object") {
+    const maybeStatus = (err as { status?: unknown }).status;
+    if (maybeStatus === 401) {
+      return true;
+    }
+    const maybeCode = (err as { code?: unknown }).code;
+    if (typeof maybeCode === "string" && maybeCode.toLowerCase() === "unauthorized") {
+      return true;
+    }
+  }
+  const raw =
+    typeof err === "string"
+      ? err
+      : err instanceof Error
+        ? err.message
+        : "";
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed === EIGNA_SESSION_EXPIRED_MSG) return true;
+  const lower = trimmed.toLowerCase();
+  return (
+    lower.includes("http 401") ||
+    lower.includes("401 unauthorized") ||
+    lower.includes("session expired") ||
+    lower === "unauthorized" ||
+    lower.endsWith(": unauthorized") ||
+    lower.includes('"error":"unauthorized"') ||
+    lower.includes('"error": "unauthorized"')
+  );
+}
 
 export function sanitizeAccessDeniedCopy(raw?: string | null): string {
   const trimmed = (raw ?? "").trim();

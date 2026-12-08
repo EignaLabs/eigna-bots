@@ -3,7 +3,7 @@ use crate::api::{
     exchange_eigna_handoff, fetch_eigna_models_with_session, fetch_eigna_session_with_plan,
     generate_pkce_s256, is_eigna_session_expired_error, resolve_eigna_gateway_url,
     start_eigna_handoff, switch_eigna_org, ChatMessage, GeneratedMediaKind, HandoffExchangeOutcome,
-    HandoffStatus, EIGNA_SESSION_EXPIRED_MSG,
+    HandoffStatus,
 };
 use crate::avatar::derive_coworker_bot_dna;
 use crate::bot_spawner::{
@@ -238,7 +238,7 @@ pub struct EignaBotsShell {
 }
 
 pub const SIGN_IN_INITIAL_STATUS_DETAIL: &str =
-    "Click Allow Eigna Bots in the browser tab at app.eigna.ai.";
+    "Opened app.eigna.ai in your browser. Finish signing in to unlock Eigna Bots.";
 /// 15 * 200ms = 3s interval (max 20 req/min, safely under the gateway's 30 req/min limit).
 pub const SIGN_IN_POLL_TICKS_200MS: usize = 15;
 /// Extra 3s backoff when the gateway returns HTTP 429.
@@ -361,11 +361,13 @@ impl EignaBotsShell {
             local_bot_ids,
         );
         state.set_current_device(detected_device);
-        if let Some(ref account) = state.eigna_account {
-            state.hq_entitlement_verified =
-                verify_stored_hq_entitlement(&config_dir, &secrets, account);
-        }
-        // Strict Workspace Admin Approval Gate: lock the app until workspace-approved.
+        let has_session_cookie = secrets.eigna_session_cookie().is_some();
+        let entitlement_verified = state
+            .eigna_account
+            .as_ref()
+            .is_some_and(|account| verify_stored_hq_entitlement(&config_dir, &secrets, account));
+        state.hydrate_startup_auth(entitlement_verified, has_session_cookie);
+        // Strict Mandatory Sign-In & Workspace Approval Gate: lock the app until signed in & approved.
         if !state.is_hq_approved() {
             state.route = Route::Onboarding;
         } else if let Some((route, settings_tab)) = parse_start_route() {
@@ -740,6 +742,7 @@ impl EignaBotsShell {
             memberships: Vec::new(),
         });
         state.hq_entitlement_verified = true;
+        state.has_live_eigna_session = true;
         state.sync_cloud_plan_from_session(Some(CloudPlanTier::Unlimited));
         if let Some(theme) = parse_start_theme() {
             state.theme_mode = theme;
@@ -995,7 +998,35 @@ impl EignaBotsShell {
             state.right_panel_open = false;
         }
         state.selected_conversation_id = conv_id.clone();
-        if scenario == "badges-showcase" {
+        if scenario == "locked-fresh" {
+            state.eigna_account = None;
+            state.hq_entitlement_verified = false;
+            state.has_live_eigna_session = false;
+            state.session_expired = false;
+            state.route = Route::Onboarding;
+        } else if scenario == "locked-expired" {
+            state.mark_eigna_session_expired(None);
+        } else if scenario == "home" {
+            state.route = Route::Home;
+            state.right_panel_open = false;
+            state.upsert_engine_account(crate::engines::EngineAccount {
+                id: crate::state::EIGNA_ACCOUNT_ENGINE_ID.into(),
+                kind: crate::engines::EngineKind::Eigna,
+                label: "Eigna (Acme Studio)".into(),
+                auth_mode: Some(crate::engines::AuthMode::ApiKey),
+                endpoint: Some("https://api.eigna.ai".into()),
+                model_id: Some("eigna-base".into()),
+                discovered_models: vec!["eigna-base".into()],
+                has_secret: true,
+                created_at: "Just now".into(),
+                updated_at: "Just now".into(),
+            });
+            let _ = state.set_coworker_engine(
+                &lead_id,
+                Some(crate::state::EIGNA_ACCOUNT_ENGINE_ID.into()),
+                Some("eigna-base".into()),
+            );
+        } else if scenario == "badges-showcase" || scenario == "settings-security" {
             state.route = Route::Settings;
             state.settings_tab = SettingsTab::General;
         } else {
@@ -1520,6 +1551,17 @@ impl EignaBotsShell {
         cx.notify();
     }
 
+    /// Immediately locks the workspace back to the mandatory Sign-In screen when an
+    /// Eigna session expires (`401 Unauthorized`), clearing dead session credentials
+    /// from the vault while keeping local Bots and conversations intact.
+    pub fn expire_eigna_session(&mut self, cx: &mut Context<Self>) {
+        self.video_audio.stop();
+        self.secrets.clear_eigna_session();
+        self.persist_secrets();
+        self.state.mark_eigna_session_expired(None);
+        cx.notify();
+    }
+
     /// Re-authenticates the signed-in Eigna account in-place via browser handoff without signing
     /// out or discarding any local Bots or conversations.
     pub fn trigger_eigna_sign_in(&mut self, cx: &mut Context<Self>) {
@@ -1547,7 +1589,6 @@ impl EignaBotsShell {
 
         let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
         self.state.eigna_sign_in_state = EignaSignInState::Starting;
-        self.state.status_banner = Some("Opening sign-in…".into());
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1601,17 +1642,17 @@ impl EignaBotsShell {
                     if shell.sign_in_run_id != run_id || cancel.load(Ordering::Relaxed) {
                         return false;
                     }
+                    let status_detail = match open_err {
+                        Some(err) => format!(
+                            "Could not open browser automatically ({err}). Click Open browser again."
+                        ),
+                        None => SIGN_IN_INITIAL_STATUS_DETAIL.into(),
+                    };
                     shell.state.eigna_sign_in_state = EignaSignInState::WaitingForBrowser {
                         handoff_id: handoff_id.clone(),
                         authorization_url: auth_url.clone(),
-                        status_detail: SIGN_IN_INITIAL_STATUS_DETAIL.into(),
+                        status_detail,
                     };
-                    if let Some(err) = open_err {
-                        shell.state.status_banner = Some(format!("Could not open browser: {err}"));
-                    } else {
-                        shell.state.status_banner =
-                            Some("Opened app.eigna.ai in your browser.".into());
-                    }
                     cx.notify();
                     true
                 })
@@ -1773,9 +1814,18 @@ impl EignaBotsShell {
                                 return;
                             }
                             shell.sign_in_cancel = None;
-                            if let Some(cookie) = session_cookie {
-                                shell.secrets.set_eigna_session_cookie(Some(cookie));
-                            }
+                            let Some(cookie) = session_cookie
+                                .map(|c| c.trim().to_string())
+                                .filter(|c| !c.is_empty())
+                            else {
+                                let msg = "Sign-in completed without an active session. Click Sign in with Eigna to try again.".to_string();
+                                shell.state.eigna_sign_in_state =
+                                    EignaSignInState::Error(msg.clone());
+                                shell.state.status_banner = Some(msg);
+                                cx.notify();
+                                return;
+                            };
+                            shell.secrets.set_eigna_session_cookie(Some(cookie));
                             shell.secrets.set_eigna_delegation_token(delegation_token);
                             let dir = default_config_dir();
                             let _ =
@@ -1944,7 +1994,8 @@ impl EignaBotsShell {
                 Err(err) => {
                     let _ = this.update(cx, |shell, cx| {
                         if is_eigna_session_expired_error(&err) {
-                            shell.state.session_expired = true;
+                            shell.expire_eigna_session(cx);
+                            return;
                         }
                         shell.state.status_banner = Some(err);
                         cx.notify();
@@ -2174,13 +2225,17 @@ impl EignaBotsShell {
                 .background_executor()
                 .spawn(async move { list_cloud_vms(&gateway_url, &auth) })
                 .await;
-            let _ = this.update(cx, |shell, cx| {
-                if let Ok(vms) = res {
+            let _ = this.update(cx, |shell, cx| match res {
+                Ok(vms) => {
                     if shell.state.apply_synced_cloud_vms(vms) {
                         shell.persist_state();
                         cx.notify();
                     }
                 }
+                Err(CloudVmError::Unauthorized) => {
+                    shell.expire_eigna_session(cx);
+                }
+                Err(_) => {}
             });
         })
         .detach();
@@ -2276,7 +2331,8 @@ impl EignaBotsShell {
                                 shell.state.open_cloud_subscribe_modal();
                             }
                             CloudVmError::Unauthorized => {
-                                shell.state.session_expired = true;
+                                shell.expire_eigna_session(cx);
+                                return;
                             }
                             CloudVmError::ForbiddenModelKind(_) => {
                                 let _ = shell.state.set_coworker_runtime_mode(
@@ -2352,7 +2408,8 @@ impl EignaBotsShell {
                     }
                     Err(err) => {
                         if matches!(err, CloudVmError::Unauthorized) {
-                            shell.state.session_expired = true;
+                            shell.expire_eigna_session(cx);
+                            return;
                         }
                         shell.state.status_banner = Some(err.to_string());
                     }
@@ -2460,7 +2517,8 @@ impl EignaBotsShell {
                                 shell.state.open_cloud_subscribe_modal();
                             }
                             CloudVmError::Unauthorized => {
-                                shell.state.session_expired = true;
+                                shell.expire_eigna_session(cx);
+                                return;
                             }
                             CloudVmError::ForbiddenModelKind(_) => {
                                 let _ = shell.state.set_coworker_runtime_mode(
@@ -2514,32 +2572,38 @@ impl EignaBotsShell {
 
             let _ = this.update(cx, |shell, cx| {
                 shell.state.syncing_bots = false;
-                if let Ok(outcome) = res {
-                    let prev_rev = shell.state.bot_sync_revision;
-                    shell.state.bot_sync_revision = outcome.revision.max(prev_rev);
-                    shell.state.bot_sync_status =
-                        Some(format!("Encrypted Bot sync rev {}", outcome.revision));
-                    let mut state_changed = outcome.revision != prev_rev;
-                    if let Some(ref remote_snap) = outcome.remote_snapshot {
-                        let report = merge_synced_bots_snapshot(&mut shell.state, remote_snap);
-                        if report.any_local_state_change() {
-                            state_changed = true;
+                match res {
+                    Ok(outcome) => {
+                        let prev_rev = shell.state.bot_sync_revision;
+                        shell.state.bot_sync_revision = outcome.revision.max(prev_rev);
+                        shell.state.bot_sync_status =
+                            Some(format!("Encrypted Bot sync rev {}", outcome.revision));
+                        let mut state_changed = outcome.revision != prev_rev;
+                        if let Some(ref remote_snap) = outcome.remote_snapshot {
+                            let report = merge_synced_bots_snapshot(&mut shell.state, remote_snap);
+                            if report.any_local_state_change() {
+                                state_changed = true;
+                                shell.state.record_event(format!(
+                                    "Synced Bots across devices (+{} bots, +{} groups · rev {})",
+                                    report.added_bots, report.added_groups, outcome.revision
+                                ));
+                            }
+                        }
+                        if outcome.pushed && manual {
                             shell.state.record_event(format!(
-                                "Synced Bots across devices (+{} bots, +{} groups · rev {})",
-                                report.added_bots, report.added_groups, outcome.revision
+                                "Uploaded encrypted Bot snapshot (rev {})",
+                                outcome.revision
                             ));
                         }
+                        if state_changed {
+                            shell.persist_state();
+                            cx.notify();
+                        }
                     }
-                    if outcome.pushed && manual {
-                        shell.state.record_event(format!(
-                            "Uploaded encrypted Bot snapshot (rev {})",
-                            outcome.revision
-                        ));
+                    Err(ref err) if is_eigna_session_expired_error(err) => {
+                        shell.expire_eigna_session(cx);
                     }
-                    if state_changed {
-                        shell.persist_state();
-                        cx.notify();
-                    }
+                    Err(_) => {}
                 }
             });
         })
@@ -2577,8 +2641,8 @@ impl EignaBotsShell {
                 })
                 .await;
 
-            let _ = this.update(cx, |shell, cx| {
-                if let Ok((new_rev, merged_snap)) = res {
+            let _ = this.update(cx, |shell, cx| match res {
+                Ok((new_rev, merged_snap)) => {
                     shell.state.bot_sync_revision = new_rev.max(shell.state.bot_sync_revision);
                     shell.state.bot_sync_status = Some(format!("Encrypted Bot sync rev {new_rev}"));
                     let report = merge_synced_bots_snapshot(&mut shell.state, &merged_snap);
@@ -2587,6 +2651,10 @@ impl EignaBotsShell {
                         cx.notify();
                     }
                 }
+                Err(ref err) if is_eigna_session_expired_error(err) => {
+                    shell.expire_eigna_session(cx);
+                }
+                Err(_) => {}
             });
         })
         .detach();
@@ -2641,14 +2709,20 @@ impl EignaBotsShell {
 
             let updated = this.update(cx, |shell, cx| {
                 shell.state.syncing_bots = false;
-                if let Ok(Some((new_rev, remote_snap))) = res {
-                    shell.state.bot_sync_revision = new_rev.max(shell.state.bot_sync_revision);
-                    shell.state.bot_sync_status = Some(format!("Live synced rev {new_rev}"));
-                    let report = merge_synced_bots_snapshot(&mut shell.state, &remote_snap);
-                    if report.any_local_state_change() || new_rev > known_rev {
-                        shell.persist_state();
-                        cx.notify();
+                match res {
+                    Ok(Some((new_rev, remote_snap))) => {
+                        shell.state.bot_sync_revision = new_rev.max(shell.state.bot_sync_revision);
+                        shell.state.bot_sync_status = Some(format!("Live synced rev {new_rev}"));
+                        let report = merge_synced_bots_snapshot(&mut shell.state, &remote_snap);
+                        if report.any_local_state_change() || new_rev > known_rev {
+                            shell.persist_state();
+                            cx.notify();
+                        }
                     }
+                    Err(ref err) if is_eigna_session_expired_error(err) => {
+                        shell.expire_eigna_session(cx);
+                    }
+                    _ => {}
                 }
             });
             if updated.is_err() {
@@ -2861,8 +2935,8 @@ impl EignaBotsShell {
                             }
                         }
                         Err(CloudVmError::Unauthorized) => {
-                            shell.state.session_expired = true;
-                            shell.state.status_banner = Some(EIGNA_SESSION_EXPIRED_MSG.to_string());
+                            shell.expire_eigna_session(cx);
+                            return;
                         }
                         Err(err) => {
                             if had_cloud_vm {
@@ -3128,7 +3202,8 @@ impl EignaBotsShell {
                     entry.loading = false;
                     entry.last_error = Some(err.to_string());
                     if matches!(err, CloudVmError::Unauthorized) {
-                        shell.state.session_expired = true;
+                        shell.expire_eigna_session(cx);
+                        return;
                     }
                     cx.notify();
                 }
@@ -3215,7 +3290,8 @@ impl EignaBotsShell {
                 }
                 Err(err) => {
                     if matches!(err, CloudVmError::Unauthorized) {
-                        shell.state.session_expired = true;
+                        shell.expire_eigna_session(cx);
+                        return;
                     }
                     shell.state.status_banner = Some(err.to_string());
                     cx.notify();
@@ -3344,7 +3420,8 @@ impl EignaBotsShell {
                             duration_ms: 0,
                         });
                         if matches!(err, CloudVmError::Unauthorized) {
-                            shell.state.session_expired = true;
+                            shell.expire_eigna_session(cx);
+                            return;
                         }
                     }
                 }
@@ -3408,7 +3485,8 @@ impl EignaBotsShell {
                         slot.loading = false;
                         slot.last_error = Some(err.to_string());
                         if matches!(err, CloudVmError::Unauthorized) {
-                            shell.state.session_expired = true;
+                            shell.expire_eigna_session(cx);
+                            return;
                         }
                     }
                 }
@@ -3546,8 +3624,14 @@ impl EignaBotsShell {
                 }
 
                 if saw_expired {
-                    shell.state.session_expired = true;
-                    shell.state.status_banner = Some(EIGNA_SESSION_EXPIRED_MSG.into());
+                    shell.expire_eigna_session(cx);
+                    return;
+                }
+
+                if !shell.state.is_hq_approved() {
+                    shell.secrets.clear_eigna_session();
+                    shell.persist_secrets();
+                    shell.persist_state();
                     cx.notify();
                     return;
                 }
@@ -3606,12 +3690,18 @@ impl EignaBotsShell {
                     Ok((account, maybe_plan)) => {
                         let email = account.email.clone();
                         let org = account.org_name.clone();
-                        shell.state.eigna_account = Some(account);
-                        shell.state.session_expired = false;
+                        let _ = shell
+                            .state
+                            .apply_synced_eigna_session(account, maybe_plan);
+                        if !shell.state.is_hq_approved() {
+                            shell.secrets.clear_eigna_session();
+                            shell.persist_secrets();
+                            shell.persist_state();
+                            cx.notify();
+                            return;
+                        }
                         shell.trigger_sync_eigna_models(cx);
                         shell.trigger_sync_devices(false, cx);
-
-                        shell.state.sync_cloud_plan_from_session(maybe_plan);
                         if shell.state.has_active_cloud_subscription() {
                             let plan = shell.state.cloud_quota.plan;
                             shell.persist_state();
@@ -3634,15 +3724,12 @@ impl EignaBotsShell {
                     }
                     Err(err) => {
                         if is_eigna_session_expired_error(&err) {
-                            shell.state.session_expired = true;
-                            shell.state.status_banner = Some(EIGNA_SESSION_EXPIRED_MSG.into());
-                            shell.state.cloud_subscribe_status =
-                                Some(EIGNA_SESSION_EXPIRED_MSG.into());
-                        } else {
-                            shell.state.cloud_subscribe_status = Some(format!(
-                                "Could not refresh plan right now ({err}). Try again after checkout."
-                            ));
+                            shell.expire_eigna_session(cx);
+                            return;
                         }
+                        shell.state.cloud_subscribe_status = Some(format!(
+                            "Could not refresh plan right now ({err}). Try again after checkout."
+                        ));
                     }
                 }
                 cx.notify();
@@ -4601,9 +4688,10 @@ impl EignaBotsShell {
                             if is_eigna_session_expired_error(&err)
                                 || is_eigna_session_expired_error(&clean_err)
                             {
-                                shell.state.session_expired = true;
+                                shell.expire_eigna_session(cx);
+                            } else {
+                                shell.state.status_banner = Some(clean_err.clone());
                             }
-                            shell.state.status_banner = Some(clean_err.clone());
                             ChatMessage {
                                 id: format!("m-{next_num}"),
                                 role: "assistant".into(),
@@ -4927,8 +5015,7 @@ impl EignaBotsShell {
                         if is_eigna_session_expired_error(&err)
                             || is_eigna_session_expired_error(&clean_err)
                         {
-                            shell.state.session_expired = true;
-                            shell.state.status_banner = Some(clean_err.clone());
+                            shell.expire_eigna_session(cx);
                         }
                         (
                             format!("Error: {clean_err}"),
@@ -5487,7 +5574,7 @@ impl EignaBotsShell {
                         if is_eigna_session_expired_error(&error)
                             || is_eigna_session_expired_error(&clean_err)
                         {
-                            shell.state.session_expired = true;
+                            shell.expire_eigna_session(cx);
                         }
                         shell.state.update_handoff_in_conversation(
                             &conv_id_bg,
@@ -7335,6 +7422,10 @@ impl EignaBotsShell {
                     }
                     _ => {}
                 }
+                if session_expired_err {
+                    shell.expire_eigna_session(cx);
+                    return;
+                }
                 match res {
                     Ok((synced, new_delegation)) => {
                         shell.state.session_expired = false;
@@ -7361,7 +7452,8 @@ impl EignaBotsShell {
                     }
                     Err(err) => {
                         if session_expired_err || is_eigna_session_expired_error(&err) {
-                            shell.state.session_expired = true;
+                            shell.expire_eigna_session(cx);
+                            return;
                         }
                         if session_synced {
                             shell.persist_state();
@@ -7574,9 +7666,8 @@ impl Render for EignaBotsShell {
         }
         let theme = EignaBotsTheme::for_mode(self.state.theme_mode);
 
-        // Strict Workspace Admin Approval Gate: lock the entire workspace until workspace-approved!
+        // Strict Mandatory Sign-In & Workspace Approval Gate: lock the entire workspace until signed in!
         if !self.state.is_hq_approved() {
-            let status_banner = self.state.status_banner.clone();
             #[cfg(target_os = "macos")]
             let top_pad = px(38.0);
             #[cfg(not(target_os = "macos"))]
@@ -7620,38 +7711,6 @@ impl Render for EignaBotsShell {
                                 .child(self.state.theme_mode.label()),
                         ),
                 )
-                .when_some(status_banner, |el, message| {
-                    el.child(
-                        div()
-                            .mx_6()
-                            .mb_2()
-                            .px_4()
-                            .py_2()
-                            .rounded_xl()
-                            .bg(theme.sunk)
-                            .border_1()
-                            .border_color(theme.line)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(div().text_xs().text_color(theme.ink).child(message))
-                            .child(
-                                div()
-                                    .id("locked-dismiss-banner")
-                                    .px_2()
-                                    .py_0p5()
-                                    .cursor_pointer()
-                                    .text_xs()
-                                    .text_color(theme.soft)
-                                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                                        this.state.status_banner = None;
-                                        cx.notify();
-                                    }))
-                                    .child("Dismiss"),
-                            ),
-                    )
-                })
                 .child(
                     div()
                         .id("locked-gate-scroll")
@@ -9242,26 +9301,6 @@ impl Render for EignaBotsShell {
                                         .items_center()
                                         .gap_2()
                                         .flex_shrink_0()
-                                        .when(self.state.session_expired, |row| {
-                                            row.child(
-                                                div()
-                                                    .id("banner-sign-in-again")
-                                                    .px_3()
-                                                    .py(px(3.5))
-                                                    .rounded_full()
-                                                    .cursor_pointer()
-                                                    .bg(theme.accent)
-                                                    .text_color(theme.accent_ink)
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .on_click(cx.listener(
-                                                        |this, _ev, _window, cx| {
-                                                            this.trigger_eigna_sign_in(cx);
-                                                        },
-                                                    ))
-                                                    .child("Sign in again"),
-                                            )
-                                        })
                                         .when(show_subscribe_cta, |row| {
                                             row.child(
                                                 div()
@@ -11428,7 +11467,7 @@ mod tests {
         assert!(60_000 / poll_ms < 30);
         assert_eq!(
             SIGN_IN_INITIAL_STATUS_DETAIL,
-            "Click Allow Eigna Bots in the browser tab at app.eigna.ai."
+            "Opened app.eigna.ai in your browser. Finish signing in to unlock Eigna Bots."
         );
 
         // HTTP 429 triggers an extra 3s backoff and calm status copy.

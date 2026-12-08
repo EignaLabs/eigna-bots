@@ -4,6 +4,7 @@ import { Avatar } from "../components/Avatar";
 import { AppState } from "../lib/appState";
 import {
   ACCESS_DENIED_TITLE,
+  EIGNA_SESSION_EXPIRED_MSG,
   EIGNA_WAITLIST_URL,
   sanitizeAccessDeniedCopy,
 } from "../lib/gatewayApi";
@@ -77,7 +78,7 @@ export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({
               ]}
             >
               <Text style={[styles.statusTitle, { color: theme.ink }]}>
-                Finish sign-in in your browser
+                Waiting for browser sign-in...
               </Text>
               <Text style={[styles.statusDesc, { color: theme.soft }]}>
                 {signIn.detail}
@@ -91,7 +92,7 @@ export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({
                   <Text
                     style={[styles.smallPrimaryText, { color: theme.accentInk }]}
                   >
-                    Open again
+                    Open browser again
                   </Text>
                 </Pressable>
                 <Pressable
@@ -152,6 +153,18 @@ export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({
             </View>
           ) : (
             <View style={styles.signInWrap}>
+              {state.sessionExpired && signIn.kind !== "error" ? (
+                <View
+                  style={[
+                    styles.statusCard,
+                    { backgroundColor: theme.warnBg, borderColor: theme.warnInk },
+                  ]}
+                >
+                  <Text style={[styles.statusDesc, { color: theme.warnInk }]}>
+                    {EIGNA_SESSION_EXPIRED_MSG}
+                  </Text>
+                </View>
+              ) : null}
               {signIn.kind === "error" ? (
                 <View
                   style={[styles.errorBox, { backgroundColor: theme.dangerBg }]}
@@ -171,7 +184,7 @@ export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({
                 >
                   {signIn.kind === "starting"
                     ? "Opening browser..."
-                    : "Sign in →"}
+                    : "Sign in with Eigna"}
                 </Text>
               </Pressable>
             </View>

@@ -790,7 +790,9 @@ pub fn render_home(
                                                 .child(
                                                     div()
                                                         .id("home-engine-pill")
-                                                        .max_w(px(180.0))
+                                                        .max_w(px(260.0))
+                                                        .min_w_0()
+                                                        .overflow_hidden()
                                                         .px_3()
                                                         .py_1()
                                                         .rounded_full()
@@ -819,15 +821,27 @@ pub fn render_home(
                                                                 cx.notify();
                                                             },
                                                         ))
-                                                        .child(render_harness_inline_icon(
-                                                            active_engine_kind,
-                                                            mode,
-                                                            15.0,
+                                                        .child(div().flex_shrink_0().child(
+                                                            render_harness_inline_icon(
+                                                                active_engine_kind,
+                                                                mode,
+                                                                15.0,
+                                                            ),
                                                         ))
                                                         .child(
                                                             div()
-                                                                .truncate()
-                                                                .child(format!("{engine_label} ▾")),
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .text_ellipsis()
+                                                                .child(engine_label),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_color(theme.muted)
+                                                                .child("▾"),
                                                         ),
                                                 )
                                                 .child(mic_btn)

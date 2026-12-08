@@ -509,14 +509,18 @@ pub fn issue_and_store_hq_entitlement(
     Ok(receipt)
 }
 
-/// Verifies that `secrets` holds a valid composite-signed (`Ed25519 + ML-DSA-87`) workspace admin entitlement
-/// receipt matching `account` for offline use. Fails closed on any missing or tampered receipt.
+/// Verifies that `secrets` holds a live session cookie and a valid composite-signed
+/// (`Ed25519 + ML-DSA-87`) workspace admin entitlement receipt matching `account` for offline use.
+/// Fails closed on any missing session cookie, missing receipt, or tampered receipt.
 pub fn verify_stored_hq_entitlement(
     dir: &Path,
     secrets: &SecretStore,
     account: &EignaAccount,
 ) -> bool {
     if !account.approved {
+        return false;
+    }
+    if secrets.eigna_session_cookie().is_none() {
         return false;
     }
     let Some(receipt) = secrets.entitlement_receipt() else {
@@ -752,6 +756,16 @@ mod tests {
             Some("__Host-eigna=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
         );
         assert_eq!(loaded_secrets.engine_key("eng-openai"), Some("sk-test-456"));
+
+        // Even with an intact offline receipt, removing the session cookie MUST fail closed!
+        let mut receipt_only_secrets = loaded_secrets.clone();
+        receipt_only_secrets.set_eigna_session_cookie(None);
+        assert!(receipt_only_secrets.entitlement_receipt().is_some());
+        assert!(!verify_stored_hq_entitlement(
+            &dir,
+            &receipt_only_secrets,
+            acc_ref
+        ));
 
         loaded_secrets.clear_eigna_session();
         assert_eq!(loaded_secrets.eigna_session_cookie(), None);
