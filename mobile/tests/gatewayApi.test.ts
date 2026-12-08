@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   ACCESS_DENIED_DEFAULT_BODY,
   ACCESS_DENIED_TITLE,
+  buildChatUserMessageContent,
   DEFAULT_EIGNA_GATEWAY_URL,
   DEFAULT_EIGNA_MODEL_ID,
   deleteVaultEncryptedRecord,
@@ -563,7 +564,7 @@ describe("Eigna Gateway API client (recorded mocks only)", () => {
           serving_state: { expected_seconds: 0, state: "ready" },
         },
         {
-          id: "studio-video-v1",
+          id: "roman-video-v1",
           business: "media",
           readiness: "ready",
           serving_state: { state: "warming", expected_seconds: 45 },
@@ -585,11 +586,80 @@ describe("Eigna Gateway API client (recorded mocks only)", () => {
     const byId = new Map(models.map((m) => [m.id, m]));
     expect(byId.get("eigna-base")?.servingState).toBe("ready");
     expect(byId.get("eigna-base")?.status).toBe("ready");
-    expect(byId.get("studio-video-v1")?.servingState).toBe("warming");
-    expect(byId.get("studio-video-v1")?.status).toBe("warming");
+    expect(byId.get("roman-video-v1")?.servingState).toBe("warming");
+    expect(byId.get("roman-video-v1")?.status).toBe("warming");
     expect(byId.get("xray-demo")?.servingState).toBe("asleep");
     expect(byId.get("xray-demo")?.status).toBe("asleep");
     expect(byId.get("legacy-string-state")?.servingState).toBe("ready");
     expect(byId.get("legacy-string-state")?.status).toBe("ready");
+  });
+
+  it("serializes attached images into multimodal image_url content arrays for chat completions", async () => {
+    // Plain text message remains a plain string.
+    expect(buildChatUserMessageContent("Summarize Q4 metrics")).toBe(
+      "Summarize Q4 metrics"
+    );
+
+    // Text + attached data URI builds standard multimodal content array.
+    const multi = buildChatUserMessageContent("What chart is this?", [
+      "data:image/png;base64,iVBORw0KGgo=",
+      "  ",
+    ]);
+    expect(multi).toEqual([
+      { type: "text", text: "What chart is this?" },
+      {
+        type: "image_url",
+        image_url: { url: "data:image/png;base64,iVBORw0KGgo=" },
+      },
+    ]);
+
+    // Image-only message inserts default vision prompt.
+    const imageOnly = buildChatUserMessageContent("   ", [
+      "data:image/jpeg;base64,/9j/4AAQ",
+    ]);
+    expect(imageOnly).toEqual([
+      { type: "text", text: "Analyze the attached image." },
+      {
+        type: "image_url",
+        image_url: { url: "data:image/jpeg;base64,/9j/4AAQ" },
+      },
+    ]);
+
+    // End-to-end sendEignaChatCompletion wire body preserves image_url parts cleanly.
+    let capturedBody = "";
+    await sendEignaChatCompletion({
+      gatewayUrl: DEFAULT_EIGNA_GATEWAY_URL,
+      modelId: "eigna-base",
+      systemPrompt: "Be concise.",
+      history: [
+        {
+          role: "user",
+          content: "Compare these two screenshots",
+          attachedImageUris: [
+            "data:image/png;base64,AAAA",
+            "data:image/webp;base64,BBBB",
+          ],
+        },
+      ],
+      auth: { sessionCookie: "__Host-eigna=tok" },
+      fetchImpl: async (_url, init) => {
+        capturedBody = String(init?.body ?? "");
+        return mockResponse(200, {
+          choices: [{ message: { content: "The second layout fixes spacing." } }],
+        });
+      },
+    });
+    const parsed = JSON.parse(capturedBody) as {
+      messages: Array<{ role: string; content: unknown }>;
+    };
+    expect(parsed.messages).toHaveLength(2);
+    expect(parsed.messages[1]).toEqual({
+      role: "user",
+      content: [
+        { type: "text", text: "Compare these two screenshots" },
+        { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+        { type: "image_url", image_url: { url: "data:image/webp;base64,BBBB" } },
+      ],
+    });
   });
 });

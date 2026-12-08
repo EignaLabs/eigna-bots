@@ -33,15 +33,15 @@ const RECORDED_MACOS_IFCONFIG = `
 lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384
 \tinet 127.0.0.1 netmask 0xff000000
 en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
-\tinet 10.0.1.185 netmask 0xffffff00 broadcast 10.0.1.255
+\tinet 192.168.1.185 netmask 0xffffff00 broadcast 192.168.1.255
 utun9: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280
-\tinet 100.64.0.42 --> 100.64.0.42 netmask 0xffffffff
+\tinet 100.121.90.31 --> 100.121.90.31 netmask 0xffffffff
 `;
 
 const RECORDED_LINUX_IP_ADDR = `
 1: lo    inet 127.0.0.1/8 scope host lo
 2: eth0    inet 10.24.8.14/24 brd 10.24.8.255 scope global eth0
-5: tailscale0    inet 100.64.0.84/32 scope global tailscale0
+5: tailscale0    inet 100.125.204.119/32 scope global tailscale0
 `;
 
 function makeDevice(
@@ -70,8 +70,8 @@ function makeDevice(
 
 describe("Multi-device presence & P2P mesh (mobile)", () => {
   it("normalizes hostnames cleanly across macOS, Linux, and Tailscale suffixes", () => {
-    expect(normalizeDeviceHostname("Alexs-MacBook-Air.local")).toBe(
-      "Alexs MacBook Air"
+    expect(normalizeDeviceHostname("Omars-MacBook-Air.local")).toBe(
+      "Omars MacBook Air"
     );
     expect(normalizeDeviceHostname("Mac-Studio.local")).toBe("Mac Studio");
     expect(normalizeDeviceHostname("dgx_spark.ts.net")).toBe("dgx spark");
@@ -80,7 +80,7 @@ describe("Multi-device presence & P2P mesh (mobile)", () => {
 
   it("detects Tailscale CGNAT 100.64.0.0/10 vs private LAN IPs from recorded interface fixtures", () => {
     expect(isTailscaleCgnatIp("100.64.0.1")).toBe(true);
-    expect(isTailscaleCgnatIp("100.64.0.42")).toBe(true);
+    expect(isTailscaleCgnatIp("100.121.90.31")).toBe(true);
     expect(isTailscaleCgnatIp("100.127.255.254")).toBe(true);
     expect(isTailscaleCgnatIp("100.63.255.255")).toBe(false);
     expect(isTailscaleCgnatIp("100.128.0.1")).toBe(false);
@@ -88,24 +88,24 @@ describe("Multi-device presence & P2P mesh (mobile)", () => {
     expect(isPrivateLanIp("10.0.0.5")).toBe(true);
     expect(isPrivateLanIp("172.16.0.1")).toBe(true);
     expect(isPrivateLanIp("172.32.0.1")).toBe(false);
-    expect(isPrivateLanIp("10.0.1.185")).toBe(true);
+    expect(isPrivateLanIp("192.168.1.185")).toBe(true);
     expect(isPrivateLanIp("127.0.0.1")).toBe(false);
 
     const mac = parseInterfaceIps(RECORDED_MACOS_IFCONFIG);
-    expect(mac.tailscaleIp).toBe("100.64.0.42");
-    expect(mac.lanIp).toBe("10.0.1.185");
+    expect(mac.tailscaleIp).toBe("100.121.90.31");
+    expect(mac.lanIp).toBe("192.168.1.185");
 
     const linux = parseInterfaceIps(RECORDED_LINUX_IP_ADDR);
-    expect(linux.tailscaleIp).toBe("100.64.0.84");
+    expect(linux.tailscaleIp).toBe("100.125.204.119");
     expect(linux.lanIp).toBe("10.24.8.14");
   });
 
   it("resolves 5-tier transport priority and exact badge labels", () => {
     const local = makeDevice({
       deviceId: "dev-air",
-      hostname: "Alexs-MacBook-Air.local",
-      tailscaleIp: "100.64.0.42",
-      lanIp: "10.0.1.185",
+      hostname: "Omars-MacBook-Air.local",
+      tailscaleIp: "100.121.90.31",
+      lanIp: "192.168.1.185",
       isCurrentDevice: true,
     });
     expect(isValidIrohNodeId(local.irohNodeId)).toBe(true);
@@ -118,8 +118,8 @@ describe("Multi-device presence & P2P mesh (mobile)", () => {
     const tsPeer = makeDevice({
       deviceId: "dev-studio",
       hostname: "Mac-Studio.local",
-      tailscaleIp: "100.64.0.84",
-      lanIp: "10.0.1.20",
+      tailscaleIp: "100.125.204.119",
+      lanIp: "192.168.1.20",
     });
     expect(resolveDeviceTransport(local, tsPeer)).toBe("tailscale_direct");
     expect(deviceTransportBadgeLabel("tailscale_direct")).toBe(
@@ -131,7 +131,7 @@ describe("Multi-device presence & P2P mesh (mobile)", () => {
       deviceId: "dev-lan",
       hostname: "Mac-Mini.local",
       tailscaleIp: null,
-      lanIp: "10.0.1.50",
+      lanIp: "192.168.1.50",
     });
     expect(resolveDeviceTransport(local, lanPeer)).toBe("lan_direct");
     expect(deviceTransportBadgeLabel("lan_direct")).toBe("LAN Direct · PQ");
@@ -163,14 +163,14 @@ describe("Multi-device presence & P2P mesh (mobile)", () => {
   it("resolves per-Bot host device for local, pinned remote, and Cloud VM Bots", () => {
     const local = makeDevice({
       deviceId: "dev-air",
-      hostname: "Alexs-MacBook-Air.local",
-      tailscaleIp: "100.64.0.42",
+      hostname: "Omars-MacBook-Air.local",
+      tailscaleIp: "100.121.90.31",
       isCurrentDevice: true,
     });
     const studio = makeDevice({
       deviceId: "dev-studio",
       hostname: "Mac-Studio.local",
-      tailscaleIp: "100.64.0.84",
+      tailscaleIp: "100.125.204.119",
       online: true,
     });
     const devices = [local, studio];
@@ -181,7 +181,7 @@ describe("Multi-device presence & P2P mesh (mobile)", () => {
       local,
       devices
     );
-    expect(localPlace.label).toBe("Alexs MacBook Air");
+    expect(localPlace.label).toBe("Omars MacBook Air");
     expect(localPlace.online).toBe(true);
     expect(localPlace.transport).toBe("local");
 
@@ -199,7 +199,7 @@ describe("Multi-device presence & P2P mesh (mobile)", () => {
     expect(remotePlace.online).toBe(true);
     expect(remotePlace.transport).toBe("tailscale_direct");
 
-    // Cloud VM Bot resolves to Cloud VM
+    // Eigna Cloud Bot resolves to Eigna Cloud
     const cloudPlace = resolveBotHostDevice(
       {
         runtimeMode: "eigna_cloud",
@@ -209,7 +209,7 @@ describe("Multi-device presence & P2P mesh (mobile)", () => {
       local,
       devices
     );
-    expect(cloudPlace.label).toBe("Cloud VM");
+    expect(cloudPlace.label).toBe("Eigna Cloud");
     expect(cloudPlace.isCloudVm).toBe(true);
     expect(cloudPlace.deviceId).toBeNull();
   });
@@ -218,20 +218,20 @@ describe("Multi-device presence & P2P mesh (mobile)", () => {
     const store = new MemoryStore();
     const first = await loadOrCreateStoredMobileDevice(store, {
       platformOs: "ios",
-      hostname: "Alexs-iPhone.local",
+      hostname: "Omars-iPhone.local",
     });
     const second = await loadOrCreateStoredMobileDevice(store, {
       platformOs: "ios",
-      hostname: "Alexs-iPhone.local",
+      hostname: "Omars-iPhone.local",
     });
     expect(second.deviceId).toBe(first.deviceId);
-    expect(second.displayName).toBe("Alexs iPhone");
+    expect(second.displayName).toBe("Omars iPhone");
 
     let state = createInitialAppState();
     const studio = makeDevice({
       deviceId: "dev-studio",
       hostname: "Mac-Studio.local",
-      tailscaleIp: "100.64.0.84",
+      tailscaleIp: "100.125.204.119",
       online: true,
     });
     state = applySyncedDevices(state, [studio], "Synced 2 devices");
@@ -246,16 +246,16 @@ describe("Multi-device presence & P2P mesh (mobile)", () => {
   it("round-trips heartbeat, device list, and zero-plaintext PQ relay dispatch with fallback", async () => {
     const local = makeDevice({
       deviceId: "dev-air",
-      hostname: "Alexs-MacBook-Air.local",
-      tailscaleIp: "100.64.0.42",
-      lanIp: "10.0.1.185",
+      hostname: "Omars-MacBook-Air.local",
+      tailscaleIp: "100.121.90.31",
+      lanIp: "192.168.1.185",
       isCurrentDevice: true,
     });
     const studio = makeDevice({
       deviceId: "dev-studio",
       hostname: "Mac-Studio.local",
-      tailscaleIp: "100.64.0.84",
-      lanIp: "10.0.1.20",
+      tailscaleIp: "100.125.204.119",
+      lanIp: "192.168.1.20",
     });
 
     const calls: Array<{ url: string; method: string; body: string }> = [];
@@ -266,7 +266,7 @@ describe("Multi-device presence & P2P mesh (mobile)", () => {
       calls.push({ url, method, body });
 
       if (url.endsWith("/v1/devices/heartbeat")) {
-        return new Response(JSON.stringify({ device_id: "dev-air", hostname: "Alexs-MacBook-Air.local", online: true }), {
+        return new Response(JSON.stringify({ device_id: "dev-air", hostname: "Omars-MacBook-Air.local", online: true }), {
           status: 200,
         });
       }
@@ -283,8 +283,8 @@ describe("Multi-device presence & P2P mesh (mobile)", () => {
                 arch: "aarch64",
                 device_kind: "mac",
                 iroh_node_id: studio.irohNodeId,
-                tailscale_ip: "100.64.0.84",
-                lan_ip: "10.0.1.20",
+                tailscale_ip: "100.125.204.119",
+                lan_ip: "192.168.1.20",
                 pq_pubkey_fingerprint: "fp-studio",
                 hosted_bot_ids: ["cw-coding"],
                 online: true,

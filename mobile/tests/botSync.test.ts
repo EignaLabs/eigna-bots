@@ -46,12 +46,12 @@ function bytesToHex(bytes: Uint8Array): string {
  * Exact Desktop Rust (`desktop-gpui/src/bot_sync.rs`) golden vector identity, snapshot & nonce.
  */
 const GOLDEN_ORG_ID = "org-eigna-1";
-const GOLDEN_EMAIL = "alex@example.com";
+const GOLDEN_EMAIL = "omar@eigna.ai";
 const GOLDEN_NONCE = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
 const GOLDEN_KEY_HEX =
-  "b4ea6c4ca006a1201a43fbadc4af270e49d163891b10871e8947a1ec6877924f";
+  "8e15a2c2204657921350cd37b144c62717078c716d2e2fe5e041035a0b6cee2f";
 const GOLDEN_WIRE_B64 =
-  "RUdTMQECAwQFBgcICQoLDNImHbnWgmjWDObyr40B0uTQsU0w996pBqrPnxPNan7kiXdTmeCJkvqRnz6VzW/Ae1iAducS6NGEb0G143YsYceSPwBCP1WraY8O01QSoc6CD/mNQRm3BPkxfCvQjdvZyCRiew/qxFPbDrxm6/JuL36E+voVTnG4PB5H2VH5pmnR2s6FMIhqsD05z4PeKGjxkw3ZtXQ7IoUf1mOo62wc30q6hjn0wWB2tNfkWe72jnfHBbE3CMNu2UXl/nJct8VucISh+v1V+HSjIl7mGeq4QQDlXy/xCVg138rFactGmWf3iz/WNillRkakK+uXbx+LjCgU7dekmDV7TnhIRVC4+J0KUcCtrC4MrCz0cIxxuOzY5IT0HEMX9IKtpOlr4VCVc4uicnW8g1WcUkXpPOrmhDyGWpRwl5RFk9ZBA7M8ykoZxIyyrOOmr2RVhSL4e/oPJ5djxOM7YXFtsVWVoPJtNIhf15K4WqG01XAPK7K5eEgCbpi/rKVPh/+oTP1Bi2iYWQq8HWNcUShoZaxL2c5Y6RsZIBD20BZPmfdb8tmRqDY8ypyFJ7eJHTW6fKeaXVAZ6w==";
+  "RUdTMQECAwQFBgcICQoLDOf2jMJO/IZrlNBD0dtjQGsjP1xgiwnGgmt/jZwpfqeedRh2f3uFCAE9RjrcfKabI/+G76Ot1L+gjTTrwPWL8Pz5Ui0WzjIicbO0WenBNSiHcBEDg51nfdIbq+KitR7y+KgCkHd0wdRODlMmnGewLpkoeTaE2YVXmoJjNThnRAr08vAOZI8LCal05XsrhGfxXb39dz2QYr0xED2z2W30CL6/U/+4SgdvcUs2n1soK3veCYg+HRGyPhvwmX5m2NW4wkMXM7XYnK0QqrdBDGCAsq5sfvgtqqwZx6mkF9QfoEOIjXGM3f+TL7c1kYxOD+rlKGAG+HFx2QveZk2fw89DXVpGgPAT3wjPGxVrJei95AB/MTc3GRNOQSHjjprtiXcZs7tjcVste4ptkbFg6B9BXZe0Z55093ipPkXR920UasD1H4WQ/tt9jIcY8UThFuUlfPIs3sUTC+y91GY1S04Uj5p8Yrq+r7PN7jEz/oxFeGd26odKJ0rRoRdyWXt86R1hb3wLPIqv48pYVPc8DfFbq8zx/jH0yUSezjbTwH5xIkaD5jbIW0D84QhBrKI9/9xLFg==";
 
 const GOLDEN_SNAPSHOT: BotSyncSnapshot = {
   schemaVersion: BOT_SYNC_SCHEMA_V1,
@@ -89,7 +89,7 @@ describe("botSync EGS1 zero-knowledge encryption & cross-device parity", () => {
     expect(bytesToHex(key)).toBe(GOLDEN_KEY_HEX);
 
     // Case-insensitive normalization yields byte-identical key.
-    const keyUpper = await deriveBotSyncKey("ORG-EIGNA-1", "Alex@Example.COM");
+    const keyUpper = await deriveBotSyncKey("ORG-EIGNA-1", "Omar@Eigna.AI");
     expect(bytesToHex(keyUpper)).toBe(GOLDEN_KEY_HEX);
 
     // 2. Verify independent OpenSSL HKDF-SHA384 matches byte-for-byte.
@@ -119,7 +119,7 @@ describe("botSync EGS1 zero-knowledge encryption & cross-device parity", () => {
     // 4. Decrypting Desktop's exact golden EGS1 ciphertext recovers the exact snapshot.
     const opened = await openBotSyncSnapshot(
       "ORG-EIGNA-1",
-      "Alex@Example.com",
+      "Omar@Eigna.ai",
       GOLDEN_WIRE_B64
     );
     expect(opened).toEqual(GOLDEN_SNAPSHOT);
@@ -187,7 +187,7 @@ describe("botSync EGS1 zero-knowledge encryption & cross-device parity", () => {
       "Draft confidential campaign script at [local-file]"
     );
 
-    const ctB64 = await sealBotSyncSnapshot("org-eigna-1", "alex@example.com", snap);
+    const ctB64 = await sealBotSyncSnapshot("org-eigna-1", "omar@eigna.ai", snap);
     const rawBytes = Buffer.from(ctB64, "base64");
     expect(rawBytes.subarray(0, 4).toString("ascii")).toBe("EGS1");
     const rawLossy = rawBytes.toString("latin1");
@@ -197,7 +197,7 @@ describe("botSync EGS1 zero-knowledge encryption & cross-device parity", () => {
 
     // Wrong org_id or wrong email fails closed on AEAD authentication.
     await expect(
-      openBotSyncSnapshot("org-other-2", "alex@example.com", ctB64)
+      openBotSyncSnapshot("org-other-2", "omar@eigna.ai", ctB64)
     ).rejects.toThrow(/Failed authenticating\/decrypting/);
     await expect(
       openBotSyncSnapshot("org-eigna-1", "other@eigna.ai", ctB64)
@@ -344,8 +344,8 @@ describe("botSync EGS1 zero-knowledge encryption & cross-device parity", () => {
       timestamp: "15:01",
     });
 
-    const ct = await sealBotSyncSnapshot("org-eigna-1", "alex@example.com", desktopSnap);
-    const decrypted = await openBotSyncSnapshot("org-eigna-1", "alex@example.com", ct);
+    const ct = await sealBotSyncSnapshot("org-eigna-1", "omar@eigna.ai", desktopSnap);
+    const decrypted = await openBotSyncSnapshot("org-eigna-1", "omar@eigna.ai", ct);
 
     const { nextState, report } = mergeSyncedSnapshotIntoAppState(mobileState, decrypted);
     expect(report.addedBots).toBe(2);
@@ -383,7 +383,7 @@ describe("botSync EGS1 zero-knowledge encryption & cross-device parity", () => {
       modelChoice: { kind: "eigna", modelId: "roman-video-v2" },
     }).nextState;
     const serverSnap = snapshotFromAppState(mbpState);
-    const serverCt = await sealBotSyncSnapshot("org-eigna-1", "alex@example.com", serverSnap);
+    const serverCt = await sealBotSyncSnapshot("org-eigna-1", "omar@eigna.ai", serverSnap);
 
     // Mobile creates a Group locally while at stale revision 0.
     let mobState = createInitialAppState();
@@ -439,7 +439,7 @@ describe("botSync EGS1 zero-knowledge encryption & cross-device parity", () => {
       "https://api.eigna.ai",
       auth,
       "org-eigna-1",
-      "alex@example.com",
+      "omar@eigna.ai",
       "dev-mob-1",
       mobSnap,
       0,
@@ -473,7 +473,7 @@ describe("botSync EGS1 zero-knowledge encryption & cross-device parity", () => {
       "https://api.eigna.ai",
       auth,
       "org-eigna-1",
-      "alex@example.com",
+      "omar@eigna.ai",
       2,
       pollFetch
     );
@@ -483,7 +483,7 @@ describe("botSync EGS1 zero-knowledge encryption & cross-device parity", () => {
       "https://api.eigna.ai",
       auth,
       "org-eigna-1",
-      "alex@example.com",
+      "omar@eigna.ai",
       2,
       pollFetch
     );
@@ -500,7 +500,7 @@ describe("botSync EGS1 zero-knowledge encryption & cross-device parity", () => {
       "https://api.eigna.ai",
       auth,
       "org-eigna-1",
-      "alex@example.com",
+      "omar@eigna.ai",
       "dev-mob-1",
       mobSnap,
       bootstrapFetch

@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
+  ActivityIndicator,
   Animated,
   Image,
   KeyboardAvoidingView,
@@ -14,7 +15,12 @@ import {
   View,
 } from "react-native";
 import { Avatar } from "../components/Avatar";
-import { CloudVmSheet } from "../components/CloudVmSheet";
+import { CloudVmSheet, CloudVmSheetTab } from "../components/CloudVmSheet";
+import {
+  RoutineDraft,
+  routinesForBot,
+  routinesForGroup,
+} from "../lib/routines";
 import { Composer } from "../components/Composer";
 import { HarnessBrandIcon } from "../components/HarnessBrandIcon";
 import { ModelPickerSheet } from "../components/ModelPickerSheet";
@@ -27,6 +33,8 @@ import {
   buildReplyQuote,
   compactReceiptLabel,
   CoWorkerModelChoice,
+  DEFAULT_BOT_VOICE_ID,
+  displayVoiceLabelForBot,
   effectiveBindingForConversation,
   effectiveModelLabelForConversation,
   GeneratedMediaAttachment,
@@ -41,16 +49,22 @@ import {
   skeletonStatusLabel,
 } from "../lib/appState";
 import {
+  ClearCloudVmFilesResult,
+  CloudVmFilesResult,
   CloudVmInputPayload,
   CloudVmScreenSnapshot,
   CloudVmTerminalResult,
 } from "../lib/cloudVms";
+import { parseMarkdownMessageBlocks } from "../lib/markdownTables";
+import { buildSlashCommands, SlashCommandItem } from "../lib/slashCommands";
+import { VoicePlaybackPhase } from "../lib/voicePlayback";
 import { resolveActiveModelId, resolveEffortEngineKind } from "../lib/effortBar";
 import {
   effectiveSpawnDecision,
   spawnDecisionBadgeLabel,
 } from "../lib/botSpawner";
 import {
+  DEFAULT_DUPLEX_MODEL_ID,
   DEFAULT_EIGNA_MODEL_ID,
   ReasoningEffort,
   SpeedTier,
@@ -81,6 +95,7 @@ export interface SendMessageOptions {
   consentConfirmed?: boolean;
   keepSourceAudio?: boolean;
   replyTo?: ReplyQuote | null;
+  duplexVoice?: boolean;
 }
 
 interface ChatScreenProps {
@@ -108,6 +123,12 @@ interface ChatScreenProps {
   ) => void;
   onOpenHandoffTarget?: (event: BotHandoffEvent) => void;
   onOpenCreateGroup?: (preselectBotId?: string) => void;
+  onEditBot?: (botId: string) => void;
+  onOpenForge?: () => void;
+  onNewChatForBot?: (botId: string) => void;
+  onSelectConversation?: (conversationId: string) => void;
+  messageVoicePhaseFor?: (messageId: string) => VoicePlaybackPhase;
+  onPlayMessageVoice?: (messageId: string, text: string, voiceId: string) => void;
   cloudVmSheetOpen?: boolean;
   onOpenCloudVmSheet?: () => void;
   onCloseCloudVmSheet?: () => void;
@@ -123,6 +144,22 @@ interface ChatScreenProps {
     botId: string,
     command: string
   ) => Promise<CloudVmTerminalResult>;
+  onOpenZedCloudVm?: (botId: string) => Promise<void>;
+  onListCloudVmFiles?: (
+    botId: string,
+    subpath?: string
+  ) => Promise<CloudVmFilesResult>;
+  onClearCloudVmFiles?: (botId: string) => Promise<ClearCloudVmFilesResult>;
+  onSaveVaultSecret?: (key: string, value: string) => Promise<void>;
+  onDeleteVaultSecret?: (key: string) => Promise<void>;
+  onSyncVaultToCloudVm?: (botId: string) => Promise<void>;
+  onCreateRoutine?: (
+    draft: RoutineDraft,
+    target: { kind: "bot"; botId: string } | { kind: "group"; groupId: string }
+  ) => void;
+  onToggleRoutine?: (routineId: string) => void;
+  onRunRoutineNow?: (routineId: string) => void;
+  onDeleteRoutine?: (routineId: string) => void;
 }
 
 export const ChatScreen: React.FC<ChatScreenProps> = ({
@@ -146,6 +183,12 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   onSetLearningFeedback,
   onOpenHandoffTarget,
   onOpenCreateGroup,
+  onEditBot,
+  onOpenForge,
+  onNewChatForBot,
+  onSelectConversation,
+  messageVoicePhaseFor,
+  onPlayMessageVoice,
   cloudVmSheetOpen,
   onOpenCloudVmSheet,
   onCloseCloudVmSheet,
@@ -155,6 +198,16 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
   onFetchCloudVmScreen,
   onSendCloudVmInput,
   onRunCloudVmTerminal,
+  onOpenZedCloudVm,
+  onListCloudVmFiles,
+  onClearCloudVmFiles,
+  onSaveVaultSecret,
+  onDeleteVaultSecret,
+  onSyncVaultToCloudVm,
+  onCreateRoutine,
+  onToggleRoutine,
+  onRunRoutineNow,
+  onDeleteRoutine,
 }) => {
   const { theme } = useTheme();
   const [draft, setDraft] = useState("");
@@ -253,9 +306,13 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       eignaBusiness: matchedEignaModel?.business ?? matchedEignaModel?.kind ?? null,
     });
   const [localVmSheetOpen, setLocalVmSheetOpen] = useState(false);
+  const [sheetInitialTab, setSheetInitialTab] = useState<CloudVmSheetTab | undefined>(
+    undefined
+  );
   const effectiveVmSheetOpen =
     cloudVmSheetOpen !== undefined ? cloudVmSheetOpen : localVmSheetOpen;
-  const openVmSheet = () => {
+  const openVmSheet = (tab?: CloudVmSheetTab) => {
+    setSheetInitialTab(tab);
     if (onOpenCloudVmSheet) {
       onOpenCloudVmSheet();
     } else {
@@ -269,6 +326,15 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       setLocalVmSheetOpen(false);
     }
   };
+
+  const scopedRoutines = activeGroup
+    ? routinesForGroup(state.routines, activeGroup.id)
+    : routinesForBot(state.routines, activeCw.id);
+  const scopedConversations = activeGroup
+    ? state.conversations.filter((c) => c.groupId === activeGroup.id)
+    : state.conversations.filter(
+        (c) => c.coworkerId === activeCw.id && !c.groupId
+      );
 
   const activePlacementBadge = botPlacementDisplayLabel(state, activeCw.id);
   const canOpenCloudVm =
@@ -449,6 +515,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
       consentConfirmed: performerConsentConfirmed,
       keepSourceAudio,
       replyTo: pendingReply,
+      duplexVoice: liveDuplexActive,
     };
     if (activeMediaMode && isVideoEditMode(activeMediaMode)) {
       const check = validateVideoEditSubmission({
@@ -480,6 +547,140 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
     setPendingReply(null);
     clearReferenceImage();
     onSendMessage(clean || "Reference image", sendOptions);
+  };
+
+  const activeBotVoiceId = activeCw.voiceId?.trim() || DEFAULT_BOT_VOICE_ID;
+  const activeBotVoiceLabel =
+    state.botVoices.find((v) => v.id === activeBotVoiceId)?.name ??
+    displayVoiceLabelForBot(activeBotVoiceId);
+  const botConversations = state.conversations.filter(
+    (c) => c.coworkerId === activeCw.id && !c.groupId
+  );
+  const slashCommands = buildSlashCommands({
+    botName: activeCw.name,
+    inheritHostSkills: activeCw.inheritHostSkills ?? true,
+    hasCloudVm: canOpenCloudVm,
+  });
+
+  const handleSelectSlashCommand = (cmd: SlashCommandItem) => {
+    switch (cmd.action) {
+      case "toggle_voice":
+        setDraft("");
+        setLiveDuplexActive((prev) => !prev);
+        break;
+      case "open_vm":
+        setDraft("");
+        if (canOpenCloudVm) openVmSheet();
+        break;
+      case "edit_bot":
+        setDraft("");
+        onEditBot?.(activeCw.id);
+        break;
+      case "new_chat":
+        setDraft("");
+        onNewChatForBot?.(activeCw.id);
+        break;
+      case "new_bot":
+        setDraft("");
+        onOpenForge?.();
+        break;
+      case "insert_prompt":
+        setDraft(cmd.promptTemplate ?? "");
+        break;
+    }
+  };
+
+  const renderMarkdownContent = (content: string) => {
+    const blocks = parseMarkdownMessageBlocks(content);
+    if (blocks.length === 0) return null;
+    return (
+      <View style={styles.markdownBlocksWrap}>
+        {blocks.map((block, bIdx) => {
+          if (block.type === "text") {
+            return (
+              <Text
+                key={`md-txt-${bIdx}`}
+                selectable
+                style={[styles.assistantText, { color: theme.ink }]}
+              >
+                {block.text}
+              </Text>
+            );
+          }
+          return (
+            <ScrollView
+              key={`md-tbl-${bIdx}`}
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              style={[
+                styles.tableCard,
+                { backgroundColor: theme.surface1, borderColor: theme.lineStrong },
+              ]}
+            >
+              <View>
+                <View
+                  style={[
+                    styles.tableRow,
+                    styles.tableHeaderRow,
+                    {
+                      backgroundColor: theme.surface2,
+                      borderBottomColor: theme.lineStrong,
+                    },
+                  ]}
+                >
+                  {block.headers.map((header, hIdx) => (
+                    <Text
+                      key={`th-${hIdx}`}
+                      style={[
+                        styles.tableCell,
+                        styles.tableHeaderCell,
+                        {
+                          color: theme.ink,
+                          textAlign: block.alignments[hIdx] ?? "left",
+                        },
+                      ]}
+                    >
+                      {header}
+                    </Text>
+                  ))}
+                </View>
+                {block.rows.map((row, rIdx) => (
+                  <View
+                    key={`tr-${rIdx}`}
+                    style={[
+                      styles.tableRow,
+                      rIdx % 2 === 1 ? { backgroundColor: theme.surface } : null,
+                      rIdx < block.rows.length - 1
+                        ? {
+                            borderBottomWidth: 1,
+                            borderBottomColor: theme.hairlineSubtle,
+                          }
+                        : null,
+                    ]}
+                  >
+                    {row.map((cell, cIdx) => (
+                      <Text
+                        key={`td-${rIdx}-${cIdx}`}
+                        selectable
+                        style={[
+                          styles.tableCell,
+                          {
+                            color: theme.soft,
+                            textAlign: block.alignments[cIdx] ?? "left",
+                          },
+                        ]}
+                      >
+                        {cell}
+                      </Text>
+                    ))}
+                  </View>
+                ))}
+              </View>
+            </ScrollView>
+          );
+        })}
+      </View>
+    );
   };
 
   const renderHandoffs = (handoffs?: BotHandoffEvent[]) => {
@@ -903,6 +1104,24 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                     {activeGroup.memberBotIds.length} bots
                   </Text>
                 </View>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Routines for ${activeGroup.name}`}
+                  onPress={() => openVmSheet("routines")}
+                  style={[
+                    styles.routingPill,
+                    {
+                      backgroundColor: theme.surface2,
+                      borderColor: theme.lineStrong,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.routingPillText, { color: theme.ink }]}>
+                    {scopedRoutines.length > 0
+                      ? `Routines (${scopedRoutines.length})`
+                      : "Routines"}
+                  </Text>
+                </Pressable>
               </View>
               <View style={styles.groupMentionRow}>
                 {activeGroupMembers.map((member) => (
@@ -932,6 +1151,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           <View style={styles.introRow}>
             <Avatar
               outfitId={activeCw.outfitId}
+              customAvatarB64={activeCw.customAvatarB64}
               size={54}
               ringColor={meta.accentHex}
             />
@@ -940,6 +1160,76 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 <Text style={[styles.introName, { color: theme.ink }]}>
                   {activeCw.name}
                 </Text>
+                {onEditBot ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`Edit ${activeCw.name}`}
+                    onPress={() => onEditBot(activeCw.id)}
+                    style={[
+                      styles.routingPill,
+                      {
+                        backgroundColor: theme.surface2,
+                        borderColor: theme.lineStrong,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[styles.routingPillText, { color: theme.ink }]}
+                    >
+                      Edit
+                    </Text>
+                  </Pressable>
+                ) : null}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Routines for ${activeCw.name}`}
+                  onPress={() => openVmSheet("routines")}
+                  style={[
+                    styles.routingPill,
+                    {
+                      backgroundColor: theme.surface2,
+                      borderColor: theme.lineStrong,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.routingPillText, { color: theme.ink }]}>
+                    {scopedRoutines.length > 0
+                      ? `Routines (${scopedRoutines.length})`
+                      : "Routines"}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Toggle Duplex Voice mode"
+                  onPress={() => {
+                    setLiveDuplexActive((prev) => !prev);
+                    setVoiceDictationActive(false);
+                  }}
+                  style={[
+                    styles.routingPill,
+                    {
+                      backgroundColor: liveDuplexActive
+                        ? theme.okBg
+                        : theme.surface2,
+                      borderColor: liveDuplexActive
+                        ? theme.okInk
+                        : theme.lineStrong,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.routingPillText,
+                      {
+                        color: liveDuplexActive ? theme.okInk : theme.soft,
+                      },
+                    ]}
+                  >
+                    {liveDuplexActive
+                      ? `Duplex On · ${activeBotVoiceLabel}`
+                      : `Voice · ${activeBotVoiceLabel}`}
+                  </Text>
+                </Pressable>
                 {isOrchestrator &&
                 !activeCw.name.toLowerCase().includes("orchestrator") ? (
                   <View
@@ -1036,7 +1326,7 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                     </Pressable>
                     <Pressable
                       accessibilityRole="button"
-                      onPress={openVmSheet}
+                      onPress={() => openVmSheet("screen")}
                       style={[
                         styles.routingPill,
                         {
@@ -1308,15 +1598,68 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 {!msg.generatedMedia ||
                 (msg.content.trim().length > 0 &&
                   !msg.content.includes("/Users/") &&
-                  !msg.content.includes(".config/eigna")) ? (
-                  <Text style={[styles.assistantText, { color: theme.ink }]}>
-                    {msg.content}
-                  </Text>
-                ) : null}
+                  !msg.content.includes(".config/eigna"))
+                  ? renderMarkdownContent(msg.content)
+                  : null}
 
                 {renderGeneratedMedia(msg.generatedMedia)}
 
                 <View style={styles.msgActions}>
+                  {onPlayMessageVoice &&
+                  msg.content.trim().length > 0 &&
+                  (!msg.generatedMedia ||
+                    (!msg.content.includes("/Users/") &&
+                      !msg.content.includes(".config/eigna"))) ? (() => {
+                    const playPhase: VoicePlaybackPhase = messageVoicePhaseFor
+                      ? messageVoicePhaseFor(msg.id)
+                      : "idle";
+                    const voiceForMsg =
+                      senderBot?.voiceId?.trim() || activeBotVoiceId;
+                    return (
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() =>
+                          onPlayMessageVoice(msg.id, msg.content, voiceForMsg)
+                        }
+                        style={[
+                          styles.msgActionBtn,
+                          playPhase === "playing"
+                            ? { backgroundColor: theme.okBg }
+                            : playPhase === "loading"
+                              ? { backgroundColor: theme.surface2 }
+                              : null,
+                        ]}
+                      >
+                        {playPhase === "loading" ? (
+                          <View style={styles.voiceLoadingInline}>
+                            <ActivityIndicator size="small" color={theme.ink} />
+                            <Text
+                              style={[
+                                styles.msgActionText,
+                                { color: theme.ink },
+                              ]}
+                            >
+                              Loading...
+                            </Text>
+                          </View>
+                        ) : (
+                          <Text
+                            style={[
+                              styles.msgActionText,
+                              {
+                                color:
+                                  playPhase === "playing"
+                                    ? theme.okInk
+                                    : theme.muted,
+                              },
+                            ]}
+                          >
+                            {playPhase === "playing" ? "Stop" : "Play voice"}
+                          </Text>
+                        )}
+                      </Pressable>
+                    );
+                  })() : null}
                   <Pressable
                     accessibilityRole="button"
                     onPress={() =>
@@ -1694,12 +2037,44 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           </View>
         ) : null}
 
+        {liveDuplexActive ? (
+          <View
+            style={[
+              styles.duplexBanner,
+              { backgroundColor: theme.okBg, borderColor: theme.okInk },
+            ]}
+          >
+            <View style={styles.duplexBannerCopy}>
+              <Text style={[styles.duplexBannerTitle, { color: theme.okInk }]}>
+                Duplex Voice active · {activeBotVoiceLabel}
+              </Text>
+              <Text style={[styles.duplexBannerSub, { color: theme.okInk }]}>
+                {DEFAULT_DUPLEX_MODEL_ID} · Turns speak back automatically
+              </Text>
+            </View>
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => setLiveDuplexActive(false)}
+              style={[
+                styles.warmingBtn,
+                { backgroundColor: theme.surface, borderColor: theme.okInk, borderWidth: 1 },
+              ]}
+            >
+              <Text style={[styles.warmingBtnText, { color: theme.okInk }]}>
+                Stop
+              </Text>
+            </Pressable>
+          </View>
+        ) : null}
+
         <Composer
           value={draft}
           onChangeText={setDraft}
           onSubmit={handleSend}
           replyTo={pendingReply}
           onClearReply={() => setPendingReply(null)}
+          slashCommands={slashCommands}
+          onSelectSlashCommand={handleSelectSlashCommand}
           placeholder={
             activeGroup
               ? `Message ${activeGroup.name} (use @Bot)...`
@@ -1737,22 +2112,16 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
           }}
           keepSourceAudio={keepSourceAudio}
           onToggleKeepSourceAudio={() => setKeepSourceAudio((prev) => !prev)}
-          liveDuplexActive={activeCapabilities.audioDuplexLive && liveDuplexActive}
+          liveDuplexActive={liveDuplexActive}
           onToggleLiveDuplex={() => {
-            if (liveDuplexActive) {
-              setLiveDuplexActive(false);
-              setComposerNotice(null);
-              return;
-            }
-            const check = validateLiveDuplex(activeCapabilities);
-            if (!check.ok) {
-              setLiveDuplexActive(false);
-              setComposerNotice(check.error);
-              return;
-            }
-            setLiveDuplexActive(true);
-            setVoiceDictationActive(false);
-            setComposerNotice(LIVE_DUPLEX_SELECTED_NOTICE);
+            setLiveDuplexActive((prev) => {
+              const next = !prev;
+              if (next) {
+                setVoiceDictationActive(false);
+                setComposerNotice(null);
+              }
+              return next;
+            });
           }}
           voiceDictationActive={voiceDictationActive}
           onToggleDictation={() => {
@@ -1805,29 +2174,74 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
         onOpenHarnesses={onOpenHarnesses}
       />
 
-      {canOpenCloudVm &&
-      onFetchCloudVmScreen &&
-      onSendCloudVmInput &&
-      onRunCloudVmTerminal ? (
-        <CloudVmSheet
-          visible={effectiveVmSheetOpen}
-          botId={activeCw.id}
-          botName={activeCw.name}
-          isAwake={activePlacementBadge.cloudState === "awake"}
-          vmView={activeCloudVmView}
-          busyAction={activeCloudBusy}
-          onClose={closeVmSheet}
-          onWake={async () => {
-            await onWakeCloudVm?.(activeCw.id);
-          }}
-          onPause={async () => {
-            await onPauseCloudVm?.(activeCw.id);
-          }}
-          onFetchScreen={() => onFetchCloudVmScreen(activeCw.id)}
-          onSendInput={(payload) => onSendCloudVmInput(activeCw.id, payload)}
-          onRunTerminal={(command) => onRunCloudVmTerminal(activeCw.id, command)}
-        />
-      ) : null}
+      <CloudVmSheet
+        visible={effectiveVmSheetOpen}
+        botId={activeCw.id}
+        botName={activeCw.name}
+        groupId={activeGroup?.id ?? null}
+        groupName={activeGroup?.name ?? null}
+        showVmTabs={canOpenCloudVm && !activeGroup}
+        initialTab={sheetInitialTab}
+        isAwake={activePlacementBadge.cloudState === "awake"}
+        vmView={activeCloudVmView}
+        busyAction={activeCloudBusy}
+        vaultSecrets={state.userVaultSecrets}
+        botConversations={scopedConversations}
+        scopedRoutines={scopedRoutines}
+        selectedConversationId={activeConvId}
+        onClose={closeVmSheet}
+        onWake={async () => {
+          await onWakeCloudVm?.(activeCw.id);
+        }}
+        onPause={async () => {
+          await onPauseCloudVm?.(activeCw.id);
+        }}
+        onFetchScreen={() =>
+          onFetchCloudVmScreen
+            ? onFetchCloudVmScreen(activeCw.id)
+            : Promise.reject(new Error("Cloud VM not enabled for this Bot."))
+        }
+        onSendInput={(payload) =>
+          onSendCloudVmInput
+            ? onSendCloudVmInput(activeCw.id, payload)
+            : Promise.reject(new Error("Cloud VM not enabled for this Bot."))
+        }
+        onRunTerminal={(command) =>
+          onRunCloudVmTerminal
+            ? onRunCloudVmTerminal(activeCw.id, command)
+            : Promise.reject(new Error("Cloud VM not enabled for this Bot."))
+        }
+        onOpenZed={
+          onOpenZedCloudVm ? () => onOpenZedCloudVm(activeCw.id) : undefined
+        }
+        onListFiles={
+          onListCloudVmFiles
+            ? (subpath) => onListCloudVmFiles(activeCw.id, subpath)
+            : undefined
+        }
+        onClearFiles={
+          onClearCloudVmFiles
+            ? () => onClearCloudVmFiles(activeCw.id)
+            : undefined
+        }
+        onSaveVaultSecret={onSaveVaultSecret}
+        onDeleteVaultSecret={onDeleteVaultSecret}
+        onSyncVaultToVm={
+          onSyncVaultToCloudVm
+            ? () => onSyncVaultToCloudVm(activeCw.id)
+            : undefined
+        }
+        onCreateRoutine={onCreateRoutine}
+        onToggleRoutine={onToggleRoutine}
+        onRunRoutineNow={onRunRoutineNow}
+        onDeleteRoutine={onDeleteRoutine}
+        onSelectConversation={onSelectConversation}
+        onNewChat={
+          onNewChatForBot && !activeGroup
+            ? () => onNewChatForBot(activeCw.id)
+            : undefined
+        }
+      />
     </KeyboardAvoidingView>
   );
 };
@@ -2475,5 +2889,61 @@ const styles = StyleSheet.create({
   replyQuotePreview: {
     fontFamily: FONTS.regular,
     fontSize: 12,
+  },
+  markdownBlocksWrap: {
+    gap: 10,
+  },
+  tableCard: {
+    borderRadius: RADII.md,
+    borderWidth: 1,
+    alignSelf: "stretch",
+  },
+  tableRow: {
+    flexDirection: "row",
+    alignItems: "stretch",
+  },
+  tableHeaderRow: {
+    borderBottomWidth: 1,
+  },
+  tableCell: {
+    minWidth: 104,
+    maxWidth: 220,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    fontFamily: FONTS.regular,
+    fontSize: 12.5,
+    lineHeight: 17,
+  },
+  tableHeaderCell: {
+    fontFamily: FONTS.semibold,
+  },
+  voiceLoadingInline: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+  },
+  duplexBanner: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: RADII.md,
+    borderWidth: 1,
+    marginBottom: 8,
+  },
+  duplexBannerCopy: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  duplexBannerTitle: {
+    fontFamily: FONTS.semibold,
+    fontSize: 12.5,
+  },
+  duplexBannerSub: {
+    fontFamily: FONTS.regular,
+    fontSize: 11,
   },
 });

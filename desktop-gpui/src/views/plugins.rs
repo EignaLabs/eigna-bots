@@ -4,7 +4,8 @@ use crate::plugin_runtime::{
     connected_plugins_count, plugin_connection_status, PluginConnectionStatus,
 };
 use crate::plugins::{
-    builtin_plugin_auth_kind, builtin_plugin_spec, DirectoryPluginApp, PluginAuthKind,
+    builtin_plugin_auth_kind, builtin_plugin_spec, oauth_provider_cta_label,
+    oauth_provider_display, DirectoryPluginApp, PluginAuthKind,
 };
 use crate::state::AppState;
 use crate::storage::SecretStore;
@@ -189,7 +190,7 @@ pub fn render_plugins(
                 } => {
                     if app.slug == "gmail" {
                         Some(format!(
-                            "{acc} · Read-only + drafts (sending asks in Needs you)"
+                            "{acc} · Read-only + drafts (sending asks for approval)"
                         ))
                     } else {
                         Some(format!("Signed in as {acc}"))
@@ -834,8 +835,9 @@ pub fn render_plugins(
         .into_any_element()
 }
 
-/// Renders the inline modal for connecting Gmail (Google OAuth2 PKCE) or an API-token plugin
-/// (GitHub, Stripe, Slack, Linear). All credentials are sealed strictly in PQ Vault (`0600`).
+/// Renders the 1-click browser OAuth connect modal for Gmail, GitHub,
+/// Slack, Linear, and Stripe, with a discreet collapsed `Advanced: connect manually` toggle for
+/// power users or self-hosted deployments. All credentials are sealed strictly in PQ Vault (`0600`).
 pub fn render_plugin_connect_modal(
     shell: &EignaBotsShell,
     slug: &str,
@@ -844,21 +846,25 @@ pub fn render_plugin_connect_modal(
 ) -> AnyElement {
     let spec = builtin_plugin_spec(slug);
     let display_name = spec.map(|s| s.name).unwrap_or(slug);
+    let provider_display = oauth_provider_display(slug);
+    let cta_label = oauth_provider_cta_label(slug);
     let hint = spec
         .map(|s| s.token_hint)
         .unwrap_or("Credentials are sealed locally in your post-quantum vault.");
     let auth_kind = builtin_plugin_auth_kind(slug);
     let busy = shell.state.plugin_connect_busy;
+    let advanced_open = shell.state.plugin_connect_advanced_open;
     let status_text = shell.state.plugin_connect_status.clone();
     let err_text = shell.state.plugin_connect_error.clone();
-    let slug_submit = slug.to_string();
+    let slug_oauth = slug.to_string();
+    let slug_manual = slug.to_string();
 
     div()
         .id("plugin-connect-backdrop")
         .absolute()
         .inset_0()
         .occlude()
-        .bg(gpui::rgba(0x00000088))
+        .bg(gpui::rgba(0x0b0c0eaa))
         .flex()
         .items_center()
         .justify_center()
@@ -872,18 +878,19 @@ pub fn render_plugin_connect_modal(
         .child(
             div()
                 .id("plugin-connect-card")
-                .w(px(460.0))
+                .w(px(448.0))
                 .max_w_full()
                 .p_5()
                 .rounded(px(18.0))
-                .bg(theme.surface)
+                .bg(theme.surface_2)
                 .border_1()
                 .border_color(theme.line_strong)
                 .shadow_lg()
                 .flex()
                 .flex_col()
-                .gap_3p5()
+                .gap_4()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // Header
                 .child(
                     div()
                         .flex()
@@ -912,11 +919,7 @@ pub fn render_plugin_connect_modal(
                                             div()
                                                 .text_size(px(12.0))
                                                 .text_color(theme.soft)
-                                                .child(if auth_kind == PluginAuthKind::OAuth2Pkce {
-                                                    "Google OAuth2 PKCE · Sealed in PQ Vault"
-                                                } else {
-                                                    "Live API verification · Sealed in PQ Vault"
-                                                }),
+                                                .child("Browser sign-in · Sealed in PQ Vault"),
                                         ),
                                 ),
                         )
@@ -930,13 +933,15 @@ pub fn render_plugin_connect_modal(
                                 .bg(theme.sunk)
                                 .text_xs()
                                 .text_color(theme.soft)
+                                .hover(|s| s.bg(theme.surface_3).text_color(theme.ink))
                                 .on_click(cx.listener(|this, _ev, _window, cx| {
                                     this.close_plugin_connect_modal(cx);
                                 }))
                                 .child("Close"),
                         ),
                 )
-                .when(auth_kind == PluginAuthKind::OAuth2Pkce, |el| {
+                // Gmail safe-scopes reassurance pill
+                .when(slug.eq_ignore_ascii_case("gmail"), |el| {
                     el.child(
                         div()
                             .px_3()
@@ -946,60 +951,77 @@ pub fn render_plugin_connect_modal(
                             .border_1()
                             .border_color(theme.line)
                             .text_size(px(12.0))
+                            .line_height(px(16.5))
                             .text_color(theme.ok_ink)
-                            .child("Safe scopes: gmail.readonly + gmail.compose. Bots can search, read, and create drafts, never send silently."),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.ink)
-                                    .child("Google OAuth Client ID"),
-                            )
-                            .child(shell.plugin_oauth_client_id_input.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.ink)
-                                    .child("Google OAuth Client Secret (optional)"),
-                            )
-                            .child(shell.plugin_oauth_client_secret_input.clone()),
+                            .child("Safe scopes: read inbox and create drafts. Sending always asks for your explicit approval."),
                     )
                 })
-                .when(auth_kind == PluginAuthKind::ApiToken, |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.ink)
-                                    .child(format!("{display_name} API Token")),
-                            )
-                            .child(shell.plugin_api_token_input.clone()),
-                    )
-                })
+                // Primary 1-Click Browser OAuth CTA
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .line_height(px(16.0))
-                        .text_color(theme.muted)
-                        .child(hint),
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .id("plugin-connect-oauth-btn")
+                                .w_full()
+                                .py(px(11.0))
+                                .px_4()
+                                .rounded(px(12.0))
+                                .cursor_pointer()
+                                .bg(theme.accent)
+                                .text_color(theme.accent_ink)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap_2()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    if !this.state.plugin_connect_busy {
+                                        this.start_plugin_one_click_oauth(slug_oauth.clone(), cx);
+                                    }
+                                }))
+                                .child(if busy {
+                                    format!("Waiting for {provider_display} sign-in in your browser…")
+                                } else {
+                                    cta_label
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .line_height(px(16.0))
+                                .text_color(theme.muted)
+                                .text_center()
+                                .child("Opens your browser to sign in securely. Credentials are sealed in your PQ Vault."),
+                        )
+                        .when(busy, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .id("plugin-connect-cancel-wait")
+                                            .px_3p5()
+                                            .py_1p5()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(theme.sunk)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.soft)
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.cancel_plugin_connect_attempt(cx);
+                                            }))
+                                            .child("Cancel"),
+                                    ),
+                            )
+                        }),
                 )
                 .when_some(status_text, |el, msg| {
                     el.child(
@@ -1021,63 +1043,155 @@ pub fn render_plugin_connect_modal(
                             .rounded(px(10.0))
                             .bg(theme.danger_bg)
                             .text_xs()
+                            .line_height(px(16.0))
                             .text_color(theme.danger_ink)
                             .child(msg),
                     )
                 })
+                // Discreet collapsed `Advanced: connect manually` toggle
                 .child(
                     div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.hairline_subtle)
                         .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap_2()
-                        .pt_1()
+                        .flex_col()
+                        .gap_2p5()
                         .child(
                             div()
-                                .id("plugin-connect-cancel")
-                                .px_3p5()
-                                .py_2()
-                                .rounded_full()
+                                .id("plugin-connect-advanced-toggle")
                                 .cursor_pointer()
-                                .bg(theme.sunk)
-                                .border_1()
-                                .border_color(theme.line)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .py_1()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.soft)
+                                .text_color(theme.muted)
+                                .hover(|s| s.text_color(theme.ink))
                                 .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.close_plugin_connect_modal(cx);
+                                    this.state.plugin_connect_advanced_open =
+                                        !this.state.plugin_connect_advanced_open;
+                                    cx.notify();
                                 }))
-                                .child("Cancel"),
-                        )
-                        .child(
-                            div()
-                                .id("plugin-connect-submit")
-                                .px_4()
-                                .py_2()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .bg(theme.accent)
-                                .text_color(theme.accent_ink)
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                    if !this.state.plugin_connect_busy {
-                                        this.submit_plugin_connect_modal(slug_submit.clone(), cx);
-                                    }
-                                }))
-                                .child(if busy {
-                                    if auth_kind == PluginAuthKind::OAuth2Pkce {
-                                        "Waiting for Google…"
-                                    } else {
-                                        "Verifying…"
-                                    }
-                                } else if auth_kind == PluginAuthKind::OAuth2Pkce {
-                                    "Connect with Google"
+                                .child(if advanced_open {
+                                    "Advanced: connect manually ▴"
                                 } else {
-                                    "Connect & Test"
+                                    "Advanced: connect manually ▾"
                                 }),
-                        ),
+                        )
+                        .when(advanced_open, |el| {
+                            el.child(
+                                div()
+                                    .p_3()
+                                    .rounded(px(12.0))
+                                    .bg(theme.surface_2)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2p5()
+                                    .when(auth_kind == PluginAuthKind::OAuth2Pkce, |box_el| {
+                                        box_el
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme.ink)
+                                                            .child("Custom Google OAuth Client ID"),
+                                                    )
+                                                    .child(
+                                                        shell.plugin_oauth_client_id_input.clone(),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(theme.ink)
+                                                            .child("Client Secret (optional)"),
+                                                    )
+                                                    .child(
+                                                        shell
+                                                            .plugin_oauth_client_secret_input
+                                                            .clone(),
+                                                    ),
+                                            )
+                                    })
+                                    .when(auth_kind == PluginAuthKind::ApiToken, |box_el| {
+                                        box_el.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.ink)
+                                                        .child(format!("{display_name} API Token")),
+                                                )
+                                                .child(shell.plugin_api_token_input.clone()),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .line_height(px(15.5))
+                                            .text_color(theme.muted)
+                                            .child(hint),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_end()
+                                            .child(
+                                                div()
+                                                    .id("plugin-connect-manual-submit")
+                                                    .px_3p5()
+                                                    .py_1p5()
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(theme.sunk)
+                                                    .border_1()
+                                                    .border_color(theme.line_strong)
+                                                    .hover(|s| s.bg(theme.surface_3))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.ink)
+                                                    .on_click(cx.listener(
+                                                        move |this, _ev, _window, cx| {
+                                                            if !this.state.plugin_connect_busy {
+                                                                this.submit_plugin_connect_modal(
+                                                                    slug_manual.clone(),
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    ))
+                                                    .child(if busy {
+                                                        "Connecting…"
+                                                    } else if auth_kind
+                                                        == PluginAuthKind::OAuth2Pkce
+                                                    {
+                                                        "Connect with custom OAuth"
+                                                    } else {
+                                                        "Connect with API token"
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                        }),
                 ),
         )
         .into_any_element()

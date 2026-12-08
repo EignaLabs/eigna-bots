@@ -1,13 +1,11 @@
-import React, { useState } from "react";
+import React from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { Avatar } from "../components/Avatar";
 import { HarnessAvatarBadge } from "../components/HarnessBrandIcon";
 import {
   AppState,
   botPlacementDisplayLabel,
-  displayVoiceLabelForBot,
   effectiveModelLabelForCoworker,
-  isImmutableOrchestratorBot,
   resolvedHarnessKindForCoworker,
   SandboxRuntimeMode,
 } from "../lib/appState";
@@ -25,6 +23,7 @@ interface CoWorkersScreenProps {
   onWakeCloudVm?: (coworkerId: string) => void;
   onPauseCloudVm?: (coworkerId: string) => void;
   onOpenCloudVm?: (coworkerId: string) => void;
+  onEditCoworker?: (coworkerId: string) => void;
   onDeleteCoworker?: (coworkerId: string) => void;
   onSyncNow?: () => void;
   busyCloudBotIds?: Record<string, "waking" | "pausing">;
@@ -41,12 +40,11 @@ export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
   onWakeCloudVm,
   onPauseCloudVm,
   onOpenCloudVm,
-  onDeleteCoworker,
+  onEditCoworker,
   onSyncNow,
   busyCloudBotIds,
 }) => {
   const { theme } = useTheme();
-  const [confirmDeleteBotId, setConfirmDeleteBotId] = useState<string | null>(null);
 
   return (
     <ScrollView
@@ -180,19 +178,6 @@ export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
                       style={[styles.enginePillText, { color: theme.soft }]}
                     >
                       {effectiveModelLabelForCoworker(state, cw.id)}
-                    </Text>
-                  </View>
-                  <View
-                    style={[
-                      styles.enginePill,
-                      { backgroundColor: theme.sunk, borderColor: theme.line },
-                    ]}
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.enginePillText, { color: theme.muted }]}
-                    >
-                      Voice: {displayVoiceLabelForBot(cw.voiceId)}
                     </Text>
                   </View>
                   <Pressable
@@ -343,59 +328,31 @@ export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
                       </Text>
                     </Pressable>
                   ) : null}
-                  {isImmutableOrchestratorBot(cw) ? (
-                    <Text style={[styles.builtInHint, { color: theme.muted }]}>
-                      Built-in Bot · cannot be renamed or deleted
-                    </Text>
-                  ) : onDeleteCoworker ? (
-                    confirmDeleteBotId === cw.id ? (
-                      <>
-                        <Pressable
-                          onPress={(ev) => {
-                            ev.stopPropagation();
-                            setConfirmDeleteBotId(null);
-                          }}
-                          style={[
-                            styles.runtimePill,
-                            { backgroundColor: theme.surface2, borderColor: theme.line },
-                          ]}
-                        >
-                          <Text style={[styles.runtimePillText, { color: theme.ink }]}>
-                            Cancel
-                          </Text>
-                        </Pressable>
-                        <Pressable
-                          onPress={(ev) => {
-                            ev.stopPropagation();
-                            setConfirmDeleteBotId(null);
-                            onDeleteCoworker(cw.id);
-                          }}
-                          style={[
-                            styles.runtimePill,
-                            { backgroundColor: theme.dangerInk, borderColor: theme.dangerInk },
-                          ]}
-                        >
-                          <Text style={[styles.runtimePillText, { color: theme.canvas }]}>
-                            Confirm delete
-                          </Text>
-                        </Pressable>
-                      </>
-                    ) : (
-                      <Pressable
-                        onPress={(ev) => {
-                          ev.stopPropagation();
-                          setConfirmDeleteBotId(cw.id);
-                        }}
+                  {onEditCoworker ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Edit ${cw.name}`}
+                      onPress={(ev) => {
+                        ev.stopPropagation();
+                        onEditCoworker(cw.id);
+                      }}
+                      style={[
+                        styles.runtimePill,
+                        {
+                          backgroundColor: theme.surface2,
+                          borderColor: theme.lineStrong,
+                        },
+                      ]}
+                    >
+                      <Text
                         style={[
-                          styles.runtimePill,
-                          { backgroundColor: theme.dangerBg, borderColor: theme.dangerBg },
+                          styles.runtimePillText,
+                          { color: theme.ink },
                         ]}
                       >
-                        <Text style={[styles.runtimePillText, { color: theme.dangerInk }]}>
-                          Delete Bot
-                        </Text>
-                      </Pressable>
-                    )
+                        Configure
+                      </Text>
+                    </Pressable>
                   ) : null}
                 </View>
               </View>

@@ -825,7 +825,7 @@ pub struct CloudVmScreenResponse {
 
 /// Interactive desktop input payload sent to `POST /v1/cloud-vms/{bot_id}/input`.
 ///
-/// Matches `eigna-backend/crates/gateway/src/cloud_vms.rs::InputCloudVmRequest`
+/// Matches the Eigna gateway `InputCloudVmRequest` contract
 /// (`#[serde(deny_unknown_fields)]`) byte-for-byte.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct CloudVmInputPayload {

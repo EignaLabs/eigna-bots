@@ -82,8 +82,8 @@ export const DEFAULT_HARNESSES: readonly HarnessItem[] = [
   },
   {
     id: "h-markets-mcp",
-    name: "Markets MCP",
-    detail: "eigna://plugin/markets · Local & remote",
+    name: "Edel Markets MCP",
+    detail: "Finance & Trading MCP · Forecasts, risk checks, and gated trade drafts",
     endpoint: "http://127.0.0.1:8765/mcp",
     status: "ready",
     kind: "mcp",
@@ -302,7 +302,7 @@ export function buildVisualQaFixture(): VisualQaFixture {
           accountLabel: "alex@acme.example",
         }
       : p.slug === "github"
-      ? { ...p, connected: true, enabled: true, accountLabel: "@alexrivera" }
+      ? { ...p, connected: true, enabled: true, accountLabel: "@alex" }
       : { ...p }
   );
 

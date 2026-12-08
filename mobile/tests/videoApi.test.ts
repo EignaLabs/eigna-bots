@@ -34,8 +34,8 @@ describe("Eigna video and image generation API client (recorded mocks)", () => {
     expect(eignaVideosUrl("https://api.eigna.ai/")).toBe(
       "https://api.eigna.ai/v1/videos"
     );
-    expect(eignaVideoPollUrl("https://api.eigna.ai", "vid_12", "studio-video")).toBe(
-      "https://api.eigna.ai/v1/videos/vid_12?model=studio-video"
+    expect(eignaVideoPollUrl("https://api.eigna.ai", "vid_12", "roman-video")).toBe(
+      "https://api.eigna.ai/v1/videos/vid_12?model=roman-video"
     );
     expect(eignaImagesUrl("https://api.eigna.ai")).toBe(
       "https://api.eigna.ai/v1/images/generations"
@@ -68,7 +68,7 @@ describe("Eigna video and image generation API client (recorded mocks)", () => {
     const asset = await generateEignaVideo(
       {
         gatewayUrl: "https://api.eigna.ai",
-        modelId: "studio-video-v1",
+        modelId: "roman-video-v1",
         prompt: "Sunset reflections on alpine water",
         size: "480x832",
         seconds: 3,
@@ -241,7 +241,7 @@ describe("Eigna video and image generation API client (recorded mocks)", () => {
       generateEignaVideo(
         {
           gatewayUrl: "https://api.eigna.ai",
-          modelId: "studio-media-v2",
+          modelId: "roman-studio-v2",
           prompt: "",
           size: "1280x720",
           seconds: 5,
@@ -260,7 +260,7 @@ describe("Eigna video and image generation API client (recorded mocks)", () => {
       generateEignaVideo(
         {
           gatewayUrl: "https://api.eigna.ai",
-          modelId: "studio-media-v2",
+          modelId: "roman-studio-v2",
           prompt: "",
           size: "1280x720",
           seconds: 5,
@@ -293,7 +293,7 @@ describe("Eigna video and image generation API client (recorded mocks)", () => {
     const motionAsset = await generateEignaVideo(
       {
         gatewayUrl: "https://api.eigna.ai",
-        modelId: "studio-media-v2",
+        modelId: "roman-studio-v2",
         prompt: "",
         size: "1280x720",
         seconds: 5,
@@ -328,8 +328,8 @@ describe("Eigna video and image generation API client (recorded mocks)", () => {
     await generateEignaVideo(
       {
         gatewayUrl: "https://api.eigna.ai",
-        modelId: "studio-media-v2",
-        prompt: "Maya in studio daylight",
+        modelId: "roman-studio-v2",
+        prompt: "Roman in studio daylight",
         size: "720x1280",
         seconds: 5,
         mode: "replace",
@@ -370,8 +370,8 @@ describe("Eigna video and image generation API client (recorded mocks)", () => {
     await generateEignaVideo(
       {
         gatewayUrl: "https://api.eigna.ai",
-        modelId: "studio-video-v1",
-        prompt: "Maya presenting a studio product demo in Zurich",
+        modelId: "roman-video-v1",
+        prompt: "Roman eating arepas with Swiss and Venezuelan flags",
         size: "480x832",
         seconds: 3,
         referenceImageB64: `data:image/png;base64,${VALID_PNG_B64}`,
@@ -397,7 +397,7 @@ describe("Eigna video and image generation API client (recorded mocks)", () => {
       {
         gatewayUrl: "https://api.eigna.ai",
         modelId: "media",
-        prompt: "Editorial portrait of Maya",
+        prompt: "Editorial portrait of Roman",
         size: "1024x1024",
         referenceImageB64: `data:image/png;base64,${VALID_PNG_B64}`,
         apiKey: "eigna_test_key",

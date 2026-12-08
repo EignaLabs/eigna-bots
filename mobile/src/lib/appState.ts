@@ -12,7 +12,7 @@ import {
   effectiveSpawnDecision,
   SpecialistModelCreationRequest,
   toggleSpawnProposalOverride,
-  TRAINING_METHOD_OWN_WEIGHTS,
+  TRAINING_METHOD_WSP,
 } from "./botSpawner";
 import {
   CloudVmView,
@@ -31,6 +31,8 @@ import {
   WorkspaceDevice,
 } from "./devices";
 import {
+  BUILTIN_BOT_VOICES,
+  type BotVoiceProfile,
   DEFAULT_EIGNA_GATEWAY_URL,
   DEFAULT_EIGNA_MODEL_ID,
   DEFAULT_REASONING_EFFORT,
@@ -47,6 +49,7 @@ import type { KeyValueStore } from "./storage";
 import type { ProviderIconVariant, ProviderId } from "./providerCatalog";
 import type { RoutineReading, RoutineSummary } from "./routines";
 import {
+  type BrandThemePalette,
   DEFAULT_UI_FONT,
   isUiFontFamily,
   type ThemeMode,
@@ -72,6 +75,9 @@ export type SettingsTab =
   | "general"
   | "devices"
   | "plugins"
+  | "vault"
+  | "theming"
+  | "voices"
   | "shared-vm"
   | "imports";
 
@@ -79,17 +85,19 @@ export const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = 
   { id: "general", label: "General" },
   { id: "devices", label: "Devices" },
   { id: "plugins", label: "Plugins" },
+  { id: "vault", label: "Vault" },
+  { id: "theming", label: "Theming" },
+  { id: "voices", label: "Voices" },
   { id: "shared-vm", label: "Shared VM" },
   { id: "imports", label: "Imports" },
 ];
 
 /**
- * Clean 2-item bottom drawer navigation matching desktop 1:1.
- * Bots & Groups live directly in the primary drawer roster above;
- * Plugins, Shared VM, and Imports live inside Settings.
+ * Clean bottom drawer navigation matching desktop 1:1.
+ * Bots & Groups live in the primary drawer roster above (with per-Bot / per-Group Routines
+ * inside each Bot or Group sheet); Plugins, Shared VM, and Imports live inside Settings.
  */
 export const DRAWER_NAV_ITEMS: ReadonlyArray<{ route: AppRoute; label: string }> = [
-  { route: "routines", label: "Routines" },
   { route: "models", label: "Models" },
 ];
 
@@ -400,6 +408,11 @@ export interface PluginApp {
   connected?: boolean;
   toolCount?: number;
   accountLabel?: string;
+  authSource?: "eigna_oauth" | "manual_token" | "manual_pkce" | string;
+  accessToken?: string | null;
+  refreshToken?: string | null;
+  expiresAtEpochSecs?: number | null;
+  scope?: string | null;
 }
 
 export interface HarnessItem {
@@ -490,7 +503,16 @@ export interface AppState {
   lastBotSyncAt: string | null;
   deletedBotIds: string[];
   deletedGroupIds: string[];
+  deletedRoutineIds: string[];
   cloudVmsByBotId: Record<string, CloudVmView>;
+  hideOrchestratorBot: boolean;
+  orgBrandTheme: BrandThemePalette | null;
+  orgThemeOrgId: string | null;
+  applyOrgBrandTheme: boolean;
+  botVoices: BotVoiceProfile[];
+  userVaultSecrets: Record<string, string>;
+  forgePresetModelId: string | null;
+  lastSeenFeatureModalVersion: string | null;
 }
 
 export function isWorkspaceUnlocked(
@@ -594,7 +616,16 @@ export function createInitialAppState(): AppState {
     lastBotSyncAt: null,
     deletedBotIds: [],
     deletedGroupIds: [],
+    deletedRoutineIds: [],
     cloudVmsByBotId: {},
+    hideOrchestratorBot: false,
+    orgBrandTheme: null,
+    orgThemeOrgId: null,
+    applyOrgBrandTheme: true,
+    botVoices: BUILTIN_BOT_VOICES.map((v) => ({ ...v })),
+    userVaultSecrets: {},
+    forgePresetModelId: null,
+    lastSeenFeatureModalVersion: null,
   };
 }
 
@@ -872,7 +903,7 @@ function labelForModelChoice(
       return m ? m.name : "Eigna Base";
     }
     case "markets_mcp":
-      return "Markets MCP";
+      return "Edel Markets MCP";
     case "harness":
       return choice.modelId ?? choice.label;
     case "eigna": {
@@ -1150,10 +1181,89 @@ export interface PersistedCoWorkerPref {
   reasoningEffort?: ReasoningEffort;
   speedTier?: SpeedTier;
   hostDeviceId?: string | null;
+  outfitId?: AvatarId;
+  customAvatarB64?: string | null;
+  voiceId?: string | null;
+  inheritHostSkills?: boolean;
 }
 
 const COWORKER_PREFS_KEY = "coworker_llm_prefs_v1";
 const UI_FONT_PREF_KEY = "ui_font_pref_v1";
+const HIDE_ORCHESTRATOR_PREF_KEY = "hide_orchestrator_bot_v1";
+const APPLY_ORG_BRAND_THEME_KEY = "apply_org_brand_theme_v1";
+const USER_VAULT_SECRETS_KEY = "user_vault_secrets_v1";
+const LAST_SEEN_FEATURE_MODAL_KEY = "last_seen_feature_modal_version_v1";
+
+export async function saveHideOrchestratorBot(
+  store: KeyValueStore,
+  hide: boolean
+): Promise<void> {
+  await store.setItem(HIDE_ORCHESTRATOR_PREF_KEY, hide ? "1" : "0");
+}
+
+export async function loadHideOrchestratorBot(
+  store: KeyValueStore
+): Promise<boolean> {
+  const raw = await store.getItem(HIDE_ORCHESTRATOR_PREF_KEY);
+  return raw === "1" || raw === "true";
+}
+
+export async function saveApplyOrgBrandTheme(
+  store: KeyValueStore,
+  apply: boolean
+): Promise<void> {
+  await store.setItem(APPLY_ORG_BRAND_THEME_KEY, apply ? "1" : "0");
+}
+
+export async function loadApplyOrgBrandTheme(
+  store: KeyValueStore
+): Promise<boolean> {
+  const raw = await store.getItem(APPLY_ORG_BRAND_THEME_KEY);
+  if (raw === null) return true;
+  return raw !== "0" && raw !== "false";
+}
+
+export async function saveUserVaultSecrets(
+  store: KeyValueStore,
+  secrets: Record<string, string>
+): Promise<void> {
+  await store.setItem(USER_VAULT_SECRETS_KEY, JSON.stringify(secrets));
+}
+
+export async function loadUserVaultSecrets(
+  store: KeyValueStore
+): Promise<Record<string, string>> {
+  const raw = await store.getItem(USER_VAULT_SECRETS_KEY);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "string" && k.trim()) {
+        out[k] = v;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export async function saveLastSeenFeatureModalVersion(
+  store: KeyValueStore,
+  version: string
+): Promise<void> {
+  await store.setItem(LAST_SEEN_FEATURE_MODAL_KEY, version.trim());
+}
+
+export async function loadLastSeenFeatureModalVersion(
+  store: KeyValueStore
+): Promise<string | null> {
+  const raw = await store.getItem(LAST_SEEN_FEATURE_MODAL_KEY);
+  const trimmed = raw?.trim() ?? "";
+  return trimmed.length > 0 ? trimmed : null;
+}
 
 export async function saveUiFontPreference(
   store: KeyValueStore,
@@ -1182,6 +1292,10 @@ export async function saveCoworkerPreferences(
       reasoningEffort: cw.reasoningEffort,
       speedTier: cw.speedTier ?? DEFAULT_SPEED_TIER,
       hostDeviceId: cw.hostDeviceId ?? null,
+      outfitId: cw.outfitId,
+      customAvatarB64: cw.customAvatarB64 ?? null,
+      voiceId: cw.voiceId ?? null,
+      inheritHostSkills: cw.inheritHostSkills ?? true,
     };
   }
   await store.setItem(COWORKER_PREFS_KEY, JSON.stringify(map));
@@ -1225,6 +1339,16 @@ export function applyCoworkerPreferences(
         speedTier,
         hostDeviceId:
           saved.hostDeviceId !== undefined ? saved.hostDeviceId : cw.hostDeviceId,
+        outfitId: saved.outfitId ?? cw.outfitId,
+        customAvatarB64:
+          saved.customAvatarB64 !== undefined
+            ? saved.customAvatarB64
+            : cw.customAvatarB64,
+        voiceId: saved.voiceId !== undefined ? saved.voiceId : cw.voiceId,
+        inheritHostSkills:
+          saved.inheritHostSkills !== undefined
+            ? saved.inheritHostSkills
+            : cw.inheritHostSkills,
       };
     }),
   };
@@ -1251,6 +1375,9 @@ export function createForgedCoworker(
     role: string;
     instructions: string;
     outfitId: AvatarId;
+    customAvatarB64?: string | null;
+    voiceId?: string | null;
+    inheritHostSkills?: boolean;
     modelChoice: CoWorkerModelChoice;
     hostDeviceId?: string | null;
   }
@@ -1263,6 +1390,8 @@ export function createForgedCoworker(
     `You are ${cleanName}, focused on ${cleanRole}. Be concise and direct.`;
   const summary =
     cleanPrompt.length <= 42 ? cleanPrompt : `${cleanRole} specialist.`;
+  const cleanCustomAvatar = input.customAvatarB64?.trim() || null;
+  const cleanVoiceId = input.voiceId?.trim() || DEFAULT_BOT_VOICE_ID;
 
   const coworker: CoWorker = {
     id,
@@ -1270,6 +1399,7 @@ export function createForgedCoworker(
     role: cleanRole,
     summary,
     outfitId: input.outfitId,
+    customAvatarB64: cleanCustomAvatar,
     systemPrompt: cleanPrompt,
     modelChoice: input.modelChoice,
     reasoningEffort: DEFAULT_REASONING_EFFORT,
@@ -1278,12 +1408,15 @@ export function createForgedCoworker(
     hostDeviceId: input.hostDeviceId ?? state.currentDevice.deviceId,
     isOrchestrator: false,
     pinned: true,
+    voiceId: cleanVoiceId,
+    inheritHostSkills: input.inheritHostSkills ?? true,
   };
 
   const nextCoworkers = [...state.coworkers, coworker];
   const withCw = refreshLocalDeviceBots({
     ...state,
     coworkers: nextCoworkers,
+    forgePresetModelId: null,
     statusBanner: `Created ${cleanName}.`,
   });
   return {
@@ -1337,7 +1470,7 @@ export function botPlacementDisplayLabel(
     }
     const isAwake = chip.state === "awake";
     return {
-      label: isAwake ? "Cloud VM · Awake" : "Cloud VM · Asleep",
+      label: isAwake ? "Eigna Cloud · Awake" : "Eigna Cloud · Asleep",
       online: isAwake,
       isCloudVm: true,
       cloudState: isAwake ? "awake" : "sleeping",
@@ -1778,7 +1911,7 @@ export function createBotFromSpawnProposal(
       suggestedKind: decision.suggestedKind,
       suggestedName: decision.suggestedName,
       modality: decision.modality,
-      trainingMethod: TRAINING_METHOD_OWN_WEIGHTS,
+      trainingMethod: TRAINING_METHOD_WSP,
       orgId: state.account?.orgId ?? "local-workspace",
     };
     note = `Created ${proposal.proposedName} and queued own-weight specialist model ${decision.suggestedName}.`;
@@ -2070,18 +2203,34 @@ export function ensureOrchestratorBot(state: AppState): AppState {
 export function updateCoworker(
   state: AppState,
   coworkerId: string,
-  patch: { name?: string; role?: string; systemPrompt?: string }
+  patch: {
+    name?: string;
+    role?: string;
+    systemPrompt?: string;
+    outfitId?: AvatarId;
+    customAvatarB64?: string | null;
+    voiceId?: string | null;
+    inheritHostSkills?: boolean;
+  }
 ): { nextState: AppState; changed: boolean; error: string | null } {
   const target = state.coworkers.find((c) => c.id === coworkerId);
   if (!target) {
     return { nextState: state, changed: false, error: "Bot not found." };
   }
   const immutable = isImmutableOrchestratorBot(target);
+  const hasOtherPatchFields =
+    patch.role !== undefined ||
+    patch.systemPrompt !== undefined ||
+    patch.outfitId !== undefined ||
+    patch.customAvatarB64 !== undefined ||
+    patch.voiceId !== undefined ||
+    patch.inheritHostSkills !== undefined;
+
   let nextName = target.name;
   if (patch.name !== undefined) {
     if (immutable) {
       nextName = ORCHESTRATOR_BOT_NAME;
-      if (patch.role === undefined && patch.systemPrompt === undefined) {
+      if (!hasOtherPatchFields && patch.name.trim() !== ORCHESTRATOR_BOT_NAME) {
         return {
           nextState: ensureOrchestratorBot(state),
           changed: false,
@@ -2100,10 +2249,29 @@ export function updateCoworker(
     patch.role !== undefined && patch.role.trim() ? patch.role.trim() : target.role;
   const nextPrompt =
     patch.systemPrompt !== undefined ? patch.systemPrompt : target.systemPrompt;
+  const nextOutfit = patch.outfitId ?? target.outfitId;
+  const nextCustomAvatar =
+    patch.customAvatarB64 !== undefined
+      ? patch.customAvatarB64?.trim() || null
+      : target.customAvatarB64 ?? null;
+  const nextVoiceId =
+    patch.voiceId !== undefined
+      ? patch.voiceId?.trim() || DEFAULT_BOT_VOICE_ID
+      : target.voiceId ?? DEFAULT_BOT_VOICE_ID;
+  const nextInheritHostSkills =
+    patch.inheritHostSkills !== undefined
+      ? patch.inheritHostSkills
+      : target.inheritHostSkills ?? true;
+
   const changed =
     nextName !== target.name ||
     nextRole !== target.role ||
-    nextPrompt !== target.systemPrompt;
+    nextPrompt !== target.systemPrompt ||
+    nextOutfit !== target.outfitId ||
+    nextCustomAvatar !== (target.customAvatarB64 ?? null) ||
+    nextVoiceId !== (target.voiceId ?? DEFAULT_BOT_VOICE_ID) ||
+    nextInheritHostSkills !== (target.inheritHostSkills ?? true);
+
   if (!changed) {
     return { nextState: state, changed: false, error: null };
   }
@@ -2112,12 +2280,61 @@ export function updateCoworker(
       ...state,
       coworkers: state.coworkers.map((c) =>
         c.id === coworkerId
-          ? { ...c, name: nextName, role: nextRole, systemPrompt: nextPrompt }
+          ? {
+              ...c,
+              name: nextName,
+              role: nextRole,
+              systemPrompt: nextPrompt,
+              outfitId: nextOutfit,
+              customAvatarB64: nextCustomAvatar,
+              voiceId: nextVoiceId,
+              inheritHostSkills: nextInheritHostSkills,
+            }
           : c
       ),
+      statusBanner: `Saved ${nextName}.`,
     },
     changed: true,
     error: null,
+  };
+}
+
+export function setHideOrchestratorBot(state: AppState, hide: boolean): AppState {
+  if (state.hideOrchestratorBot === hide) return state;
+  return {
+    ...state,
+    hideOrchestratorBot: hide,
+    statusBanner: hide
+      ? "Hid Orchestrator Bot from sidebar. Restore anytime from + menu or Settings."
+      : "Orchestrator Bot is visible in sidebar.",
+  };
+}
+
+export function visibleSidebarBots(state: AppState): CoWorker[] {
+  if (!state.hideOrchestratorBot) return state.coworkers;
+  return state.coworkers.filter((cw) => !isImmutableOrchestratorBot(cw));
+}
+
+/**
+ * Returns existing Bots bound directly to `modelId` (used by Models -> Create Bot / Open Bot).
+ */
+export function botsUsingModel(state: AppState, modelId: string): CoWorker[] {
+  const clean = modelId.trim();
+  if (!clean) return [];
+  return state.coworkers.filter(
+    (cw) => cw.modelChoice.kind === "eigna" && cw.modelChoice.modelId === clean
+  );
+}
+
+/**
+ * Clears any loaded organization brand theme immediately (e.g. on org switch or sign-out)
+ * so colors never bleed across organizations.
+ */
+export function clearOrgBrandTheme(state: AppState): AppState {
+  return {
+    ...state,
+    orgBrandTheme: null,
+    orgThemeOrgId: null,
   };
 }
 

@@ -1,5 +1,6 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
+  ActivityIndicator,
   Platform,
   Pressable,
   ScrollView,
@@ -9,6 +10,7 @@ import {
   View,
 } from "react-native";
 import { HarnessBrandIcon } from "../components/HarnessBrandIcon";
+import { VaultSecretsEditor } from "../components/VaultSecretsEditor";
 import {
   AppState,
   botDevicePlacement,
@@ -42,23 +44,49 @@ import {
   ProviderId,
 } from "../lib/providerCatalog";
 import {
+  BrandThemePalette,
+  EIGNA_DEFAULT_BRAND_PALETTE,
   FONTS,
   fontSetForFamily,
+  paletteForModeAndBrand,
+  parseHexRgb,
   RADII,
   ThemeMode,
   UI_FONT_OPTIONS,
   UiFontFamily,
   uiFontOptionFor,
+  validateBrandThemePalette,
+  wcagContrastRatio,
 } from "../theme/tokens";
 import { useTheme } from "../theme/ThemeContext";
+import { VoicePlaybackPhase } from "../lib/voicePlayback";
 import { PluginsScreen } from "./PluginsScreen";
 import { SharedVmScreen } from "./SharedVmScreen";
 
 interface SettingsScreenProps {
   state: AppState;
+  appVersion: string;
   onSelectTab: (tab: SettingsTab) => void;
   onSetTheme: (mode: ThemeMode) => void;
   onSetUiFont: (font: UiFontFamily) => void;
+  onToggleHideOrchestratorBot: (hide: boolean) => void;
+  onToggleApplyOrgBrandTheme: (apply: boolean) => void;
+  onSaveOrgBrandTheme: (palette: BrandThemePalette) => Promise<void>;
+  onResetOrgBrandTheme: () => Promise<void>;
+  onRefreshOrgBrandTheme: () => Promise<void>;
+  onRefreshVoices: () => Promise<void>;
+  onCloneVoice: (params: {
+    name: string;
+    audioB64: string;
+    refText?: string;
+  }) => Promise<void>;
+  voicePreviewPhaseFor: (voiceId: string) => VoicePlaybackPhase;
+  onPreviewVoice: (voiceId: string) => void;
+  onSaveVaultSecret: (key: string, value: string) => Promise<void>;
+  onDeleteVaultSecret: (key: string) => Promise<void>;
+  onSyncVaultToAllCloudVms: () => Promise<void>;
+  onOpenChangelog: () => void;
+  onOpenWhatsNew?: () => void;
   onToggleAutoRouter: () => void;
   onToggleLearnExternal: () => void;
   onSyncLearningBucket: () => void;
@@ -77,6 +105,9 @@ interface SettingsScreenProps {
   onSignOut: () => void;
   onExportBackup: () => void;
   onTogglePlugin: (slug: string) => void;
+  onConnectPluginOAuth?: (slug: string) => Promise<void>;
+  onConnectPluginManual?: (slug: string, manualValue: string) => Promise<void>;
+  onDisconnectPlugin?: (slug: string) => void;
   onSetPluginCategoryFilter: (cat: string) => void;
   onLoadMorePlugins: () => void;
   onTestMarketsMcp: (url: string) => void;
@@ -96,9 +127,24 @@ interface SettingsScreenProps {
  */
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   state,
+  appVersion,
   onSelectTab,
   onSetTheme,
   onSetUiFont,
+  onToggleHideOrchestratorBot,
+  onToggleApplyOrgBrandTheme,
+  onSaveOrgBrandTheme,
+  onResetOrgBrandTheme,
+  onRefreshOrgBrandTheme,
+  onRefreshVoices,
+  onCloneVoice,
+  voicePreviewPhaseFor,
+  onPreviewVoice,
+  onSaveVaultSecret,
+  onDeleteVaultSecret,
+  onSyncVaultToAllCloudVms,
+  onOpenChangelog,
+  onOpenWhatsNew,
   onToggleAutoRouter,
   onToggleLearnExternal,
   onSyncLearningBucket,
@@ -113,6 +159,9 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onSignOut,
   onExportBackup,
   onTogglePlugin,
+  onConnectPluginOAuth,
+  onConnectPluginManual,
+  onDisconnectPlugin,
   onSetPluginCategoryFilter,
   onLoadMorePlugins,
   onTestMarketsMcp,
@@ -134,6 +183,130 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [providerApiKey, setProviderApiKey] = useState("");
   const [providerBaseUrl, setProviderBaseUrl] = useState("");
   const selectedProvider = getProviderSpec(selectedProviderId);
+
+  const [themePrimary, setThemePrimary] = useState(
+    state.orgBrandTheme?.primary ?? EIGNA_DEFAULT_BRAND_PALETTE.primary
+  );
+  const [themeAccent, setThemeAccent] = useState(
+    state.orgBrandTheme?.accent ?? EIGNA_DEFAULT_BRAND_PALETTE.accent
+  );
+  const [themeBg, setThemeBg] = useState(
+    state.orgBrandTheme?.bg ?? EIGNA_DEFAULT_BRAND_PALETTE.bg
+  );
+  const [themeBusy, setThemeBusy] = useState(false);
+  const [themeError, setThemeError] = useState<string | null>(null);
+
+  const [vaultSyncing, setVaultSyncing] = useState(false);
+
+  const [voicesRefreshing, setVoicesRefreshing] = useState(false);
+  const [cloneName, setCloneName] = useState("");
+  const [cloneRefText, setCloneRefText] = useState("");
+  const [cloneAudioB64, setCloneAudioB64] = useState("");
+  const [cloneAudioLabel, setCloneAudioLabel] = useState<string | null>(null);
+  const [cloneSubmitting, setCloneSubmitting] = useState(false);
+  const [cloneError, setCloneError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const src = state.orgBrandTheme ?? EIGNA_DEFAULT_BRAND_PALETTE;
+    setThemePrimary(src.primary);
+    setThemeAccent(src.accent);
+    setThemeBg(src.bg);
+    setThemeError(null);
+  }, [state.orgBrandTheme, state.account?.orgId]);
+
+  const handlePickVoiceAudioFile = () => {
+    if (typeof document === "undefined" || typeof FileReader === "undefined") {
+      setCloneError(
+        "Paste a base64 WAV or MP3 clip below on native devices, or pick a file on web."
+      );
+      return;
+    }
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = "audio/*";
+    input.onchange = () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string") {
+          setCloneAudioB64(reader.result);
+          setCloneAudioLabel(`${file.name} (${Math.max(1, Math.round(file.size / 1024))} KB)`);
+          setCloneError(null);
+        }
+      };
+      reader.readAsDataURL(file);
+    };
+    input.click();
+  };
+
+  const handleSubmitCloneVoice = async () => {
+    if (cloneSubmitting) return;
+    if (!cloneName.trim()) {
+      setCloneError("Enter a voice name before cloning.");
+      return;
+    }
+    if (!cloneAudioB64.trim()) {
+      setCloneError("Select or paste a 6 to 15 second voice audio sample.");
+      return;
+    }
+    setCloneSubmitting(true);
+    setCloneError(null);
+    try {
+      await onCloneVoice({
+        name: cloneName.trim(),
+        audioB64: cloneAudioB64.trim(),
+        refText: cloneRefText.trim() || undefined,
+      });
+      setCloneName("");
+      setCloneRefText("");
+      setCloneAudioB64("");
+      setCloneAudioLabel(null);
+    } catch (err) {
+      setCloneError(
+        err instanceof Error ? err.message : "Could not clone voice."
+      );
+    } finally {
+      setCloneSubmitting(false);
+    }
+  };
+
+  const handleSaveTheme = async () => {
+    const check = validateBrandThemePalette({
+      primary: themePrimary,
+      accent: themeAccent,
+      bg: themeBg,
+    });
+    if (!check.ok) {
+      setThemeError(check.error);
+      return;
+    }
+    setThemeBusy(true);
+    setThemeError(null);
+    try {
+      await onSaveOrgBrandTheme(check.value);
+    } catch (err) {
+      setThemeError(
+        err instanceof Error ? err.message : "Could not save organization theme."
+      );
+    } finally {
+      setThemeBusy(false);
+    }
+  };
+
+  const handleResetTheme = async () => {
+    setThemeBusy(true);
+    setThemeError(null);
+    try {
+      await onResetOrgBrandTheme();
+    } catch (err) {
+      setThemeError(
+        err instanceof Error ? err.message : "Could not reset theme."
+      );
+    } finally {
+      setThemeBusy(false);
+    }
+  };
 
   const handleSelectProvider = (id: ProviderId) => {
     const spec = getProviderSpec(id);
@@ -797,6 +970,110 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 );
               })}
             </View>
+
+            <View
+              style={[
+                styles.fontSectionDivider,
+                { backgroundColor: theme.hairlineSubtle },
+              ]}
+            />
+
+            <View
+              style={[
+                styles.toggleCard,
+                { backgroundColor: theme.sunk, borderColor: theme.line },
+              ]}
+            >
+              <View style={styles.toggleCopy}>
+                <Text style={[styles.toggleTitle, { color: theme.ink }]}>
+                  Show Orchestrator Bot in sidebar
+                </Text>
+                <Text style={[styles.toggleSub, { color: theme.soft }]}>
+                  Orchestrator Bot cannot be deleted, but you can hide or
+                  restore it in the sidebar anytime.
+                </Text>
+              </View>
+              <Pressable
+                accessibilityRole="switch"
+                accessibilityState={{ checked: !state.hideOrchestratorBot }}
+                onPress={() =>
+                  onToggleHideOrchestratorBot(!state.hideOrchestratorBot)
+                }
+                style={[
+                  styles.smallPill,
+                  {
+                    backgroundColor: !state.hideOrchestratorBot
+                      ? theme.okBg
+                      : theme.surface,
+                    borderColor: !state.hideOrchestratorBot
+                      ? theme.okInk
+                      : theme.lineStrong,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.smallPillText,
+                    {
+                      color: !state.hideOrchestratorBot
+                        ? theme.okInk
+                        : theme.ink,
+                    },
+                  ]}
+                >
+                  {!state.hideOrchestratorBot ? "Visible" : "Hidden"}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+
+          {/* Release version & changelog card */}
+          <View
+            style={[
+              styles.card,
+              { backgroundColor: theme.surface, borderColor: theme.line },
+            ]}
+          >
+            <View style={styles.cardHeader}>
+              <Text style={[styles.cardTitle, { color: theme.ink }]}>
+                Eigna Bots v{appVersion}
+              </Text>
+              <View style={[styles.pillBadge, { backgroundColor: theme.sunk }]}>
+                <Text style={[styles.pillBadgeText, { color: theme.soft }]}>
+                  Mobile
+                </Text>
+              </View>
+            </View>
+            <View style={styles.rowActions}>
+              <Pressable
+                accessibilityRole="button"
+                onPress={onOpenChangelog}
+                style={[
+                  styles.secondaryPill,
+                  {
+                    backgroundColor: theme.surface2,
+                    borderColor: theme.lineStrong,
+                  },
+                ]}
+              >
+                <Text style={[styles.secondaryPillText, { color: theme.ink }]}>
+                  Release changelog
+                </Text>
+              </Pressable>
+              {onOpenWhatsNew ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={onOpenWhatsNew}
+                  style={[styles.primaryPill, { backgroundColor: theme.accent }]}
+                >
+                  <Text
+                    style={[styles.primaryPillText, { color: theme.accentInk }]}
+                  >
+                    What's new
+                  </Text>
+                </Pressable>
+              ) : null}
+            </View>
           </View>
 
           {/* Harnesses section with Zed / OpenBot-style rounded bordered brand tiles */}
@@ -1122,7 +1399,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 value={`${EIGNA_PROTOCOL_HEADER}: ${EIGNA_PROTOCOL_VERSION}`}
               />
               <SpecRow label="Vault URI" value={buildLocalVaultUri()} />
-              <SpecRow label="Auth" value="PKCE S256 · Workspace Approval" />
+              <SpecRow label="Auth" value="PKCE S256 · HQ Whitelist" />
               <SpecRow
                 label="Offline receipt"
                 value={
@@ -1545,10 +1822,721 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
           state={state}
           embedded
           onTogglePlugin={onTogglePlugin}
+          onConnectPluginOAuth={onConnectPluginOAuth}
+          onConnectPluginManual={onConnectPluginManual}
+          onDisconnectPlugin={onDisconnectPlugin}
           onSetCategoryFilter={onSetPluginCategoryFilter}
           onLoadMore={onLoadMorePlugins}
           onTestMarketsMcp={onTestMarketsMcp}
         />
+      ) : null}
+
+      {state.settingsTab === "vault" ? (
+        <View
+          style={[
+            styles.card,
+            { backgroundColor: theme.surface, borderColor: theme.line },
+          ]}
+        >
+          <View style={styles.cardHeader}>
+            <Text style={[styles.cardTitle, { color: theme.ink }]}>
+              Per-User Vault
+            </Text>
+            <View style={[styles.pillBadge, { backgroundColor: theme.okBg }]}>
+              <Text style={[styles.pillBadgeText, { color: theme.okInk }]}>
+                {Object.keys(state.userVaultSecrets).length} secrets
+              </Text>
+            </View>
+          </View>
+          <Text style={[styles.toggleSub, { color: theme.soft }]}>
+            Reusable credentials are masked by default, stored in encrypted
+            device storage, and synced into your Cloud microVMs via
+            /run/eigna-vault.env.
+          </Text>
+          <VaultSecretsEditor
+            secrets={state.userVaultSecrets}
+            syncing={vaultSyncing}
+            syncLabel="Sync to Eigna Cloud"
+            onSaveSecret={onSaveVaultSecret}
+            onDeleteSecret={onDeleteVaultSecret}
+            onSyncSecrets={async () => {
+              setVaultSyncing(true);
+              try {
+                await onSyncVaultToAllCloudVms();
+              } finally {
+                setVaultSyncing(false);
+              }
+            }}
+          />
+        </View>
+      ) : null}
+
+      {state.settingsTab === "theming" ? (() => {
+        const draftCheck = validateBrandThemePalette({
+          primary: themePrimary,
+          accent: themeAccent,
+          bg: themeBg,
+        });
+        const previewBrand = draftCheck.ok
+          ? draftCheck.value
+          : state.orgBrandTheme ?? EIGNA_DEFAULT_BRAND_PALETTE;
+        const previewPalette = paletteForModeAndBrand(
+          state.themeMode,
+          state.applyOrgBrandTheme ? previewBrand : null
+        );
+        const ctaBgRgb = parseHexRgb(previewPalette.accent);
+        const ctaInkRgb = parseHexRgb(previewPalette.accentInk);
+        const ctaContrast =
+          ctaBgRgb && ctaInkRgb ? wcagContrastRatio(ctaBgRgb, ctaInkRgb) : 21;
+        const hasOrgTheme = Boolean(state.orgBrandTheme);
+
+        return (
+          <View
+            style={[
+              styles.card,
+              { backgroundColor: theme.surface, borderColor: theme.line },
+            ]}
+          >
+            <View style={styles.cardHeader}>
+              <Text style={[styles.cardTitle, { color: theme.ink }]}>
+                Organization Theming
+              </Text>
+              <View
+                style={[
+                  styles.pillBadge,
+                  { backgroundColor: hasOrgTheme ? theme.infoBg : theme.sunk },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.pillBadgeText,
+                    { color: hasOrgTheme ? theme.infoInk : theme.soft },
+                  ]}
+                >
+                  {hasOrgTheme
+                    ? `${state.account?.orgName ?? "Org"} · Brand`
+                    : "Default Interference"}
+                </Text>
+              </View>
+            </View>
+
+            <View
+              style={[
+                styles.toggleCard,
+                { backgroundColor: theme.sunk, borderColor: theme.line },
+              ]}
+            >
+              <View style={styles.toggleCopy}>
+                <Text style={[styles.toggleTitle, { color: theme.ink }]}>
+                  Mode
+                </Text>
+                <Text style={[styles.toggleSub, { color: theme.soft }]}>
+                  Switch between Light and Dark brand surfaces.
+                </Text>
+              </View>
+              <View style={styles.appearancePills}>
+                {(["light", "dark"] as const).map((m) => {
+                  const active = state.themeMode === m;
+                  return (
+                    <Pressable
+                      key={m}
+                      onPress={() => onSetTheme(m)}
+                      style={[
+                        styles.smallPill,
+                        {
+                          backgroundColor: active ? theme.accent : theme.surface,
+                          borderColor: active ? theme.accent : theme.lineStrong,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.smallPillText,
+                          { color: active ? theme.accentInk : theme.ink },
+                        ]}
+                      >
+                        {m === "light" ? "Light" : "Dark"}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View
+              style={[
+                styles.toggleCard,
+                { backgroundColor: theme.sunk, borderColor: theme.line },
+              ]}
+            >
+              <View style={styles.toggleCopy}>
+                <Text style={[styles.toggleTitle, { color: theme.ink }]}>
+                  Apply company brand theme
+                </Text>
+                <Text style={[styles.toggleSub, { color: theme.soft }]}>
+                  Automatically load your active organization colors from
+                  app.eigna.ai with WCAG AA contrast.
+                </Text>
+              </View>
+              <Pressable
+                accessibilityRole="switch"
+                accessibilityState={{ checked: state.applyOrgBrandTheme }}
+                onPress={() =>
+                  onToggleApplyOrgBrandTheme(!state.applyOrgBrandTheme)
+                }
+                style={[
+                  styles.smallPill,
+                  {
+                    backgroundColor: state.applyOrgBrandTheme
+                      ? theme.okBg
+                      : theme.surface,
+                    borderColor: state.applyOrgBrandTheme
+                      ? theme.okInk
+                      : theme.lineStrong,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.smallPillText,
+                    {
+                      color: state.applyOrgBrandTheme ? theme.okInk : theme.ink,
+                    },
+                  ]}
+                >
+                  {state.applyOrgBrandTheme ? "ON" : "OFF"}
+                </Text>
+              </Pressable>
+            </View>
+
+            {/* Live 3-color swatches + WCAG AA badge + mini preview card */}
+            <View style={styles.swatchRow}>
+              {[
+                { label: "Primary", hex: previewBrand.primary },
+                { label: "Accent", hex: previewBrand.accent },
+                { label: "Background", hex: previewBrand.bg },
+              ].map((sw) => (
+                <View
+                  key={sw.label}
+                  style={[
+                    styles.swatchChip,
+                    { backgroundColor: theme.sunk, borderColor: theme.line },
+                  ]}
+                >
+                  <View
+                    style={[
+                      styles.swatchDot,
+                      {
+                        backgroundColor: sw.hex,
+                        borderColor: theme.lineStrong,
+                      },
+                    ]}
+                  />
+                  <View style={styles.swatchCopy}>
+                    <Text style={[styles.swatchLabel, { color: theme.muted }]}>
+                      {sw.label}
+                    </Text>
+                    <Text style={[styles.swatchHex, { color: theme.ink }]}>
+                      {sw.hex}
+                    </Text>
+                  </View>
+                </View>
+              ))}
+            </View>
+
+            <View
+              style={[
+                styles.brandPreviewCard,
+                {
+                  backgroundColor: previewPalette.canvas,
+                  borderColor: previewPalette.lineStrong,
+                },
+              ]}
+            >
+              <View style={styles.cardHeader}>
+                <Text
+                  style={[styles.brandPreviewTitle, { color: previewPalette.ink }]}
+                >
+                  {state.account?.orgName ?? "Workspace"} preview
+                </Text>
+                <View
+                  style={[
+                    styles.pillBadge,
+                    { backgroundColor: previewPalette.infoBg },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.pillBadgeText,
+                      { color: previewPalette.infoInk },
+                    ]}
+                  >
+                    WCAG AA {ctaContrast.toFixed(1)}:1
+                  </Text>
+                </View>
+              </View>
+              <View
+                style={[
+                  styles.brandPreviewInner,
+                  {
+                    backgroundColor: previewPalette.surface,
+                    borderColor: previewPalette.line,
+                  },
+                ]}
+              >
+                <Text
+                  style={[styles.toggleSub, { color: previewPalette.soft }]}
+                >
+                  Live derived {state.themeMode} surfaces and accessible action
+                  button.
+                </Text>
+                <View
+                  style={[
+                    styles.previewCtaBadge,
+                    { backgroundColor: previewPalette.accent },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.smallPillText,
+                      { color: previewPalette.accentInk },
+                    ]}
+                  >
+                    Primary action
+                  </Text>
+                </View>
+              </View>
+            </View>
+
+            {/* Editable hex inputs */}
+            <View style={styles.hexGrid}>
+              <View style={styles.hexField}>
+                <Text style={[styles.fieldLabel, { color: theme.soft }]}>
+                  Primary
+                </Text>
+                <TextInput
+                  value={themePrimary}
+                  onChangeText={(txt) => {
+                    setThemePrimary(txt);
+                    setThemeError(null);
+                  }}
+                  placeholder="#041914"
+                  placeholderTextColor={theme.muted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[
+                    styles.input,
+                    {
+                      backgroundColor: theme.canvas,
+                      borderColor: theme.lineStrong,
+                      color: theme.ink,
+                    },
+                  ]}
+                />
+              </View>
+              <View style={styles.hexField}>
+                <Text style={[styles.fieldLabel, { color: theme.soft }]}>
+                  Accent
+                </Text>
+                <TextInput
+                  value={themeAccent}
+                  onChangeText={(txt) => {
+                    setThemeAccent(txt);
+                    setThemeError(null);
+                  }}
+                  placeholder="#a8fad1"
+                  placeholderTextColor={theme.muted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[
+                    styles.input,
+                    {
+                      backgroundColor: theme.canvas,
+                      borderColor: theme.lineStrong,
+                      color: theme.ink,
+                    },
+                  ]}
+                />
+              </View>
+              <View style={styles.hexField}>
+                <Text style={[styles.fieldLabel, { color: theme.soft }]}>
+                  Background
+                </Text>
+                <TextInput
+                  value={themeBg}
+                  onChangeText={(txt) => {
+                    setThemeBg(txt);
+                    setThemeError(null);
+                  }}
+                  placeholder="#ffffff"
+                  placeholderTextColor={theme.muted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[
+                    styles.input,
+                    {
+                      backgroundColor: theme.canvas,
+                      borderColor: theme.lineStrong,
+                      color: theme.ink,
+                    },
+                  ]}
+                />
+              </View>
+            </View>
+
+            {themeError ? (
+              <View style={[styles.errorBanner, { backgroundColor: theme.dangerBg }]}>
+                <Text style={[styles.toggleSub, { color: theme.dangerInk }]}>
+                  {themeError}
+                </Text>
+              </View>
+            ) : null}
+
+            <View style={styles.rowActionsWrap}>
+              <Pressable
+                accessibilityRole="button"
+                disabled={themeBusy}
+                onPress={() => {
+                  void handleSaveTheme();
+                }}
+                style={[
+                  styles.primaryPill,
+                  { backgroundColor: theme.accent, opacity: themeBusy ? 0.6 : 1 },
+                ]}
+              >
+                <Text
+                  style={[styles.primaryPillText, { color: theme.accentInk }]}
+                >
+                  {themeBusy ? "Saving..." : "Save theme"}
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                disabled={themeBusy}
+                onPress={() => {
+                  void handleResetTheme();
+                }}
+                style={[
+                  styles.secondaryPill,
+                  {
+                    backgroundColor: theme.surface2,
+                    borderColor: theme.lineStrong,
+                  },
+                ]}
+              >
+                <Text style={[styles.secondaryPillText, { color: theme.ink }]}>
+                  Reset to default
+                </Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                disabled={themeBusy}
+                onPress={() => {
+                  void onRefreshOrgBrandTheme();
+                }}
+                style={[
+                  styles.secondaryPill,
+                  {
+                    backgroundColor: theme.surface2,
+                    borderColor: theme.lineStrong,
+                  },
+                ]}
+              >
+                <Text style={[styles.secondaryPillText, { color: theme.soft }]}>
+                  Sync
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        );
+      })() : null}
+
+      {state.settingsTab === "voices" ? (
+        <>
+          <View
+            style={[
+              styles.card,
+              { backgroundColor: theme.surface, borderColor: theme.line },
+            ]}
+          >
+            <View style={styles.cardHeader}>
+              <Text style={[styles.cardTitle, { color: theme.ink }]}>
+                Bot Voices
+              </Text>
+              <Pressable
+                accessibilityRole="button"
+                disabled={voicesRefreshing}
+                onPress={async () => {
+                  setVoicesRefreshing(true);
+                  try {
+                    await onRefreshVoices();
+                  } finally {
+                    setVoicesRefreshing(false);
+                  }
+                }}
+                style={[
+                  styles.smallPill,
+                  {
+                    backgroundColor: theme.surface2,
+                    borderColor: theme.lineStrong,
+                  },
+                ]}
+              >
+                <Text style={[styles.smallPillText, { color: theme.ink }]}>
+                  {voicesRefreshing ? "Refreshing..." : "Refresh"}
+                </Text>
+              </Pressable>
+            </View>
+            <Text style={[styles.toggleSub, { color: theme.soft }]}>
+              Assign Aria, Atlas, or an organization cloned voice permanently to
+              any Bot for live Duplex Voice replies.
+            </Text>
+
+            <View style={styles.list}>
+              {state.botVoices.map((voice) => {
+                const phase = voicePreviewPhaseFor(voice.id);
+                return (
+                  <View
+                    key={voice.id}
+                    style={[
+                      styles.voiceRow,
+                      { backgroundColor: theme.sunk, borderColor: theme.line },
+                    ]}
+                  >
+                    <View style={styles.toggleCopy}>
+                      <View style={styles.voiceNameRow}>
+                        <Text style={[styles.toggleTitle, { color: theme.ink }]}>
+                          {voice.name}
+                        </Text>
+                        <View
+                          style={[
+                            styles.pillBadge,
+                            {
+                              backgroundColor:
+                                voice.origin === "cloned"
+                                  ? theme.infoBg
+                                  : theme.surface,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.pillBadgeText,
+                              {
+                                color:
+                                  voice.origin === "cloned"
+                                    ? theme.infoInk
+                                    : theme.muted,
+                              },
+                            ]}
+                          >
+                            {voice.origin === "cloned" ? "Cloned" : "Built-in"}
+                          </Text>
+                        </View>
+                      </View>
+                      <Text style={[styles.toggleSub, { color: theme.muted }]}>
+                        {voice.description} · {voice.language}
+                      </Text>
+                    </View>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => onPreviewVoice(voice.id)}
+                      style={[
+                        styles.smallPill,
+                        {
+                          backgroundColor:
+                            phase === "playing"
+                              ? theme.okBg
+                              : phase === "loading"
+                                ? theme.surface2
+                                : theme.accent,
+                          borderColor:
+                            phase === "playing"
+                              ? theme.okInk
+                              : phase === "loading"
+                                ? theme.lineStrong
+                                : theme.accent,
+                        },
+                      ]}
+                    >
+                      {phase === "loading" ? (
+                        <View style={styles.voiceLoadRow}>
+                          <ActivityIndicator size="small" color={theme.ink} />
+                          <Text
+                            style={[styles.smallPillText, { color: theme.ink }]}
+                          >
+                            Loading...
+                          </Text>
+                        </View>
+                      ) : (
+                        <Text
+                          style={[
+                            styles.smallPillText,
+                            {
+                              color:
+                                phase === "playing"
+                                  ? theme.okInk
+                                  : theme.accentInk,
+                            },
+                          ]}
+                        >
+                          {phase === "playing" ? "Stop" : "Preview"}
+                        </Text>
+                      )}
+                    </Pressable>
+                  </View>
+                );
+              })}
+            </View>
+          </View>
+
+          <View
+            style={[
+              styles.card,
+              { backgroundColor: theme.surface, borderColor: theme.line },
+            ]}
+          >
+            <Text style={[styles.cardTitle, { color: theme.ink }]}>
+              Clone your voice
+            </Text>
+            <Text style={[styles.toggleSub, { color: theme.soft }]}>
+              Upload a clean 6 to 15 second sample to register a private voice
+              for your workspace Bots.
+            </Text>
+
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: theme.soft }]}>
+                Voice name
+              </Text>
+              <TextInput
+                value={cloneName}
+                onChangeText={(txt) => {
+                  setCloneName(txt);
+                  setCloneError(null);
+                }}
+                placeholder="e.g. Studio Lead"
+                placeholderTextColor={theme.muted}
+                style={[
+                  styles.input,
+                  {
+                    backgroundColor: theme.canvas,
+                    borderColor: theme.lineStrong,
+                    color: theme.ink,
+                  },
+                ]}
+              />
+            </View>
+
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: theme.soft }]}>
+                Reference transcript (optional)
+              </Text>
+              <TextInput
+                value={cloneRefText}
+                onChangeText={setCloneRefText}
+                placeholder="Exact words spoken in your audio sample"
+                placeholderTextColor={theme.muted}
+                style={[
+                  styles.input,
+                  {
+                    backgroundColor: theme.canvas,
+                    borderColor: theme.lineStrong,
+                    color: theme.ink,
+                  },
+                ]}
+              />
+            </View>
+
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: theme.soft }]}>
+                Audio sample
+              </Text>
+              <View style={styles.rowActionsWrap}>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={handlePickVoiceAudioFile}
+                  style={[
+                    styles.secondaryPill,
+                    {
+                      backgroundColor: theme.surface2,
+                      borderColor: theme.lineStrong,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.secondaryPillText, { color: theme.ink }]}>
+                    {cloneAudioLabel ? "Change audio file" : "Choose audio file"}
+                  </Text>
+                </Pressable>
+                {cloneAudioLabel ? (
+                  <Text style={[styles.toggleSub, { color: theme.okInk }]}>
+                    {cloneAudioLabel}
+                  </Text>
+                ) : null}
+              </View>
+              {!cloneAudioLabel ? (
+                <TextInput
+                  value={cloneAudioB64}
+                  onChangeText={(txt) => {
+                    setCloneAudioB64(txt);
+                    setCloneError(null);
+                  }}
+                  placeholder="Or paste base64 audio (WAV/MP3/M4A)"
+                  placeholderTextColor={theme.muted}
+                  autoCapitalize="none"
+                  autoCorrect={false}
+                  style={[
+                    styles.input,
+                    {
+                      backgroundColor: theme.canvas,
+                      borderColor: theme.line,
+                      color: theme.ink,
+                    },
+                  ]}
+                />
+              ) : null}
+            </View>
+
+            {cloneError ? (
+              <View style={[styles.errorBanner, { backgroundColor: theme.dangerBg }]}>
+                <Text style={[styles.toggleSub, { color: theme.dangerInk }]}>
+                  {cloneError}
+                </Text>
+              </View>
+            ) : null}
+
+            <Pressable
+              accessibilityRole="button"
+              disabled={cloneSubmitting}
+              onPress={() => {
+                void handleSubmitCloneVoice();
+              }}
+              style={[
+                styles.primaryPill,
+                {
+                  backgroundColor: theme.accent,
+                  opacity: cloneSubmitting ? 0.6 : 1,
+                },
+              ]}
+            >
+              {cloneSubmitting ? (
+                <View style={styles.voiceLoadRow}>
+                  <ActivityIndicator size="small" color={theme.accentInk} />
+                  <Text
+                    style={[styles.primaryPillText, { color: theme.accentInk }]}
+                  >
+                    Cloning voice...
+                  </Text>
+                </View>
+              ) : (
+                <Text
+                  style={[styles.primaryPillText, { color: theme.accentInk }]}
+                >
+                  Clone voice
+                </Text>
+              )}
+            </Pressable>
+          </View>
+        </>
       ) : null}
 
       {state.settingsTab === "shared-vm" ? (
@@ -1985,5 +2973,103 @@ const styles = StyleSheet.create({
     flexWrap: "wrap",
     alignItems: "center",
     gap: 8,
+  },
+  swatchRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  swatchChip: {
+    flex: 1,
+    minWidth: 100,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: RADII.md,
+    borderWidth: 1,
+  },
+  swatchDot: {
+    width: 22,
+    height: 22,
+    borderRadius: 6,
+    borderWidth: 1,
+  },
+  swatchCopy: {
+    flex: 1,
+    minWidth: 0,
+  },
+  swatchLabel: {
+    fontFamily: FONTS.regular,
+    fontSize: 10.5,
+  },
+  swatchHex: {
+    fontFamily: FONTS.semibold,
+    fontSize: 11.5,
+  },
+  brandPreviewCard: {
+    borderRadius: RADII.md,
+    borderWidth: 1,
+    padding: 12,
+    gap: 9,
+  },
+  brandPreviewTitle: {
+    fontFamily: FONTS.semibold,
+    fontSize: 13.5,
+  },
+  brandPreviewInner: {
+    borderRadius: RADII.sm,
+    borderWidth: 1,
+    padding: 10,
+    gap: 8,
+  },
+  previewCtaBadge: {
+    alignSelf: "flex-start",
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 999,
+  },
+  hexGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  hexField: {
+    flex: 1,
+    minWidth: 104,
+    gap: 5,
+  },
+  rowActionsWrap: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    alignItems: "center",
+    gap: 8,
+  },
+  errorBanner: {
+    borderRadius: RADII.sm,
+    paddingHorizontal: 11,
+    paddingVertical: 8,
+  },
+  voiceRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: RADII.md,
+    borderWidth: 1,
+  },
+  voiceNameRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexWrap: "wrap",
+    gap: 6,
+  },
+  voiceLoadRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
   },
 });

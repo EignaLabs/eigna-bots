@@ -24,9 +24,9 @@ describe("Cross-Harness Auto-Learning Capture (collector -> Bucket -> v(n+1))", 
       targetEignaModelId: "acme-coding",
       sourceHarness: "External Code Harness",
       rawPrompt:
-        "Fix deploy in /Users/alice/projects/acme/.env with ghp_1234567890abcdefghij1234 and alice@acme.io",
+        "Fix deploy in /Users/omar/projects/acme/.env with ghp_1234567890abcdefghij1234 and omar@acme.io",
       rawResponse:
-        "Updated /Users/alice/projects/acme/deploy.sh with Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U and password=supersecretvalue123",
+        "Updated /Users/omar/projects/acme/deploy.sh with Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U and password=supersecretvalue123",
       messageId: "conv-1:m-42",
     });
 
@@ -40,11 +40,11 @@ describe("Cross-Harness Auto-Learning Capture (collector -> Bucket -> v(n+1))", 
     expect(obs!.redactionCount).toBeGreaterThanOrEqual(5);
 
     expect(obs!.scrubbedPrompt).not.toContain("ghp_1234567890");
-    expect(obs!.scrubbedPrompt).not.toContain("alice@acme.io");
-    expect(obs!.scrubbedPrompt).not.toContain("/Users/alice/projects");
+    expect(obs!.scrubbedPrompt).not.toContain("omar@acme.io");
+    expect(obs!.scrubbedPrompt).not.toContain("/Users/omar/projects");
     expect(obs!.scrubbedResponse).not.toContain("eyJhbGci");
     expect(obs!.scrubbedResponse).not.toContain("supersecretvalue123");
-    expect(obs!.scrubbedResponse).not.toContain("/Users/alice/projects");
+    expect(obs!.scrubbedResponse).not.toContain("/Users/omar/projects");
 
     expect(obs!.scrubbedPrompt).toContain("[EIGNA_SECRET_");
     expect(obs!.scrubbedPrompt).toContain("[EIGNA_EMAIL_");

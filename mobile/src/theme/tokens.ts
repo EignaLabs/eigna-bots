@@ -231,8 +231,237 @@ export const DARK_PALETTE: EignaThemePalette = {
   backdrop: "rgba(0,0,0,0.62)",
 };
 
+export interface BrandThemePalette {
+  primary: string;
+  accent: string;
+  bg: string;
+}
+
+export const EIGNA_DEFAULT_BRAND_PALETTE: BrandThemePalette = {
+  primary: "#101114",
+  accent: "#fafafa",
+  bg: "#ffffff",
+};
+
+export type RgbTuple = readonly [number, number, number];
+
+export function normalizeHexColor(raw: string): string | null {
+  const trimmed = raw.trim();
+  const hex = trimmed.startsWith("#") ? trimmed.slice(1) : trimmed;
+  if (!/^[0-9a-fA-F]{6}$/.test(hex)) {
+    return null;
+  }
+  return `#${hex.toLowerCase()}`;
+}
+
+export function validateBrandThemePalette(
+  palette: BrandThemePalette
+): { ok: true; value: BrandThemePalette } | { ok: false; error: string } {
+  const primary = normalizeHexColor(palette.primary);
+  if (!primary) {
+    return {
+      ok: false,
+      error: `Invalid primary hex color "${palette.primary.trim()}" (expected #RRGGBB).`,
+    };
+  }
+  const accent = normalizeHexColor(palette.accent);
+  if (!accent) {
+    return {
+      ok: false,
+      error: `Invalid accent hex color "${palette.accent.trim()}" (expected #RRGGBB).`,
+    };
+  }
+  const bg = normalizeHexColor(palette.bg);
+  if (!bg) {
+    return {
+      ok: false,
+      error: `Invalid background hex color "${palette.bg.trim()}" (expected #RRGGBB).`,
+    };
+  }
+  return { ok: true, value: { primary, accent, bg } };
+}
+
+export function parseHexRgb(hex: string): RgbTuple | null {
+  const norm = normalizeHexColor(hex);
+  if (!norm) return null;
+  const r = Number.parseInt(norm.slice(1, 3), 16);
+  const g = Number.parseInt(norm.slice(3, 5), 16);
+  const b = Number.parseInt(norm.slice(5, 7), 16);
+  return [r, g, b];
+}
+
+export function rgbToHex(rgb: RgbTuple): string {
+  const toByte = (v: number) =>
+    Math.max(0, Math.min(255, Math.round(v)))
+      .toString(16)
+      .padStart(2, "0");
+  return `#${toByte(rgb[0])}${toByte(rgb[1])}${toByte(rgb[2])}`;
+}
+
+function srgbChannelToLinear(channel: number): number {
+  const c = channel / 255;
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+/** WCAG 2.1 relative luminance in `[0.0, 1.0]`. */
+export function relativeLuminance(rgb: RgbTuple): number {
+  return (
+    0.2126 * srgbChannelToLinear(rgb[0]) +
+    0.7152 * srgbChannelToLinear(rgb[1]) +
+    0.0722 * srgbChannelToLinear(rgb[2])
+  );
+}
+
+/** WCAG 2.1 contrast ratio in `[1.0, 21.0]`. */
+export function wcagContrastRatio(a: RgbTuple, b: RgbTuple): number {
+  const la = relativeLuminance(a);
+  const lb = relativeLuminance(b);
+  const hi = Math.max(la, lb);
+  const lo = Math.min(la, lb);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+/** Picks `#050505` or `#ffffff` ink maximizing WCAG contrast (`>= 4.5:1`). */
+export function bestContrastInk(bg: RgbTuple): RgbTuple {
+  const darkInk: RgbTuple = [0x05, 0x05, 0x05];
+  const lightInk: RgbTuple = [0xff, 0xff, 0xff];
+  return wcagContrastRatio(bg, darkInk) >= wcagContrastRatio(bg, lightInk)
+    ? darkInk
+    : lightInk;
+}
+
+function mixRgb(a: RgbTuple, b: RgbTuple, t: number): RgbTuple {
+  const clamped = Math.max(0, Math.min(1, t));
+  const mix = (ca: number, cb: number) =>
+    Math.max(0, Math.min(255, Math.round(ca * (1 - clamped) + cb * clamped)));
+  return [mix(a[0], b[0]), mix(a[1], b[1]), mix(a[2], b[2])];
+}
+
+function scaleRgbToDarkCanvas(primary: RgbTuple): RgbTuple {
+  const lum = relativeLuminance(primary);
+  if (lum <= 0.035) {
+    // Deep signature brand dark (for example Edel Finance #041914): preserve signature tone.
+    return mixRgb(primary, [0x07, 0x09, 0x0b], 0.12);
+  }
+  const targetScale = Math.max(0.12, Math.min(0.42, Math.sqrt(0.018 / lum)));
+  const scaled: RgbTuple = [
+    Math.max(4, Math.min(38, Math.round(primary[0] * targetScale))),
+    Math.max(4, Math.min(38, Math.round(primary[1] * targetScale))),
+    Math.max(4, Math.min(38, Math.round(primary[2] * targetScale))),
+  ];
+  return mixRgb([0x0b, 0x0d, 0x10], scaled, 0.65);
+}
+
+function ensureDarkModeAccent(accent: RgbTuple): RgbTuple {
+  const lum = relativeLuminance(accent);
+  if (lum >= 0.2) {
+    return accent;
+  }
+  return mixRgb(accent, [0xf2, 0xf5, 0xf8], 0.55);
+}
+
+function ensureLightModePrimary(primary: RgbTuple): RgbTuple {
+  const lum = relativeLuminance(primary);
+  if (lum <= 0.35) {
+    return primary;
+  }
+  return mixRgb(primary, [0x0d, 0x0e, 0x10], 0.62);
+}
+
 export function paletteForMode(mode: ThemeMode): EignaThemePalette {
   return mode === "dark" ? DARK_PALETTE : LIGHT_PALETTE;
+}
+
+/**
+ * Resolves the active palette for `mode`, dynamically applying an organization's
+ * live brand palette (`primary`, `accent`, `bg`) with luminance-clamped surfaces
+ * and strict WCAG AA (`>= 4.5:1`) contrast-safe CTA and info inks.
+ * Matches `desktop-gpui/src/theme.rs::EignaBotsTheme::for_mode_and_brand` 1:1.
+ */
+export function paletteForModeAndBrand(
+  mode: ThemeMode,
+  brand?: BrandThemePalette | null
+): EignaThemePalette {
+  const base = paletteForMode(mode);
+  if (!brand) return base;
+  const primaryRgb = parseHexRgb(brand.primary);
+  const accentRgb = parseHexRgb(brand.accent);
+  const bgRgb = parseHexRgb(brand.bg);
+  if (!primaryRgb || !accentRgb || !bgRgb) return base;
+
+  if (mode === "dark") {
+    const c0 = scaleRgbToDarkCanvas(primaryRgb);
+    const c1 = mixRgb(c0, [0xff, 0xff, 0xff], 0.032);
+    const c2 = mixRgb(c0, [0xff, 0xff, 0xff], 0.068);
+    const c3 = mixRgb(c0, [0xff, 0xff, 0xff], 0.112);
+
+    const accentFill = ensureDarkModeAccent(accentRgb);
+    const accentInkRgb = bestContrastInk(accentFill);
+    const infoBgRgb = mixRgb(c2, accentFill, 0.18);
+    const infoInkRgb =
+      wcagContrastRatio(infoBgRgb, accentFill) >= 4.5
+        ? accentFill
+        : mixRgb(accentFill, [0xff, 0xff, 0xff], 0.55);
+
+    const canvas = rgbToHex(c0);
+    const surface1 = rgbToHex(c1);
+    const surface2 = rgbToHex(c2);
+    const surface3 = rgbToHex(c3);
+
+    return {
+      ...base,
+      canvas,
+      surface1,
+      surface2,
+      surface3,
+      rail: surface1,
+      surface: surface2,
+      raised: surface2,
+      sunk: surface3,
+      accent: rgbToHex(accentFill),
+      accentInk: rgbToHex(accentInkRgb),
+      infoBg: rgbToHex(infoBgRgb),
+      infoInk: rgbToHex(infoInkRgb),
+    };
+  }
+
+  const c0 =
+    relativeLuminance(bgRgb) >= 0.82
+      ? bgRgb
+      : mixRgb([0xff, 0xff, 0xff], bgRgb, 0.16);
+  const tintAnchor = mixRgb(primaryRgb, [0x6b, 0x70, 0x79], 0.55);
+  const c1 = mixRgb(c0, tintAnchor, 0.04);
+  const c2 = mixRgb(c0, tintAnchor, 0.075);
+  const c3 = mixRgb(c0, tintAnchor, 0.12);
+
+  const ctaFill = ensureLightModePrimary(primaryRgb);
+  const ctaInk = bestContrastInk(ctaFill);
+  const infoBgRgb = mixRgb(c0, accentRgb, 0.28);
+  const infoInkRgb =
+    wcagContrastRatio(infoBgRgb, ctaFill) >= 4.5
+      ? ctaFill
+      : bestContrastInk(infoBgRgb);
+
+  const canvas = rgbToHex(c0);
+  const surface1 = rgbToHex(c1);
+  const surface2 = rgbToHex(c2);
+  const surface3 = rgbToHex(c3);
+
+  return {
+    ...base,
+    canvas,
+    surface1,
+    surface2,
+    surface3,
+    rail: surface1,
+    surface: surface2,
+    raised: canvas,
+    sunk: surface3,
+    accent: rgbToHex(ctaFill),
+    accentInk: rgbToHex(ctaInk),
+    infoBg: rgbToHex(infoBgRgb),
+    infoInk: rgbToHex(infoInkRgb),
+  };
 }
 
 export const FONTS = {

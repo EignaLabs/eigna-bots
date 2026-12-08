@@ -8,7 +8,7 @@ import {
   spawnDecisionBadgeLabel,
   submitSpecialistModelCreation,
   toggleSpawnProposalOverride,
-  TRAINING_METHOD_OWN_WEIGHTS,
+  TRAINING_METHOD_WSP,
 } from "../src/lib/botSpawner";
 import {
   createBotFromSpawnProposal,
@@ -85,7 +85,7 @@ describe("Bot-Spawns-Bot Model Reuse Decision Engine", () => {
     if (coding.decision.action === "create_new_specialist_model") {
       expect(coding.decision.suggestedKind).toBe("coding");
       expect(coding.decision.modality).toBe("code");
-      expect(coding.decision.trainingMethod).toBe(TRAINING_METHOD_OWN_WEIGHTS);
+      expect(coding.decision.trainingMethod).toBe(TRAINING_METHOD_WSP);
       expect(coding.decision.reason.toLowerCase()).not.toContain("lora");
     }
 
@@ -99,7 +99,7 @@ describe("Bot-Spawns-Bot Model Reuse Decision Engine", () => {
     if (mri.decision.action === "create_new_specialist_model") {
       expect(mri.decision.suggestedKind).toBe("medicine");
       expect(mri.decision.modality).toBe("vision_medical");
-      expect(mri.decision.trainingMethod).toBe(TRAINING_METHOD_OWN_WEIGHTS);
+      expect(mri.decision.trainingMethod).toBe(TRAINING_METHOD_WSP);
     }
 
     // Media / video modality
@@ -191,7 +191,7 @@ describe("Bot-Spawns-Bot Model Reuse Decision Engine", () => {
     expect(created.coworker).not.toBeNull();
     expect(created.specialistRequest).not.toBeNull();
     expect(created.specialistRequest?.suggestedKind).toBe("medicine");
-    expect(created.specialistRequest?.trainingMethod).toBe(TRAINING_METHOD_OWN_WEIGHTS);
+    expect(created.specialistRequest?.trainingMethod).toBe(TRAINING_METHOD_WSP);
     expect(
       created.nextState.models.some((m) => m.id === "eigna-medicine-specialist")
     ).toBe(true);

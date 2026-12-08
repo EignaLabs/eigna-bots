@@ -8,11 +8,13 @@
 //!   delete, transfer, trade) NEVER executes silently and emits a `"Needs you"` approval card.
 
 use crate::api::ApprovalItem;
+use crate::cloud_vms::CloudGatewayAuth;
 use crate::mcp_client::{
     requires_human_approval, GuardedToolOutcome, McpServerInfo, McpToolDescriptor,
     StreamableHttpMcpClient,
 };
 use crate::permissions::open_target;
+use crate::plugin_oauth_client::refresh_broker_oauth_token;
 use crate::plugins::{
     builtin_plugin_auth_kind, builtin_plugin_spec, CustomMcpPlugin, DirectoryPluginApp,
     PluginAuthKind, PluginDirectoryState,
@@ -216,7 +218,8 @@ pub fn plugin_connection_status(
         return PluginConnectionStatus::NotConnected;
     }
 
-    if builtin_plugin_auth_kind(&app.slug) == PluginAuthKind::OAuth2Pkce {
+    if record.is_eigna_oauth() || builtin_plugin_auth_kind(&app.slug) == PluginAuthKind::OAuth2Pkce
+    {
         let has_refresh = record
             .refresh_token
             .as_deref()
@@ -684,8 +687,90 @@ pub fn exchange_gmail_oauth_code(
         expires_at_epoch_secs: Some(expires_at),
         account_label: Some(email),
         api_token: None,
+        scope: Some(GMAIL_OAUTH_SCOPE.to_string()),
+        auth_source: Some("manual_pkce".to_string()),
         custom_headers: HashMap::new(),
     })
+}
+
+/// Silently refreshes an OAuth access token when expired (or within 60 seconds of expiry).
+/// - For plugins connected via 1-click Eigna OAuth (`auth_source == "eigna_oauth"`), calls
+///   `POST {gateway}/v1/plugins/oauth/{provider}/refresh` and updates `record` in place.
+/// - For legacy manual Google OAuth2 PKCE Gmail records, refreshes directly against Google.
+///
+/// Returns `Ok(true)` when refreshed (caller MUST persist updated `SecretStore`).
+pub fn refresh_plugin_oauth_if_needed(
+    endpoints: &PluginApiEndpoints,
+    gateway_base: Option<&str>,
+    gateway_auth: Option<&CloudGatewayAuth>,
+    slug: &str,
+    record: &mut PluginSecretRecord,
+    now_epoch: i64,
+) -> Result<bool, String> {
+    if !record.is_eigna_oauth() {
+        if slug.eq_ignore_ascii_case("gmail") {
+            return refresh_gmail_token_if_needed(endpoints, record, now_epoch);
+        }
+        return Ok(false);
+    }
+
+    let has_access = record
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let expired = record
+        .expires_at_epoch_secs
+        .is_some_and(|exp| now_epoch.saturating_add(60) >= exp);
+    if has_access && !expired {
+        return Ok(false);
+    }
+
+    let refresh_token = record
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            format!(
+                "{} session expired. Reconnect it in Settings -> Plugins.",
+                builtin_plugin_spec(slug).map(|s| s.name).unwrap_or(slug)
+            )
+        })?
+        .to_string();
+
+    let base = gateway_base
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "Eigna gateway URL missing for OAuth token refresh. Reconnect in Settings -> Plugins."
+                .to_string()
+        })?;
+    let auth = gateway_auth.ok_or_else(|| {
+        "Sign in with your Eigna account to refresh plugin OAuth credentials.".to_string()
+    })?;
+
+    let refreshed = refresh_broker_oauth_token(base, auth, slug, &refresh_token)
+        .map_err(|e| e.user_message())?;
+    record.access_token = Some(refreshed.access_token);
+    if let Some(secs) = refreshed.expires_in_secs {
+        record.expires_at_epoch_secs = Some(now_epoch.saturating_add((secs as i64).max(60)));
+    }
+    if let Some(rot) = refreshed
+        .refresh_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        record.refresh_token = Some(rot);
+    }
+    if let Some(sc) = refreshed
+        .scope
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        record.scope = Some(sc);
+    }
+    Ok(true)
 }
 
 /// Transparently refreshes a Gmail access token whenever `now_epoch + 60 >= expires_at_epoch_secs`.
@@ -1221,12 +1306,13 @@ pub fn gmail_create_draft(
     }))
 }
 
-/// Verifies an API-token plugin credential against the real service API before sealing in PQ Vault.
-pub fn verify_api_token_plugin(
+/// Verifies an API-token or OAuth bearer credential against the real service API.
+fn verify_plugin_credential_live(
     endpoints: &PluginApiEndpoints,
     slug: &str,
     token: &str,
-) -> Result<PluginSecretRecord, String> {
+    use_bearer_for_linear: bool,
+) -> Result<String, String> {
     let clean_token = token.trim();
     if clean_token.is_empty() {
         return Err("Enter an API token first.".into());
@@ -1320,9 +1406,14 @@ pub fn verify_api_token_plugin(
         }
         "linear" => {
             let url = format!("{}/graphql", normalize_base(&endpoints.linear_api_base));
+            let auth_header = if use_bearer_for_linear {
+                format!("Bearer {clean_token}")
+            } else {
+                clean_token.to_string()
+            };
             let resp = client
                 .post(&url)
-                .header("Authorization", clean_token)
+                .header("Authorization", auth_header)
                 .json(&json!({ "query": "{ viewer { name email } }" }))
                 .send()
                 .map_err(|e| format!("Linear verification failed: {e}"))?;
@@ -1354,26 +1445,45 @@ pub fn verify_api_token_plugin(
             return Err(format!("Plugin `{other}` does not accept an API token."));
         }
     };
+    Ok(account_label)
+}
 
+/// Verifies an API-token plugin credential against the real service API before sealing in PQ Vault.
+pub fn verify_api_token_plugin(
+    endpoints: &PluginApiEndpoints,
+    slug: &str,
+    token: &str,
+) -> Result<PluginSecretRecord, String> {
+    let clean_token = token.trim();
+    let account_label = verify_plugin_credential_live(endpoints, slug, clean_token, false)?;
     Ok(PluginSecretRecord {
         api_token: Some(clean_token.to_string()),
         account_label: Some(account_label),
+        auth_source: Some("manual_token".to_string()),
         ..Default::default()
     })
 }
 
-/// Tests an already-connected built-in plugin live (refreshing Gmail OAuth token if expired).
+/// Tests an already-connected built-in plugin live (silently refreshing expired OAuth tokens).
 /// Returns `(status_message, updated_record_if_changed)`.
-pub fn test_connected_plugin(
+pub fn test_connected_plugin_with_gateway(
     endpoints: &PluginApiEndpoints,
+    gateway_base: Option<&str>,
+    gateway_auth: Option<&CloudGatewayAuth>,
     slug: &str,
     record: &PluginSecretRecord,
 ) -> Result<(String, Option<PluginSecretRecord>), String> {
+    let mut working = record.clone();
+    let refreshed = refresh_plugin_oauth_if_needed(
+        endpoints,
+        gateway_base,
+        gateway_auth,
+        slug,
+        &mut working,
+        now_epoch_secs(),
+    )?;
     match slug.trim().to_ascii_lowercase().as_str() {
         "gmail" => {
-            let mut working = record.clone();
-            let refreshed =
-                refresh_gmail_token_if_needed(endpoints, &mut working, now_epoch_secs())?;
             let token = working
                 .access_token
                 .as_deref()
@@ -1387,22 +1497,31 @@ pub fn test_connected_plugin(
             ))
         }
         other => {
-            let token = record
-                .api_token
-                .as_deref()
-                .ok_or_else(|| format!("No API token saved for {other}."))?;
-            let verified = verify_api_token_plugin(endpoints, other, token)?;
-            let label = verified
-                .account_label
-                .clone()
-                .unwrap_or_else(|| other.to_string());
-            let changed = record.account_label != verified.account_label;
+            let token = working
+                .bearer_token()
+                .ok_or_else(|| format!("No credentials saved for {other}."))?
+                .to_string();
+            let use_bearer_linear = working.is_eigna_oauth()
+                || (working.access_token.is_some() && working.api_token.is_none());
+            let label = verify_plugin_credential_live(endpoints, other, &token, use_bearer_linear)?;
+            let changed = refreshed || working.account_label.as_deref() != Some(label.as_str());
+            working.account_label = Some(label.clone());
             Ok((
                 format!("Verified {other} ({label})."),
-                changed.then_some(verified),
+                changed.then_some(working),
             ))
         }
     }
+}
+
+/// Tests an already-connected built-in plugin live (refreshing Gmail OAuth token if expired).
+/// Returns `(status_message, updated_record_if_changed)`.
+pub fn test_connected_plugin(
+    endpoints: &PluginApiEndpoints,
+    slug: &str,
+    record: &PluginSecretRecord,
+) -> Result<(String, Option<PluginSecretRecord>), String> {
+    test_connected_plugin_with_gateway(endpoints, None, None, slug, record)
 }
 
 /// Discovers tools exposed by a user-added Streamable-HTTP MCP plugin.
@@ -1726,16 +1845,26 @@ fn slack_read_channel(
     Ok(json!({ "channel": safe_ch, "count": messages.len(), "messages": messages }))
 }
 
-fn linear_list_issues(base_url: &str, token: &str, limit: u32) -> Result<Value, String> {
+fn linear_list_issues(
+    base_url: &str,
+    token: &str,
+    use_bearer: bool,
+    limit: u32,
+) -> Result<Value, String> {
     let lim = limit.clamp(1, 30);
     let url = format!("{}/graphql", normalize_base(base_url));
     let query = format!(
         "{{ issues(first: {lim}) {{ nodes {{ id identifier title url state {{ name }} assignee {{ name }} }} }} }}"
     );
+    let auth_header = if use_bearer {
+        format!("Bearer {}", token.trim())
+    } else {
+        token.trim().to_string()
+    };
     let client = blocking_http_client(20)?;
     let resp = client
         .post(&url)
-        .header("Authorization", token.trim())
+        .header("Authorization", auth_header)
         .json(&json!({ "query": query }))
         .send()
         .map_err(|e| format!("Linear GraphQL request failed: {e}"))?;
@@ -2049,7 +2178,11 @@ pub struct PluginToolRuntimeSnapshot {
     pub custom_mcp_plugins: Vec<CustomMcpPlugin>,
     pub plugin_secrets: HashMap<String, PluginSecretRecord>,
     pub endpoints: PluginApiEndpoints,
+    pub eigna_gateway_base: Option<String>,
+    pub eigna_gateway_auth: Option<CloudGatewayAuth>,
 }
+
+type ResolvedBuiltinToken = (String, bool, Option<(String, PluginSecretRecord)>);
 
 impl PluginToolRuntimeSnapshot {
     pub fn from_app(
@@ -2057,17 +2190,68 @@ impl PluginToolRuntimeSnapshot {
         custom_mcp_plugins: &[CustomMcpPlugin],
         secrets: &SecretStore,
     ) -> Self {
+        Self::from_app_with_gateway(directory, custom_mcp_plugins, secrets, None, None)
+    }
+
+    pub fn from_app_with_gateway(
+        directory: &PluginDirectoryState,
+        custom_mcp_plugins: &[CustomMcpPlugin],
+        secrets: &SecretStore,
+        eigna_gateway_base: Option<String>,
+        eigna_gateway_auth: Option<CloudGatewayAuth>,
+    ) -> Self {
         Self {
             directory: directory.clone(),
             custom_mcp_plugins: custom_mcp_plugins.to_vec(),
             plugin_secrets: secrets.plugin_secrets.clone(),
             endpoints: PluginApiEndpoints::default(),
+            eigna_gateway_base,
+            eigna_gateway_auth,
         }
     }
 
     pub fn with_endpoints(mut self, endpoints: PluginApiEndpoints) -> Self {
         self.endpoints = endpoints;
         self
+    }
+
+    pub fn with_gateway(mut self, base: String, auth: CloudGatewayAuth) -> Self {
+        self.eigna_gateway_base = Some(base);
+        self.eigna_gateway_auth = Some(auth);
+        self
+    }
+
+    fn resolve_fresh_builtin_token(
+        &mut self,
+        slug: &str,
+        missing_msg: &str,
+    ) -> Result<ResolvedBuiltinToken, String> {
+        let mut record = self
+            .plugin_secrets
+            .get(slug)
+            .cloned()
+            .ok_or_else(|| missing_msg.to_string())?;
+        let refreshed = refresh_plugin_oauth_if_needed(
+            &self.endpoints,
+            self.eigna_gateway_base.as_deref(),
+            self.eigna_gateway_auth.as_ref(),
+            slug,
+            &mut record,
+            now_epoch_secs(),
+        )?;
+        let token = record
+            .bearer_token()
+            .map(str::to_string)
+            .ok_or_else(|| missing_msg.to_string())?;
+        let is_oauth_bearer = record.is_eigna_oauth()
+            || (record.access_token.is_some() && record.api_token.is_none());
+        let refreshed_secret = if refreshed {
+            self.plugin_secrets.insert(slug.to_string(), record.clone());
+            Some((slug.to_string(), record))
+        } else {
+            None
+        };
+        Ok((token, is_oauth_bearer, refreshed_secret))
     }
 
     fn as_secret_store(&self) -> SecretStore {
@@ -2234,21 +2418,10 @@ impl PluginToolRuntimeSnapshot {
         args: &Value,
     ) -> Result<PluginToolOutcome, String> {
         self.ensure_builtin_enabled("gmail")?;
-        let mut record = self.plugin_secrets.get("gmail").cloned().ok_or_else(|| {
-            "Gmail is not connected. Connect Gmail in Settings -> Plugins.".to_string()
-        })?;
-        let refreshed =
-            refresh_gmail_token_if_needed(&self.endpoints, &mut record, now_epoch_secs())?;
-        let token = record
-            .access_token
-            .clone()
-            .ok_or_else(|| "Gmail access token missing.".to_string())?;
-        let refreshed_secret = if refreshed {
-            self.plugin_secrets.insert("gmail".into(), record.clone());
-            Some(("gmail".to_string(), record))
-        } else {
-            None
-        };
+        let (token, _, refreshed_secret) = self.resolve_fresh_builtin_token(
+            "gmail",
+            "Gmail is not connected. Connect Gmail in Settings -> Plugins.",
+        )?;
 
         let (result, trace_line) = match tool_name {
             "gmail_search" => {
@@ -2325,16 +2498,13 @@ impl PluginToolRuntimeSnapshot {
     }
 
     fn execute_github_tool(
-        &self,
+        &mut self,
         tool_name: &str,
         args: &Value,
     ) -> Result<PluginToolOutcome, String> {
         self.ensure_builtin_enabled("github")?;
-        let token = self
-            .plugin_secrets
-            .get("github")
-            .and_then(|r| r.bearer_token())
-            .ok_or_else(|| "GitHub is not connected.".to_string())?;
+        let (token, _, refreshed_secret) =
+            self.resolve_fresh_builtin_token("github", "GitHub is not connected.")?;
         let repo = args
             .get("repo")
             .and_then(|v| v.as_str())
@@ -2343,8 +2513,13 @@ impl PluginToolRuntimeSnapshot {
             "github_list_issues" => {
                 let state = args.get("state").and_then(|v| v.as_str()).unwrap_or("open");
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as u32;
-                let res =
-                    github_list_issues(&self.endpoints.github_api_base, token, repo, state, limit)?;
+                let res = github_list_issues(
+                    &self.endpoints.github_api_base,
+                    &token,
+                    repo,
+                    state,
+                    limit,
+                )?;
                 let count = res.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
                 (
                     res,
@@ -2355,7 +2530,7 @@ impl PluginToolRuntimeSnapshot {
                 let state = args.get("state").and_then(|v| v.as_str()).unwrap_or("open");
                 let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as u32;
                 let res =
-                    github_list_prs(&self.endpoints.github_api_base, token, repo, state, limit)?;
+                    github_list_prs(&self.endpoints.github_api_base, &token, repo, state, limit)?;
                 let count = res.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
                 (
                     res,
@@ -2367,7 +2542,7 @@ impl PluginToolRuntimeSnapshot {
                     .get("number")
                     .and_then(|v| v.as_u64())
                     .ok_or_else(|| "github_get_issue requires `number`.".to_string())?;
-                let res = github_get_issue(&self.endpoints.github_api_base, token, repo, num)?;
+                let res = github_get_issue(&self.endpoints.github_api_base, &token, repo, num)?;
                 (
                     res,
                     format!("Plugin · GitHub · github_get_issue({repo}#{num}) -> loaded"),
@@ -2379,25 +2554,22 @@ impl PluginToolRuntimeSnapshot {
             plugin_label: "GitHub".into(),
             trace_line: trace,
             result_json: out.to_string(),
-            refreshed_secret: None,
+            refreshed_secret,
         })
     }
 
     fn execute_stripe_tool(
-        &self,
+        &mut self,
         tool_name: &str,
         args: &Value,
     ) -> Result<PluginToolOutcome, String> {
         self.ensure_builtin_enabled("stripe")?;
-        let token = self
-            .plugin_secrets
-            .get("stripe")
-            .and_then(|r| r.bearer_token())
-            .ok_or_else(|| "Stripe is not connected.".to_string())?;
+        let (token, _, refreshed_secret) =
+            self.resolve_fresh_builtin_token("stripe", "Stripe is not connected.")?;
         let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(10) as u32;
         let (out, trace) = match tool_name {
             "stripe_list_customers" => {
-                let res = stripe_list_customers(&self.endpoints.stripe_api_base, token, limit)?;
+                let res = stripe_list_customers(&self.endpoints.stripe_api_base, &token, limit)?;
                 let count = res.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
                 (
                     res,
@@ -2407,7 +2579,7 @@ impl PluginToolRuntimeSnapshot {
             "stripe_list_subscriptions" => {
                 let st = args.get("status").and_then(|v| v.as_str());
                 let res =
-                    stripe_list_subscriptions(&self.endpoints.stripe_api_base, token, st, limit)?;
+                    stripe_list_subscriptions(&self.endpoints.stripe_api_base, &token, st, limit)?;
                 let count = res.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
                 (
                     res,
@@ -2420,25 +2592,22 @@ impl PluginToolRuntimeSnapshot {
             plugin_label: "Stripe".into(),
             trace_line: trace,
             result_json: out.to_string(),
-            refreshed_secret: None,
+            refreshed_secret,
         })
     }
 
     fn execute_slack_tool(
-        &self,
+        &mut self,
         tool_name: &str,
         args: &Value,
     ) -> Result<PluginToolOutcome, String> {
         self.ensure_builtin_enabled("slack")?;
-        let token = self
-            .plugin_secrets
-            .get("slack")
-            .and_then(|r| r.bearer_token())
-            .ok_or_else(|| "Slack is not connected.".to_string())?;
+        let (token, _, refreshed_secret) =
+            self.resolve_fresh_builtin_token("slack", "Slack is not connected.")?;
         let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(15) as u32;
         let (out, trace) = match tool_name {
             "slack_list_channels" => {
-                let res = slack_list_channels(&self.endpoints.slack_api_base, token, limit)?;
+                let res = slack_list_channels(&self.endpoints.slack_api_base, &token, limit)?;
                 let count = res.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
                 (
                     res,
@@ -2451,7 +2620,7 @@ impl PluginToolRuntimeSnapshot {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "slack_read_channel requires `channel`.".to_string())?;
                 let res =
-                    slack_read_channel(&self.endpoints.slack_api_base, token, channel, limit)?;
+                    slack_read_channel(&self.endpoints.slack_api_base, &token, channel, limit)?;
                 let count = res.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
                 (
                     res,
@@ -2464,25 +2633,22 @@ impl PluginToolRuntimeSnapshot {
             plugin_label: "Slack".into(),
             trace_line: trace,
             result_json: out.to_string(),
-            refreshed_secret: None,
+            refreshed_secret,
         })
     }
 
-    fn execute_linear_tool(&self, args: &Value) -> Result<PluginToolOutcome, String> {
+    fn execute_linear_tool(&mut self, args: &Value) -> Result<PluginToolOutcome, String> {
         self.ensure_builtin_enabled("linear")?;
-        let token = self
-            .plugin_secrets
-            .get("linear")
-            .and_then(|r| r.bearer_token())
-            .ok_or_else(|| "Linear is not connected.".to_string())?;
+        let (token, use_bearer, refreshed_secret) =
+            self.resolve_fresh_builtin_token("linear", "Linear is not connected.")?;
         let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(15) as u32;
-        let res = linear_list_issues(&self.endpoints.linear_api_base, token, limit)?;
+        let res = linear_list_issues(&self.endpoints.linear_api_base, &token, use_bearer, limit)?;
         let count = res.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
         Ok(PluginToolOutcome::Executed {
             plugin_label: "Linear".into(),
             trace_line: format!("Plugin · Linear · linear_list_issues -> {count} issues"),
             result_json: res.to_string(),
-            refreshed_secret: None,
+            refreshed_secret,
         })
     }
 }
@@ -3036,6 +3202,106 @@ mod tests {
             other => panic!("expected RequiresApproval, got {other:?}"),
         }
 
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn silent_eigna_oauth_broker_refresh_rotates_expired_token_during_tool_call() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://127.0.0.1:{}", addr.port());
+
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body = if first_line.starts_with("POST /v1/plugins/oauth/github/refresh") {
+                        r#"{"access_token":"gho_fresh_broker_token","refresh_token":"ghr_rotated","expires_in_secs":3600,"scope":"repo read:user"}"#
+                    } else if first_line.starts_with("GET /repos/EignaLabs/eigna-bots/issues") {
+                        assert!(
+                            req.contains("gho_fresh_broker_token"),
+                            "tool call must use freshly rotated token"
+                        );
+                        r#"[{"number":42,"title":"1-click OAuth works","state":"open","user":{"login":"alex"},"html_url":"https://github.com/EignaLabs/eigna-bots/issues/42"}]"#
+                    } else {
+                        "{}"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let mut dir = crate::plugins::builtin_plugin_catalog();
+        dir.apps
+            .iter_mut()
+            .find(|a| a.slug == "github")
+            .unwrap()
+            .enabled = true;
+        let mut secrets = SecretStore::default();
+        secrets.set_plugin_secret(
+            "github",
+            PluginSecretRecord {
+                access_token: Some("gho_expired_token".into()),
+                refresh_token: Some("ghr_initial".into()),
+                expires_at_epoch_secs: Some(100), // expired in the past
+                account_label: Some("@alex".into()),
+                auth_source: Some("eigna_oauth".into()),
+                ..Default::default()
+            },
+        );
+        let endpoints = PluginApiEndpoints {
+            github_api_base: base.clone(),
+            ..Default::default()
+        };
+        let auth = CloudGatewayAuth {
+            session_cookie: Some("__Host-eigna=mock".into()),
+            api_key: None,
+            delegation_token: None,
+        };
+        let mut rt = PluginToolRuntimeSnapshot::from_app_with_gateway(
+            &dir,
+            &[],
+            &secrets,
+            Some(base),
+            Some(auth),
+        )
+        .with_endpoints(endpoints);
+
+        let out = rt
+            .execute_tool(
+                "github_list_issues",
+                r#"{"repo":"EignaLabs/eigna-bots"}"#,
+                "cw-general",
+            )
+            .unwrap();
+        match out {
+            PluginToolOutcome::Executed {
+                result_json,
+                refreshed_secret,
+                ..
+            } => {
+                assert!(result_json.contains("1-click OAuth works"));
+                let (slug, updated) =
+                    refreshed_secret.expect("must return rotated PQ Vault secret");
+                assert_eq!(slug, "github");
+                assert_eq!(
+                    updated.access_token.as_deref(),
+                    Some("gho_fresh_broker_token")
+                );
+                assert_eq!(updated.refresh_token.as_deref(), Some("ghr_rotated"));
+                assert!(updated.is_eigna_oauth());
+            }
+            other => panic!("expected Executed, got {other:?}"),
+        }
         server.join().unwrap();
     }
 }

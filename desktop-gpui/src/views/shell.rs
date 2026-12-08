@@ -63,13 +63,15 @@ use crate::local_sessions::scan_local_sessions;
 use crate::permissions::open_target;
 #[cfg(target_os = "macos")]
 use crate::permissions::{prompt_accessibility_access, PermissionKind, PermissionStatus};
+use crate::plugin_oauth_client::{run_one_click_plugin_oauth_flow, PluginOAuthError};
 use crate::plugin_runtime::{
-    discover_custom_mcp_plugin, now_epoch_secs, run_gmail_oauth_pkce_flow, test_connected_plugin,
-    verify_api_token_plugin, PluginApiEndpoints, PluginToolRuntimeSnapshot,
+    discover_custom_mcp_plugin, now_epoch_secs, run_gmail_oauth_pkce_flow,
+    test_connected_plugin_with_gateway, verify_api_token_plugin, PluginApiEndpoints,
+    PluginToolRuntimeSnapshot,
 };
 use crate::plugins::{
-    builtin_plugin_auth_kind, builtin_plugin_spec, slugify_custom_mcp_name, CustomMcpPlugin,
-    PluginAuthKind,
+    builtin_plugin_auth_kind, builtin_plugin_spec, oauth_provider_display, slugify_custom_mcp_name,
+    CustomMcpPlugin, PluginAuthKind,
 };
 use crate::pq_vault::PqVaultIdentity;
 use crate::router::{route_turn, RouteRequest};
@@ -512,10 +514,11 @@ impl EignaBotsShell {
         let routine_input = cx.new(|cx| {
             TextInput::new(
                 "routine-sentence-input",
-                "Every weekday at 9am summarize open PRs",
+                "Every 30 minutes check Gmail and draft replies",
                 cx,
             )
-            .compact(false)
+            .compact(true)
+            .min_height(32.0)
         });
 
         let initial_user = state.user_name.clone();
@@ -664,7 +667,25 @@ impl EignaBotsShell {
                 }
                 TextInputEvent::Submit(text) => {
                     this.state.routine_draft_input = text.clone();
-                    routines::evaluate_routine_input(&mut this.state);
+                    let reading = routines::read_routine_sentence_offline(text);
+                    match reading {
+                        crate::routines::RoutineReading::Ready { draft } => {
+                            let scope = if let Some(gid) = this.state.active_group_id.clone() {
+                                routines::RoutineTargetScope::Group(gid)
+                            } else {
+                                routines::RoutineTargetScope::Bot(
+                                    this.state.selected_coworker_id.clone(),
+                                )
+                            };
+                            routines::create_routine_for_target(&mut this.state, &draft, scope);
+                            this.routine_input.update(cx, |i, cx| i.clear(cx));
+                            this.persist_state();
+                            this.trigger_push_bots_sync(cx);
+                        }
+                        other => {
+                            this.state.set_routine_reading(Some(other));
+                        }
+                    }
                     cx.notify();
                 }
                 TextInputEvent::Blur
@@ -1428,6 +1449,7 @@ impl EignaBotsShell {
                     id: "rtn-credits-inbox".into(),
                     agent_id: "cw-coding-fixture".into(),
                     bot_id: Some("cw-coding-fixture".into()),
+                    group_id: None,
                     schedule: "Every 30 minutes (*/30 * * * *)".into(),
                     cron: Some("*/30 * * * *".into()),
                     interval_minutes: None,
@@ -1453,6 +1475,7 @@ impl EignaBotsShell {
                     id: "rtn-weekday-brief".into(),
                     agent_id: lead_id.clone(),
                     bot_id: Some(lead_id.clone()),
+                    group_id: None,
                     schedule: "Weekdays at 9:00 AM (0 9 * * 1-5)".into(),
                     cron: Some("0 9 * * 1-5".into()),
                     interval_minutes: None,
@@ -1514,13 +1537,177 @@ impl EignaBotsShell {
             state.right_panel_open = false;
             state.status_banner = None;
             fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
-        } else if scenario == "whats-new-modal" {
+        } else if scenario == "whats-new-modal" || scenario == "v0170-whats-new" {
             state.route = Route::Chat;
             state.right_panel_open = false;
             state.status_banner = None;
             state.last_seen_feature_modal_version = None;
             state.whats_new_modal_open = true;
             state.changelog_modal_open = false;
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+        } else if scenario == "v0170-bot-routines" {
+            state.route = Route::Chat;
+            state.selected_coworker_id = "cw-coding-fixture".into();
+            state.active_group_id = None;
+            state.right_panel_open = true;
+            state.right_panel_tab = BotPanelTab::Routines;
+            state.status_banner = None;
+            let bot_conv =
+                state.create_conversation("cw-coding-fixture", Some("Inbox & PR Monitor".into()));
+            state.selected_conversation_id = bot_conv.clone();
+            state.routines = vec![
+                crate::routines::RoutineSummary {
+                    id: "rtn-bot-gmail-triage".into(),
+                    agent_id: "cw-coding-fixture".into(),
+                    bot_id: Some("cw-coding-fixture".into()),
+                    group_id: None,
+                    schedule: "Every 30m (*/30 * * * *)".into(),
+                    cron: Some("*/30 * * * *".into()),
+                    interval_minutes: None,
+                    timezone: "Local".into(),
+                    instruction: "Every 30 minutes check Gmail for cloud credits and draft replies"
+                        .into(),
+                    title: Some("Gmail credits & replies".into()),
+                    channel: crate::routines::RoutineChannel {
+                        id: bot_conv.clone(),
+                        name: Some("Code Specialist".into()),
+                        title: Some("Gmail credits & replies".into()),
+                        gone: false,
+                    },
+                    enabled: true,
+                    next_run_at: "Every 30 minutes".into(),
+                    last_run: Some(RoutineLastRun {
+                        status: Some("succeeded".into()),
+                        at: Some("18:30".into()),
+                    }),
+                    last_run_epoch_secs: Some(now_epoch_secs() - 900),
+                    last_summary: Some(
+                        "Checked Gmail (2 new cloud credit threads) and created 2 reply drafts."
+                            .into(),
+                    ),
+                },
+                crate::routines::RoutineSummary {
+                    id: "rtn-bot-pr-digest".into(),
+                    agent_id: "cw-coding-fixture".into(),
+                    bot_id: Some("cw-coding-fixture".into()),
+                    group_id: None,
+                    schedule: "Weekdays 8:30 (30 8 * * 1-5)".into(),
+                    cron: Some("30 8 * * 1-5".into()),
+                    interval_minutes: None,
+                    timezone: "Local".into(),
+                    instruction: "Weekdays at 8:30 summarize open GitHub pull requests".into(),
+                    title: Some("Morning PR review digest".into()),
+                    channel: crate::routines::RoutineChannel {
+                        id: bot_conv,
+                        name: Some("Code Specialist".into()),
+                        title: Some("Morning PR review digest".into()),
+                        gone: false,
+                    },
+                    enabled: false,
+                    next_run_at: "Weekdays 08:30".into(),
+                    last_run: None,
+                    last_run_epoch_secs: None,
+                    last_summary: None,
+                },
+            ];
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+        } else if scenario == "v0170-group-routines" {
+            state.route = Route::Chat;
+            state.right_panel_open = true;
+            state.right_panel_tab = BotPanelTab::Routines;
+            state.status_banner = None;
+            let grp = state
+                .create_bot_group(
+                    "Launch Squad".into(),
+                    vec![
+                        lead_id.clone(),
+                        "cw-coding-fixture".into(),
+                        "cw-cloud-fixture".into(),
+                    ],
+                )
+                .expect("fixture group");
+            let grp_conv = state
+                .open_bot_group(&grp.id)
+                .unwrap_or_else(|| conv_id.clone());
+            state.status_banner = None;
+            state.routines = vec![
+                crate::routines::RoutineSummary {
+                    id: "rtn-grp-standup".into(),
+                    agent_id: lead_id.clone(),
+                    bot_id: None,
+                    group_id: Some(grp.id.clone()),
+                    schedule: "Weekdays 8:30 (30 8 * * 1-5)".into(),
+                    cron: Some("30 8 * * 1-5".into()),
+                    interval_minutes: None,
+                    timezone: "Local".into(),
+                    instruction:
+                        "Weekdays at 8:30 run Launch Squad standup across GitHub, Linear, and Gmail"
+                            .into(),
+                    title: Some("Launch Squad daily standup".into()),
+                    channel: crate::routines::RoutineChannel {
+                        id: grp_conv.clone(),
+                        name: Some("Launch Squad".into()),
+                        title: Some("Launch Squad daily standup".into()),
+                        gone: false,
+                    },
+                    enabled: true,
+                    next_run_at: "Weekdays 08:30".into(),
+                    last_run: Some(RoutineLastRun {
+                        status: Some("succeeded".into()),
+                        at: Some("08:30".into()),
+                    }),
+                    last_run_epoch_secs: Some(now_epoch_secs() - 3600),
+                    last_summary: Some(
+                        "All 3 Launch Squad Bots reported green checks; 1 PR awaiting owner review."
+                            .into(),
+                    ),
+                },
+                crate::routines::RoutineSummary {
+                    id: "rtn-grp-release-watch".into(),
+                    agent_id: lead_id.clone(),
+                    bot_id: None,
+                    group_id: Some(grp.id),
+                    schedule: "Hourly (0 * * * *)".into(),
+                    cron: Some("0 * * * *".into()),
+                    interval_minutes: None,
+                    timezone: "Local".into(),
+                    instruction: "Every hour verify release health and open blockers".into(),
+                    title: Some("Hourly release watch".into()),
+                    channel: crate::routines::RoutineChannel {
+                        id: grp_conv,
+                        name: Some("Launch Squad".into()),
+                        title: Some("Hourly release watch".into()),
+                        gone: false,
+                    },
+                    enabled: true,
+                    next_run_at: "Top of every hour".into(),
+                    last_run: None,
+                    last_run_epoch_secs: None,
+                    last_summary: None,
+                },
+            ];
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+        } else if scenario == "v0170-plugins-oneclick-oauth" {
+            state.route = Route::Settings;
+            state.settings_tab = SettingsTab::Plugins;
+            state.right_panel_open = false;
+            state.status_banner = None;
+            state.plugin_connect_modal_slug = Some("gmail".into());
+            state.plugin_connect_advanced_open = false;
+            state.plugin_connect_busy = false;
+            state.plugin_connect_status = None;
+            state.plugin_connect_error = None;
+            fixture_secrets.set_plugin_secret(
+                "github",
+                PluginSecretRecord {
+                    access_token: Some("gho_fixture_oauth".into()),
+                    account_label: Some("@alex".into()),
+                    auth_source: Some("eigna_oauth".into()),
+                    ..Default::default()
+                },
+            );
+            state.set_directory_plugin_enabled("github", true);
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
         } else if scenario == "changelog-modal" {
             state.route = Route::Chat;
             state.right_panel_open = false;
@@ -2206,17 +2393,32 @@ impl EignaBotsShell {
             ""
         };
 
+        let composer_placeholder = if let Some(grp) = state
+            .active_group_id
+            .as_deref()
+            .and_then(|gid| state.groups.iter().find(|g| g.id == gid))
+        {
+            format!("Message {}...", grp.name)
+        } else {
+            format!(
+                "Message {}...",
+                state
+                    .coworker_by_id(&state.selected_coworker_id)
+                    .map(|c| c.name.as_str())
+                    .unwrap_or("Eigna Bot")
+            )
+        };
+
         Self {
             state,
             secrets: fixture_secrets,
             root_focus,
             search_input: make_input("fx-search", "Search", cx),
             chat_composer: cx.new(|cx| {
-                let mut input =
-                    TextInput::new("fx-chat-composer", "Message ACP Release Crew...", cx)
-                        .multiline(true)
-                        .borderless(true)
-                        .min_height(32.0);
+                let mut input = TextInput::new("fx-chat-composer", composer_placeholder, cx)
+                    .multiline(true)
+                    .borderless(true)
+                    .min_height(32.0);
                 if scenario == "chat-duplex-slash" {
                     input = input.with_initial("/");
                 }
@@ -2267,10 +2469,11 @@ impl EignaBotsShell {
             routine_input: cx.new(|cx| {
                 TextInput::new(
                     "fx-rt",
-                    "Every 30 minutes check Gmail for cloud credits and create reply drafts",
+                    "Every 30 minutes check Gmail and draft replies",
                     cx,
                 )
-                .compact(false)
+                .compact(true)
+                .min_height(32.0)
             }),
             settings_user_input: make_input("fx-su", "User", cx),
             settings_company_input: make_input("fx-sc", "Company", cx),
@@ -7641,10 +7844,12 @@ impl EignaBotsShell {
             None
         };
         let active_bot_id_for_handoffs = effective_cw_id.clone();
-        let plugin_runtime = PluginToolRuntimeSnapshot::from_app(
+        let plugin_runtime = PluginToolRuntimeSnapshot::from_app_with_gateway(
             &self.state.plugin_directory,
             &self.state.custom_mcp_plugins,
             &self.secrets,
+            Some(resolve_eigna_gateway_url(Some(&self.state.eigna_api_base))),
+            Some(self.cloud_gateway_auth()),
         );
         let req = ChatExecutionRequest {
             target: decision.target,
@@ -8116,10 +8321,12 @@ impl EignaBotsShell {
         let video_size = self.state.video_aspect_preset.wire_size().to_string();
         let video_seconds = self.state.video_duration_secs;
 
-        let plugin_runtime_b2b = PluginToolRuntimeSnapshot::from_app(
+        let plugin_runtime_b2b = PluginToolRuntimeSnapshot::from_app_with_gateway(
             &self.state.plugin_directory,
             &self.state.custom_mcp_plugins,
             &self.secrets,
+            Some(resolve_eigna_gateway_url(Some(&self.state.eigna_api_base))),
+            Some(self.cloud_gateway_auth()),
         );
         let target_request = ChatExecutionRequest {
             target: decision.target,
@@ -10240,6 +10447,7 @@ impl EignaBotsShell {
         self.state.plugin_connect_busy = false;
         self.state.plugin_connect_status = None;
         self.state.plugin_connect_error = None;
+        self.state.plugin_connect_advanced_open = false;
 
         if builtin_plugin_auth_kind(&slug) == PluginAuthKind::OAuth2Pkce {
             let existing_cid = self
@@ -10271,7 +10479,103 @@ impl EignaBotsShell {
         self.state.plugin_connect_busy = false;
         self.state.plugin_connect_status = None;
         self.state.plugin_connect_error = None;
+        self.state.plugin_connect_advanced_open = false;
         cx.notify();
+    }
+
+    pub fn cancel_plugin_connect_attempt(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.plugin_connect_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.plugin_connect_run_id = self.plugin_connect_run_id.wrapping_add(1);
+        self.state.plugin_connect_busy = false;
+        self.state.plugin_connect_status = None;
+        cx.notify();
+    }
+
+    /// Launches the 1-click browser OAuth flow via Eigna's `/v1/plugins/oauth/*` broker for any
+    /// built-in plugin (`gmail`, `github`, `slack`, `linear`, `stripe`).
+    pub fn start_plugin_one_click_oauth(&mut self, slug: String, cx: &mut Context<Self>) {
+        if let Some(cancel) = self.plugin_connect_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.plugin_connect_run_id = self.plugin_connect_run_id.wrapping_add(1);
+        let run_id = self.plugin_connect_run_id;
+
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            self.state.plugin_connect_error =
+                Some("Sign in with your Eigna account first to connect plugins.".into());
+            cx.notify();
+            return;
+        }
+        let gateway_base = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let display_name = builtin_plugin_spec(&slug)
+            .map(|s| s.name.to_string())
+            .unwrap_or_else(|| slug.clone());
+        let provider_display = oauth_provider_display(&slug);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.plugin_connect_cancel = Some(Arc::clone(&cancel));
+        self.state.plugin_connect_busy = true;
+        self.state.plugin_connect_error = None;
+        self.state.plugin_connect_status = Some(format!(
+            "Waiting for {provider_display} sign-in in your browser…"
+        ));
+        cx.notify();
+
+        let slug_bg = slug.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    run_one_click_plugin_oauth_flow(&gateway_base, &auth, &slug_bg, cancel)
+                })
+                .await;
+            this.update(cx, |shell, cx| {
+                if shell.plugin_connect_run_id != run_id {
+                    return;
+                }
+                shell.plugin_connect_cancel = None;
+                shell.state.plugin_connect_busy = false;
+                shell.state.plugin_connect_status = None;
+                match res {
+                    Ok(record) => {
+                        let label = record
+                            .account_display()
+                            .unwrap_or(&display_name)
+                            .to_string();
+                        shell.secrets.set_plugin_secret(&slug, record);
+                        shell.persist_secrets();
+                        shell.state.set_directory_plugin_enabled(&slug, true);
+                        shell.state.plugin_connect_modal_slug = None;
+                        shell.state.plugin_connect_error = None;
+                        shell.state.plugin_connect_advanced_open = false;
+                        shell.state.status_banner =
+                            Some(format!("{display_name} connected as {label}."));
+                        shell
+                            .state
+                            .record_event(format!("Plugin · {display_name} connected ({label})"));
+                        shell.persist_state();
+                    }
+                    Err(PluginOAuthError::ProviderNotConfigured { .. }) => {
+                        shell.state.plugin_connect_advanced_open = true;
+                        shell.state.plugin_connect_error = Some(format!(
+                            "1-click browser connect for {provider_display} is not enabled on this server yet. Use Advanced below to connect manually."
+                        ));
+                    }
+                    Err(PluginOAuthError::Cancelled) => {
+                        shell.state.plugin_connect_error = None;
+                    }
+                    Err(err) => {
+                        shell.state.plugin_connect_error = Some(err.user_message());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn submit_plugin_connect_modal(&mut self, slug: String, cx: &mut Context<Self>) {
@@ -10435,11 +10739,19 @@ impl EignaBotsShell {
         cx.notify();
 
         let slug_bg = slug.clone();
+        let gateway_base = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let gateway_auth = self.cloud_gateway_auth();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    test_connected_plugin(&PluginApiEndpoints::default(), &slug_bg, &record)
+                    test_connected_plugin_with_gateway(
+                        &PluginApiEndpoints::default(),
+                        Some(&gateway_base),
+                        Some(&gateway_auth),
+                        &slug_bg,
+                        &record,
+                    )
                 })
                 .await;
             this.update(cx, |shell, cx| {
@@ -10737,11 +11049,26 @@ impl EignaBotsShell {
 
         let now = current_local_wall_clock();
         self.running_routine_ids.insert(routine_id.clone());
-        let bot_id = rtn.effective_bot_id().to_string();
-        let target_bot_id = if self.state.coworker_by_id(&bot_id).is_some() {
-            bot_id
+
+        let active_group_id = rtn
+            .group_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|gid| !gid.is_empty() && self.state.group_by_id(gid).is_some())
+            .map(str::to_string);
+
+        let target_bot_id = if let Some(ref gid) = active_group_id {
+            self.state
+                .resolve_group_turn_target(gid, &rtn.instruction)
+                .filter(|id| self.state.coworker_by_id(id).is_some())
+                .unwrap_or_else(|| crate::state::ORCHESTRATOR_BOT_ID.to_string())
         } else {
-            "cw-general".to_string()
+            let bot_id = rtn.effective_bot_id().to_string();
+            if self.state.coworker_by_id(&bot_id).is_some() {
+                bot_id
+            } else {
+                crate::state::ORCHESTRATOR_BOT_ID.to_string()
+            }
         };
 
         // Reuse existing routine thread conversation if valid, otherwise create a quiet thread
@@ -10749,12 +11076,36 @@ impl EignaBotsShell {
         let prev_route = self.state.route;
         let prev_conv = self.state.selected_conversation_id.clone();
         let prev_cw = self.state.selected_coworker_id.clone();
-        let conv_id = if self
-            .state
-            .conversations
-            .iter()
-            .any(|c| c.id == rtn.channel.id && c.coworker_id == target_bot_id)
-        {
+        let prev_group = self.state.active_group_id.clone();
+        let conv_id = if let Some(ref gid) = active_group_id {
+            if self
+                .state
+                .conversations
+                .iter()
+                .any(|c| c.id == rtn.channel.id && c.group_id.as_deref() == Some(gid.as_str()))
+            {
+                rtn.channel.id.clone()
+            } else if let Some(existing_grp_conv) = self
+                .state
+                .group_by_id(gid)
+                .and_then(|g| g.active_conversation_id.clone())
+                .filter(|cid| self.state.conversations.iter().any(|c| c.id == *cid))
+            {
+                existing_grp_conv
+            } else {
+                let new_id = self
+                    .state
+                    .create_group_conversation(gid)
+                    .unwrap_or_else(|| prev_conv.clone());
+                self.state.route = prev_route;
+                self.state.selected_conversation_id = prev_conv.clone();
+                self.state.selected_coworker_id = prev_cw;
+                self.state.active_group_id = prev_group;
+                new_id
+            }
+        } else if self.state.conversations.iter().any(|c| {
+            c.id == rtn.channel.id && c.coworker_id == target_bot_id && c.group_id.is_none()
+        }) {
             rtn.channel.id.clone()
         } else {
             let title = rtn
@@ -10765,6 +11116,7 @@ impl EignaBotsShell {
             self.state.route = prev_route;
             self.state.selected_conversation_id = prev_conv.clone();
             self.state.selected_coworker_id = prev_cw;
+            self.state.active_group_id = prev_group;
             new_id
         };
 
@@ -10847,18 +11199,20 @@ impl EignaBotsShell {
             .ok();
         let system_prompt = self.state.build_bot_system_prompt(
             &target_bot_id,
-            None,
+            active_group_id.as_deref(),
             &[],
-            false,
+            active_group_id.is_some(),
             sandbox_mode == SandboxRuntimeMode::EignaCloud,
         );
         let history = self.state.messages_for(&conv_id).to_vec();
         let plugin_mcp_servers =
             plugin_mcp_servers_from_enabled(&self.state.plugins, &self.state.eigna_api_base);
-        let plugin_runtime = PluginToolRuntimeSnapshot::from_app(
+        let plugin_runtime = PluginToolRuntimeSnapshot::from_app_with_gateway(
             &self.state.plugin_directory,
             &self.state.custom_mcp_plugins,
             &self.secrets,
+            Some(resolve_eigna_gateway_url(Some(&self.state.eigna_api_base))),
+            Some(self.cloud_gateway_auth()),
         );
         let req = ChatExecutionRequest {
             target: decision.target,
@@ -11007,12 +11361,6 @@ impl EignaBotsShell {
             return;
         };
         let now = current_local_wall_clock();
-        let bound_bot_id = rtn.effective_bot_id().to_string();
-        let target_bot_id = if self.state.coworker_by_id(&bound_bot_id).is_some() {
-            bound_bot_id
-        } else {
-            "cw-general".to_string()
-        };
         if let Some(slot) = self.state.routines.iter_mut().find(|r| r.id == routine_id) {
             slot.last_run = Some(RoutineLastRun {
                 status: Some("ran".into()),
@@ -11021,13 +11369,35 @@ impl EignaBotsShell {
             slot.last_run_epoch_secs = Some(now.epoch_secs);
             slot.last_summary = Some("Triggered manually via Run now.".into());
         }
-        let title = rtn
-            .title
-            .clone()
-            .unwrap_or_else(|| rtn.instruction.chars().take(48).collect());
-        let conv_id = self.state.create_conversation(&target_bot_id, Some(title));
-        if let Some(slot) = self.state.routines.iter_mut().find(|r| r.id == routine_id) {
-            slot.channel.id = conv_id;
+
+        if let Some(group_id) = rtn
+            .group_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|gid| !gid.is_empty() && self.state.group_by_id(gid).is_some())
+            .map(str::to_string)
+        {
+            if let Some(conv_id) = self.state.open_bot_group(&group_id) {
+                if let Some(slot) = self.state.routines.iter_mut().find(|r| r.id == routine_id) {
+                    slot.channel.id = conv_id;
+                }
+            }
+        } else {
+            let bound_bot_id = rtn.effective_bot_id().to_string();
+            let target_bot_id = if self.state.coworker_by_id(&bound_bot_id).is_some() {
+                bound_bot_id
+            } else {
+                crate::state::ORCHESTRATOR_BOT_ID.to_string()
+            };
+            let title = rtn
+                .title
+                .clone()
+                .unwrap_or_else(|| rtn.instruction.chars().take(48).collect());
+            self.state.active_group_id = None;
+            let conv_id = self.state.create_conversation(&target_bot_id, Some(title));
+            if let Some(slot) = self.state.routines.iter_mut().find(|r| r.id == routine_id) {
+                slot.channel.id = conv_id;
+            }
         }
         self.state.route = Route::Chat;
         self.update_composer_placeholder(cx);
@@ -11170,6 +11540,13 @@ impl Render for EignaBotsShell {
         {
             self.revealed_secret_run_id = self.revealed_secret_run_id.wrapping_add(1);
             self.state.clear_revealed_pq_secret();
+        }
+        // If any internal link or persisted state targets legacy `Route::Routines`, cleanly route
+        // directly to the active Bot/Group workspace with its right-panel `Routines` tab open.
+        if self.state.route == Route::Routines {
+            self.state.route = Route::Chat;
+            self.state.right_panel_open = true;
+            self.state.right_panel_tab = BotPanelTab::Routines;
         }
         let theme = self.state.active_theme();
 
@@ -11812,7 +12189,6 @@ impl Render for EignaBotsShell {
             !pinned_roster_rows.is_empty() && !unpinned_roster_rows.is_empty();
         let roster_empty = pinned_roster_rows.is_empty() && unpinned_roster_rows.is_empty();
 
-        let routines_count = self.state.routines.len();
         let models_count = self.state.models.len();
 
         let nav_items: Vec<_> = Route::NAV
@@ -11820,9 +12196,6 @@ impl Render for EignaBotsShell {
             .map(|route| {
                 let is_active = route == active_route;
                 let badge = match route {
-                    Route::Routines if routines_count > 0 => {
-                        Some((routines_count.to_string(), false))
-                    }
                     Route::Models if models_count > 0 => Some((models_count.to_string(), false)),
                     _ => None,
                 };
@@ -11894,7 +12267,7 @@ impl Render for EignaBotsShell {
             Route::Chat => chat::render_chat(self, &theme, cx),
             Route::CoWorkers => coworkers::render_coworkers(self, &theme, cx),
             Route::Approvals => approvals::render_approvals(&self.state, &theme, cx),
-            Route::Routines => routines::render_routines(self, &theme, cx),
+            Route::Routines => chat::render_chat(self, &theme, cx),
             Route::Computer => {
                 settings::render_settings_with_tab(self, &theme, SettingsTab::SharedVm, cx)
             }
@@ -15967,7 +16340,7 @@ impl Render for EignaBotsShell {
                                                     .gap_2()
                                                     .child(
                                                         div()
-                                                            .id("whats-new-try-voices")
+                                                            .id("whats-new-connect-plugins")
                                                             .px_3()
                                                             .py(px(6.0))
                                                             .rounded_full()
@@ -15986,15 +16359,12 @@ impl Render for EignaBotsShell {
                                                                     this.state.route =
                                                                         Route::Settings;
                                                                     this.state.settings_tab =
-                                                                        SettingsTab::Voices;
+                                                                        SettingsTab::Plugins;
                                                                     this.persist_state();
-                                                                    this.trigger_refresh_bot_voices(
-                                                                        cx,
-                                                                    );
                                                                     cx.notify();
                                                                 },
                                                             ))
-                                                            .child("Try Voices"),
+                                                            .child("Connect Plugins"),
                                                     )
                                                     .child(
                                                         div()

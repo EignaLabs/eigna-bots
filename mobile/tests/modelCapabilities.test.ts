@@ -40,8 +40,8 @@ describe("Dynamic ModelCapabilities engine (mobile parity)", () => {
           capabilities: { image: false, video: false },
         },
         {
-          id: "studio-video-v1",
-          name: "Acme Studio Video",
+          id: "roman-video-v1",
+          name: "Roman Studio Video",
           business: "media",
           readiness: "ready",
           capabilities: {
@@ -83,12 +83,12 @@ describe("Dynamic ModelCapabilities engine (mobile parity)", () => {
     expect(base.capabilities?.imageIn).toBe(false);
     expect(base.capabilities?.audioDuplexLive).toBe(false);
 
-    const studio = models.find((m) => m.id === "studio-video-v1")!;
-    expect(studio.capabilities?.videoGen).toBe(true);
-    expect(studio.capabilities?.imageGen).toBe(true);
-    expect(studio.capabilities?.imageIn).toBe(true);
-    expect(capabilityTags(studio.capabilities!)).toContain("Video Gen");
-    expect(capabilityTags(studio.capabilities!)).toContain("Image Gen");
+    const roman = models.find((m) => m.id === "roman-video-v1")!;
+    expect(roman.capabilities?.videoGen).toBe(true);
+    expect(roman.capabilities?.imageGen).toBe(true);
+    expect(roman.capabilities?.imageIn).toBe(true);
+    expect(capabilityTags(roman.capabilities!)).toContain("Video Gen");
+    expect(capabilityTags(roman.capabilities!)).toContain("Image Gen");
 
     const autoVideo = models.find((m) => m.id === "acme-video-auto")!;
     expect(autoVideo.capabilities?.videoGen).toBe(true);
@@ -191,7 +191,7 @@ describe("Dynamic ModelCapabilities engine (mobile parity)", () => {
     });
     expect(validateLiveDuplex(claude).ok).toBe(false);
 
-    const mediaCaps = parseEignaModelCapabilities("studio-video-v1", "media");
+    const mediaCaps = parseEignaModelCapabilities("roman-video-v1", "media");
     expect(effectiveMediaMode(mediaCaps)).toBe("video");
     expect(
       composerPlaceholderForCapabilities(mediaCaps, "video", "Message...")
@@ -241,7 +241,7 @@ describe("Dynamic ModelCapabilities engine (mobile parity)", () => {
   });
 
   it("parses video_edit capabilities, gates Motion and Swap modes, and fails closed without video or consent", () => {
-    const explicit = parseEignaModelCapabilities("studio-media-v2", "media", {
+    const explicit = parseEignaModelCapabilities("roman-studio-v2", "media", {
       video_generation: true,
       image_generation: true,
       image_input: true,
@@ -259,10 +259,10 @@ describe("Dynamic ModelCapabilities engine (mobile parity)", () => {
     expect(effectiveMediaMode(explicit, "swap")).toBe("swap");
     expect(
       composerPlaceholderForCapabilities(explicit, "motion", "Message...")
-    ).toContain("Maya");
+    ).toContain("Roman");
     expect(
       composerPlaceholderForCapabilities(explicit, "swap", "Message...")
-    ).toContain("Maya");
+    ).toContain("Roman");
 
     // Inferred from `video_gen && video_in`
     const inferredVideoIn = parseEignaModelCapabilities("org-studio-edit", null, {
@@ -295,8 +295,8 @@ describe("Dynamic ModelCapabilities engine (mobile parity)", () => {
         object: "list",
         data: [
           {
-            id: "studio-media-v2",
-            name: "Media Studio",
+            id: "roman-studio-v2",
+            name: "Roman Studio",
             business: "media",
             readiness: "ready",
             techniques: ["video_character_edit"],
@@ -311,7 +311,7 @@ describe("Dynamic ModelCapabilities engine (mobile parity)", () => {
     expect(fromTopLevel[0].capabilities?.videoEdit).toBe(true);
 
     // Explicit `video_edit: false` overrides inferred flags and hides Motion/Swap.
-    const disabled = parseEignaModelCapabilities("studio-video-only", "media", {
+    const disabled = parseEignaModelCapabilities("roman-video-only", "media", {
       video_generation: true,
       video_input: true,
       video_edit: false,
@@ -374,7 +374,7 @@ describe("Dynamic ModelCapabilities engine (mobile parity)", () => {
       "Model Capabilities · Text"
     );
 
-    const mediaCaps = parseEignaModelCapabilities("studio-video-v2", "media", {
+    const mediaCaps = parseEignaModelCapabilities("wl-31-video-v2", "media", {
       video_generation: true,
       image_generation: true,
       image_input: true,

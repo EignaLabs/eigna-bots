@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  clearCloudVmFiles,
   CloudVmApiError,
   CYBERSECURITY_CLOUD_BLOCKED_MSG,
   deleteCloudVm,
@@ -9,11 +10,17 @@ import {
   isForbiddenCloudVmModel,
   listCloudVmFiles,
   listCloudVms,
+  normalizeVaultSecretKey,
+  OPEN_ZED_VM_COMMAND,
+  openZedInCloudVm,
   pauseCloudVm,
   provisionCloudVm,
   runCloudVmTerminal,
   sanitizeCloudVmProviderOutput,
   sendCloudVmInput,
+  syncCloudVmVault,
+  validateVaultSecretKey,
+  validateVaultSecretValue,
   wakeCloudVm,
 } from "../src/lib/cloudVms";
 import {
@@ -485,15 +492,15 @@ describe("cloudVms client & fail-closed cybersecurity guard", () => {
       "eigna_cloud"
     ).nextState;
 
-    // Default sleeping cloud VM label
+    // Default sleeping Eigna Cloud label
     expect(botPlacementDisplayLabel(state, forged.coworker.id)).toMatchObject({
-      label: "Cloud VM · Asleep",
+      label: "Eigna Cloud · Asleep",
       online: false,
       isCloudVm: true,
       cloudState: "sleeping",
     });
 
-    // Live /v1/cloud-vms poll wakes it to Cloud VM · Awake
+    // Live /v1/cloud-vms poll wakes it to Eigna Cloud · Awake
     state = applySyncedCloudVms(state, [
       {
         vm_id: "vm-100",
@@ -508,7 +515,7 @@ describe("cloudVms client & fail-closed cybersecurity guard", () => {
       },
     ]);
     expect(botPlacementDisplayLabel(state, forged.coworker.id)).toMatchObject({
-      label: "Cloud VM · Awake",
+      label: "Eigna Cloud · Awake",
       online: true,
       isCloudVm: true,
       cloudState: "awake",
@@ -528,7 +535,7 @@ describe("cloudVms client & fail-closed cybersecurity guard", () => {
       updated_at: "2026-12-07T15:15:00Z",
     });
     expect(botPlacementDisplayLabel(state, forged.coworker.id).label).toBe(
-      "Cloud VM · Asleep"
+      "Eigna Cloud · Asleep"
     );
 
     // Local & peer Mac device placement labels
@@ -591,5 +598,131 @@ describe("cloudVms client & fail-closed cybersecurity guard", () => {
       { method: "DELETE", url: "https://api.eigna.ai/v1/cloud-vms/cw-video" },
       { method: "DELETE", url: "https://api.eigna.ai/v1/cloud-vms/cw-local" },
     ]);
+  });
+
+  it("clears VM files, syncs Vault secrets, validates keys, and launches Zed via recorded mocks", async () => {
+    expect(normalizeVaultSecretKey(" stripe-api key ")).toBe("STRIPE_API_KEY");
+    expect(validateVaultSecretKey("github_token")).toEqual({
+      ok: true,
+      key: "GITHUB_TOKEN",
+    });
+    expect(validateVaultSecretKey("123_INVALID").ok).toBe(false);
+    expect(validateVaultSecretValue("").ok).toBe(false);
+    expect(validateVaultSecretValue("line1\nline2").ok).toBe(false);
+    expect(validateVaultSecretValue("sk_live_demo_value")).toEqual({
+      ok: true,
+      value: "sk_live_demo_value",
+    });
+
+    const calls: Array<{ method: string; url: string; body?: string }> = [];
+    const responses: Response[] = [
+      mockJsonResponse(200, { cleared: true, bot_id: "cw-coder", deleted_count: 14 }),
+      mockJsonResponse(200, { synced: true, count: 2 }),
+      mockJsonResponse(200, {
+        exit_code: 0,
+        stdout: "Zed launched on :99",
+        stderr: "",
+        duration_ms: 420,
+        vm: {
+          vm_id: "vm-09",
+          bot_id: "cw-coder",
+          region: "eu",
+          runtime: "isolated_microvm",
+          power_state: "awake",
+          idle_auto_pause_secs: 300,
+          last_activity_at: "2026-12-08T18:00:00Z",
+          created_at: "2026-12-08T17:00:00Z",
+          updated_at: "2026-12-08T18:00:00Z",
+        },
+      }),
+    ];
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        method: init?.method ?? "GET",
+        url: String(input),
+        body: typeof init?.body === "string" ? init.body : undefined,
+      });
+      return responses.shift()!;
+    }) as typeof fetch;
+
+    const auth = { sessionCookie: "__Host-eigna=live-cookie" };
+
+    const cleared = await clearCloudVmFiles(
+      "https://api.eigna.ai",
+      auth,
+      "cw-coder",
+      mockFetch
+    );
+    expect(cleared).toEqual({
+      cleared: true,
+      bot_id: "cw-coder",
+      deleted_count: 14,
+    });
+
+    const synced = await syncCloudVmVault(
+      "https://api.eigna.ai",
+      auth,
+      "cw-coder",
+      {
+        "stripe-api-key": "sk_test_123",
+        github_token: "ghp_demo_456",
+      },
+      mockFetch
+    );
+    expect(synced).toEqual({ synced: true, count: 2 });
+
+    const zed = await openZedInCloudVm(
+      "https://api.eigna.ai",
+      auth,
+      "cw-coder",
+      mockFetch
+    );
+    expect(zed.exit_code).toBe(0);
+    expect(zed.stdout).toContain("Zed launched");
+
+    expect(calls[0]).toEqual({
+      method: "DELETE",
+      url: "https://api.eigna.ai/v1/cloud-vms/cw-coder/files",
+      body: undefined,
+    });
+    expect(calls[1].method).toBe("PUT");
+    expect(calls[1].url).toBe("https://api.eigna.ai/v1/cloud-vms/cw-coder/vault");
+    expect(JSON.parse(calls[1].body!)).toEqual({
+      secrets: {
+        STRIPE_API_KEY: "sk_test_123",
+        GITHUB_TOKEN: "ghp_demo_456",
+      },
+    });
+    expect(calls[2].method).toBe("POST");
+    expect(calls[2].url).toBe("https://api.eigna.ai/v1/cloud-vms/cw-coder/terminal");
+    expect(JSON.parse(calls[2].body!).command).toBe(OPEN_ZED_VM_COMMAND);
+
+    // Fail-closed cybersecurity guard applies to clear files, vault sync, and Open Zed too.
+    let blockedCalls = 0;
+    const neverFetch = (async () => {
+      blockedCalls += 1;
+      return mockJsonResponse(200, {});
+    }) as typeof fetch;
+    await expect(
+      clearCloudVmFiles("https://api.eigna.ai", auth, "cw-coder", neverFetch, {
+        model_kind: "cybersecurity",
+      })
+    ).rejects.toMatchObject({ status: 403, code: "cloud_vm_forbidden_for_model_kind" });
+    await expect(
+      syncCloudVmVault(
+        "https://api.eigna.ai",
+        auth,
+        "cw-coder",
+        { API_KEY: "val" },
+        neverFetch,
+        { model_id: "eigna-cybersecurity-v1" }
+      )
+    ).rejects.toMatchObject({ status: 403, code: "cloud_vm_forbidden_for_model_kind" });
+    await expect(
+      openZedInCloudVm("https://api.eigna.ai", auth, "cw-coder", neverFetch, {
+        model_kind: "cybersecurity",
+      })
+    ).rejects.toMatchObject({ status: 403, code: "cloud_vm_forbidden_for_model_kind" });
+    expect(blockedCalls).toBe(0);
   });
 });

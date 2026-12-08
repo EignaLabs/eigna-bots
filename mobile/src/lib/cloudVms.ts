@@ -6,6 +6,9 @@ export const DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS = 15;
 export const DEFAULT_CLOUD_VM_TERMINAL_TIMEOUT_SECS = 20;
 export const CLOUD_VM_SCREEN_WIDTH = 1280;
 export const CLOUD_VM_SCREEN_HEIGHT = 800;
+export const OPEN_ZED_VM_COMMAND = "eigna-vm-ctl zed";
+export const MAX_USER_VAULT_SECRETS = 64;
+export const MAX_USER_VAULT_VALUE_CHARS = 8192;
 export const CYBERSECURITY_CLOUD_BLOCKED_MSG =
   "Cybersecurity models run locally or on a dedicated GPU only (Cloud microVMs disabled for safety).";
 
@@ -589,4 +592,186 @@ export async function deleteCloudVmIfExists(
     }
     throw err;
   }
+}
+
+export interface ClearCloudVmFilesResult {
+  cleared: boolean;
+  bot_id: string;
+  deleted_count: number;
+}
+
+/**
+ * Permanently clears all workspace files inside a Cloud Bot's isolated microVM via
+ * `DELETE /v1/cloud-vms/{botId}/files`.
+ */
+export async function clearCloudVmFiles(
+  gatewayUrl: string,
+  auth: CloudVmAuth,
+  botId: string,
+  fetchFn: typeof fetch = fetch,
+  modelGuard?: CloudVmModelGuard
+): Promise<ClearCloudVmFilesResult> {
+  assertPermittedCloudVmTarget(botId, modelGuard);
+  const url = `${gatewayBase(gatewayUrl)}${CLOUD_VMS_PATH}/${botId}/files`;
+  const resp = await fetchFn(url, {
+    method: "DELETE",
+    headers: buildHeaders(auth, false),
+  });
+  if (!resp.ok) {
+    throw await parseError(resp);
+  }
+  const text = (await resp.text()).trim();
+  if (!text) {
+    return { cleared: true, bot_id: botId, deleted_count: 0 };
+  }
+  const raw = JSON.parse(text) as Partial<ClearCloudVmFilesResult>;
+  return {
+    cleared: raw.cleared ?? true,
+    bot_id: raw.bot_id ?? botId,
+    deleted_count: typeof raw.deleted_count === "number" ? raw.deleted_count : 0,
+  };
+}
+
+/**
+ * Normalizes a User Vault environment secret key (uppercasing letters and converting
+ * hyphens and whitespace to underscores), matching `desktop-gpui/src/storage.rs`.
+ */
+export function normalizeVaultSecretKey(raw: string): string {
+  return raw
+    .trim()
+    .replace(/[-\s]+/g, "_")
+    .toUpperCase();
+}
+
+/**
+ * Strictly validates a User Vault environment secret key (`^[A-Z_][A-Z0-9_]{0,63}$`).
+ */
+export function validateVaultSecretKey(
+  raw: string
+): { ok: true; key: string } | { ok: false; error: string } {
+  const key = normalizeVaultSecretKey(raw);
+  if (!key) {
+    return {
+      ok: false,
+      error: "Enter a secret key (for example STRIPE_API_KEY).",
+    };
+  }
+  if (key.length > 64) {
+    return { ok: false, error: "Secret key must be at most 64 characters." };
+  }
+  if (!/^[A-Z_][A-Z0-9_]*$/.test(key)) {
+    return {
+      ok: false,
+      error:
+        "Secret key must start with an uppercase letter or underscore and use only A-Z, 0-9, and _.",
+    };
+  }
+  return { ok: true, key };
+}
+
+export function validateVaultSecretValue(
+  value: string
+): { ok: true; value: string } | { ok: false; error: string } {
+  if (!value.length) {
+    return { ok: false, error: "Secret value cannot be empty." };
+  }
+  if (value.length > MAX_USER_VAULT_VALUE_CHARS) {
+    return {
+      ok: false,
+      error: `Secret value exceeds ${MAX_USER_VAULT_VALUE_CHARS} characters.`,
+    };
+  }
+  if (value.includes("\0") || value.includes("\r") || value.includes("\n")) {
+    return {
+      ok: false,
+      error: "Secret value must be a single line without null bytes.",
+    };
+  }
+  return { ok: true, value };
+}
+
+export interface PutCloudVmVaultResult {
+  synced: boolean;
+  count: number;
+}
+
+/**
+ * Syncs the user's reusable Vault secrets into an isolated Cloud Bot microVM via
+ * `PUT /v1/cloud-vms/{botId}/vault` so `/run/eigna-vault.env` stays up to date.
+ */
+export async function syncCloudVmVault(
+  gatewayUrl: string,
+  auth: CloudVmAuth,
+  botId: string,
+  secrets: Record<string, string>,
+  fetchFn: typeof fetch = fetch,
+  modelGuard?: CloudVmModelGuard
+): Promise<PutCloudVmVaultResult> {
+  assertPermittedCloudVmTarget(botId, modelGuard);
+  const entries = Object.entries(secrets);
+  if (entries.length > MAX_USER_VAULT_SECRETS) {
+    throw new CloudVmApiError(
+      400,
+      "invalid_request",
+      `Too many vault secrets (max ${MAX_USER_VAULT_SECRETS}).`
+    );
+  }
+  const normalizedSecrets: Record<string, string> = {};
+  for (const [rawKey, rawVal] of entries) {
+    const keyRes = validateVaultSecretKey(rawKey);
+    if (!keyRes.ok) {
+      throw new CloudVmApiError(400, "invalid_request", keyRes.error);
+    }
+    const valRes = validateVaultSecretValue(rawVal);
+    if (!valRes.ok) {
+      throw new CloudVmApiError(400, "invalid_request", valRes.error);
+    }
+    normalizedSecrets[keyRes.key] = valRes.value;
+  }
+
+  const url = `${gatewayBase(gatewayUrl)}${CLOUD_VMS_PATH}/${botId}/vault`;
+  const resp = await fetchFn(url, {
+    method: "PUT",
+    headers: buildHeaders(auth, true),
+    body: JSON.stringify({ secrets: normalizedSecrets }),
+  });
+  if (!resp.ok) {
+    throw await parseError(resp);
+  }
+  const text = (await resp.text()).trim();
+  if (!text) {
+    return { synced: true, count: Object.keys(normalizedSecrets).length };
+  }
+  const raw = JSON.parse(text) as Partial<PutCloudVmVaultResult>;
+  return {
+    synced: raw.synced ?? true,
+    count:
+      typeof raw.count === "number"
+        ? raw.count
+        : Object.keys(normalizedSecrets).length,
+  };
+}
+
+/**
+ * Launches open-source Zed editor inside a Cloud Bot's isolated microVM via `eigna-vm-ctl zed`.
+ */
+export async function openZedInCloudVm(
+  gatewayUrl: string,
+  auth: CloudVmAuth,
+  botId: string,
+  fetchFn: typeof fetch = fetch,
+  modelGuard?: CloudVmModelGuard
+): Promise<CloudVmTerminalResult> {
+  return runCloudVmTerminal(
+    gatewayUrl,
+    auth,
+    botId,
+    {
+      command: OPEN_ZED_VM_COMMAND,
+      timeout_secs: DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS,
+      ...(modelGuard?.model_kind ? { model_kind: modelGuard.model_kind } : {}),
+      ...(modelGuard?.model_id ? { model_id: modelGuard.model_id } : {}),
+    },
+    fetchFn
+  );
 }

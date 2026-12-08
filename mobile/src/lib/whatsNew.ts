@@ -8,6 +8,21 @@
 
 export type ReleaseKind = "feature" | "fix";
 
+export interface FeatureHighlight {
+  id: string;
+  title: string;
+  detail: string;
+}
+
+export interface FeatureSpotlight {
+  version: string;
+  eyebrow: string;
+  headline: string;
+  summary: string;
+  primaryCtaLabel: string;
+  highlights: readonly FeatureHighlight[];
+}
+
 export interface ReleaseChangelogEntry {
   version: string;
   date: string;
@@ -16,7 +31,83 @@ export interface ReleaseChangelogEntry {
   bullets: readonly string[];
 }
 
+export const FEATURE_SPOTLIGHTS: readonly FeatureSpotlight[] = [
+  {
+    version: "0.17.0",
+    eyebrow: "v0.17.0 · What's new",
+    headline: "Bot & Group Routines + 1-Click Browser Plugins",
+    summary:
+      "Schedule 24/7 autonomous routines directly inside every Bot or Group and connect Gmail, GitHub, Slack, Linear, and Stripe in one click.",
+    primaryCtaLabel: "Got it",
+    highlights: [
+      {
+        id: "bot-group-routines",
+        title: "Per-Bot & Group Routines",
+        detail:
+          "Schedule 24/7 autonomous routines directly inside each Bot or Group panel (Routines tab), synced across Desktop and Mobile.",
+      },
+      {
+        id: "one-click-oauth-plugins",
+        title: "1-Click Browser OAuth Plugins",
+        detail:
+          "Connect Gmail, GitHub, Slack, Linear, and Stripe directly in your browser with zero manual Client IDs or pasted tokens.",
+      },
+      {
+        id: "edel-markets-tail-imports",
+        title: "Edel Markets MCP & Tail Imports",
+        detail:
+          "Dedicated Finance & Trading MCP branding plus tail-first large transcript importing in Settings -> Imports.",
+      },
+    ],
+  },
+  {
+    version: "0.16.0",
+    eyebrow: "v0.16.0 · What's new",
+    headline: "Duplex Bot Voice, Skills & Zed in Cloud VMs",
+    summary:
+      "Every Bot can now speak in its own persistent voice, run slash commands, and open Zed live on Screen.",
+    primaryCtaLabel: "Got it",
+    highlights: [
+      {
+        id: "duplex-voice",
+        title: "Duplex Bot Voice & Voice Cloning",
+        detail:
+          "Speak live with Aria, Atlas, or clone your own voice per Bot in Settings.",
+      },
+      {
+        id: "slash-commands",
+        title: "Bot Skills, Commands & / Autocomplete",
+        detail:
+          "Trigger Bot and built-in slash commands right from the chat composer.",
+      },
+      {
+        id: "models-create-bot",
+        title: "Models to Create Bot",
+        detail:
+          "Launch a pre-bound specialist Bot directly from any model card.",
+      },
+      {
+        id: "cloud-vm-zed",
+        title: "Open Zed inside Cloud VMs",
+        detail:
+          "Launch open-source Zed right from the Cloud VM Screen toolbar.",
+      },
+    ],
+  },
+];
+
 export const RELEASE_CHANGELOG: readonly ReleaseChangelogEntry[] = [
+  {
+    version: "0.17.0",
+    date: "2026-12-08",
+    kind: "feature",
+    title: "Per-Bot & Group Routines + 1-Click Browser OAuth Plugins",
+    bullets: [
+      "Moved Routines directly inside each Bot and each Group panel (Routines tab) with natural-language scheduling, 1-click cadence presets, Run now, Pause/Resume, and encrypted cross-device sync.",
+      "Added 1-click browser OAuth connect for Gmail, GitHub, Slack, Linear, and Stripe via the Eigna OAuth broker with automatic token refresh and collapsed Advanced manual connect.",
+      "Added dedicated Edel Markets MCP (Finance & Trading) branding and tail-first large transcript importing in Settings -> Imports.",
+    ],
+  },
   {
     version: "0.16.1",
     date: "2026-12-08",
@@ -117,4 +208,14 @@ export function shouldShowFeatureModal(
   const currentNorm = normalizeVersionStr(currentVersion);
   const seenNorm = lastSeenVersion ? normalizeVersionStr(lastSeenVersion) : null;
   return seenNorm !== currentNorm;
+}
+
+/**
+ * Returns the curated FeatureSpotlight for `version` ONLY when `version` is a Minor/Major release.
+ * Patch hotfixes (`x.y.Z` where `Z > 0`) strictly return `null`.
+ */
+export function activeSpotlightFor(version: string): FeatureSpotlight | null {
+  if (!isFeatureRelease(version)) return null;
+  const norm = normalizeVersionStr(version);
+  return FEATURE_SPOTLIGHTS.find((s) => s.version === norm) ?? null;
 }

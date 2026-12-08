@@ -312,17 +312,21 @@ pub enum BotPanelTab {
     Terminal,
     Files,
     Vault,
+    Routines,
     Conversations,
 }
 
 impl BotPanelTab {
-    pub const ALL: [BotPanelTab; 5] = [
+    pub const ALL: [BotPanelTab; 6] = [
         Self::Screen,
         Self::Terminal,
         Self::Files,
         Self::Vault,
+        Self::Routines,
         Self::Conversations,
     ];
+
+    pub const GROUP_TABS: [BotPanelTab; 2] = [Self::Routines, Self::Conversations];
 
     pub const MODAL_TABS: [BotPanelTab; 4] =
         [Self::Screen, Self::Terminal, Self::Files, Self::Vault];
@@ -333,6 +337,7 @@ impl BotPanelTab {
             Self::Terminal => "Terminal",
             Self::Files => "Files",
             Self::Vault => "Vault",
+            Self::Routines => "Routines",
             Self::Conversations => "Chats",
         }
     }
@@ -343,6 +348,7 @@ impl BotPanelTab {
             Self::Terminal => "icons/terminal.svg",
             Self::Files => "icons/folder.svg",
             Self::Vault => "icons/key-round.svg",
+            Self::Routines => "icons/refresh-cw.svg",
             Self::Conversations => "icons/message-square.svg",
         }
     }
@@ -366,7 +372,7 @@ pub enum Route {
 }
 
 impl Route {
-    pub const NAV: [Route; 2] = [Route::Routines, Route::Models];
+    pub const NAV: [Route; 1] = [Route::Models];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -731,6 +737,7 @@ pub struct AppState {
     pub plugin_connect_busy: bool,
     pub plugin_connect_status: Option<String>,
     pub plugin_connect_error: Option<String>,
+    pub plugin_connect_advanced_open: bool,
     pub plugin_testing_slug: Option<String>,
     pub add_mcp_modal_open: bool,
     pub add_mcp_busy: bool,
@@ -820,6 +827,7 @@ pub struct AppState {
     pub bot_sync_status: Option<String>,
     pub deleted_bot_ids: Vec<String>,
     pub deleted_group_ids: Vec<String>,
+    pub deleted_routine_ids: Vec<String>,
     // v0.15.0 New Bot decluttered Advanced dropdown + "Prompt yours" AI avatar generation
     pub forge_advanced_open: bool,
     pub forge_prompt_yours_open: bool,
@@ -1061,6 +1069,7 @@ impl AppState {
             plugin_connect_busy: false,
             plugin_connect_status: None,
             plugin_connect_error: None,
+            plugin_connect_advanced_open: false,
             plugin_testing_slug: None,
             add_mcp_modal_open: false,
             add_mcp_busy: false,
@@ -1133,6 +1142,7 @@ impl AppState {
             bot_sync_status: None,
             deleted_bot_ids: Vec::new(),
             deleted_group_ids: Vec::new(),
+            deleted_routine_ids: Vec::new(),
             forge_advanced_open: false,
             forge_prompt_yours_open: false,
             forge_custom_avatar_b64: None,
@@ -1292,6 +1302,7 @@ impl AppState {
         self.plugin_connect_busy = false;
         self.plugin_connect_status = None;
         self.plugin_connect_error = None;
+        self.plugin_connect_advanced_open = false;
         self.add_mcp_modal_open = false;
         self.add_mcp_busy = false;
         self.add_mcp_error = None;
@@ -1551,6 +1562,7 @@ impl AppState {
                 .retain(|b| !pruned_legacy_ids.contains(&b.agent_id));
         }
         self.routines = saved.routines;
+        self.migrate_legacy_routines();
         self.approvals = saved.approvals;
         self.plugins = saved.plugins;
         self.custom_mcp_plugins = saved.custom_mcp_plugins;
@@ -1751,6 +1763,7 @@ impl AppState {
         self.deleted_bot_ids = saved.deleted_bot_ids;
         cap_deleted_bot_tombstones(&mut self.deleted_bot_ids);
         self.deleted_group_ids = saved.deleted_group_ids;
+        self.deleted_routine_ids = saved.deleted_routine_ids;
         self.org_brand_theme = saved.org_brand_theme.and_then(|t| t.validated().ok());
         self.use_org_brand_theme = saved.use_org_brand_theme;
         self.last_seen_feature_modal_version = saved.last_seen_feature_modal_version;
@@ -1827,6 +1840,7 @@ impl AppState {
             bot_sync_revision: self.bot_sync_revision,
             deleted_bot_ids: self.deleted_bot_ids.clone(),
             deleted_group_ids: self.deleted_group_ids.clone(),
+            deleted_routine_ids: self.deleted_routine_ids.clone(),
             org_brand_theme: self.org_brand_theme.clone(),
             use_org_brand_theme: self.use_org_brand_theme,
             last_seen_feature_modal_version: self.last_seen_feature_modal_version.clone(),
@@ -3287,7 +3301,29 @@ impl AppState {
     pub fn delete_routine(&mut self, routine_id: &str) -> bool {
         let before = self.routines.len();
         self.routines.retain(|r| r.id != routine_id);
-        self.routines.len() < before
+        let removed = self.routines.len() < before;
+        if removed && !self.deleted_routine_ids.iter().any(|id| id == routine_id) {
+            self.deleted_routine_ids.push(routine_id.to_string());
+        }
+        removed
+    }
+
+    pub fn routines_for_bot(&self, bot_id: &str) -> Vec<&RoutineSummary> {
+        self.routines
+            .iter()
+            .filter(|r| r.belongs_to_bot(bot_id))
+            .collect()
+    }
+
+    pub fn routines_for_group(&self, group_id: &str) -> Vec<&RoutineSummary> {
+        self.routines
+            .iter()
+            .filter(|r| r.belongs_to_group(group_id))
+            .collect()
+    }
+
+    pub fn migrate_legacy_routines(&mut self) -> usize {
+        crate::routines::migrate_unscoped_routines(&mut self.routines)
     }
 
     pub fn toggle_routine_enabled(&mut self, routine_id: &str) -> Option<bool> {
@@ -3358,6 +3394,7 @@ impl AppState {
 
     pub fn apply_routines(&mut self, routines: Vec<RoutineSummary>) {
         self.routines = routines;
+        self.migrate_legacy_routines();
     }
 
     pub fn set_routine_reading(&mut self, reading: Option<RoutineReading>) {
@@ -5226,8 +5263,19 @@ impl AppState {
             self.active_group_id = None;
         }
         let removed = self.groups.len() < before;
-        if removed && !self.deleted_group_ids.iter().any(|id| id == group_id) {
-            self.deleted_group_ids.push(group_id.to_string());
+        if removed {
+            let orphaned: Vec<String> = self
+                .routines
+                .iter()
+                .filter(|r| r.belongs_to_group(group_id))
+                .map(|r| r.id.clone())
+                .collect();
+            for rid in orphaned {
+                self.delete_routine(&rid);
+            }
+            if !self.deleted_group_ids.iter().any(|id| id == group_id) {
+                self.deleted_group_ids.push(group_id.to_string());
+            }
         }
         removed
     }
@@ -6425,14 +6473,29 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_has_only_routines_models_and_settings_exposes_unified_tabs() {
+    fn sidebar_has_only_models_and_bot_panel_hosts_routines_and_settings_exposes_unified_tabs() {
         let nav_labels: Vec<&str> = Route::NAV.into_iter().map(Route::label).collect();
-        assert_eq!(nav_labels, vec!["Routines", "Models"]);
+        assert_eq!(nav_labels, vec!["Models"]);
+        assert!(!Route::NAV.contains(&Route::Routines));
         assert!(!Route::NAV.contains(&Route::CoWorkers));
         assert!(!Route::NAV.contains(&Route::Computer));
         assert!(!Route::NAV.contains(&Route::Plugins));
         assert!(!Route::NAV.contains(&Route::Imports));
         assert!(!Route::NAV.contains(&Route::Forge));
+
+        let panel_labels: Vec<&str> = BotPanelTab::ALL
+            .into_iter()
+            .map(BotPanelTab::label)
+            .collect();
+        assert_eq!(
+            panel_labels,
+            vec!["Screen", "Terminal", "Files", "Vault", "Routines", "Chats"]
+        );
+        let group_panel_labels: Vec<&str> = BotPanelTab::GROUP_TABS
+            .into_iter()
+            .map(BotPanelTab::label)
+            .collect();
+        assert_eq!(group_panel_labels, vec!["Routines", "Chats"]);
 
         let settings_labels: Vec<&str> = SettingsTab::ALL
             .into_iter()
@@ -8019,7 +8082,7 @@ mod tests {
                 .into_iter()
                 .map(BotPanelTab::label)
                 .collect::<Vec<_>>(),
-            vec!["Screen", "Terminal", "Files", "Vault", "Chats"]
+            vec!["Screen", "Terminal", "Files", "Vault", "Routines", "Chats"]
         );
         assert_eq!(
             BotPanelTab::MODAL_TABS

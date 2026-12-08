@@ -75,7 +75,7 @@ describe("Design tokens, assets, and Eigna public copy compliance", () => {
     expect(DARK_PALETTE.dangerInk).toBe("#c08e85");
   });
 
-  it("bundles all 16 static UI TTF fonts (Inter, Geist, IBM Plex Sans, Onest) and all 10 3D graphite avatars", () => {
+  it("bundles all 16 static UI TTF fonts (Inter, Geist, IBM Plex Sans, Onest) and all 10 Roman 3D graphite avatars", () => {
     const fonts = [
       "Inter-Regular.ttf",
       "Inter-Medium.ttf",
@@ -121,7 +121,7 @@ describe("Design tokens, assets, and Eigna public copy compliance", () => {
     }
   });
 
-  it("enforces zero beta, zero em/double dash prose, zero connector/integration, zero base model leaks", () => {
+  it("enforces zero beta, zero em/double dash prose, zero connector/integration, zero base model/GPU leaks", () => {
     const uiFiles = [
       ...collectSourceFiles(path.join(MOBILE_ROOT, "src/screens")),
       ...collectSourceFiles(path.join(MOBILE_ROOT, "src/components")),
@@ -134,6 +134,8 @@ describe("Design tokens, assets, and Eigna public copy compliance", () => {
       [/\u2014/, "forbidden em-dash '—'"],
       [/\bconnector(s)?\b/i, "forbidden product term 'connector' (use 'plugin')"],
       [/\bintegration(s)?\b/i, "forbidden product term 'integration' (use 'plugin')"],
+      [/\b(claude|anthropic|openai|gpt-4|gemini|qwen|llama|deepseek|mistral)\b/i, "base model or maker leak"],
+      [/\b(runpod|coreweave|lambda labs|vast\.ai|modal\.com|h100)\b/i, "GPU provider leak"],
       [/\bneeds you\b/i, "forbidden standalone 'Needs you' nav item"],
     ];
 
@@ -160,7 +162,8 @@ describe("Design tokens, assets, and Eigna public copy compliance", () => {
     const forbidden = /\bcoworker(s)?\b/i;
 
     const navLabels = DRAWER_NAV_ITEMS.map((item) => item.label);
-    expect(navLabels).toEqual(["Routines", "Models"]);
+    expect(navLabels).toEqual(["Models"]);
+    expect(navLabels).not.toContain("Routines");
     for (const label of navLabels) {
       expect(label).not.toMatch(forbidden);
     }
@@ -170,6 +173,9 @@ describe("Design tokens, assets, and Eigna public copy compliance", () => {
       "General",
       "Devices",
       "Plugins",
+      "Vault",
+      "Theming",
+      "Voices",
       "Shared VM",
       "Imports",
     ]);
@@ -218,7 +224,7 @@ describe("Design tokens, assets, and Eigna public copy compliance", () => {
       const src = fs.readFileSync(file, "utf8");
       const rel = path.relative(MOBILE_ROOT, file);
 
-      // 1. Forbid user-facing JSX <Text> content containing Bot / Bots.
+      // 1. Forbid user-facing JSX <Text> content containing CoWorker / CoWorkers.
       const textNodeMatches = src.matchAll(/<Text\b[^>]*>([\s\S]*?)<\/Text>/g);
       for (const match of textNodeMatches) {
         const staticText = (match[1] ?? "").replace(/\{[^{}]*\}/g, " ");
@@ -228,7 +234,7 @@ describe("Design tokens, assets, and Eigna public copy compliance", () => {
         ).not.toMatch(forbidden);
       }
 
-      // 2. Forbid user-facing quoted string literals containing Bot / Bots.
+      // 2. Forbid user-facing quoted string literals containing CoWorker / CoWorkers.
       const stringMatches = src.match(/(["'`])(?:\\.|(?!\1)[^\\])*\1/g) ?? [];
       for (const literal of stringMatches) {
         if (allowedInternalLiterals.has(literal)) continue;
@@ -242,7 +248,7 @@ describe("Design tokens, assets, and Eigna public copy compliance", () => {
       }
     }
 
-    // 3. Enforce DESIGN.md uses Bots rather than Bots.
+    // 3. Enforce DESIGN.md uses Bots rather than CoWorkers.
     const designDoc = fs.readFileSync(path.resolve(MOBILE_ROOT, "..", "DESIGN.md"), "utf8");
     expect(designDoc).toContain("Eigna Bots");
     expect(designDoc).not.toMatch(forbidden);

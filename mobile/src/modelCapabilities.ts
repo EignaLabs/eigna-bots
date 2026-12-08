@@ -412,10 +412,10 @@ export function composerPlaceholderForCapabilities(
   const mode = effectiveMediaMode(caps, preferredMode);
   if (mode === "video") return "Describe the video you want to generate...";
   if (mode === "motion") {
-    return "Optional: describe scene or name a trained character (e.g. Maya)...";
+    return "Optional: describe scene or name a trained character (e.g. Roman)...";
   }
   if (mode === "swap") {
-    return "Optional: describe lighting or name a trained character (e.g. Maya)...";
+    return "Optional: describe lighting or name a trained character (e.g. Roman)...";
   }
   if (mode === "image") return "Describe the image you want to generate...";
   return fallbackPlaceholder;

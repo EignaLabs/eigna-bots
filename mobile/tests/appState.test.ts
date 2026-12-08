@@ -5,8 +5,10 @@ import {
   applySyncedCloudPlan,
   applySyncedEignaModels,
   assetSkeletonKindFor,
+  botsUsingModel,
   buildReplyQuote,
   clearMediaGenState,
+  clearOrgBrandTheme,
   cloudPlanMeta,
   cloudSubscribeUrl,
   compactReceiptLabel,
@@ -31,9 +33,13 @@ import {
   isOrchestratorBot,
   isTestVmEnabled,
   isWorkspaceUnlocked,
+  loadApplyOrgBrandTheme,
   loadCoworkerPreferences,
+  loadHideOrchestratorBot,
+  loadLastSeenFeatureModalVersion,
   loadMorePlugins,
   loadUiFontPreference,
+  loadUserVaultSecrets,
   markSessionExpired,
   markConversationUnread,
   MAX_DELETED_BOT_TOMBSTONES,
@@ -51,12 +57,17 @@ import {
   resolvedHarnessKindForConversation,
   resolveGroupTurnTarget,
   updateCoworker,
+  saveApplyOrgBrandTheme,
   saveCoworkerPreferences,
+  saveHideOrchestratorBot,
+  saveLastSeenFeatureModalVersion,
   saveUiFontPreference,
+  saveUserVaultSecrets,
   selectConversation,
   setConversationEngine,
   syncCloudPlanFromSession,
   setConversationModelChoice,
+  setHideOrchestratorBot,
   SETTINGS_TABS,
   setCoworkerReasoningEffort,
   setCoworkerRuntimeMode,
@@ -65,6 +76,7 @@ import {
   toggleBotPin,
   toggleGroupPin,
   totalAttentionCount,
+  visibleSidebarBots,
 } from "../src/lib/appState";
 import { buildSpawnProposal } from "../src/lib/botSpawner";
 import { parseCloudPlanFromSession } from "../src/lib/gatewayApi";
@@ -83,9 +95,10 @@ import {
 } from "../src/theme/tokens";
 
 describe("AppState: unread dots, inline approvals, nav, routines, plugins", () => {
-  it("keeps sidebar nav to Routines and Models, exposes unified Settings tabs, and tracks unread dots + inline approvals", () => {
+  it("keeps sidebar nav to Models (with Routines inside Bots & Groups), exposes unified Settings tabs, and tracks unread dots + inline approvals", () => {
     const labels = DRAWER_NAV_ITEMS.map((i) => i.label);
-    expect(labels).toEqual(["Routines", "Models"]);
+    expect(labels).toEqual(["Models"]);
+    expect(labels).not.toContain("Routines");
 
     const lowerLabels = labels.map((l) => l.toLowerCase());
     expect(lowerLabels).not.toContain("needs you");
@@ -102,6 +115,9 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
       "General",
       "Devices",
       "Plugins",
+      "Vault",
+      "Theming",
+      "Voices",
       "Shared VM",
       "Imports",
     ]);
@@ -358,12 +374,12 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
 
     const distinctName = profileLabelForState({
       ...base,
-      account: makeAccount("Alex Lane"),
+      account: makeAccount("Omar Garcia"),
     });
     expect(distinctName).toEqual({
-      title: "Alex Lane",
+      title: "Omar Garcia",
       subtitle: "alex@acme.example",
-      initials: "AL",
+      initials: "OG",
     });
   });
 
@@ -656,8 +672,8 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
         mode: "video",
         size: "480x832",
         seconds: 3,
-        modelId: "studio-video-v2",
-        modelLabel: "studio-video-v2",
+        modelId: "wl-31-video-v2",
+        modelLabel: "wl-31-video-v2",
       })
     ).toBe("Generating 9:16 · 3s video...");
 
@@ -667,7 +683,7 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
       posterUri: "file:///tmp/video-1-poster.jpg",
       size: "480x832",
       seconds: 3,
-      modelId: "studio-video-v2",
+      modelId: "wl-31-video-v2",
     });
     expect(badge).toBe("VIDEO · 9:16 · 3s");
     expect(badge).not.toContain("/tmp/");
@@ -683,8 +699,8 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
         mode: "video",
         size: "480x832",
         seconds: 3,
-        modelId: "studio-video-v2",
-        modelLabel: "studio-video-v2",
+        modelId: "wl-31-video-v2",
+        modelLabel: "wl-31-video-v2",
       },
     };
     const cleared = clearMediaGenState(state);
@@ -929,12 +945,12 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
 
     const approvedAccount = {
       userId: "usr-1",
-      email: "alex@acme.example",
-      name: "Alex",
+      email: "omar@eigna.ai",
+      name: "Omar",
       role: "owner",
       orgId: "org-1",
-      orgSlug: "acme-studio",
-      orgName: "Acme Studio",
+      orgSlug: "omar-personal",
+      orgName: "Omar Personal",
       companyId: "co-1",
       approved: true,
       memberships: [],
@@ -978,5 +994,99 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
       sessionCookie: "__Host-eigna=fresh_tok",
     };
     expect(isWorkspaceUnlocked(reauthed)).toBe(true);
+  });
+
+  it("supports Hide/Show Orchestrator Bot, Edit Bot Look/Voice/Skills, Models -> Create Bot matching, Vault storage, and Edel Markets MCP copy", async () => {
+    let state = createInitialAppState();
+    expect(state.hideOrchestratorBot).toBe(false);
+    expect(visibleSidebarBots(state).map((b) => b.id)).toContain(ORCHESTRATOR_BOT_ID);
+
+    // Forged Bot with custom AI avatar, voiceId, and inheritHostSkills
+    const forged = createForgedCoworker(state, {
+      name: "Trading Desk",
+      role: "Finance",
+      instructions: "Track spreads and risk.",
+      outfitId: "b03",
+      customAvatarB64: "iVBORw0KGgoAAAANSUhEUg==",
+      voiceId: "eigna-atlas",
+      inheritHostSkills: false,
+      modelChoice: { kind: "markets_mcp" },
+    });
+    state = forged.nextState;
+    const deskId = forged.coworker.id;
+    expect(forged.coworker.customAvatarB64).toBe("iVBORw0KGgoAAAANSUhEUg==");
+    expect(forged.coworker.voiceId).toBe("eigna-atlas");
+    expect(forged.coworker.inheritHostSkills).toBe(false);
+    expect(effectiveModelLabelForCoworker(state, deskId)).toBe("Edel Markets MCP");
+
+    // Hide Orchestrator Bot keeps it in state (immutable) while hiding it from sidebar lists.
+    state = setHideOrchestratorBot(state, true);
+    expect(state.hideOrchestratorBot).toBe(true);
+    expect(visibleSidebarBots(state).map((b) => b.id)).toEqual([deskId]);
+    expect(state.coworkers.some((b) => b.id === ORCHESTRATOR_BOT_ID)).toBe(true);
+
+    // Restore Orchestrator Bot
+    state = setHideOrchestratorBot(state, false);
+    expect(visibleSidebarBots(state).map((b) => b.id)).toContain(ORCHESTRATOR_BOT_ID);
+
+    // Edit Bot updates Look, custom avatar, voiceId, and inheritHostSkills on Orchestrator without allowing rename.
+    const editedOrch = updateCoworker(state, ORCHESTRATOR_BOT_ID, {
+      name: "Ignored Name",
+      outfitId: "b09",
+      voiceId: "eigna-atlas",
+      inheritHostSkills: false,
+    });
+    expect(editedOrch.changed).toBe(true);
+    expect(editedOrch.error).toBeNull();
+    const orch = editedOrch.nextState.coworkers.find((c) => c.id === ORCHESTRATOR_BOT_ID)!;
+    expect(orch.name).toBe(ORCHESTRATOR_BOT_NAME);
+    expect(orch.outfitId).toBe("b09");
+    expect(orch.voiceId).toBe("eigna-atlas");
+    expect(orch.inheritHostSkills).toBe(false);
+
+    // Models -> Create Bot / Open Bot lookup matches Eigna-bound Bots cleanly.
+    const bound = createForgedCoworker(editedOrch.nextState, {
+      name: "Legal Reviewer",
+      role: "Legal",
+      instructions: "Review contracts.",
+      outfitId: "b05",
+      modelChoice: { kind: "eigna", modelId: "eigna-legal-v1" },
+    });
+    expect(botsUsingModel(bound.nextState, "eigna-legal-v1").map((b) => b.id)).toEqual([
+      bound.coworker.id,
+    ]);
+    expect(botsUsingModel(bound.nextState, "eigna-coding-v1")).toEqual([]);
+
+    // clearOrgBrandTheme immediately wipes org palette on org switch so colors never bleed.
+    const themed = {
+      ...bound.nextState,
+      orgBrandTheme: { primary: "#041914", accent: "#a8fad1", bg: "#ffffff" },
+      orgThemeOrgId: "org-edel",
+    };
+    const clearedTheme = clearOrgBrandTheme(themed);
+    expect(clearedTheme.orgBrandTheme).toBeNull();
+    expect(clearedTheme.orgThemeOrgId).toBeNull();
+
+    // Persistence round-trips for Hide Orchestrator, Brand Theme toggle, Vault secrets, and Spotlight version.
+    const store = new MemoryStore();
+    expect(await loadHideOrchestratorBot(store)).toBe(false);
+    await saveHideOrchestratorBot(store, true);
+    expect(await loadHideOrchestratorBot(store)).toBe(true);
+
+    expect(await loadApplyOrgBrandTheme(store)).toBe(true);
+    await saveApplyOrgBrandTheme(store, false);
+    expect(await loadApplyOrgBrandTheme(store)).toBe(false);
+
+    await saveUserVaultSecrets(store, { STRIPE_API_KEY: "sk_test_99" });
+    expect(await loadUserVaultSecrets(store)).toEqual({ STRIPE_API_KEY: "sk_test_99" });
+
+    expect(await loadLastSeenFeatureModalVersion(store)).toBeNull();
+    await saveLastSeenFeatureModalVersion(store, "0.16.0");
+    expect(await loadLastSeenFeatureModalVersion(store)).toBe("0.16.0");
+
+    // Edel Markets MCP harness carries updated Finance & Trading copy.
+    const edelHarness = createInitialAppState().harnesses.find((h) => h.id === "h-markets-mcp");
+    expect(edelHarness?.name).toBe("Edel Markets MCP");
+    expect(edelHarness?.detail).toContain("Finance & Trading");
   });
 });

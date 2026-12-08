@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AppState as RNAppState,
   Modal,
@@ -11,15 +11,21 @@ import {
   View,
 } from "react-native";
 import { StatusBar } from "expo-status-bar";
+import Constants from "expo-constants";
 import { useFonts } from "expo-font";
 import * as Linking from "expo-linking";
 import * as WebBrowser from "expo-web-browser";
 import { SafeAreaProvider, SafeAreaView } from "react-native-safe-area-context";
 import { Avatar } from "./components/Avatar";
 import { Drawer } from "./components/Drawer";
+import { EditBotModal, EditBotSavePayload } from "./components/EditBotModal";
 import { HarnessBrandIcon } from "./components/HarnessBrandIcon";
 import { PluginBrandIcon } from "./components/PluginBrandIcon";
 import { TopBar } from "./components/TopBar";
+import {
+  ReleaseChangelogModal,
+  WhatsNewSpotlightModal,
+} from "./components/WhatsNewModal";
 import { buildVisualQaFixture } from "./data/defaults";
 import {
   applyHandoffOutcomeToGate,
@@ -42,6 +48,7 @@ import {
   AppState,
   BotHandoffEvent,
   CloudSubscribePlan,
+  clearOrgBrandTheme,
   cloudSubscribeUrl,
   conversationUsesEignaModel,
   CoWorkerModelChoice,
@@ -52,15 +59,20 @@ import {
   createForgedCoworker,
   createInitialAppState,
   decideInlineApproval,
+  DEFAULT_BOT_VOICE_ID,
   deleteCoworker,
   dismissSpawnProposal,
   effectiveBindingForConversation,
   effectiveModelLabelForConversation,
   formatPromptWithReply,
   isWorkspaceUnlocked,
+  loadApplyOrgBrandTheme,
   loadCoworkerPreferences,
+  loadHideOrchestratorBot,
+  loadLastSeenFeatureModalVersion,
   loadMorePlugins,
   loadUiFontPreference,
+  loadUserVaultSecrets,
   markLearningObservationFeedback,
   markSessionExpired,
   openBotGroup,
@@ -69,8 +81,12 @@ import {
   recordSpawnProposal,
   resolvedHarnessKindForConversation,
   resolveGroupTurnTarget,
+  saveApplyOrgBrandTheme,
   saveCoworkerPreferences,
+  saveHideOrchestratorBot,
+  saveLastSeenFeatureModalVersion,
   saveUiFontPreference,
+  saveUserVaultSecrets,
   SandboxRuntimeMode,
   selectConversation,
   setConversationModelChoice,
@@ -78,12 +94,14 @@ import {
   setCoworkerReasoningEffort,
   setCoworkerRuntimeMode,
   setCoworkerSpeedTier,
+  setHideOrchestratorBot,
   SettingsTab,
   startNewConversation,
   syncCloudPlanFromSession,
   toggleBotPin,
   toggleGroupPin,
   toggleSpawnProposalChoice,
+  updateCoworker,
 } from "./lib/appState";
 import {
   BOT_SYNC_LIVE_POLL_INTERVAL_MS,
@@ -94,7 +112,10 @@ import {
   snapshotFromAppState,
 } from "./lib/botSync";
 import {
+  clearCloudVmFiles,
+  ClearCloudVmFilesResult,
   CloudVmApiError,
+  CloudVmFilesResult,
   CloudVmInputPayload,
   CloudVmModelGuard,
   CloudVmScreenSnapshot,
@@ -102,11 +123,14 @@ import {
   CYBERSECURITY_CLOUD_BLOCKED_MSG,
   deleteCloudVmIfExists,
   fetchCloudVmScreen,
+  listCloudVmFiles,
   listCloudVms,
+  openZedInCloudVm,
   pauseCloudVm,
   provisionCloudVm,
   runCloudVmTerminal,
   sendCloudVmInput,
+  syncCloudVmVault,
   wakeCloudVm,
 } from "./lib/cloudVms";
 import {
@@ -121,7 +145,7 @@ import {
   detectSpawnIntent,
   SpecialistModelCreationRequest,
   submitSpecialistModelCreation,
-  TRAINING_METHOD_OWN_WEIGHTS,
+  TRAINING_METHOD_WSP,
 } from "./lib/botSpawner";
 import {
   captureExternalHarnessTurn,
@@ -134,23 +158,51 @@ import {
 } from "./lib/crossHarnessLearning";
 import { tryParseEignaUri } from "./lib/eignaProtocol";
 import {
+  BUILTIN_BOT_VOICES,
+  cloneOwnerVoice,
   DEFAULT_EIGNA_GATEWAY_URL,
   DEFAULT_EIGNA_MODEL_ID,
+  DEFAULT_VOICE_PREVIEW_LINE,
   exchangeEignaHandoff,
+  exchangePluginOAuthHandoff,
+  fetchBotVoices,
   fetchEignaModels,
   fetchEignaSessionWithPlan,
+  fetchOrgBrandTheme,
+  generateBotAvatar,
   generatePkceS256,
   HANDOFF_POLL_INTERVAL_MS,
   isEignaSessionExpiredError,
+  MOBILE_PLUGIN_OAUTH_REDIRECT_URI,
   normalizeGatewayUrl,
+  OrgThemeApiError,
+  parsePluginOAuthCallbackUrl,
+  putOrgBrandTheme,
   ReasoningEffort,
   reasoningEffortLabel,
+  runDuplexVoiceTurn,
   sendEignaChatCompletion,
   SpeedTier,
   startEignaHandoff,
+  startPluginOAuth,
   switchEignaOrg,
+  synthesizeBotSpeech,
 } from "./lib/gatewayApi";
-import type { RoutineDraft } from "./lib/routines";
+import {
+  messageVoiceTargetId,
+  VoicePlaybackController,
+  VoicePlaybackPhase,
+  VoicePlaybackSnapshot,
+  voicePreviewTargetId,
+} from "./lib/voicePlayback";
+import {
+  activeSpotlightFor,
+  shouldShowFeatureModal,
+} from "./lib/whatsNew";
+import {
+  formatScheduleLabel,
+  type RoutineDraft,
+} from "./lib/routines";
 import {
   discoverProviderModels,
   getProviderSpec,
@@ -175,7 +227,7 @@ import {
 } from "./modelCapabilities";
 import { generateEignaImage, generateEignaVideo } from "./videoApi";
 import { ThemeProvider, useTheme } from "./theme/ThemeContext";
-import { FONTS, ThemeMode, UiFontFamily } from "./theme/tokens";
+import { BrandThemePalette, FONTS, ThemeMode, UiFontFamily } from "./theme/tokens";
 
 function readLocalVisualQaScene(): string | null {
   if (Platform.OS !== "web" || typeof window === "undefined") return null;
@@ -348,6 +400,8 @@ export default function App() {
       <ThemeProvider
         mode={state.themeMode}
         setMode={setThemeMode}
+        brandTheme={state.orgBrandTheme}
+        applyBrandTheme={state.applyOrgBrandTheme}
         uiFont={state.uiFont}
         setUiFont={setUiFont}
       >
@@ -386,11 +440,472 @@ const AppShell: React.FC<{
     string | null
   >(null);
   const [refreshingCloudPlan, setRefreshingCloudPlan] = useState(false);
+  const [editingBotId, setEditingBotId] = useState<string | null>(null);
+  const [storageHydrated, setStorageHydrated] = useState(Boolean(qaScene));
+  const [whatsNewModalOpen, setWhatsNewModalOpen] = useState(false);
+  const [changelogModalOpen, setChangelogModalOpen] = useState(false);
+
+  const appVersion =
+    (typeof Constants.expoConfig?.version === "string" &&
+      Constants.expoConfig.version.trim()) ||
+    "0.16.0";
+  const activeSpotlight = useMemo(
+    () => activeSpotlightFor(appVersion),
+    [appVersion]
+  );
+
+  const voiceController = useMemo(() => new VoicePlaybackController(), []);
+  const [voiceSnap, setVoiceSnap] = useState<VoicePlaybackSnapshot>(() =>
+    voiceController.getSnapshot()
+  );
+
+  useEffect(() => {
+    const unsub = voiceController.subscribe((snap) => {
+      setVoiceSnap(snap);
+      if (snap.error) {
+        setState((prev) => ({ ...prev, statusBanner: snap.error }));
+      }
+    });
+    return () => {
+      unsub();
+      voiceController.stop();
+    };
+  }, [voiceController, setState]);
+
+  const voicePreviewPhaseFor = (voiceId: string): VoicePlaybackPhase =>
+    voiceSnap.targetId === voicePreviewTargetId(voiceId)
+      ? voiceSnap.phase
+      : "idle";
+
+  const messageVoicePhaseFor = (messageId: string): VoicePlaybackPhase =>
+    voiceSnap.targetId === messageVoiceTargetId(messageId)
+      ? voiceSnap.phase
+      : "idle";
 
   const cloudAuthFor = (cur: AppState = stateRef.current) => ({
     sessionCookie: cur.sessionCookie,
     apiKey: cur.apiKey,
   });
+
+  const refreshOrgBrandThemeNow = async (opts?: {
+    gatewayUrl?: string;
+    sessionCookie?: string | null;
+    expectedOrgId?: string | null;
+    silent?: boolean;
+  }) => {
+    if (qaScene) return;
+    const cur = stateRef.current;
+    const gw = opts?.gatewayUrl ?? cur.gatewayUrl;
+    const cookie =
+      opts?.sessionCookie !== undefined ? opts.sessionCookie : cur.sessionCookie;
+    const expectedOrgId = opts?.expectedOrgId ?? cur.account?.orgId ?? null;
+    if (!cookie?.trim()) {
+      setState((prev) => clearOrgBrandTheme(prev));
+      return;
+    }
+    try {
+      const res = await fetchOrgBrandTheme(gw, cookie);
+      if (
+        expectedOrgId &&
+        stateRef.current.account?.orgId &&
+        stateRef.current.account.orgId !== expectedOrgId
+      ) {
+        return;
+      }
+      setState((prev) => ({
+        ...prev,
+        orgBrandTheme: res.theme,
+        orgThemeOrgId: res.org_id || expectedOrgId,
+      }));
+    } catch (err) {
+      if (err instanceof OrgThemeApiError && err.kind === "unauthorized") {
+        handleSessionExpired();
+        return;
+      }
+      if (!opts?.silent) {
+        setState((prev) => ({
+          ...prev,
+          statusBanner:
+            err instanceof Error
+              ? err.message
+              : "Could not load organization theme.",
+        }));
+      }
+    }
+  };
+
+  const handleSaveOrgBrandTheme = async (palette: BrandThemePalette) => {
+    const cur = stateRef.current;
+    if (!cur.sessionCookie?.trim()) {
+      throw new Error("Sign in with your Eigna account to save company theme.");
+    }
+    try {
+      const saved = await putOrgBrandTheme(
+        cur.gatewayUrl,
+        cur.sessionCookie,
+        palette,
+        cur.orgBrandTheme
+      );
+      setState((prev) => ({
+        ...prev,
+        orgBrandTheme: saved.theme,
+        orgThemeOrgId: saved.org_id || prev.account?.orgId || null,
+        statusBanner: "Saved organization brand theme.",
+      }));
+    } catch (err) {
+      if (err instanceof OrgThemeApiError && err.kind === "unauthorized") {
+        handleSessionExpired();
+        return;
+      }
+      if (err instanceof OrgThemeApiError && err.kind === "conflict") {
+        await refreshOrgBrandThemeNow({ silent: true });
+      }
+      throw err;
+    }
+  };
+
+  const handleResetOrgBrandTheme = async () => {
+    const cur = stateRef.current;
+    if (!cur.sessionCookie?.trim()) {
+      setState((prev) => ({
+        ...clearOrgBrandTheme(prev),
+        statusBanner: "Reset theme to Eigna default.",
+      }));
+      return;
+    }
+    try {
+      const saved = await putOrgBrandTheme(
+        cur.gatewayUrl,
+        cur.sessionCookie,
+        null,
+        cur.orgBrandTheme
+      );
+      setState((prev) => ({
+        ...prev,
+        orgBrandTheme: saved.theme,
+        orgThemeOrgId: saved.org_id || prev.account?.orgId || null,
+        statusBanner: "Reset organization theme to Eigna default.",
+      }));
+    } catch (err) {
+      if (err instanceof OrgThemeApiError && err.kind === "unauthorized") {
+        handleSessionExpired();
+        return;
+      }
+      throw err;
+    }
+  };
+
+  const handleToggleApplyOrgBrandTheme = (apply: boolean) => {
+    saveApplyOrgBrandTheme(store, apply).catch(() => {});
+    setState((prev) => ({
+      ...prev,
+      applyOrgBrandTheme: apply,
+      statusBanner: apply
+        ? "Applied company brand theme."
+        : "Using default Eigna Interference theme.",
+    }));
+  };
+
+  const refreshBotVoicesNow = async (opts?: {
+    gatewayUrl?: string;
+    sessionCookie?: string | null;
+    apiKey?: string | null;
+    silent?: boolean;
+  }) => {
+    if (qaScene) return;
+    const cur = stateRef.current;
+    const auth = {
+      sessionCookie:
+        opts?.sessionCookie !== undefined
+          ? opts.sessionCookie
+          : cur.sessionCookie,
+      apiKey: opts?.apiKey !== undefined ? opts.apiKey : cur.apiKey,
+    };
+    if (!auth.sessionCookie && !auth.apiKey) return;
+    try {
+      const voices = await fetchBotVoices(
+        opts?.gatewayUrl ?? cur.gatewayUrl,
+        auth
+      );
+      setState((prev) => ({ ...prev, botVoices: voices }));
+    } catch (err) {
+      if (isEignaSessionExpiredError(err)) {
+        handleSessionExpired();
+        return;
+      }
+      if (!opts?.silent) {
+        setState((prev) => ({
+          ...prev,
+          statusBanner:
+            err instanceof Error ? err.message : "Could not load Bot voices.",
+        }));
+      }
+    }
+  };
+
+  const handlePreviewVoice = (voiceId: string) => {
+    const cur = stateRef.current;
+    const auth = cloudAuthFor(cur);
+    void voiceController.toggleVoicePreview(voiceId, async () => {
+      const res = await synthesizeBotSpeech(cur.gatewayUrl, auth, {
+        text: DEFAULT_VOICE_PREVIEW_LINE,
+        voiceId,
+      });
+      return { audioB64: res.audio_b64, mimeType: res.mime_type };
+    });
+  };
+
+  const handlePlayMessageVoice = (
+    messageId: string,
+    text: string,
+    voiceId: string
+  ) => {
+    const cur = stateRef.current;
+    const auth = cloudAuthFor(cur);
+    void voiceController.toggleMessageSpeech(messageId, voiceId, async () => {
+      const res = await synthesizeBotSpeech(cur.gatewayUrl, auth, {
+        text,
+        voiceId,
+      });
+      return { audioB64: res.audio_b64, mimeType: res.mime_type };
+    });
+  };
+
+  const handleCloneVoice = async (params: {
+    name: string;
+    audioB64: string;
+    refText?: string;
+  }) => {
+    const cur = stateRef.current;
+    const auth = cloudAuthFor(cur);
+    const created = await cloneOwnerVoice(cur.gatewayUrl, auth, params);
+    setState((prev) => ({
+      ...prev,
+      botVoices: [
+        ...prev.botVoices.filter((v) => v.id !== created.id),
+        created,
+      ],
+      statusBanner: `Cloned voice "${created.name}".`,
+    }));
+    void refreshBotVoicesNow({ silent: true });
+  };
+
+  const handleGenerateBotAvatar = async (prompt: string): Promise<string> => {
+    const cur = stateRef.current;
+    const res = await generateBotAvatar(
+      cur.gatewayUrl,
+      cloudAuthFor(cur),
+      prompt
+    );
+    return res.image_b64;
+  };
+
+  const handleSaveEditedBot = (botId: string, payload: EditBotSavePayload) => {
+    let nextForSync: AppState | null = null;
+    setState((prev) => {
+      const res = updateCoworker(prev, botId, payload);
+      if (res.error) {
+        return { ...prev, statusBanner: res.error };
+      }
+      if (!res.changed) return prev;
+      saveCoworkerPreferences(store, res.nextState.coworkers).catch(() => {});
+      nextForSync = res.nextState;
+      return res.nextState;
+    });
+    if (nextForSync) {
+      void pushBotSyncNow(nextForSync);
+    }
+  };
+
+  const handleToggleHideOrchestratorBot = (hide: boolean) => {
+    saveHideOrchestratorBot(store, hide).catch(() => {});
+    setState((prev) => setHideOrchestratorBot(prev, hide));
+  };
+
+  const handleOpenZedCloudVm = async (botId: string) => {
+    const cur = stateRef.current;
+    if (coworkerUsesCybersecurityModel(cur, botId)) {
+      throw new Error(CYBERSECURITY_CLOUD_BLOCKED_MSG);
+    }
+    const res = await openZedInCloudVm(
+      cur.gatewayUrl,
+      cloudAuthFor(cur),
+      botId,
+      fetch,
+      modelGuardForBot(cur, botId)
+    );
+    setState((prev) => ({
+      ...applySingleCloudVmView(prev, res.vm),
+      statusBanner: "Launched Zed inside Eigna Cloud.",
+    }));
+  };
+
+  const handleListCloudVmFiles = async (
+    botId: string,
+    subpath?: string
+  ): Promise<CloudVmFilesResult> => {
+    const cur = stateRef.current;
+    if (coworkerUsesCybersecurityModel(cur, botId)) {
+      throw new Error(CYBERSECURITY_CLOUD_BLOCKED_MSG);
+    }
+    const res = await listCloudVmFiles(
+      cur.gatewayUrl,
+      cloudAuthFor(cur),
+      botId,
+      subpath,
+      fetch,
+      modelGuardForBot(cur, botId)
+    );
+    setState((prev) => applySingleCloudVmView(prev, res.vm));
+    return res;
+  };
+
+  const handleClearCloudVmFiles = async (
+    botId: string
+  ): Promise<ClearCloudVmFilesResult> => {
+    const cur = stateRef.current;
+    if (coworkerUsesCybersecurityModel(cur, botId)) {
+      throw new Error(CYBERSECURITY_CLOUD_BLOCKED_MSG);
+    }
+    const res = await clearCloudVmFiles(
+      cur.gatewayUrl,
+      cloudAuthFor(cur),
+      botId,
+      fetch,
+      modelGuardForBot(cur, botId)
+    );
+    setState((prev) => ({
+      ...prev,
+      statusBanner: `Cleared workspace files (${res.deleted_count} removed).`,
+    }));
+    return res;
+  };
+
+  const handleSyncVaultToCloudVm = async (
+    botId: string,
+    secretsOverride?: Record<string, string>
+  ) => {
+    const cur = stateRef.current;
+    if (coworkerUsesCybersecurityModel(cur, botId)) {
+      throw new Error(CYBERSECURITY_CLOUD_BLOCKED_MSG);
+    }
+    const secrets = secretsOverride ?? cur.userVaultSecrets;
+    const res = await syncCloudVmVault(
+      cur.gatewayUrl,
+      cloudAuthFor(cur),
+      botId,
+      secrets,
+      fetch,
+      modelGuardForBot(cur, botId)
+    );
+    setState((prev) => ({
+      ...prev,
+      statusBanner: `Synced ${res.count} vault ${res.count === 1 ? "secret" : "secrets"} to Eigna Cloud.`,
+    }));
+  };
+
+  const handleSyncVaultToAllCloudVms = async (
+    secretsOverride?: Record<string, string>
+  ) => {
+    const cur = stateRef.current;
+    const auth = cloudAuthFor(cur);
+    if (!auth.sessionCookie && !auth.apiKey) return;
+    const secrets = secretsOverride ?? cur.userVaultSecrets;
+    const cloudBots = cur.coworkers.filter(
+      (c) =>
+        c.runtimeMode === "eigna_cloud" &&
+        !coworkerUsesCybersecurityModel(cur, c.id)
+    );
+    if (cloudBots.length === 0) {
+      setState((prev) => ({
+        ...prev,
+        statusBanner: "Vault saved locally. No Eigna Cloud Bots to sync yet.",
+      }));
+      return;
+    }
+    let syncedCount = 0;
+    for (const bot of cloudBots) {
+      try {
+        await syncCloudVmVault(
+          cur.gatewayUrl,
+          auth,
+          bot.id,
+          secrets,
+          fetch,
+          modelGuardForBot(cur, bot.id)
+        );
+        syncedCount += 1;
+      } catch {
+        // Keep iterating across remaining active Eigna Cloud Bots.
+      }
+    }
+    setState((prev) => ({
+      ...prev,
+      statusBanner:
+        syncedCount > 0
+          ? `Synced vault secrets to ${syncedCount} Eigna Cloud ${syncedCount === 1 ? "Bot" : "Bots"}.`
+          : "Vault saved locally. Wake an Eigna Cloud Bot to sync.",
+    }));
+  };
+
+  const handleSaveVaultSecret = async (key: string, value: string) => {
+    const nextSecrets = { ...stateRef.current.userVaultSecrets, [key]: value };
+    await saveUserVaultSecrets(store, nextSecrets);
+    setState((prev) => ({
+      ...prev,
+      userVaultSecrets: nextSecrets,
+      statusBanner: `Saved secret ${key}.`,
+    }));
+    void handleSyncVaultToAllCloudVms(nextSecrets).catch(() => {});
+  };
+
+  const handleDeleteVaultSecret = async (key: string) => {
+    const nextSecrets = { ...stateRef.current.userVaultSecrets };
+    delete nextSecrets[key];
+    await saveUserVaultSecrets(store, nextSecrets);
+    setState((prev) => ({
+      ...prev,
+      userVaultSecrets: nextSecrets,
+      statusBanner: `Removed secret ${key}.`,
+    }));
+    void handleSyncVaultToAllCloudVms(nextSecrets).catch(() => {});
+  };
+
+  const handleDismissWhatsNew = () => {
+    setWhatsNewModalOpen(false);
+    saveLastSeenFeatureModalVersion(store, appVersion).catch(() => {});
+    setState((prev) => ({
+      ...prev,
+      lastSeenFeatureModalVersion: appVersion,
+    }));
+  };
+
+  // Auto-present compact Minor/Major What's New Spotlight ONCE after hydration when signed in.
+  // Never shown behind the mandatory login gate and never shown on Patch hotfixes.
+  useEffect(() => {
+    if (qaScene || !storageHydrated) return;
+    const unlocked = isWorkspaceUnlocked(state);
+    if (
+      shouldShowFeatureModal(
+        appVersion,
+        state.lastSeenFeatureModalVersion,
+        unlocked,
+        Boolean(activeSpotlight)
+      )
+    ) {
+      setWhatsNewModalOpen(true);
+    }
+  }, [
+    qaScene,
+    storageHydrated,
+    state.hqApproved,
+    state.sessionExpired,
+    state.account,
+    state.sessionCookie,
+    state.lastSeenFeatureModalVersion,
+    appVersion,
+    activeSpotlight,
+  ]);
 
   const modelGuardForBot = (
     cur: AppState,
@@ -415,9 +930,15 @@ const AppShell: React.FC<{
 
   const handleSessionExpired = () => {
     stopPolling();
+    voiceController.clearCaches();
     setCloudVmSheetOpen(false);
+    setEditingBotId(null);
+    setWhatsNewModalOpen(false);
     clearApprovedEntitlement(store).catch(() => {});
-    setState((prev) => markSessionExpired(prev));
+    setState((prev) => ({
+      ...clearOrgBrandTheme(markSessionExpired(prev)),
+      botVoices: BUILTIN_BOT_VOICES.map((v) => ({ ...v })),
+    }));
   };
 
   const syncCloudVmsNow = async (opts?: {
@@ -1020,7 +1541,7 @@ const AppShell: React.FC<{
     }
   };
 
-  // Restore verified workspace-approved entitlement and per-Bot model/effort prefs on launch.
+  // Restore verified HQ-approved entitlement and per-Bot model/effort prefs on launch.
   useEffect(() => {
     if (readLocalVisualQaScene()) return;
     let mounted = true;
@@ -1033,6 +1554,10 @@ const AppShell: React.FC<{
         savedObservations,
         savedLearnToggle,
         storedDevice,
+        savedHideOrch,
+        savedApplyBrandTheme,
+        savedVaultSecrets,
+        savedSeenFeatureVersion,
       ] = await Promise.all([
         restoreApprovedEntitlement(store),
         loadApiKey(store),
@@ -1041,6 +1566,10 @@ const AppShell: React.FC<{
         loadLearningObservations(store),
         loadLearningToggle(store),
         loadOrCreateStoredMobileDevice(store, { platformOs: Platform.OS }),
+        loadHideOrchestratorBot(store),
+        loadApplyOrgBrandTheme(store),
+        loadUserVaultSecrets(store),
+        loadLastSeenFeatureModalVersion(store),
       ]);
       if (!mounted) return;
       setState((prev) => {
@@ -1050,6 +1579,10 @@ const AppShell: React.FC<{
             uiFont: savedUiFont,
             learningObservations: savedObservations,
             learnFromExternalHarnesses: savedLearnToggle,
+            hideOrchestratorBot: savedHideOrch,
+            applyOrgBrandTheme: savedApplyBrandTheme,
+            userVaultSecrets: savedVaultSecrets,
+            lastSeenFeatureModalVersion: savedSeenFeatureVersion,
           },
           storedDevice
         );
@@ -1072,9 +1605,9 @@ const AppShell: React.FC<{
           apiKey: storedKey ?? withPrefs.apiKey,
         };
       });
+      setStorageHydrated(true);
 
-      // Silently refresh session + cloud_plan on launch so paid/unlimited plans unlock
-      // automatically, expired grants downgrade cleanly, and 401 locks immediately (offline-safe).
+      // Silently refresh session + cloud_plan + org brand theme + voices on launch.
       if (gate.state === "approved" && gate.sessionCookie) {
         try {
           const { account, cloudPlan } = await fetchEignaSessionWithPlan(
@@ -1102,6 +1635,18 @@ const AppShell: React.FC<{
           if (launchSyncState) {
             void syncBotsAndCloudNow({ manual: false, stateOverride: launchSyncState });
           }
+          void refreshOrgBrandThemeNow({
+            gatewayUrl: DEFAULT_EIGNA_GATEWAY_URL,
+            sessionCookie: gate.sessionCookie,
+            expectedOrgId: account.orgId,
+            silent: true,
+          });
+          void refreshBotVoicesNow({
+            gatewayUrl: DEFAULT_EIGNA_GATEWAY_URL,
+            sessionCookie: gate.sessionCookie,
+            apiKey: storedKey,
+            silent: true,
+          });
         } catch (err) {
           if (!mounted) return;
           if (isEignaSessionExpiredError(err)) {
@@ -1112,6 +1657,12 @@ const AppShell: React.FC<{
         }
       } else if (gate.state === "approved" && storedKey) {
         void syncBotsAndCloudNow({ manual: false });
+        void refreshBotVoicesNow({
+          gatewayUrl: DEFAULT_EIGNA_GATEWAY_URL,
+          sessionCookie: null,
+          apiKey: storedKey,
+          silent: true,
+        });
       }
       if (gate.state === "approved" && (gate.sessionCookie || storedKey)) {
         setTimeout(() => {
@@ -1125,10 +1676,76 @@ const AppShell: React.FC<{
     };
   }, [store, setState]);
 
-  // Listen for canonical `eigna://` deep links.
+  const redeemPluginOAuthCallbackUrl = useCallback(
+    async (rawUrl: string): Promise<boolean> => {
+      const parsedCb = parsePluginOAuthCallbackUrl(rawUrl);
+      if (!parsedCb) return false;
+      if (parsedCb.kind === "error") {
+        setState((prev) => ({
+          ...prev,
+          statusBanner: `Plugin sign-in did not complete (${parsedCb.error}).`,
+        }));
+        return true;
+      }
+      const cur = stateRef.current;
+      const auth = { sessionCookie: cur.sessionCookie, apiKey: cur.apiKey };
+      const exchanged = await exchangePluginOAuthHandoff(
+        cur.gatewayUrl,
+        auth,
+        parsedCb.handoffCode
+      );
+      const nowEpoch = Math.floor(Date.now() / 1000);
+      const expiresAt =
+        typeof exchanged.expires_in_secs === "number"
+          ? nowEpoch + Math.max(60, exchanged.expires_in_secs)
+          : null;
+      const slug = (exchanged.provider || parsedCb.provider).toLowerCase();
+      setState((prev) => {
+        const nextPlugins = prev.plugins.map((p) =>
+          p.slug.toLowerCase() === slug
+            ? {
+                ...p,
+                connected: true,
+                enabled: true,
+                accountLabel: exchanged.account_label || parsedCb.account || p.name,
+                authSource: "eigna_oauth",
+                accessToken: exchanged.access_token,
+                refreshToken: exchanged.refresh_token ?? null,
+                expiresAtEpochSecs: expiresAt,
+                scope: exchanged.scope ?? null,
+              }
+            : p
+        );
+        const matched = nextPlugins.find((p) => p.slug.toLowerCase() === slug);
+        return {
+          ...prev,
+          plugins: nextPlugins,
+          statusBanner: `${matched?.name ?? slug} connected as ${
+            exchanged.account_label || parsedCb.account || "your account"
+          }.`,
+        };
+      });
+      return true;
+    },
+    [setState]
+  );
+
+  // Listen for canonical `eigna://` deep links and `eigna-bots://oauth/callback` returns.
   useEffect(() => {
     const handleUrl = (url: string | null) => {
       if (!url) return;
+      if (parsePluginOAuthCallbackUrl(url)) {
+        void redeemPluginOAuthCallbackUrl(url).catch((err) => {
+          setState((prev) => ({
+            ...prev,
+            statusBanner:
+              err instanceof Error
+                ? err.message
+                : "Could not complete plugin sign-in.",
+          }));
+        });
+        return;
+      }
       const parsed = tryParseEignaUri(url);
       if (!parsed) return;
       setState((prev) => {
@@ -1162,7 +1779,7 @@ const AppShell: React.FC<{
     Linking.getInitialURL().then(handleUrl).catch(() => {});
     const sub = Linking.addEventListener("url", ({ url }) => handleUrl(url));
     return () => sub.remove();
-  }, [setState]);
+  }, [setState, redeemPluginOAuthCallbackUrl]);
 
   const providerSecretsRef = useRef<Record<string, string>>({});
 
@@ -1484,9 +2101,10 @@ const AppShell: React.FC<{
             if (pollRunRef.current !== runId) return;
             let signedInState: AppState | null = null;
             setState((prev) => {
+              const clearedTheme = clearOrgBrandTheme(prev);
               const next = syncCloudPlanFromSession(
                 {
-                  ...prev,
+                  ...clearedTheme,
                   hqApproved: true,
                   sessionExpired: false,
                   offlineCachedEntitlement: false,
@@ -1503,6 +2121,20 @@ const AppShell: React.FC<{
               return next;
             });
             handleSyncModels(state.gatewayUrl, gate.sessionCookie, state.apiKey);
+            if (gate.sessionCookie) {
+              void refreshOrgBrandThemeNow({
+                gatewayUrl: state.gatewayUrl,
+                sessionCookie: gate.sessionCookie,
+                expectedOrgId: syncedAccount.orgId,
+                silent: true,
+              });
+            }
+            void refreshBotVoicesNow({
+              gatewayUrl: state.gatewayUrl,
+              sessionCookie: gate.sessionCookie,
+              apiKey: state.apiKey,
+              silent: true,
+            });
             if (signedInState) {
               void syncBotsAndCloudNow({ manual: false, stateOverride: signedInState });
             }
@@ -1563,10 +2195,13 @@ const AppShell: React.FC<{
 
   const handleSignOut = async () => {
     stopPolling();
+    voiceController.clearCaches();
     setCloudVmSheetOpen(false);
+    setEditingBotId(null);
+    setWhatsNewModalOpen(false);
     await clearApprovedEntitlement(store);
     setState((prev) => ({
-      ...prev,
+      ...clearOrgBrandTheme(prev),
       hqApproved: false,
       sessionExpired: false,
       offlineCachedEntitlement: false,
@@ -1574,6 +2209,7 @@ const AppShell: React.FC<{
       sessionCookie: null,
       cloudQuota: createDefaultCloudQuota("free_local"),
       models: [],
+      botVoices: BUILTIN_BOT_VOICES.map((v) => ({ ...v })),
       botSyncRevision: 0,
       cloudVmsByBotId: {},
       drawerOpen: false,
@@ -1590,6 +2226,14 @@ const AppShell: React.FC<{
       return;
     }
 
+    // Immediately clear previous organization brand theme and voice preview cache
+    // so colors or cloned voices NEVER bleed across organizations.
+    voiceController.clearCaches();
+    setState((prev) => ({
+      ...clearOrgBrandTheme(prev),
+      botVoices: BUILTIN_BOT_VOICES.map((v) => ({ ...v })),
+    }));
+
     if (!state.sessionCookie) {
       // Offline preview/fixture switch for approved multi-org membership
       const target = state.account.memberships.find((m) => m.orgSlug === orgSlug);
@@ -1601,7 +2245,7 @@ const AppShell: React.FC<{
         orgName: target.orgDisplayName,
       };
       setState((prev) => ({
-        ...prev,
+        ...clearOrgBrandTheme(prev),
         account: nextAccount,
         companySwitcherOpen: false,
         statusBanner: `Switched workspace to ${target.orgDisplayName}.`,
@@ -1621,7 +2265,7 @@ const AppShell: React.FC<{
       setState((prev) => {
         const next = syncCloudPlanFromSession(
           {
-            ...prev,
+            ...clearOrgBrandTheme(prev),
             account: res.account,
             sessionCookie: nextCookie,
             botSyncRevision: 0,
@@ -1635,6 +2279,18 @@ const AppShell: React.FC<{
         return next;
       });
       handleSyncModels(state.gatewayUrl, nextCookie, state.apiKey);
+      void refreshOrgBrandThemeNow({
+        gatewayUrl: state.gatewayUrl,
+        sessionCookie: nextCookie,
+        expectedOrgId: res.account.orgId,
+        silent: true,
+      });
+      void refreshBotVoicesNow({
+        gatewayUrl: state.gatewayUrl,
+        sessionCookie: nextCookie,
+        apiKey: state.apiKey,
+        silent: true,
+      });
       if (switchedState) {
         void syncBotsAndCloudNow({ manual: false, stateOverride: switchedState });
       }
@@ -1749,10 +2405,14 @@ const AppShell: React.FC<{
       ...existingMsgs.map((m) => ({
         role: m.role,
         content: m.content,
+        ...(m.attachedImageUris && m.attachedImageUris.length > 0
+          ? { attachedImageUris: m.attachedImageUris }
+          : {}),
       })),
       {
         role: userMsg.role,
         content: outboundPrompt,
+        ...(attachedImageUris ? { attachedImageUris } : {}),
       },
     ];
 
@@ -1920,6 +2580,72 @@ const AppShell: React.FC<{
       return;
     }
 
+    if (options?.duplexVoice && !resolvedMediaMode) {
+      try {
+        const botVoiceId = cw.voiceId?.trim() || DEFAULT_BOT_VOICE_ID;
+        const duplexRes = await runDuplexVoiceTurn(
+          state.gatewayUrl,
+          cloudAuthFor(state),
+          {
+            botName: cw.name,
+            instructions: cw.systemPrompt,
+            voiceId: botVoiceId,
+            messages: nextHistory,
+          }
+        );
+        const assistantMsg = {
+          id: `m-a-${Date.now()}`,
+          role: "assistant" as const,
+          content: duplexRes.text,
+          timestamp: "Now",
+          engineLabel: duplexRes.model,
+          routingReceipt: `Duplex Voice · ${duplexRes.voice_id}`,
+          senderBotId: cw.id,
+        };
+        let stateAfterDuplex: AppState | null = null;
+        setState((prev) => {
+          const next = {
+            ...appendMessageToConversation(prev, convId, assistantMsg),
+            thinking: false,
+            mediaGenProgress: null,
+            activeMediaGen: null,
+          };
+          stateAfterDuplex = next;
+          return next;
+        });
+        if (stateAfterDuplex) {
+          void pushBotSyncNow(stateAfterDuplex);
+        }
+        if (duplexRes.audio_b64) {
+          voiceController.playClip(messageVoiceTargetId(assistantMsg.id), {
+            audioB64: duplexRes.audio_b64,
+            mimeType: duplexRes.mime_type,
+          });
+        }
+      } catch (err) {
+        if (isEignaSessionExpiredError(err)) {
+          handleSessionExpired();
+          return;
+        }
+        const errMsg =
+          err instanceof Error ? err.message : "Duplex voice turn failed.";
+        const fallbackReply = {
+          id: `m-e-${Date.now()}`,
+          role: "assistant" as const,
+          content: errMsg,
+          timestamp: "Now",
+          engineLabel: "Duplex Voice",
+        };
+        setState((prev) => ({
+          ...appendMessageToConversation(prev, convId, fallbackReply),
+          thinking: false,
+          mediaGenProgress: null,
+          activeMediaGen: null,
+        }));
+      }
+      return;
+    }
+
     try {
       const result = await sendEignaChatCompletion({
         gatewayUrl: state.gatewayUrl,
@@ -2054,7 +2780,7 @@ const AppShell: React.FC<{
           : choice.kind === "harness"
             ? choice.label
             : choice.kind === "markets_mcp"
-              ? "Markets MCP"
+              ? "Edel Markets MCP"
               : "Auto";
       const next = {
         ...prev,
@@ -2086,7 +2812,7 @@ const AppShell: React.FC<{
               ? `${choice.label} · ${choice.modelId}`
               : choice.label
             : choice.kind === "markets_mcp"
-              ? "Markets MCP"
+              ? "Edel Markets MCP"
               : "Auto";
       return {
         ...updated,
@@ -2124,33 +2850,234 @@ const AppShell: React.FC<{
     }
   };
 
-  const handleCreateRoutine = (draft: RoutineDraft) => {
+  const handleConnectPluginOAuth = async (slug: string) => {
+    const cur = stateRef.current;
+    const auth = { sessionCookie: cur.sessionCookie, apiKey: cur.apiKey };
+    if (!auth.sessionCookie && !auth.apiKey) {
+      throw new Error("Sign in with your Eigna account first to connect plugins.");
+    }
+    const started = await startPluginOAuth(
+      cur.gatewayUrl,
+      auth,
+      slug,
+      MOBILE_PLUGIN_OAUTH_REDIRECT_URI
+    );
+    try {
+      const result = await WebBrowser.openAuthSessionAsync(
+        started.authorize_url,
+        MOBILE_PLUGIN_OAUTH_REDIRECT_URI
+      );
+      if (result.type === "success" && result.url) {
+        await redeemPluginOAuthCallbackUrl(result.url);
+      } else if (result.type === "cancel" || result.type === "dismiss") {
+        return;
+      }
+    } catch {
+      await Linking.openURL(started.authorize_url);
+    }
+  };
+
+  const handleConnectPluginManual = async (slug: string, manualValue: string) => {
+    const clean = manualValue.trim();
+    if (!clean) {
+      throw new Error("Paste a token or Client ID first.");
+    }
     setState((prev) => {
-      const cw =
-        prev.coworkers.find((c) => c.id === prev.selectedCoworkerId) ??
-        prev.coworkers[0];
+      const nextPlugins = prev.plugins.map((p) =>
+        p.slug === slug
+          ? {
+              ...p,
+              connected: true,
+              enabled: true,
+              accountLabel: `${p.name} (manual)`,
+              authSource: slug === "gmail" ? "manual_pkce" : "manual_token",
+              accessToken: clean,
+            }
+          : p
+      );
+      const target = nextPlugins.find((p) => p.slug === slug);
       return {
+        ...prev,
+        plugins: nextPlugins,
+        statusBanner: `${target?.name ?? slug} connected manually.`,
+      };
+    });
+  };
+
+  const handleTogglePlugin = (slug: string) => {
+    setState((prev) => {
+      const target = prev.plugins.find((p) => p.slug === slug);
+      if (!target?.connected) {
+        return prev;
+      }
+      const nextEnabled = !target.enabled;
+      return {
+        ...prev,
+        plugins: prev.plugins.map((p) =>
+          p.slug === slug ? { ...p, enabled: nextEnabled } : p
+        ),
+        statusBanner: `${target.name} plugin ${nextEnabled ? "enabled" : "paused"}.`,
+      };
+    });
+  };
+
+  const handleDisconnectPlugin = (slug: string) => {
+    setState((prev) => {
+      const target = prev.plugins.find((p) => p.slug === slug);
+      return {
+        ...prev,
+        plugins: prev.plugins.map((p) =>
+          p.slug === slug
+            ? {
+                ...p,
+                connected: false,
+                enabled: false,
+                accountLabel: undefined,
+                authSource: undefined,
+                accessToken: null,
+                refreshToken: null,
+                expiresAtEpochSecs: null,
+                scope: null,
+              }
+            : p
+        ),
+        statusBanner: `Disconnected ${target?.name ?? slug}.`,
+      };
+    });
+  };
+
+  const handleCreateRoutine = (
+    draft: RoutineDraft,
+    target?: { kind: "bot"; botId: string } | { kind: "group"; groupId: string }
+  ) => {
+    let nextForSync: AppState | null = null;
+    setState((prev) => {
+      const isGroup =
+        target?.kind === "group" || (!target && Boolean(prev.activeGroupId));
+      const groupId =
+        target?.kind === "group"
+          ? target.groupId
+          : !target
+            ? prev.activeGroupId
+            : null;
+      const group = groupId
+        ? prev.groups.find((g) => g.id === groupId) ?? null
+        : null;
+      const botId =
+        target?.kind === "bot"
+          ? target.botId
+          : group?.memberBotIds[0] ?? prev.selectedCoworkerId;
+      const cw =
+        prev.coworkers.find((c) => c.id === botId) ?? prev.coworkers[0];
+      const cron = draft.cron ?? "0 9 * * 1-5";
+      const next: AppState = {
         ...prev,
         routines: [
           {
             id: `rtn-${Date.now()}`,
             coworkerId: cw.id,
-            coworkerName: cw.name,
+            coworkerName: isGroup && group ? group.name : cw.name,
+            ...(isGroup && group ? { groupId: group.id } : {}),
             title: draft.title,
             instruction: draft.instruction,
-            schedule: `Scheduled (${draft.cron ?? "0 9 * * 1-5"})`,
+            schedule: formatScheduleLabel(cron),
+            cron,
             timezone: draft.timezone,
             enabled: true,
             nextRunAt: "Next scheduled slot",
           },
           ...prev.routines,
         ],
-        statusBanner: `Created routine "${draft.title}".`,
+        statusBanner: `Added routine for ${
+          isGroup && group ? group.name : cw.name
+        }: "${draft.title}".`,
       };
+      nextForSync = next;
+      return next;
     });
+    if (nextForSync) {
+      void pushBotSyncNow(nextForSync);
+    }
   };
 
-  // Strict Mandatory Sign-In & Workspace Approval Gate (P0): unapproved or expired sessions
+  const handleToggleRoutine = (routineId: string) => {
+    let nextForSync: AppState | null = null;
+    setState((prev) => {
+      let enabledNow = true;
+      const routines = prev.routines.map((r) => {
+        if (r.id !== routineId) return r;
+        enabledNow = !r.enabled;
+        return { ...r, enabled: enabledNow };
+      });
+      const next: AppState = {
+        ...prev,
+        routines,
+        statusBanner: enabledNow ? "Routine enabled." : "Routine paused.",
+      };
+      nextForSync = next;
+      return next;
+    });
+    if (nextForSync) {
+      void pushBotSyncNow(nextForSync);
+    }
+  };
+
+  const handleDeleteRoutine = (routineId: string) => {
+    let nextForSync: AppState | null = null;
+    setState((prev) => {
+      const next: AppState = {
+        ...prev,
+        routines: prev.routines.filter((r) => r.id !== routineId),
+        deletedRoutineIds: prev.deletedRoutineIds.includes(routineId)
+          ? prev.deletedRoutineIds
+          : [...prev.deletedRoutineIds, routineId].slice(-128),
+        statusBanner: "Deleted routine.",
+      };
+      nextForSync = next;
+      return next;
+    });
+    if (nextForSync) {
+      void pushBotSyncNow(nextForSync);
+    }
+  };
+
+  const handleRunRoutineNow = (routineId: string) => {
+    const cur = stateRef.current;
+    const rtn = cur.routines.find((r) => r.id === routineId);
+    if (!rtn) return;
+    const now = new Date();
+    const hhmm = `${String(now.getHours()).padStart(2, "0")}:${String(
+      now.getMinutes()
+    ).padStart(2, "0")}`;
+    const epoch = Math.floor(now.getTime() / 1000);
+    setState((prev) => {
+      let base = {
+        ...prev,
+        routines: prev.routines.map((r) =>
+          r.id === routineId
+            ? {
+                ...r,
+                lastRunAt: hhmm,
+                lastRunStatus: "ran",
+                lastRunEpochSecs: epoch,
+                lastSummary: "Triggered manually via Run now.",
+              }
+            : r
+        ),
+      };
+      if (rtn.groupId && base.groups.some((g) => g.id === rtn.groupId)) {
+        base = openBotGroup(base, rtn.groupId);
+      } else {
+        base = startNewConversation(base, rtn.coworkerId);
+      }
+      return base;
+    });
+    setTimeout(() => {
+      void handleSendMessage(rtn.instruction);
+    }, 0);
+  };
+
+  // Strict Mandatory Sign-In & HQ Whitelist Gate (P0): unapproved or expired sessions
   // stay strictly locked on OnboardingScreen with zero Home/sidebar access behind it.
   if (!isWorkspaceUnlocked(state)) {
     return (
@@ -2487,6 +3414,22 @@ const AppShell: React.FC<{
             }}
             onOpenHandoffTarget={handleOpenHandoffTarget}
             onOpenCreateGroup={(preselectId) => openCreateGroupModal(preselectId)}
+            onEditBot={(botId) => setEditingBotId(botId)}
+            onOpenForge={() =>
+              setState((prev) => ({
+                ...prev,
+                route: "forge",
+                forgePresetModelId: null,
+              }))
+            }
+            onNewChatForBot={(botId) =>
+              setState((prev) => startNewConversation(prev, botId))
+            }
+            onSelectConversation={(convId) =>
+              setState((prev) => selectConversation(prev, convId))
+            }
+            messageVoicePhaseFor={messageVoicePhaseFor}
+            onPlayMessageVoice={handlePlayMessageVoice}
             cloudVmSheetOpen={cloudVmSheetOpen}
             onOpenCloudVmSheet={() => setCloudVmSheetOpen(true)}
             onCloseCloudVmSheet={() => setCloudVmSheetOpen(false)}
@@ -2496,6 +3439,16 @@ const AppShell: React.FC<{
             onFetchCloudVmScreen={handleFetchCloudVmScreen}
             onSendCloudVmInput={handleSendCloudVmInput}
             onRunCloudVmTerminal={handleRunCloudVmTerminal}
+            onOpenZedCloudVm={handleOpenZedCloudVm}
+            onListCloudVmFiles={handleListCloudVmFiles}
+            onClearCloudVmFiles={handleClearCloudVmFiles}
+            onSaveVaultSecret={handleSaveVaultSecret}
+            onDeleteVaultSecret={handleDeleteVaultSecret}
+            onSyncVaultToCloudVm={(botId) => handleSyncVaultToCloudVm(botId)}
+            onCreateRoutine={handleCreateRoutine}
+            onToggleRoutine={handleToggleRoutine}
+            onRunRoutineNow={handleRunRoutineNow}
+            onDeleteRoutine={handleDeleteRoutine}
           />
         ) : null}
 
@@ -2522,6 +3475,7 @@ const AppShell: React.FC<{
               handleOpenCoworker(botId);
               setCloudVmSheetOpen(true);
             }}
+            onEditCoworker={(botId) => setEditingBotId(botId)}
             onDeleteCoworker={(botId) => {
               void handleDeleteCoworker(botId);
             }}
@@ -2535,6 +3489,10 @@ const AppShell: React.FC<{
         {state.route === "forge" ? (
           <ForgeScreen
             state={state}
+            presetModelId={state.forgePresetModelId}
+            voicePreviewPhaseFor={voicePreviewPhaseFor}
+            onPreviewVoice={handlePreviewVoice}
+            onGenerateAvatar={handleGenerateBotAvatar}
             onCreateCoworker={(input) => {
               let pendingReq: SpecialistModelCreationRequest | null = null;
               let nextForSync: AppState | null = null;
@@ -2561,9 +3519,15 @@ const AppShell: React.FC<{
                   role: input.role,
                   instructions: input.instructions,
                   outfitId: input.outfitId,
+                  customAvatarB64: input.customAvatarB64,
+                  voiceId: input.voiceId,
                   modelChoice: effectiveChoice,
                   hostDeviceId: input.hostDeviceId,
                 });
+                saveCoworkerPreferences(
+                  store,
+                  created.nextState.coworkers
+                ).catch(() => {});
                 if (input.specialistRequest) {
                   pendingReq = {
                     requestId: `req-${created.coworker.id}`,
@@ -2571,7 +3535,7 @@ const AppShell: React.FC<{
                     suggestedKind: input.specialistRequest.suggestedKind,
                     suggestedName: input.specialistRequest.suggestedName,
                     modality: input.specialistRequest.modality,
-                    trainingMethod: TRAINING_METHOD_OWN_WEIGHTS,
+                    trainingMethod: TRAINING_METHOD_WSP,
                     orgId: prev.account?.orgId ?? "local-workspace",
                   };
                 }
@@ -2598,36 +3562,18 @@ const AppShell: React.FC<{
         {state.route === "routines" ? (
           <RoutinesScreen
             state={state}
-            onCreateRoutine={handleCreateRoutine}
-            onDeleteRoutine={(id) =>
-              setState((prev) => ({
-                ...prev,
-                routines: prev.routines.filter((r) => r.id !== id),
-                statusBanner: "Removed routine.",
-              }))
-            }
+            onCreateRoutine={(draft) => handleCreateRoutine(draft)}
+            onDeleteRoutine={handleDeleteRoutine}
           />
         ) : null}
 
         {state.route === "plugins" ? (
           <PluginsScreen
             state={state}
-            onTogglePlugin={(slug) =>
-              setState((prev) => {
-                const target = prev.plugins.find((p) => p.slug === slug);
-                if (!target?.connected) {
-                  return {
-                    ...prev,
-                    statusBanner:
-                      "Connect and configure plugins securely in Eigna Bots Desktop (Settings -> Plugins).",
-                  };
-                }
-                return {
-                  ...prev,
-                  statusBanner: `${target.name} is connected via Desktop PQ Vault.`,
-                };
-              })
-            }
+            onTogglePlugin={handleTogglePlugin}
+            onConnectPluginOAuth={handleConnectPluginOAuth}
+            onConnectPluginManual={handleConnectPluginManual}
+            onDisconnectPlugin={handleDisconnectPlugin}
             onSetCategoryFilter={(cat) =>
               setState((prev) => ({ ...prev, pluginCategoryFilter: cat }))
             }
@@ -2635,7 +3581,7 @@ const AppShell: React.FC<{
             onTestMarketsMcp={(url) =>
               setState((prev) => ({
                 ...prev,
-                statusBanner: `Checked Markets MCP at ${url}.`,
+                statusBanner: `Checked Edel Markets MCP at ${url}.`,
               }))
             }
           />
@@ -2644,14 +3590,16 @@ const AppShell: React.FC<{
         {state.route === "models" ? (
           <ModelsScreen
             state={state}
-            onSelectModel={(modelId) =>
+            onCreateBotWithModel={(modelId) =>
               setState((prev) => ({
                 ...prev,
+                route: "forge",
                 selectedModelId: modelId,
+                forgePresetModelId: modelId,
                 warmingModelId: null,
-                statusBanner: `Selected ${modelId}.`,
               }))
             }
+            onOpenBot={handleOpenCoworker}
             onSyncModels={() => handleSyncModels()}
             onSwitchOrg={handleSwitchOrg}
           />
@@ -2721,6 +3669,7 @@ const AppShell: React.FC<{
         {state.route === "settings" ? (
           <SettingsScreen
             state={state}
+            appVersion={appVersion}
             onSelectTab={(tab: SettingsTab) =>
               setState((prev) => ({ ...prev, settingsTab: tab }))
             }
@@ -2731,6 +3680,24 @@ const AppShell: React.FC<{
               saveUiFontPreference(store, font).catch(() => {});
               setState((prev) => ({ ...prev, uiFont: font }));
             }}
+            onToggleHideOrchestratorBot={handleToggleHideOrchestratorBot}
+            onToggleApplyOrgBrandTheme={handleToggleApplyOrgBrandTheme}
+            onSaveOrgBrandTheme={handleSaveOrgBrandTheme}
+            onResetOrgBrandTheme={handleResetOrgBrandTheme}
+            onRefreshOrgBrandTheme={() =>
+              refreshOrgBrandThemeNow({ silent: false })
+            }
+            onRefreshVoices={() => refreshBotVoicesNow({ silent: false })}
+            onCloneVoice={handleCloneVoice}
+            voicePreviewPhaseFor={voicePreviewPhaseFor}
+            onPreviewVoice={handlePreviewVoice}
+            onSaveVaultSecret={handleSaveVaultSecret}
+            onDeleteVaultSecret={handleDeleteVaultSecret}
+            onSyncVaultToAllCloudVms={() => handleSyncVaultToAllCloudVms()}
+            onOpenChangelog={() => setChangelogModalOpen(true)}
+            onOpenWhatsNew={
+              activeSpotlight ? () => setWhatsNewModalOpen(true) : undefined
+            }
             onToggleAutoRouter={() =>
               setState((prev) => ({
                 ...prev,
@@ -2801,22 +3768,10 @@ const AppShell: React.FC<{
                 statusBanner: "Encrypted vault receipt verified.",
               }))
             }
-            onTogglePlugin={(slug) =>
-              setState((prev) => {
-                const target = prev.plugins.find((p) => p.slug === slug);
-                if (!target?.connected) {
-                  return {
-                    ...prev,
-                    statusBanner:
-                      "Connect and configure plugins securely in Eigna Bots Desktop (Settings -> Plugins).",
-                  };
-                }
-                return {
-                  ...prev,
-                  statusBanner: `${target.name} is connected via Desktop PQ Vault.`,
-                };
-              })
-            }
+            onTogglePlugin={handleTogglePlugin}
+            onConnectPluginOAuth={handleConnectPluginOAuth}
+            onConnectPluginManual={handleConnectPluginManual}
+            onDisconnectPlugin={handleDisconnectPlugin}
             onSetPluginCategoryFilter={(cat) =>
               setState((prev) => ({ ...prev, pluginCategoryFilter: cat }))
             }
@@ -2824,7 +3779,7 @@ const AppShell: React.FC<{
             onTestMarketsMcp={(url) =>
               setState((prev) => ({
                 ...prev,
-                statusBanner: `Checked Markets MCP at ${url}.`,
+                statusBanner: `Checked Edel Markets MCP at ${url}.`,
               }))
             }
             onWakeVm={() =>
@@ -2964,6 +3919,8 @@ const AppShell: React.FC<{
           void handleSignOut();
         }}
         onToggleTheme={toggleMode}
+        onRestoreOrchestratorBot={() => handleToggleHideOrchestratorBot(false)}
+        onOpenChangelog={() => setChangelogModalOpen(true)}
       />
 
       <Modal
@@ -3406,6 +4363,42 @@ const AppShell: React.FC<{
           </View>
         </View>
       </Modal>
+
+      <EditBotModal
+        visible={Boolean(editingBotId)}
+        bot={
+          editingBotId
+            ? state.coworkers.find((c) => c.id === editingBotId) ?? null
+            : null
+        }
+        voices={state.botVoices}
+        hideOrchestratorBot={state.hideOrchestratorBot}
+        voicePreviewPhaseFor={voicePreviewPhaseFor}
+        onPreviewVoice={handlePreviewVoice}
+        onGenerateAvatar={handleGenerateBotAvatar}
+        onClose={() => setEditingBotId(null)}
+        onSave={handleSaveEditedBot}
+        onDelete={(botId) => {
+          void handleDeleteCoworker(botId);
+        }}
+        onToggleHideOrchestrator={handleToggleHideOrchestratorBot}
+      />
+
+      <WhatsNewSpotlightModal
+        visible={whatsNewModalOpen}
+        spotlight={activeSpotlight}
+        onDismiss={handleDismissWhatsNew}
+        onOpenChangelog={() => {
+          handleDismissWhatsNew();
+          setChangelogModalOpen(true);
+        }}
+      />
+
+      <ReleaseChangelogModal
+        visible={changelogModalOpen}
+        currentVersion={appVersion}
+        onClose={() => setChangelogModalOpen(false)}
+      />
     </SafeAreaView>
   );
 };

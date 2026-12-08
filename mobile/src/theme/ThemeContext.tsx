@@ -1,11 +1,13 @@
 import React, { createContext, useContext } from "react";
 import { Platform } from "react-native";
 import {
+  BrandThemePalette,
   DEFAULT_UI_FONT,
   EignaThemePalette,
   FontWeightSet,
   fontSetForFamily,
   paletteForMode,
+  paletteForModeAndBrand,
   ThemeMode,
   UiFontFamily,
 } from "./tokens";
@@ -13,6 +15,8 @@ import {
 interface ThemeContextValue {
   mode: ThemeMode;
   theme: EignaThemePalette;
+  brandTheme: BrandThemePalette | null;
+  applyBrandTheme: boolean;
   uiFont: UiFontFamily;
   fonts: FontWeightSet;
   setMode: (mode: ThemeMode) => void;
@@ -23,6 +27,8 @@ interface ThemeContextValue {
 const ThemeContext = createContext<ThemeContextValue>({
   mode: "light",
   theme: paletteForMode("light"),
+  brandTheme: null,
+  applyBrandTheme: true,
   uiFont: DEFAULT_UI_FONT,
   fonts: fontSetForFamily(DEFAULT_UI_FONT, Platform.OS),
   setMode: () => {},
@@ -33,19 +39,26 @@ const ThemeContext = createContext<ThemeContextValue>({
 export const ThemeProvider: React.FC<{
   mode: ThemeMode;
   setMode: (mode: ThemeMode) => void;
+  brandTheme?: BrandThemePalette | null;
+  applyBrandTheme?: boolean;
   uiFont?: UiFontFamily;
   setUiFont?: (font: UiFontFamily) => void;
   children: React.ReactNode;
 }> = ({
   mode,
   setMode,
+  brandTheme = null,
+  applyBrandTheme = true,
   uiFont = DEFAULT_UI_FONT,
   setUiFont = () => {},
   children,
 }) => {
+  const effectiveBrand = applyBrandTheme ? brandTheme : null;
   const value: ThemeContextValue = {
     mode,
-    theme: paletteForMode(mode),
+    theme: paletteForModeAndBrand(mode, effectiveBrand),
+    brandTheme,
+    applyBrandTheme,
     uiFont,
     fonts: fontSetForFamily(uiFont, Platform.OS),
     setMode,

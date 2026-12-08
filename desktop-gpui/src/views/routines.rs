@@ -1,11 +1,80 @@
 use crate::plugin_runtime::active_connected_plugins_count;
 use crate::routines::{
-    CreateRoutinePayload, RoutineChannel, RoutineDraft, RoutineReading, RoutineSummary,
+    format_schedule_label, CreateRoutinePayload, RoutineChannel, RoutineDraft, RoutineReading,
+    RoutineSummary,
 };
-use crate::state::AppState;
+use crate::state::{AppState, ORCHESTRATOR_BOT_ID};
 use crate::theme::EignaBotsTheme;
 use crate::views::shell::EignaBotsShell;
 use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
+
+/// 1-click cadence preset chips shown inside each Bot or Group's `Routines` tab.
+/// `(chip_label, cadence_prefix, default_example_sentence)`
+pub const PANEL_ROUTINE_CADENCE_PRESETS: [(&str, &str, &str); 4] = [
+    (
+        "Every 30m",
+        "Every 30 minutes",
+        "Every 30 minutes check Gmail and draft replies",
+    ),
+    (
+        "Hourly",
+        "Every hour",
+        "Every hour summarize open updates and blockers",
+    ),
+    (
+        "Daily 9:00",
+        "Daily at 9:00",
+        "Daily at 9:00 prepare a morning status brief",
+    ),
+    (
+        "Weekdays 8:30",
+        "Weekdays at 8:30",
+        "Weekdays at 8:30 review priorities and open items",
+    ),
+];
+
+/// Applies a cadence preset chip cleanly to `current_input`.
+/// If empty, inserts `default_sentence`; otherwise replaces any existing cadence prefix while
+/// preserving the user's task instruction.
+pub fn apply_cadence_preset(current_input: &str, prefix: &str, default_sentence: &str) -> String {
+    let trimmed = current_input.trim();
+    if trimmed.is_empty() {
+        return default_sentence.to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let known_prefixes = [
+        "every 30 minutes ",
+        "every 30m ",
+        "every 15 minutes ",
+        "every 15m ",
+        "every hour ",
+        "hourly ",
+        "daily at 9:00 ",
+        "daily 9:00 ",
+        "daily ",
+        "weekdays at 8:30 ",
+        "weekdays 8:30 ",
+        "every weekday at 9am ",
+        "weekdays at 9:00 ",
+    ];
+    for known in known_prefixes {
+        if lower.starts_with(known) {
+            let rest = trimmed[known.len()..].trim();
+            if rest.is_empty() {
+                return default_sentence.to_string();
+            }
+            return format!("{prefix} {rest}");
+        }
+    }
+    format!("{prefix} {trimmed}")
+}
+
+/// Target scope for creating a routine directly inside a Bot or Group right panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoutineTargetScope {
+    Bot(String),
+    Group(String),
+}
 
 const ROUTINE_PRESETS: [(&str, &str); 4] = [
     (
@@ -31,6 +100,7 @@ pub fn read_routine_sentence_offline(sentence: &str) -> RoutineReading {
 
     if lower.contains("every 1 minute")
         || lower.contains("every 5 minutes")
+        || lower.contains("every 5m")
         || lower.contains("every minute")
         || lower.contains("every second")
     {
@@ -49,12 +119,17 @@ pub fn read_routine_sentence_offline(sentence: &str) -> RoutineReading {
         || lower.contains("morning")
         || lower.contains("at 9")
         || lower.contains("at 8")
+        || lower.contains("8:30")
+        || lower.contains("9:00")
         || lower.contains("every hour")
+        || lower.contains("hourly")
         || lower.contains("every 15")
         || lower.contains("every 30");
 
     if has_schedule {
-        let cron = if lower.contains("weekday") {
+        let cron = if lower.contains("weekday") && lower.contains("8:30") {
+            "30 8 * * 1-5"
+        } else if lower.contains("weekday") {
             "0 9 * * 1-5"
         } else if lower.contains("friday") {
             "0 16 * * 5"
@@ -119,14 +194,42 @@ pub fn evaluate_routine_input(state: &mut AppState) -> RoutineReading {
     reading
 }
 
-/// Creates a routine from a `Ready` draft and inserts it into `state.routines`.
-pub fn create_routine_from_draft(state: &mut AppState, draft: &RoutineDraft) -> RoutineSummary {
-    let agent_id = state
-        .routine_selected_bot_id
-        .clone()
-        .filter(|id| state.coworker_by_id(id).is_some())
-        .unwrap_or_else(|| state.selected_coworker_id.clone());
-    let channel_id = state.selected_conversation_id.clone();
+/// Creates a routine strictly scoped to an individual Bot OR a Bot Group and inserts it into `state.routines`.
+pub fn create_routine_for_target(
+    state: &mut AppState,
+    draft: &RoutineDraft,
+    target: RoutineTargetScope,
+) -> RoutineSummary {
+    let (agent_id, bot_id, group_id, channel_id, target_label) = match target {
+        RoutineTargetScope::Group(gid) => {
+            let grp = state.group_by_id(&gid);
+            let lead_bot = grp
+                .and_then(|g| g.member_bot_ids.first().cloned())
+                .unwrap_or_else(|| ORCHESTRATOR_BOT_ID.to_string());
+            let ch_id = grp
+                .and_then(|g| g.active_conversation_id.clone())
+                .unwrap_or_else(|| state.selected_conversation_id.clone());
+            let label = grp.map(|g| g.name.clone()).unwrap_or_else(|| gid.clone());
+            (lead_bot, None, Some(gid), ch_id, label)
+        }
+        RoutineTargetScope::Bot(bid) => {
+            let resolved = if state.coworker_by_id(&bid).is_some() {
+                bid
+            } else {
+                state.selected_coworker_id.clone()
+            };
+            let ch_id = state
+                .conversations_for_bot(&resolved)
+                .first()
+                .map(|c| c.id.clone())
+                .unwrap_or_else(|| state.selected_conversation_id.clone());
+            let label = state
+                .coworker_by_id(&resolved)
+                .map(|c| c.name.clone())
+                .unwrap_or_else(|| resolved.clone());
+            (resolved.clone(), Some(resolved), None, ch_id, label)
+        }
+    };
     let cron = draft
         .cron
         .clone()
@@ -142,15 +245,34 @@ pub fn create_routine_from_draft(state: &mut AppState, draft: &RoutineDraft) -> 
     };
 
     let mut created = if state.health.ok {
-        state
-            .client
-            .create_routine(&payload)
-            .unwrap_or_else(|_| build_local_routine(state, draft, &agent_id, &channel_id, &cron))
+        state.client.create_routine(&payload).unwrap_or_else(|_| {
+            build_local_routine(
+                state,
+                draft,
+                &agent_id,
+                bot_id.clone(),
+                group_id.clone(),
+                &channel_id,
+                Some(target_label.clone()),
+                &cron,
+            )
+        })
     } else {
-        build_local_routine(state, draft, &agent_id, &channel_id, &cron)
+        build_local_routine(
+            state,
+            draft,
+            &agent_id,
+            bot_id.clone(),
+            group_id.clone(),
+            &channel_id,
+            Some(target_label.clone()),
+            &cron,
+        )
     };
-    if created.bot_id.is_none() {
-        created.bot_id = Some(agent_id);
+    created.bot_id = bot_id;
+    created.group_id = group_id;
+    if created.channel.name.is_none() {
+        created.channel.name = Some(target_label.clone());
     }
     if created.cron.is_none() {
         created.cron = Some(cron);
@@ -163,7 +285,7 @@ pub fn create_routine_from_draft(state: &mut AppState, draft: &RoutineDraft) -> 
     state.set_routine_reading(None);
     state.routine_draft_input.clear();
     state.status_banner = Some(format!(
-        "Created routine \"{}\".",
+        "Added routine for {target_label}: \"{}\".",
         created
             .title
             .as_deref()
@@ -172,31 +294,45 @@ pub fn create_routine_from_draft(state: &mut AppState, draft: &RoutineDraft) -> 
     created
 }
 
+/// Creates a routine from a `Ready` draft and inserts it into `state.routines`.
+pub fn create_routine_from_draft(state: &mut AppState, draft: &RoutineDraft) -> RoutineSummary {
+    let target = if let Some(gid) = state.active_group_id.clone() {
+        RoutineTargetScope::Group(gid)
+    } else {
+        let agent_id = state
+            .routine_selected_bot_id
+            .clone()
+            .filter(|id| state.coworker_by_id(id).is_some())
+            .unwrap_or_else(|| state.selected_coworker_id.clone());
+        RoutineTargetScope::Bot(agent_id)
+    };
+    create_routine_for_target(state, draft, target)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_local_routine(
     state: &AppState,
     draft: &RoutineDraft,
     agent_id: &str,
+    bot_id: Option<String>,
+    group_id: Option<String>,
     channel_id: &str,
+    channel_name: Option<String>,
     cron: &str,
 ) -> RoutineSummary {
-    let cw_name = state.coworker_by_id(agent_id).map(|c| c.name.clone());
+    let cw_name = channel_name.or_else(|| state.coworker_by_id(agent_id).map(|c| c.name.clone()));
     let mut num = state.routines.len() + 1;
     let mut id = format!("rtn-{num}");
     while state.routines.iter().any(|r| r.id == id) {
         num += 1;
         id = format!("rtn-{num}");
     }
-    let schedule_label = match cron {
-        "*/15 * * * *" => "Every 15 minutes (*/15 * * * *)".to_string(),
-        "*/30 * * * *" => "Every 30 minutes (*/30 * * * *)".to_string(),
-        "0 * * * *" => "Every hour (0 * * * *)".to_string(),
-        "0 9 * * 1-5" => "Weekdays at 9:00 AM (0 9 * * 1-5)".to_string(),
-        other => format!("Scheduled ({other})"),
-    };
+    let schedule_label = format_schedule_label(cron);
     RoutineSummary {
         id,
         agent_id: agent_id.to_string(),
-        bot_id: Some(agent_id.to_string()),
+        bot_id,
+        group_id,
         schedule: schedule_label,
         cron: Some(cron.to_string()),
         interval_minutes: draft.interval_minutes,
@@ -847,5 +983,75 @@ mod tests {
 
         assert!(delete_routine_by_id(&mut state, &created.id));
         assert_eq!(state.routines.len(), initial);
+    }
+
+    #[test]
+    fn creates_strictly_scoped_bot_and_group_routines_and_applies_cadence_presets() {
+        assert_eq!(
+            apply_cadence_preset(
+                "",
+                "Every 30 minutes",
+                "Every 30 minutes check Gmail and draft replies"
+            ),
+            "Every 30 minutes check Gmail and draft replies"
+        );
+        assert_eq!(
+            apply_cadence_preset(
+                "check GitHub PRs",
+                "Weekdays at 8:30",
+                "Weekdays at 8:30 review priorities"
+            ),
+            "Weekdays at 8:30 check GitHub PRs"
+        );
+        assert_eq!(
+            apply_cadence_preset(
+                "Every 30 minutes check GitHub PRs",
+                "Every hour",
+                "Every hour summarize"
+            ),
+            "Every hour check GitHub PRs"
+        );
+
+        let mut state = AppState::bootstrap();
+        let mut coding = state.coworkers[0].clone();
+        coding.id = "cw-coding".into();
+        coding.name = "Code Specialist".into();
+        coding.is_orchestrator = false;
+        state.coworkers.push(coding);
+        let group = state
+            .create_bot_group(
+                "Launch Squad".into(),
+                vec![ORCHESTRATOR_BOT_ID.into(), "cw-coding".into()],
+            )
+            .unwrap();
+
+        let RoutineReading::Ready { draft: bot_draft } =
+            read_routine_sentence_offline("Every 30 minutes check Gmail and draft replies")
+        else {
+            panic!("expected ready bot draft");
+        };
+        let bot_rtn = create_routine_for_target(
+            &mut state,
+            &bot_draft,
+            RoutineTargetScope::Bot(ORCHESTRATOR_BOT_ID.into()),
+        );
+        assert!(bot_rtn.belongs_to_bot(ORCHESTRATOR_BOT_ID));
+        assert!(!bot_rtn.is_group_routine());
+
+        let RoutineReading::Ready { draft: grp_draft } =
+            read_routine_sentence_offline("Weekdays at 8:30 run team standup")
+        else {
+            panic!("expected ready group draft");
+        };
+        assert_eq!(grp_draft.cron.as_deref(), Some("30 8 * * 1-5"));
+        let grp_rtn = create_routine_for_target(
+            &mut state,
+            &grp_draft,
+            RoutineTargetScope::Group(group.id.clone()),
+        );
+        assert!(grp_rtn.belongs_to_group(&group.id));
+        assert!(!grp_rtn.belongs_to_bot(ORCHESTRATOR_BOT_ID));
+        assert_eq!(state.routines_for_bot(ORCHESTRATOR_BOT_ID).len(), 1);
+        assert_eq!(state.routines_for_group(&group.id).len(), 1);
     }
 }

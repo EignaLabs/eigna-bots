@@ -28,12 +28,12 @@ pub const BUILTIN_PLUGINS: [BuiltinPluginSpec; 5] = [
     BuiltinPluginSpec {
         slug: "gmail",
         name: "Gmail",
-        description: "Read inbox, search threads, inspect messages, and create ready-to-send Gmail drafts via Google OAuth2 PKCE.",
+        description: "Read inbox, search threads, inspect messages, and create ready-to-send Gmail drafts.",
         category: "communication",
         auth_kind: PluginAuthKind::OAuth2Pkce,
         tool_names: &["gmail_search", "gmail_read_message", "gmail_create_draft"],
         token_placeholder: "",
-        token_hint: "Create a Desktop OAuth client in Google Cloud Console (APIs & Services > Credentials) with Gmail API enabled.",
+        token_hint: "Optional self-hosted fallback: create a Desktop OAuth client in Google Cloud Console with Gmail API enabled.",
     },
     BuiltinPluginSpec {
         slug: "github",
@@ -88,6 +88,23 @@ pub fn builtin_plugin_auth_kind(slug: &str) -> PluginAuthKind {
     builtin_plugin_spec(slug)
         .map(|s| s.auth_kind)
         .unwrap_or(PluginAuthKind::ApiToken)
+}
+
+/// Human-facing provider brand name used in the 1-click browser OAuth CTA & waiting copy.
+pub fn oauth_provider_display(slug: &str) -> &'static str {
+    match slug.trim().to_ascii_lowercase().as_str() {
+        "gmail" | "google" => "Google",
+        "github" => "GitHub",
+        "slack" => "Slack",
+        "linear" => "Linear",
+        "stripe" => "Stripe",
+        _ => "Provider",
+    }
+}
+
+/// Primary 1-click CTA label (`Continue with Google`, `Continue with GitHub`, etc.).
+pub fn oauth_provider_cta_label(slug: &str) -> String {
+    format!("Continue with {}", oauth_provider_display(slug))
 }
 
 /// Builds the honest built-in plugin catalog with real tool counts and zero fake pagination.

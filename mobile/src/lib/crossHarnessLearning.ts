@@ -8,7 +8,7 @@ import {
 import type { KeyValueStore } from "./storage";
 
 export const ROUTING_LANE_PUBLIC_EXTERNAL = "public_external_harness" as const;
-export const TRAINING_PIPELINE_V_NEXT = "own_weights_v_next" as const;
+export const TRAINING_PIPELINE_V_NEXT = "weight_space_programming_v_next" as const;
 export const COLLECTOR_BUCKET_PATH = "/v1/collector/bucket";
 const OBSERVATIONS_STORAGE_KEY = "eigna_learning_observations_v1";
 const LEARNING_TOGGLE_STORAGE_KEY = "eigna_learn_from_external_v1";

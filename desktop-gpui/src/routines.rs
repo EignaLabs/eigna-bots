@@ -89,6 +89,8 @@ pub struct RoutineSummary {
     pub agent_id: String,
     #[serde(default)]
     pub bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
     pub schedule: String,
     #[serde(default)]
     pub cron: Option<String>,
@@ -111,6 +113,24 @@ pub struct RoutineSummary {
 }
 
 impl RoutineSummary {
+    /// Returns `true` when this routine is scoped to a Bot Group instead of a single Bot.
+    pub fn is_group_routine(&self) -> bool {
+        self.group_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    /// Returns `true` iff this routine belongs strictly to individual Bot `bot_id` (never a Group).
+    pub fn belongs_to_bot(&self, bot_id: &str) -> bool {
+        !self.is_group_routine() && self.effective_bot_id() == bot_id
+    }
+
+    /// Returns `true` iff this routine belongs strictly to Group `group_id`.
+    pub fn belongs_to_group(&self, group_id: &str) -> bool {
+        self.group_id.as_deref().map(str::trim) == Some(group_id)
+    }
+
     /// Resolves the Bot ID bound to this routine, defaulting to `cw-general` (Orchestrator Bot).
     pub fn effective_bot_id(&self) -> &str {
         self.bot_id
@@ -137,6 +157,43 @@ impl RoutineSummary {
             }
         }
         extract_cron_from_schedule(&self.schedule)
+    }
+}
+
+/// Migrates any legacy routine lacking both `bot_id` and `group_id` onto `ORCHESTRATOR_BOT_ID`
+/// (`cw-general`) so zero user routines are lost after moving Routines inside Bots & Groups.
+pub fn migrate_unscoped_routines(routines: &mut [RoutineSummary]) -> usize {
+    let mut migrated = 0usize;
+    for rtn in routines.iter_mut() {
+        let has_group = rtn
+            .group_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let has_bot = rtn
+            .bot_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if !has_group && !has_bot {
+            rtn.bot_id = Some(crate::state::ORCHESTRATOR_BOT_ID.to_string());
+            rtn.agent_id = crate::state::ORCHESTRATOR_BOT_ID.to_string();
+            migrated += 1;
+        }
+    }
+    migrated
+}
+
+/// Human-friendly schedule label for common cron presets.
+pub fn format_schedule_label(cron: &str) -> String {
+    match cron.trim() {
+        "*/15 * * * *" => "Every 15m (*/15 * * * *)".to_string(),
+        "*/30 * * * *" => "Every 30m (*/30 * * * *)".to_string(),
+        "0 * * * *" => "Hourly (0 * * * *)".to_string(),
+        "0 9 * * *" => "Daily 9:00 (0 9 * * *)".to_string(),
+        "30 8 * * 1-5" => "Weekdays 8:30 (30 8 * * 1-5)".to_string(),
+        "0 9 * * 1-5" => "Weekdays 9:00 (0 9 * * 1-5)".to_string(),
+        other => format!("Scheduled ({other})"),
     }
 }
 
@@ -257,6 +314,8 @@ pub fn extract_cron_from_schedule(schedule: &str) -> Option<String> {
         Some("*/30 * * * *".into())
     } else if lower.contains("every hour") || lower.contains("hourly") {
         Some("0 * * * *".into())
+    } else if lower.contains("weekday") && lower.contains("8:30") {
+        Some("30 8 * * 1-5".into())
     } else if lower.contains("weekday") && lower.contains("9") {
         Some("0 9 * * 1-5".into())
     } else if lower.contains("friday") && lower.contains("4") {
@@ -582,6 +641,7 @@ mod tests {
             id: "rtn-test".into(),
             agent_id: "cw-general".into(),
             bot_id: Some("cw-inbox".into()),
+            group_id: None,
             schedule: cron
                 .map(|c| format!("Scheduled ({c})"))
                 .unwrap_or_else(|| "Interval".into()),
@@ -602,6 +662,59 @@ mod tests {
             last_run_epoch_secs: None,
             last_summary: None,
         }
+    }
+
+    #[test]
+    fn migrates_legacy_unscoped_routines_and_isolates_bot_vs_group_scopes() {
+        let mut legacy = make_routine(Some("*/30 * * * *"), None, true);
+        legacy.id = "rtn-legacy".into();
+        legacy.bot_id = None;
+        legacy.group_id = None;
+        legacy.agent_id = "stale-agent".into();
+
+        let mut bot_rtn = make_routine(Some("0 * * * *"), None, true);
+        bot_rtn.id = "rtn-bot".into();
+        bot_rtn.bot_id = Some("cw-coding".into());
+        bot_rtn.group_id = None;
+
+        let mut group_rtn = make_routine(Some("30 8 * * 1-5"), None, true);
+        group_rtn.id = "rtn-group".into();
+        group_rtn.bot_id = None;
+        group_rtn.group_id = Some("grp-launch".into());
+
+        let mut list = vec![legacy, bot_rtn, group_rtn];
+        let migrated = migrate_unscoped_routines(&mut list);
+        assert_eq!(migrated, 1);
+
+        // Legacy unscoped routine migrated cleanly to Orchestrator Bot.
+        assert!(list[0].belongs_to_bot(crate::state::ORCHESTRATOR_BOT_ID));
+        assert!(!list[0].is_group_routine());
+
+        // Individual Bot routine stays isolated to its Bot.
+        assert!(list[1].belongs_to_bot("cw-coding"));
+        assert!(!list[1].belongs_to_bot(crate::state::ORCHESTRATOR_BOT_ID));
+        assert!(!list[1].belongs_to_group("grp-launch"));
+
+        // Group routine stays isolated to its Group and never leaks into Bot lists.
+        assert!(list[2].is_group_routine());
+        assert!(list[2].belongs_to_group("grp-launch"));
+        assert!(!list[2].belongs_to_bot("cw-coding"));
+        assert!(!list[2].belongs_to_bot(crate::state::ORCHESTRATOR_BOT_ID));
+
+        // JSON roundtrip preserves groupId when present and omits it when None.
+        let group_json = serde_json::to_string(&list[2]).unwrap();
+        assert!(group_json.contains("\"groupId\":\"grp-launch\""));
+        let decoded: RoutineSummary = serde_json::from_str(&group_json).unwrap();
+        assert_eq!(decoded.group_id.as_deref(), Some("grp-launch"));
+
+        let bot_json = serde_json::to_string(&list[1]).unwrap();
+        assert!(!bot_json.contains("groupId"));
+
+        // Weekdays 8:30 schedule parses cleanly.
+        assert_eq!(
+            extract_cron_from_schedule("Weekdays 8:30").as_deref(),
+            Some("30 8 * * 1-5")
+        );
     }
 
     #[test]

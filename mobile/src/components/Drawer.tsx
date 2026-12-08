@@ -21,6 +21,7 @@ import {
   pendingApprovalsForConversation,
   profileLabelForState,
   resolvedHarnessKindForConversation,
+  visibleSidebarBots,
 } from "../lib/appState";
 import { effectiveDeviceName } from "../lib/devices";
 import { FONTS, RADII } from "../theme/tokens";
@@ -42,6 +43,8 @@ interface DrawerProps {
   onSwitchOrg: (orgSlug: string) => void;
   onSignOut: () => void;
   onToggleTheme: () => void;
+  onRestoreOrchestratorBot?: () => void;
+  onOpenChangelog?: () => void;
 }
 
 /**
@@ -64,6 +67,8 @@ export const Drawer: React.FC<DrawerProps> = ({
   onSwitchOrg,
   onSignOut,
   onToggleTheme,
+  onRestoreOrchestratorBot,
+  onOpenChangelog,
 }) => {
   const { theme } = useTheme();
   const insets = useSafeAreaInsets();
@@ -92,12 +97,13 @@ export const Drawer: React.FC<DrawerProps> = ({
     );
   };
 
+  const sidebarBots = visibleSidebarBots(state);
   const pinnedGroups = state.groups.filter((g) => g.pinned && matchesGroup(g));
   const unpinnedGroups = state.groups.filter((g) => !g.pinned && matchesGroup(g));
-  const pinnedBots = state.coworkers.filter(
+  const pinnedBots = sidebarBots.filter(
     (c) => (c.pinned ?? true) && matchesBot(c)
   );
-  const unpinnedBots = state.coworkers.filter(
+  const unpinnedBots = sidebarBots.filter(
     (c) => !(c.pinned ?? true) && matchesBot(c)
   );
   const hasPinned = pinnedGroups.length > 0 || pinnedBots.length > 0;
@@ -457,6 +463,33 @@ export const Drawer: React.FC<DrawerProps> = ({
                 Combine existing Bots
               </Text>
             </Pressable>
+            {state.hideOrchestratorBot && onRestoreOrchestratorBot ? (
+              <>
+                <View
+                  style={[
+                    styles.userMenuDivider,
+                    { backgroundColor: theme.line },
+                  ]}
+                />
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    setCreateMenuOpen(false);
+                    onRestoreOrchestratorBot();
+                  }}
+                  style={styles.createMenuItem}
+                >
+                  <Text
+                    style={[styles.createMenuTitle, { color: theme.infoInk }]}
+                  >
+                    Show Orchestrator Bot
+                  </Text>
+                  <Text style={[styles.createMenuSub, { color: theme.muted }]}>
+                    Restore built-in Orchestrator in sidebar
+                  </Text>
+                </Pressable>
+              </>
+            ) : null}
           </View>
         ) : null}
 
@@ -509,14 +542,12 @@ export const Drawer: React.FC<DrawerProps> = ({
 
           <View style={[styles.divider, { backgroundColor: theme.line }]} />
 
-          {/* Navigation links (Routines, Models only) */}
+          {/* Navigation links (Models only; Routines live inside each Bot & Group) */}
           <View style={styles.navList}>
             {DRAWER_NAV_ITEMS.map((item) => {
               const active = state.route === item.route;
               let badge: string | null = null;
-              if (item.route === "routines" && state.routines.length > 0) {
-                badge = String(state.routines.length);
-              } else if (item.route === "models" && state.models.length > 0) {
+              if (item.route === "models" && state.models.length > 0) {
                 badge = String(state.models.length);
               }
 
@@ -577,7 +608,7 @@ export const Drawer: React.FC<DrawerProps> = ({
                   {activeOrgName}
                 </Text>
                 <Text style={[styles.companyAction, { color: theme.muted }]}>
-                  {canSwitchOrg ? "Switch ▾" : "Org"}
+                  {canSwitchOrg ? "Switch ▾" : "HQ"}
                 </Text>
               </Pressable>
 
@@ -684,6 +715,21 @@ export const Drawer: React.FC<DrawerProps> = ({
                   {state.themeMode === "light" ? "Light" : "Dark"}
                 </Text>
               </Pressable>
+              {onOpenChangelog ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => {
+                    onToggleUserMenu();
+                    onClose();
+                    onOpenChangelog();
+                  }}
+                  style={styles.userMenuItem}
+                >
+                  <Text style={[styles.userMenuItemText, { color: theme.ink }]}>
+                    Release changelog
+                  </Text>
+                </Pressable>
+              ) : null}
               {state.account ? (
                 <>
                   <View

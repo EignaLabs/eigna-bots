@@ -82,12 +82,12 @@ describe("Strict HQ Whitelist / Approval Gate (P0)", () => {
     }
 
     // Tampering with stored entitlement fails closed immediately
-    const raw = await store.getItem("eigna_workspace_entitlement_v1");
+    const raw = await store.getItem("eigna_hq_entitlement_v1");
     expect(raw).toBeTruthy();
     const tampered = JSON.parse(raw!);
     tampered.email = "attacker@evil.example";
     tampered.account.email = "attacker@evil.example";
-    await store.setItem("eigna_workspace_entitlement_v1", JSON.stringify(tampered));
+    await store.setItem("eigna_hq_entitlement_v1", JSON.stringify(tampered));
 
     const afterTamper = await restoreApprovedEntitlement(store);
     expect(afterTamper.state).toBe("locked");

@@ -6,9 +6,9 @@ import {
 } from "./gatewayApi";
 import type { KeyValueStore } from "./storage";
 
-export const HQ_ENTITLEMENT_SCHEMA = "eigna-workspace-entitlement-v1";
+export const HQ_ENTITLEMENT_SCHEMA = "eigna-hq-entitlement-v1";
 const KEY_DEVICE_SECRET = "eigna_device_hmac_secret";
-const KEY_ENTITLEMENT = "eigna_workspace_entitlement_v1";
+const KEY_ENTITLEMENT = "eigna_hq_entitlement_v1";
 const KEY_SESSION_COOKIE = "eigna_session_cookie";
 const KEY_API_KEY = "eigna_api_key";
 
@@ -100,7 +100,7 @@ function canonicalEntitlementPayload(fields: {
 }
 
 /**
- * Evaluates a gateway handoff exchange outcome under the Strict Workspace Admin Approval Gate:
+ * Evaluates a gateway handoff exchange outcome under the Strict HQ Approval Gate (P0):
  * - Refused (`403 company_not_approved` / `denied`) -> locks workspace with zero offline bypass.
  * - Complete (`200` with `account.approved === true`) -> seals verified entitlement into SecureStore.
  */
@@ -197,7 +197,7 @@ export async function sealApprovedEntitlement(
 }
 
 /**
- * Restores a previously verified workspace-approved entitlement from SecureStore so approved users
+ * Restores a previously verified HQ-approved entitlement from SecureStore so approved users
  * keep working seamlessly offline. Fails closed on missing, unapproved, or tampered data.
  */
 export async function restoreApprovedEntitlement(
@@ -266,7 +266,7 @@ export async function restoreApprovedEntitlement(
 }
 
 /**
- * Clears cached workspace admin entitlement and session credentials, immediately re-locking the app.
+ * Clears cached HQ entitlement and session credentials, immediately re-locking the app.
  */
 export async function clearApprovedEntitlement(store: KeyValueStore): Promise<void> {
   await store.deleteItem(KEY_ENTITLEMENT);

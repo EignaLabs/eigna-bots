@@ -6,6 +6,7 @@ import {
   canonicalPluginBrand,
   fallbackMonogram,
 } from "../lib/pluginBrands";
+import { EIGNA_MARK_BASE_CROSSINGS, EIGNA_MARK_VIEWBOX } from "../modelCapabilities";
 import { FONTS } from "../theme/tokens";
 import { useTheme } from "../theme/ThemeContext";
 
@@ -192,15 +193,32 @@ function renderBrandSvg(brand: CanonicalPluginBrand, size: number): React.ReactE
           <Path d="M18 16.5v6.2c0 1.2.8 2.1 2 2.1" stroke="#ffffff" strokeWidth="1.9" strokeLinecap="round" fill="none" />
         </Svg>
       );
-    case "eigna":
+    case "eigna": {
+      const markHeight = Math.max(10, Math.round(size * 0.68));
+      const markWidth = (markHeight * 433.01) / 651.8;
       return (
-        <Svg width={size} height={size} viewBox="0 0 36 36">
-          <Rect width="36" height="36" rx="9" fill="#0d0e10" />
-          <Path d="M18 8.5l7.2 3.3L18 15.1l-7.2-3.3L18 8.5Z" fill="#e5e7eb" />
-          <Path d="M18 14.7l8.2 3.3-8.2 3.3-8.2-3.3 8.2-3.3Z" fill="#9ca3af" />
-          <Path d="M18 20.9l7.2 3.3-7.2 3.3-7.2-3.3 7.2-3.3Z" fill="#6b7280" />
-        </Svg>
+        <View
+          style={{
+            width: size,
+            height: size,
+            borderRadius: Math.round(size * 0.25),
+            backgroundColor: "#0d0e10",
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <Svg
+            width={markWidth}
+            height={markHeight}
+            viewBox={EIGNA_MARK_VIEWBOX}
+          >
+            {EIGNA_MARK_BASE_CROSSINGS.map((d, idx) => (
+              <Path key={`eigna-mark-${idx}`} d={d} fill="#ffffff" />
+            ))}
+          </Svg>
+        </View>
       );
+    }
   }
 }
 

@@ -4,7 +4,7 @@
 //! Patch hotfixes (`x.y.Z` where `Z > 0`) MUST NEVER trigger the modal and appear exclusively in
 //! the full Release Changelog viewer.
 
-use crate::theme::WHATS_NEW_V0_16_0_HERO_PATH;
+use crate::theme::{WHATS_NEW_V0_16_0_HERO_PATH, WHATS_NEW_V0_17_0_HERO_PATH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeatureHighlight {
@@ -48,6 +48,24 @@ pub struct ReleaseChangelogEntry {
     pub bullets: &'static [&'static str],
 }
 
+const V0_17_0_HIGHLIGHTS: &[FeatureHighlight] = &[
+    FeatureHighlight {
+        icon_path: "icons/refresh-cw.svg",
+        title: "Per-Bot & Group Routines",
+        detail: "Schedule 24/7 autonomous routines directly inside each Bot or Group panel (Routines tab), synced across Desktop and Mobile.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/zap.svg",
+        title: "1-Click Browser OAuth Plugins",
+        detail: "Connect Gmail, GitHub, Slack, Linear, and Stripe directly in your browser with zero manual Client IDs or pasted tokens.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/sparkles.svg",
+        title: "Edel Markets MCP & Tail Imports",
+        detail: "Dedicated Finance & Trading MCP branding plus tail-first large transcript importing in Settings -> Imports.",
+    },
+];
+
 const V0_16_0_HIGHLIGHTS: &[FeatureHighlight] = &[
     FeatureHighlight {
         icon_path: "icons/audio-lines.svg",
@@ -71,17 +89,39 @@ const V0_16_0_HIGHLIGHTS: &[FeatureHighlight] = &[
     },
 ];
 
-pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[FeatureSpotlight {
-    version: "0.16.0",
-    eyebrow: "v0.16.0 · What's new",
-    headline: "Duplex Bot Voice, Skills & Zed in Cloud VMs",
-    summary: "Every Bot can now speak in its own persistent voice, run private skills and host slash commands, and open Zed live on Screen.",
-    hero_asset_path: WHATS_NEW_V0_16_0_HERO_PATH,
-    primary_cta_label: "Got it",
-    highlights: V0_16_0_HIGHLIGHTS,
-}];
+pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
+    FeatureSpotlight {
+        version: "0.17.0",
+        eyebrow: "v0.17.0 · What's new",
+        headline: "Bot & Group Routines + 1-Click Browser Plugins",
+        summary: "Schedule 24/7 autonomous routines directly inside every Bot or Group and connect Gmail, GitHub, Slack, Linear, and Stripe in one click.",
+        hero_asset_path: WHATS_NEW_V0_17_0_HERO_PATH,
+        primary_cta_label: "Got it",
+        highlights: V0_17_0_HIGHLIGHTS,
+    },
+    FeatureSpotlight {
+        version: "0.16.0",
+        eyebrow: "v0.16.0 · What's new",
+        headline: "Duplex Bot Voice, Skills & Zed in Cloud VMs",
+        summary: "Every Bot can now speak in its own persistent voice, run private skills and host slash commands, and open Zed live on Screen.",
+        hero_asset_path: WHATS_NEW_V0_16_0_HERO_PATH,
+        primary_cta_label: "Got it",
+        highlights: V0_16_0_HIGHLIGHTS,
+    },
+];
 
 pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
+    ReleaseChangelogEntry {
+        version: "0.17.0",
+        date: "2026-12-08",
+        kind: ReleaseKind::Feature,
+        title: "Per-Bot & Group Routines + 1-Click Browser OAuth Plugins",
+        bullets: &[
+            "Moved Routines directly inside each Bot and each Group panel (Routines tab) with natural-language scheduling, 1-click cadence presets, Run now, Pause/Resume, and encrypted cross-device sync.",
+            "Added 1-click browser OAuth connect for Gmail, GitHub, Slack, Linear, and Stripe via the Eigna OAuth broker with automatic token refresh and collapsed Advanced manual connect.",
+            "Added dedicated Edel Markets MCP (Finance & Trading) branding and tail-first large transcript importing in Settings -> Imports.",
+        ],
+    },
     ReleaseChangelogEntry {
         version: "0.16.1",
         date: "2026-12-08",
@@ -229,6 +269,13 @@ mod tests {
     #[test]
     fn should_show_feature_modal_enforces_login_semver_spotlight_and_seen_version_gates() {
         // Minor unseen while signed in with spotlight -> TRUE
+        assert!(should_show_feature_modal("0.17.0", None, true, true));
+        assert!(should_show_feature_modal(
+            "0.17.0",
+            Some("0.16.1"),
+            true,
+            true
+        ));
         assert!(should_show_feature_modal("0.16.0", None, true, true));
         assert!(should_show_feature_modal(
             "0.16.0",
@@ -238,13 +285,13 @@ mod tests {
         ));
         assert!(should_show_feature_modal(
             "1.0.0",
-            Some("0.16.0"),
+            Some("0.17.0"),
             true,
             true
         ));
 
         // Logged out (mandatory login gate) -> FALSE
-        assert!(!should_show_feature_modal("0.16.0", None, false, true));
+        assert!(!should_show_feature_modal("0.17.0", None, false, true));
 
         // Patch release -> FALSE even when signed in and unseen
         assert!(!should_show_feature_modal("0.16.1", None, true, true));
@@ -255,45 +302,60 @@ mod tests {
             true
         ));
         assert!(!should_show_feature_modal("0.13.2", None, true, true));
-        assert_eq!(RELEASE_CHANGELOG[0].version, "0.16.1");
-        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[0].version, "0.17.0");
+        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[1].version, "0.16.1");
+        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Fix);
 
         // Already seen -> FALSE
         assert!(!should_show_feature_modal(
-            "0.16.0",
-            Some("0.16.0"),
+            "0.17.0",
+            Some("0.17.0"),
             true,
             true
         ));
         assert!(!should_show_feature_modal(
-            "0.16.0",
-            Some("v0.16.0"),
+            "0.17.0",
+            Some("v0.17.0"),
             true,
             true
         ));
 
         // Missing spotlight definition -> FALSE
-        assert!(!should_show_feature_modal("0.17.0", None, true, false));
+        assert!(!should_show_feature_modal("0.18.0", None, true, false));
     }
 
     #[test]
-    fn active_spotlight_v0_16_0_hero_asset_is_embedded_and_copy_is_compliant() {
-        let spotlight = active_spotlight_for("0.16.0").expect("v0.16.0 spotlight must exist");
+    fn active_spotlight_v0_17_0_hero_asset_is_embedded_and_copy_is_compliant() {
+        let spotlight = active_spotlight_for("0.17.0").expect("v0.17.0 spotlight must exist");
+        assert_eq!(
+            spotlight.headline,
+            "Bot & Group Routines + 1-Click Browser Plugins"
+        );
+        assert_eq!(spotlight.highlights.len(), 3);
+        assert!(active_spotlight_for("0.16.0").is_some());
         assert!(active_spotlight_for("0.16.1").is_none());
 
         let assets = EmbeddedAssets;
-        let hero_bytes = assets
-            .load(spotlight.hero_asset_path)
-            .expect("asset source error")
-            .expect("v0.16.0 hero png must be embedded");
-        assert!(hero_bytes.starts_with(b"\x89PNG"));
-
-        for h in spotlight.highlights {
+        for sp in FEATURE_SPOTLIGHTS {
+            let hero_bytes = assets
+                .load(sp.hero_asset_path)
+                .expect("asset source error")
+                .expect("spotlight hero png must be embedded");
+            assert!(hero_bytes.starts_with(b"\x89PNG"));
             assert!(
-                assets.load(h.icon_path).unwrap().is_some(),
-                "missing highlight icon {}",
-                h.icon_path
+                crate::theme::embedded_media_image(sp.hero_asset_path).is_some(),
+                "spotlight hero png must decode into RenderImage: {}",
+                sp.hero_asset_path
             );
+
+            for h in sp.highlights {
+                assert!(
+                    assets.load(h.icon_path).unwrap().is_some(),
+                    "missing highlight icon {}",
+                    h.icon_path
+                );
+            }
         }
 
         // Copy compliance: zero forbidden product terms, zero double dashes.

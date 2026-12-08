@@ -1,6 +1,7 @@
 import React from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
-import { AppState } from "../lib/appState";
+import { PluginBrandIcon } from "../components/PluginBrandIcon";
+import { AppState, botsUsingModel } from "../lib/appState";
 import { EignaModelTier, ModelItem } from "../lib/gatewayApi";
 import { FONTS, RADII } from "../theme/tokens";
 import { useTheme } from "../theme/ThemeContext";
@@ -25,14 +26,16 @@ const TIER_SECTIONS: ReadonlyArray<{
 
 interface ModelsScreenProps {
   state: AppState;
-  onSelectModel: (modelId: string) => void;
+  onCreateBotWithModel: (modelId: string) => void;
+  onOpenBot?: (botId: string) => void;
   onSyncModels: () => void;
   onSwitchOrg: (orgSlug: string) => void;
 }
 
 export const ModelsScreen: React.FC<ModelsScreenProps> = ({
   state,
-  onSelectModel,
+  onCreateBotWithModel,
+  onOpenBot,
   onSyncModels,
   onSwitchOrg,
 }) => {
@@ -155,6 +158,8 @@ export const ModelsScreen: React.FC<ModelsScreenProps> = ({
               <View style={styles.modelList}>
                 {items.map((model) => {
                   const selected = state.selectedModelId === model.id;
+                  const boundBots = botsUsingModel(state, model.id);
+                  const primaryBoundBot = boundBots[0] ?? null;
                   const st = statusMeta(model.status);
                   const pct =
                     model.autoLearningTarget > 0
@@ -179,6 +184,7 @@ export const ModelsScreen: React.FC<ModelsScreenProps> = ({
                       ]}
                     >
                       <View style={styles.modelTop}>
+                        <PluginBrandIcon slug="eigna" name="Eigna" size={32} />
                         <View style={styles.modelCopy}>
                           <View style={styles.modelTitleRow}>
                             <Text
@@ -235,30 +241,49 @@ export const ModelsScreen: React.FC<ModelsScreenProps> = ({
                           </Text>
                         </View>
 
-                        <Pressable
-                          onPress={() => onSelectModel(model.id)}
-                          style={[
-                            styles.useBtn,
-                            {
-                              backgroundColor: selected
-                                ? theme.okBg
-                                : theme.accent,
-                            },
-                          ]}
-                        >
-                          <Text
+                        <View style={styles.modelCtaGroup}>
+                          {primaryBoundBot && onOpenBot ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() => onOpenBot(primaryBoundBot.id)}
+                              style={[
+                                styles.openBotBtn,
+                                {
+                                  backgroundColor: theme.surface2,
+                                  borderColor: theme.lineStrong,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  styles.useBtnText,
+                                  { color: theme.ink },
+                                ]}
+                              >
+                                {boundBots.length > 1
+                                  ? `Open Bot (${boundBots.length})`
+                                  : "Open Bot"}
+                              </Text>
+                            </Pressable>
+                          ) : null}
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => onCreateBotWithModel(model.id)}
                             style={[
-                              styles.useBtnText,
-                              {
-                                color: selected
-                                  ? theme.okInk
-                                  : theme.accentInk,
-                              },
+                              styles.useBtn,
+                              { backgroundColor: theme.accent },
                             ]}
                           >
-                            {selected ? "Selected" : "Use"}
-                          </Text>
-                        </Pressable>
+                            <Text
+                              style={[
+                                styles.useBtnText,
+                                { color: theme.accentInk },
+                              ]}
+                            >
+                              Create Bot
+                            </Text>
+                          </Pressable>
+                        </View>
                       </View>
 
                       {model.autoLearningUnits > 0 ? (
@@ -435,7 +460,8 @@ const styles = StyleSheet.create({
   },
   modelTop: {
     flexDirection: "row",
-    justifyContent: "space-between",
+    alignItems: "center",
+    gap: 11,
   },
   modelCopy: {
     flex: 1,
@@ -473,7 +499,19 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
-    gap: 10,
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  modelCtaGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+  },
+  openBotBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 999,
+    borderWidth: 1,
   },
   readinessPill: {
     paddingHorizontal: 10,

@@ -9,6 +9,10 @@ import {
   ModelCapabilities,
   parseEignaModelCapabilities,
 } from "../modelCapabilities";
+import {
+  type BrandThemePalette,
+  validateBrandThemePalette,
+} from "../theme/tokens";
 
 export const DEFAULT_EIGNA_GATEWAY_URL = "https://api.eigna.ai";
 export const DEFAULT_EIGNA_MODEL_ID = "eigna-base";
@@ -271,6 +275,48 @@ export interface ModelItem {
 export interface ChatTurnMessage {
   role: "user" | "assistant" | "system";
   content: string;
+  attachedImageUris?: string[];
+}
+
+export type ChatWireContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string } };
+
+export type ChatWireContent = string | ChatWireContentPart[];
+
+export const MAX_CHAT_IMAGE_ATTACHMENTS = 4;
+const ALLOWED_CHAT_IMAGE_DATA_URI_RE =
+  /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
+
+/**
+ * Serializes a user turn as plain text when no valid image data URIs are attached, or
+ * as the standard multimodal content array (`text` + `image_url` data URIs) when images
+ * are attached. Matches `desktop-gpui/src/executor.rs::build_user_message_content`.
+ */
+export function buildChatUserMessageContent(
+  text: string,
+  attachedImageUris?: readonly string[]
+): ChatWireContent {
+  if (!attachedImageUris || attachedImageUris.length === 0) {
+    return text;
+  }
+  const imageParts: ChatWireContentPart[] = [];
+  for (const raw of attachedImageUris.slice(0, MAX_CHAT_IMAGE_ATTACHMENTS)) {
+    const clean = raw.trim();
+    if (!clean) continue;
+    if (ALLOWED_CHAT_IMAGE_DATA_URI_RE.test(clean)) {
+      const normalized = clean.replace(/\s+/g, "");
+      imageParts.push({
+        type: "image_url",
+        image_url: { url: normalized },
+      });
+    }
+  }
+  if (imageParts.length === 0) {
+    return text;
+  }
+  const promptText = text.trim() ? text : "Analyze the attached image.";
+  return [{ type: "text", text: promptText }, ...imageParts];
 }
 
 export interface PkcePair {
@@ -1166,7 +1212,7 @@ export async function sendEignaChatCompletion(params: {
   }
 
   const buildPayload = (foldSystem: boolean) => {
-    const messages: ChatTurnMessage[] = [];
+    const messages: Array<{ role: "user" | "assistant" | "system"; content: ChatWireContent }> = [];
     const sys = params.systemPrompt?.trim() ?? "";
     if (!foldSystem && sys) {
       messages.push({ role: "system", content: sys });
@@ -1174,10 +1220,25 @@ export async function sendEignaChatCompletion(params: {
     let folded = false;
     for (const msg of params.history.slice(-24)) {
       if (msg.role === "system") continue;
-      if (!msg.content.trim()) continue;
+      const hasImages =
+        msg.role === "user" &&
+        Array.isArray(msg.attachedImageUris) &&
+        msg.attachedImageUris.length > 0;
+      if (!msg.content.trim() && !hasImages) continue;
       if (foldSystem && !folded && msg.role === "user" && sys) {
         folded = true;
-        messages.push({ role: "user", content: `Role context: ${sys}\n\n${msg.content}` });
+        const foldedText = msg.content.trim()
+          ? `Role context: ${sys}\n\n${msg.content}`
+          : `Role context: ${sys}\n\nAnalyze the attached image.`;
+        messages.push({
+          role: "user",
+          content: buildChatUserMessageContent(foldedText, msg.attachedImageUris),
+        });
+      } else if (msg.role === "user") {
+        messages.push({
+          role: "user",
+          content: buildChatUserMessageContent(msg.content, msg.attachedImageUris),
+        });
       } else {
         messages.push({ role: msg.role, content: msg.content });
       }
@@ -1447,4 +1508,834 @@ export async function deleteVaultEncryptedRecord(
   }
   const parsed = JSON.parse(body) as { deleted?: boolean; record_id?: string };
   return parsed.deleted === true && parsed.record_id === recordId;
+}
+
+// ============================================================================
+// Organization Brand Theme (`/v1/settings/theme`)
+// ============================================================================
+
+export const SETTINGS_THEME_PATH = "/v1/settings/theme";
+
+export interface OrgThemeState {
+  org_id: string;
+  theme: BrandThemePalette | null;
+}
+
+export type OrgThemeErrorKind =
+  | "unauthorized"
+  | "forbidden"
+  | "conflict"
+  | "invalid"
+  | "other";
+
+export class OrgThemeApiError extends Error {
+  readonly status: number;
+  readonly kind: OrgThemeErrorKind;
+
+  constructor(status: number, kind: OrgThemeErrorKind, message: string) {
+    super(message);
+    this.name = "OrgThemeApiError";
+    this.status = status;
+    this.kind = kind;
+  }
+}
+
+function gatewayRootBase(gatewayUrl: string): string {
+  const base = normalizeGatewayUrl(gatewayUrl);
+  return base.endsWith("/v1") ? base.slice(0, -3) : base;
+}
+
+function buildGatewayAuthHeaders(
+  auth: { sessionCookie?: string | null; apiKey?: string | null },
+  hasJsonBody: boolean
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: "application/json",
+    Origin: EIGNA_ORIGIN_HEADER,
+    [EIGNA_PROTOCOL_HEADER]: EIGNA_PROTOCOL_VERSION,
+  };
+  if (hasJsonBody) {
+    headers["Content-Type"] = "application/json";
+  }
+  const cookie = auth.sessionCookie?.trim();
+  if (cookie) {
+    headers.Cookie = cookie;
+    return headers;
+  }
+  const key = auth.apiKey?.trim();
+  if (key) {
+    headers.Authorization = `Bearer ${key}`;
+    return headers;
+  }
+  throw new Error(EIGNA_SESSION_EXPIRED_MSG);
+}
+
+export function parseOrgThemeStateResponse(rawText: string): OrgThemeState {
+  const parsed = JSON.parse(rawText) as {
+    org_id?: unknown;
+    theme?: BrandThemePalette | null;
+  };
+  const orgId = typeof parsed.org_id === "string" ? parsed.org_id : "";
+  if (!parsed.theme) {
+    return { org_id: orgId, theme: null };
+  }
+  const check = validateBrandThemePalette(parsed.theme);
+  if (!check.ok) {
+    throw new OrgThemeApiError(400, "invalid", check.error);
+  }
+  return { org_id: orgId, theme: check.value };
+}
+
+function parseOrgThemeHttpError(status: number, rawBody: string): OrgThemeApiError {
+  let code = "";
+  try {
+    const parsed = JSON.parse(rawBody) as { error?: { code?: string } };
+    code = (parsed.error?.code ?? "").trim().toLowerCase();
+  } catch {
+    // Ignore non-JSON error bodies.
+  }
+  if (status === 401) {
+    return new OrgThemeApiError(401, "unauthorized", EIGNA_SESSION_EXPIRED_MSG);
+  }
+  if (status === 403) {
+    return new OrgThemeApiError(
+      403,
+      "forbidden",
+      "Only organization admins can change the company theme."
+    );
+  }
+  if (status === 409 || code === "theme_conflict") {
+    return new OrgThemeApiError(
+      409,
+      "conflict",
+      "Another admin updated this organization's theme. Loaded the latest colors; review and save again."
+    );
+  }
+  if (status === 400) {
+    return new OrgThemeApiError(
+      400,
+      "invalid",
+      "Invalid theme palette. Use #RRGGBB hex colors."
+    );
+  }
+  return new OrgThemeApiError(
+    status,
+    "other",
+    `Organization theme request failed (HTTP ${status}).`
+  );
+}
+
+/**
+ * Fetches the active organization's live brand theme via `GET /v1/settings/theme`.
+ */
+export async function fetchOrgBrandTheme(
+  gatewayUrl: string,
+  sessionCookie: string,
+  fetchImpl: FetchLike = fetch
+): Promise<OrgThemeState> {
+  const cookie = sessionCookie.trim();
+  if (!cookie) {
+    throw new OrgThemeApiError(401, "unauthorized", EIGNA_SESSION_EXPIRED_MSG);
+  }
+  const url = `${gatewayRootBase(gatewayUrl)}${SETTINGS_THEME_PATH}`;
+  const resp = await fetchImpl(url, {
+    method: "GET",
+    headers: {
+      Accept: "application/json",
+      Cookie: cookie,
+      Origin: EIGNA_ORIGIN_HEADER,
+      [EIGNA_PROTOCOL_HEADER]: EIGNA_PROTOCOL_VERSION,
+    },
+  });
+  const body = await resp.text();
+  if (!resp.ok) {
+    throw parseOrgThemeHttpError(resp.status, body);
+  }
+  return parseOrgThemeStateResponse(body);
+}
+
+/**
+ * Saves or resets (`theme: null`) the active organization's brand theme via
+ * `PUT /v1/settings/theme` with optimistic concurrency (`expected`).
+ */
+export async function putOrgBrandTheme(
+  gatewayUrl: string,
+  sessionCookie: string,
+  theme: BrandThemePalette | null,
+  expected: BrandThemePalette | null,
+  fetchImpl: FetchLike = fetch
+): Promise<OrgThemeState> {
+  const cookie = sessionCookie.trim();
+  if (!cookie) {
+    throw new OrgThemeApiError(401, "unauthorized", EIGNA_SESSION_EXPIRED_MSG);
+  }
+  let validatedTheme: BrandThemePalette | null = null;
+  if (theme) {
+    const check = validateBrandThemePalette(theme);
+    if (!check.ok) {
+      throw new OrgThemeApiError(400, "invalid", check.error);
+    }
+    validatedTheme = check.value;
+  }
+  let validatedExpected: BrandThemePalette | null = null;
+  if (expected) {
+    const check = validateBrandThemePalette(expected);
+    if (!check.ok) {
+      throw new OrgThemeApiError(400, "invalid", check.error);
+    }
+    validatedExpected = check.value;
+  }
+
+  const url = `${gatewayRootBase(gatewayUrl)}${SETTINGS_THEME_PATH}`;
+  const resp = await fetchImpl(url, {
+    method: "PUT",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      Cookie: cookie,
+      Origin: EIGNA_ORIGIN_HEADER,
+      [EIGNA_PROTOCOL_HEADER]: EIGNA_PROTOCOL_VERSION,
+    },
+    body: JSON.stringify({
+      theme: validatedTheme,
+      expected: validatedExpected,
+    }),
+  });
+  const body = await resp.text();
+  if (!resp.ok) {
+    throw parseOrgThemeHttpError(resp.status, body);
+  }
+  return parseOrgThemeStateResponse(body);
+}
+
+// ============================================================================
+// Custom Bot Avatar Generation (`POST /v1/bots/avatar`)
+// ============================================================================
+
+export const BOTS_AVATAR_PATH = "/v1/bots/avatar";
+
+export interface GenerateBotAvatarResponse {
+  image_b64: string;
+  mime_type: string;
+}
+
+function stripDataUriBase64(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("data:")) {
+    const idx = trimmed.indexOf(";base64,");
+    if (idx !== -1) {
+      return trimmed.slice(idx + ";base64,".length).trim();
+    }
+  }
+  return trimmed;
+}
+
+export async function generateBotAvatar(
+  gatewayUrl: string,
+  auth: { sessionCookie?: string | null; apiKey?: string | null },
+  prompt: string,
+  fetchImpl: FetchLike = fetch
+): Promise<GenerateBotAvatarResponse> {
+  const cleanPrompt = prompt.trim().slice(0, 400);
+  if (!cleanPrompt) {
+    throw new Error("Describe your Bot's look before generating.");
+  }
+  const url = `${gatewayRootBase(gatewayUrl)}${BOTS_AVATAR_PATH}`;
+  const resp = await fetchImpl(url, {
+    method: "POST",
+    headers: buildGatewayAuthHeaders(auth, true),
+    body: JSON.stringify({ prompt: cleanPrompt }),
+  });
+  const body = await resp.text();
+  if (resp.status === 401) {
+    throw new Error(EIGNA_SESSION_EXPIRED_MSG);
+  }
+  if (!resp.ok) {
+    throw new Error(`Avatar generation returned HTTP ${resp.status}.`);
+  }
+  const parsed = JSON.parse(body) as {
+    image_b64?: string;
+    mime_type?: string;
+  };
+  const cleanB64 = stripDataUriBase64(parsed.image_b64 ?? "");
+  if (!cleanB64) {
+    throw new Error("Avatar generation returned an empty image.");
+  }
+  return {
+    image_b64: cleanB64,
+    mime_type: parsed.mime_type?.trim() || "image/png",
+  };
+}
+
+// ============================================================================
+// Duplex Bot Voice (`kata-voice-duplex-v1`), Voice Catalog & Owner Voice Cloning
+// ============================================================================
+
+export const BOT_VOICES_PATH = "/v1/bots/voices";
+export const BOT_VOICES_CLONE_PATH = "/v1/bots/voices/clone";
+export const BOT_VOICE_SPEECH_PATH = "/v1/bots/voice/speech";
+export const BOT_VOICE_DUPLEX_PATH = "/v1/bots/voice/duplex";
+export const DEFAULT_DUPLEX_MODEL_ID = "kata-voice-duplex-v1";
+export const BUILTIN_VOICE_ARIA = "eigna-aria";
+export const BUILTIN_VOICE_ATLAS = "eigna-atlas";
+export const DEFAULT_VOICE_PREVIEW_LINE =
+  "Hello, this is your Eigna Bot voice ready for live duplex conversation.";
+
+export const MIN_CLONE_AUDIO_BYTES = 1024;
+export const MAX_CLONE_AUDIO_BYTES = 8 * 1024 * 1024;
+
+export interface BotVoiceProfile {
+  id: string;
+  name: string;
+  origin: "builtin" | "cloned";
+  language: string;
+  description: string;
+}
+
+export const BUILTIN_BOT_VOICES: readonly BotVoiceProfile[] = [
+  {
+    id: BUILTIN_VOICE_ARIA,
+    name: "Aria",
+    origin: "builtin",
+    language: "Multilingual",
+    description: "Warm, articulate studio voice",
+  },
+  {
+    id: BUILTIN_VOICE_ATLAS,
+    name: "Atlas",
+    origin: "builtin",
+    language: "Multilingual",
+    description: "Calm, grounded studio baritone",
+  },
+];
+
+export interface BotSpeechResponse {
+  audio_b64: string;
+  mime_type: string;
+  voice_id: string;
+  voice_engine?: string | null;
+}
+
+export interface DuplexVoiceTurnResponse {
+  text: string;
+  audio_b64: string;
+  mime_type: string;
+  voice_id: string;
+  model: string;
+}
+
+function estimateBase64Bytes(cleanB64: string): number {
+  const noWs = cleanB64.replace(/\s+/g, "");
+  if (!noWs) return 0;
+  const padding = noWs.endsWith("==") ? 2 : noWs.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((noWs.length * 3) / 4) - padding);
+}
+
+function extractGatewayVoiceError(status: number, body: string): string {
+  if (status === 401) {
+    return EIGNA_SESSION_EXPIRED_MSG;
+  }
+  try {
+    const parsed = JSON.parse(body) as {
+      error?: { code?: string; message?: string };
+    };
+    const msg = (parsed.error?.message ?? parsed.error?.code ?? "").trim();
+    switch (msg) {
+      case "voice_studio_unavailable":
+        return "Voice studio is temporarily unavailable. Try again shortly.";
+      case "voice_duplex_unavailable":
+        return "Duplex voice service is temporarily unavailable. Try again shortly.";
+      case "rate_limited":
+        return "Voice rate limit reached. Wait a moment and retry.";
+      case "audio_too_large":
+        return "Audio sample is too large (max 8 MB).";
+      case "invalid_audio":
+        return "Audio sample must be at least 1 KB of valid audio.";
+      case "invalid_voice_name":
+        return "Enter a valid voice name (1 to 64 characters).";
+      case "forbidden_voice":
+        return "Selected voice is not authorized for this workspace.";
+      default:
+        if (msg) return `Voice request failed (HTTP ${status}): ${msg}`;
+    }
+  } catch {
+    // Ignore non-JSON body.
+  }
+  return `Voice request failed (HTTP ${status}).`;
+}
+
+/**
+ * Fetches built-in (`Aria`, `Atlas`) plus org-cloned voices from `GET /v1/bots/voices`.
+ */
+export async function fetchBotVoices(
+  gatewayUrl: string,
+  auth: { sessionCookie?: string | null; apiKey?: string | null },
+  fetchImpl: FetchLike = fetch
+): Promise<BotVoiceProfile[]> {
+  const url = `${gatewayRootBase(gatewayUrl)}${BOT_VOICES_PATH}`;
+  const resp = await fetchImpl(url, {
+    method: "GET",
+    headers: buildGatewayAuthHeaders(auth, false),
+  });
+  const body = await resp.text();
+  if (!resp.ok) {
+    throw new Error(extractGatewayVoiceError(resp.status, body));
+  }
+  const parsed = JSON.parse(body) as { voices?: Array<Record<string, unknown>> };
+  const list = Array.isArray(parsed.voices) ? parsed.voices : [];
+  if (list.length === 0) {
+    return BUILTIN_BOT_VOICES.map((v) => ({ ...v }));
+  }
+  return list
+    .map((item): BotVoiceProfile => {
+      const originRaw = String(item.origin ?? "builtin").toLowerCase();
+      return {
+        id: String(item.id ?? "").trim(),
+        name: String(item.name ?? "Voice").trim(),
+        origin: originRaw === "cloned" ? "cloned" : "builtin",
+        language: String(item.language ?? "Multilingual").trim() || "Multilingual",
+        description:
+          typeof item.description === "string" && item.description.trim()
+            ? item.description.trim()
+            : originRaw === "cloned"
+              ? "Custom organization voice"
+              : "Studio voice",
+      };
+    })
+    .filter((v) => v.id.length > 0);
+}
+
+/**
+ * Clones an owner voice sample via `POST /v1/bots/voices/clone`.
+ */
+export async function cloneOwnerVoice(
+  gatewayUrl: string,
+  auth: { sessionCookie?: string | null; apiKey?: string | null },
+  params: {
+    name: string;
+    audioB64: string;
+    refText?: string | null;
+    language?: string | null;
+  },
+  fetchImpl: FetchLike = fetch
+): Promise<BotVoiceProfile> {
+  const cleanName = params.name.replace(/\s+/g, " ").trim().slice(0, 64);
+  if (!cleanName) {
+    throw new Error("Enter a voice name before cloning.");
+  }
+  const cleanAudioB64 = stripDataUriBase64(params.audioB64).replace(/\s+/g, "");
+  const approxBytes = estimateBase64Bytes(cleanAudioB64);
+  if (approxBytes < MIN_CLONE_AUDIO_BYTES) {
+    throw new Error("Upload a voice clip of at least 3 seconds (min 1 KB).");
+  }
+  if (approxBytes > MAX_CLONE_AUDIO_BYTES) {
+    throw new Error("Voice sample exceeds the 8 MB limit. Trim to 6 to 15 seconds.");
+  }
+  const payload: Record<string, unknown> = {
+    name: cleanName,
+    audio_b64: cleanAudioB64,
+  };
+  const cleanRef = params.refText?.trim().slice(0, 1000);
+  if (cleanRef) payload.ref_text = cleanRef;
+  const cleanLang = params.language?.trim().slice(0, 32);
+  if (cleanLang) payload.language = cleanLang;
+
+  const url = `${gatewayRootBase(gatewayUrl)}${BOT_VOICES_CLONE_PATH}`;
+  const resp = await fetchImpl(url, {
+    method: "POST",
+    headers: buildGatewayAuthHeaders(auth, true),
+    body: JSON.stringify(payload),
+  });
+  const body = await resp.text();
+  if (resp.status !== 200 && resp.status !== 201) {
+    throw new Error(extractGatewayVoiceError(resp.status, body));
+  }
+  const parsed = JSON.parse(body) as {
+    id?: string;
+    name?: string;
+    origin?: string;
+    language?: string;
+  };
+  const id = (parsed.id ?? "").trim();
+  if (!id) {
+    throw new Error("Invalid /v1/bots/voices/clone response.");
+  }
+  return {
+    id,
+    name: (parsed.name ?? cleanName).trim() || cleanName,
+    origin: parsed.origin?.toLowerCase() === "builtin" ? "builtin" : "cloned",
+    language: (parsed.language ?? "Multilingual").trim() || "Multilingual",
+    description: "Custom organization voice",
+  };
+}
+
+/**
+ * Synthesizes spoken WAV audio for a preview or chat message via `POST /v1/bots/voice/speech`.
+ */
+export async function synthesizeBotSpeech(
+  gatewayUrl: string,
+  auth: { sessionCookie?: string | null; apiKey?: string | null },
+  params: {
+    text: string;
+    voiceId?: string | null;
+    language?: string | null;
+    speed?: number;
+  },
+  fetchImpl: FetchLike = fetch
+): Promise<BotSpeechResponse> {
+  const cleanText = params.text.trim().slice(0, 1200);
+  if (!cleanText) {
+    throw new Error("Nothing to speak for this message.");
+  }
+  const voiceId = params.voiceId?.trim() || BUILTIN_VOICE_ARIA;
+  const payload: Record<string, unknown> = {
+    text: cleanText,
+    voice_id: voiceId,
+  };
+  const cleanLang = params.language?.trim().slice(0, 32);
+  if (cleanLang) payload.language = cleanLang;
+  if (
+    typeof params.speed === "number" &&
+    Number.isFinite(params.speed) &&
+    params.speed >= 0.5 &&
+    params.speed <= 1.5
+  ) {
+    payload.speed = params.speed;
+  }
+
+  const url = `${gatewayRootBase(gatewayUrl)}${BOT_VOICE_SPEECH_PATH}`;
+  const resp = await fetchImpl(url, {
+    method: "POST",
+    headers: buildGatewayAuthHeaders(auth, true),
+    body: JSON.stringify(payload),
+  });
+  const body = await resp.text();
+  if (!resp.ok) {
+    throw new Error(extractGatewayVoiceError(resp.status, body));
+  }
+  const parsed = JSON.parse(body) as {
+    audio_b64?: string;
+    mime_type?: string;
+    voice_id?: string;
+    voice_engine?: string | null;
+  };
+  const audioB64 = stripDataUriBase64(parsed.audio_b64 ?? "");
+  if (!audioB64) {
+    throw new Error("Voice studio returned empty audio.");
+  }
+  return {
+    audio_b64: audioB64,
+    mime_type: parsed.mime_type?.trim() || "audio/wav",
+    voice_id: parsed.voice_id?.trim() || voiceId,
+    voice_engine: parsed.voice_engine ?? null,
+  };
+}
+
+/**
+ * Runs a live Duplex Voice turn via `POST /v1/bots/voice/duplex` returning both text and WAV audio.
+ */
+export async function runDuplexVoiceTurn(
+  gatewayUrl: string,
+  auth: { sessionCookie?: string | null; apiKey?: string | null },
+  params: {
+    botName: string;
+    instructions?: string | null;
+    voiceId?: string | null;
+    language?: string | null;
+    messages: ReadonlyArray<{ role: "user" | "assistant" | "system"; content: string }>;
+  },
+  fetchImpl: FetchLike = fetch
+): Promise<DuplexVoiceTurnResponse> {
+  const cleanName = params.botName.replace(/\s+/g, " ").trim().slice(0, 80) || "Eigna Bot";
+  const voiceId = params.voiceId?.trim() || BUILTIN_VOICE_ARIA;
+  const boundedMessages = params.messages
+    .filter((m) => (m.role === "user" || m.role === "assistant") && m.content.trim().length > 0)
+    .slice(-20)
+    .map((m) => ({
+      role: m.role as "user" | "assistant",
+      content: m.content.trim().slice(0, 4000),
+    }));
+  if (boundedMessages.length === 0) {
+    throw new Error("Enter a message before starting a duplex voice turn.");
+  }
+  const payload: Record<string, unknown> = {
+    bot_name: cleanName,
+    voice_id: voiceId,
+    messages: boundedMessages,
+  };
+  const cleanInstructions = params.instructions?.trim().slice(0, 1000);
+  if (cleanInstructions) payload.instructions = cleanInstructions;
+  const cleanLang = params.language?.trim().slice(0, 32);
+  if (cleanLang) payload.language = cleanLang;
+
+  const url = `${gatewayRootBase(gatewayUrl)}${BOT_VOICE_DUPLEX_PATH}`;
+  const resp = await fetchImpl(url, {
+    method: "POST",
+    headers: buildGatewayAuthHeaders(auth, true),
+    body: JSON.stringify(payload),
+  });
+  const body = await resp.text();
+  if (!resp.ok) {
+    throw new Error(extractGatewayVoiceError(resp.status, body));
+  }
+  const parsed = JSON.parse(body) as {
+    text?: string;
+    audio_b64?: string;
+    mime_type?: string;
+    voice_id?: string;
+    model?: string;
+  };
+  const replyText = (parsed.text ?? "").trim();
+  if (!replyText) {
+    throw new Error("Duplex voice returned an empty reply.");
+  }
+  return {
+    text: replyText,
+    audio_b64: stripDataUriBase64(parsed.audio_b64 ?? ""),
+    mime_type: parsed.mime_type?.trim() || "audio/wav",
+    voice_id: parsed.voice_id?.trim() || voiceId,
+    model: parsed.model?.trim() || DEFAULT_DUPLEX_MODEL_ID,
+  };
+}
+
+// ── 1-Click Browser OAuth Plugins (`/v1/plugins/oauth/*`) ─────────────────────────────────────────
+
+export const MOBILE_PLUGIN_OAUTH_REDIRECT_URI = "eigna-bots://oauth/callback";
+export const PLUGIN_OAUTH_PROVIDERS_PATH = "/v1/plugins/oauth/providers";
+export const PLUGIN_OAUTH_EXCHANGE_PATH = "/v1/plugins/oauth/exchange";
+
+export interface PluginOAuthProviderInfo {
+  slug: string;
+  name: string;
+  configured: boolean;
+  callback_url: string;
+  scopes: string[];
+}
+
+export interface PluginOAuthStartResponse {
+  authorize_url: string;
+  state: string;
+  expires_in_secs: number;
+}
+
+export interface PluginOAuthExchangeResponse {
+  provider: string;
+  access_token: string;
+  refresh_token?: string | null;
+  expires_in_secs?: number | null;
+  scope?: string | null;
+  account_label: string;
+}
+
+export interface PluginOAuthRefreshResponse {
+  access_token: string;
+  refresh_token?: string | null;
+  expires_in_secs?: number | null;
+  scope?: string | null;
+}
+
+export type ParsedPluginOAuthCallback =
+  | {
+      kind: "handoff";
+      handoffCode: string;
+      provider: string;
+      account: string | null;
+    }
+  | {
+      kind: "error";
+      error: string;
+      provider: string | null;
+    };
+
+export class PluginOAuthNotConfiguredError extends Error {
+  readonly provider: string;
+  readonly callbackUrl: string | null;
+
+  constructor(provider: string, callbackUrl: string | null, message?: string) {
+    const display = oauthProviderDisplay(provider);
+    super(
+      message ||
+        `1-click browser connect for ${display} is not enabled on this server yet. Use Advanced below to connect manually.`
+    );
+    this.name = "PluginOAuthNotConfiguredError";
+    this.provider = provider;
+    this.callbackUrl = callbackUrl;
+  }
+}
+
+export function oauthProviderDisplay(slug: string): string {
+  switch (slug.trim().toLowerCase()) {
+    case "gmail":
+    case "google":
+      return "Google";
+    case "github":
+      return "GitHub";
+    case "slack":
+      return "Slack";
+    case "linear":
+      return "Linear";
+    case "stripe":
+      return "Stripe";
+    default:
+      return "Provider";
+  }
+}
+
+export function oauthProviderCtaLabel(slug: string): string {
+  return `Continue with ${oauthProviderDisplay(slug)}`;
+}
+
+/**
+ * Parses `eigna-bots://oauth/callback?handoff_code=...&provider=...&account=...`
+ * (or `?error=...&provider=...`) deep-link callbacks returned by the Eigna OAuth broker.
+ */
+export function parsePluginOAuthCallbackUrl(
+  rawUrl: string
+): ParsedPluginOAuthCallback | null {
+  const trimmed = (rawUrl ?? "").trim();
+  if (!trimmed.toLowerCase().startsWith("eigna-bots://oauth/callback")) {
+    return null;
+  }
+  const qIdx = trimmed.indexOf("?");
+  if (qIdx < 0) return null;
+  const params = new URLSearchParams(trimmed.slice(qIdx + 1));
+  const error = params.get("error")?.trim() ?? "";
+  const provider = params.get("provider")?.trim().toLowerCase() ?? "";
+  if (error) {
+    return {
+      kind: "error",
+      error,
+      provider: provider || null,
+    };
+  }
+  const handoffCode = params.get("handoff_code")?.trim() ?? "";
+  if (!handoffCode) return null;
+  const account = params.get("account")?.trim() || null;
+  return {
+    kind: "handoff",
+    handoffCode,
+    provider: provider || "plugin",
+    account,
+  };
+}
+
+function parsePluginOAuthError(
+  status: number,
+  body: string,
+  providerHint?: string
+): Error {
+  try {
+    const parsed = JSON.parse(body) as {
+      error?: string | { code?: string; message?: string };
+      provider?: string;
+      callback_url?: string;
+      message?: string;
+    };
+    const errCode =
+      typeof parsed.error === "string"
+        ? parsed.error
+        : parsed.error?.code ?? "";
+    const msg =
+      parsed.message?.trim() ||
+      (typeof parsed.error === "object" ? parsed.error?.message?.trim() : "") ||
+      "";
+    if (status === 503 && errCode === "oauth_provider_not_configured") {
+      const prov = parsed.provider || providerHint || "plugin";
+      const display = oauthProviderDisplay(prov);
+      return new PluginOAuthNotConfiguredError(
+        prov,
+        parsed.callback_url ?? null,
+        `1-click browser connect for ${display} is not enabled on this server yet. Use Advanced below to connect manually.`
+      );
+    }
+    if (status === 401 || status === 403) {
+      return new Error(msg || EIGNA_SESSION_EXPIRED_MSG);
+    }
+    if (msg) return new Error(msg);
+  } catch {
+    // ignore non-JSON body
+  }
+  if (status === 401 || status === 403) {
+    return new Error(EIGNA_SESSION_EXPIRED_MSG);
+  }
+  return new Error(`OAuth broker returned HTTP ${status}.`);
+}
+
+export async function fetchPluginOAuthProviders(
+  gatewayUrl: string,
+  auth: { sessionCookie?: string | null; apiKey?: string | null },
+  fetchImpl: FetchLike = fetch
+): Promise<PluginOAuthProviderInfo[]> {
+  const url = `${gatewayRootBase(gatewayUrl)}${PLUGIN_OAUTH_PROVIDERS_PATH}`;
+  const resp = await fetchImpl(url, {
+    method: "GET",
+    headers: buildGatewayAuthHeaders(auth, false),
+  });
+  const body = await resp.text();
+  if (!resp.ok) {
+    throw parsePluginOAuthError(resp.status, body);
+  }
+  const parsed = JSON.parse(body) as { providers?: PluginOAuthProviderInfo[] };
+  return Array.isArray(parsed.providers) ? parsed.providers : [];
+}
+
+export async function startPluginOAuth(
+  gatewayUrl: string,
+  auth: { sessionCookie?: string | null; apiKey?: string | null },
+  provider: string,
+  redirectUri: string = MOBILE_PLUGIN_OAUTH_REDIRECT_URI,
+  fetchImpl: FetchLike = fetch
+): Promise<PluginOAuthStartResponse> {
+  const slug = provider.trim().toLowerCase();
+  const url = `${gatewayRootBase(gatewayUrl)}/v1/plugins/oauth/${encodeURIComponent(slug)}/start`;
+  const resp = await fetchImpl(url, {
+    method: "POST",
+    headers: buildGatewayAuthHeaders(auth, true),
+    body: JSON.stringify({ redirect_uri: redirectUri }),
+  });
+  const body = await resp.text();
+  if (!resp.ok) {
+    throw parsePluginOAuthError(resp.status, body, slug);
+  }
+  return JSON.parse(body) as PluginOAuthStartResponse;
+}
+
+export async function exchangePluginOAuthHandoff(
+  gatewayUrl: string,
+  auth: { sessionCookie?: string | null; apiKey?: string | null },
+  handoffCode: string,
+  fetchImpl: FetchLike = fetch
+): Promise<PluginOAuthExchangeResponse> {
+  const url = `${gatewayRootBase(gatewayUrl)}${PLUGIN_OAUTH_EXCHANGE_PATH}`;
+  const resp = await fetchImpl(url, {
+    method: "POST",
+    headers: buildGatewayAuthHeaders(auth, true),
+    body: JSON.stringify({ handoff_code: handoffCode.trim() }),
+  });
+  const body = await resp.text();
+  if (!resp.ok) {
+    throw parsePluginOAuthError(resp.status, body);
+  }
+  return JSON.parse(body) as PluginOAuthExchangeResponse;
+}
+
+export async function refreshPluginOAuthToken(
+  gatewayUrl: string,
+  auth: { sessionCookie?: string | null; apiKey?: string | null },
+  provider: string,
+  refreshToken: string,
+  fetchImpl: FetchLike = fetch
+): Promise<PluginOAuthRefreshResponse> {
+  const slug = provider.trim().toLowerCase();
+  const url = `${gatewayRootBase(gatewayUrl)}/v1/plugins/oauth/${encodeURIComponent(slug)}/refresh`;
+  const resp = await fetchImpl(url, {
+    method: "POST",
+    headers: buildGatewayAuthHeaders(auth, true),
+    body: JSON.stringify({ refresh_token: refreshToken.trim() }),
+  });
+  const body = await resp.text();
+  if (!resp.ok) {
+    throw parsePluginOAuthError(resp.status, body, slug);
+  }
+  return JSON.parse(body) as PluginOAuthRefreshResponse;
 }

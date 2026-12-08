@@ -1,5 +1,7 @@
 import React, { useState } from "react";
 import {
+  ActivityIndicator,
+  Modal,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -8,7 +10,12 @@ import {
   View,
 } from "react-native";
 import { PluginBrandIcon } from "../components/PluginBrandIcon";
-import { AppState } from "../lib/appState";
+import { AppState, PluginApp } from "../lib/appState";
+import {
+  oauthProviderCtaLabel,
+  oauthProviderDisplay,
+  PluginOAuthNotConfiguredError,
+} from "../lib/gatewayApi";
 import { FONTS, RADII } from "../theme/tokens";
 import { useTheme } from "../theme/ThemeContext";
 
@@ -23,24 +30,36 @@ interface PluginsScreenProps {
   state: AppState;
   embedded?: boolean;
   onTogglePlugin: (slug: string) => void;
+  onConnectPluginOAuth?: (slug: string) => Promise<void>;
+  onConnectPluginManual?: (slug: string, manualValue: string) => Promise<void>;
+  onDisconnectPlugin?: (slug: string) => void;
   onSetCategoryFilter: (cat: string) => void;
   onLoadMore: () => void;
   onTestMarketsMcp: (url: string) => void;
 }
 
 /**
- * Plugins directory with real company brand SVG icons for all 13 bundled services.
+ * Plugins directory with 1-click browser OAuth connect for Gmail, GitHub, Slack, Linear,
+ * and Stripe, plus a discreet collapsed Advanced manual fallback.
  */
 export const PluginsScreen: React.FC<PluginsScreenProps> = ({
   state,
   embedded = false,
   onTogglePlugin,
+  onConnectPluginOAuth,
+  onConnectPluginManual,
+  onDisconnectPlugin,
   onSetCategoryFilter,
   onLoadMore,
   onTestMarketsMcp,
 }) => {
   const { theme } = useTheme();
   const [marketsUrl, setMarketsUrl] = useState("http://127.0.0.1:8765/mcp");
+  const [connectModalPlugin, setConnectModalPlugin] = useState<PluginApp | null>(null);
+  const [connecting, setConnecting] = useState(false);
+  const [connectError, setConnectError] = useState<string | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [manualInput, setManualInput] = useState("");
 
   const filtered = state.plugins.filter((p) => {
     if (!state.pluginCategoryFilter) return true;
@@ -50,6 +69,69 @@ export const PluginsScreen: React.FC<PluginsScreenProps> = ({
   const totalCount = state.plugins.length;
   const hasMore = false;
   void onLoadMore;
+
+  const openConnectModal = (plugin: PluginApp) => {
+    setConnectModalPlugin(plugin);
+    setConnecting(false);
+    setConnectError(null);
+    setAdvancedOpen(false);
+    setManualInput("");
+  };
+
+  const closeConnectModal = () => {
+    setConnectModalPlugin(null);
+    setConnecting(false);
+    setConnectError(null);
+    setAdvancedOpen(false);
+    setManualInput("");
+  };
+
+  const handleOneClickOAuth = async () => {
+    if (!connectModalPlugin || connecting) return;
+    if (!onConnectPluginOAuth) {
+      setAdvancedOpen(true);
+      setConnectError("Sign in with your Eigna account first to connect plugins.");
+      return;
+    }
+    setConnecting(true);
+    setConnectError(null);
+    try {
+      await onConnectPluginOAuth(connectModalPlugin.slug);
+      closeConnectModal();
+    } catch (err) {
+      if (err instanceof PluginOAuthNotConfiguredError) {
+        setAdvancedOpen(true);
+        setConnectError(err.message);
+      } else {
+        setConnectError(
+          err instanceof Error ? err.message : "Could not complete browser sign-in."
+        );
+      }
+    } finally {
+      setConnecting(false);
+    }
+  };
+
+  const handleManualConnect = async () => {
+    if (!connectModalPlugin || connecting) return;
+    const trimmed = manualInput.trim();
+    if (!trimmed) {
+      setConnectError("Paste a token or Client ID first.");
+      return;
+    }
+    setConnecting(true);
+    setConnectError(null);
+    try {
+      await onConnectPluginManual?.(connectModalPlugin.slug, trimmed);
+      closeConnectModal();
+    } catch (err) {
+      setConnectError(
+        err instanceof Error ? err.message : "Could not connect manually."
+      );
+    } finally {
+      setConnecting(false);
+    }
+  };
 
   const body = (
     <>
@@ -67,7 +149,7 @@ export const PluginsScreen: React.FC<PluginsScreenProps> = ({
         </Text>
       </View>
 
-      {/* Markets MCP featured card with Eigna SVG mark */}
+      {/* Edel Markets MCP featured card with Eigna SVG mark */}
       <View
         style={[
           styles.featuredCard,
@@ -76,13 +158,20 @@ export const PluginsScreen: React.FC<PluginsScreenProps> = ({
       >
         <View style={styles.rowTop}>
           <View style={styles.rowLeft}>
-            <PluginBrandIcon slug="eigna" name="Markets MCP" size={38} />
+            <PluginBrandIcon slug="eigna" name="Edel Markets MCP" size={38} />
             <View style={styles.rowCopy}>
-              <Text style={[styles.pluginName, { color: theme.ink }]}>
-                Markets MCP
-              </Text>
+              <View style={styles.nameRow}>
+                <Text style={[styles.pluginName, { color: theme.ink }]}>
+                  Edel Markets MCP
+                </Text>
+                <View style={[styles.statusBadge, { backgroundColor: theme.infoBg }]}>
+                  <Text style={[styles.statusBadgeText, { color: theme.infoInk }]}>
+                    Finance & Trading
+                  </Text>
+                </View>
+              </View>
               <Text style={[styles.pluginDesc, { color: theme.soft }]}>
-                Forecasts, risk checks, and trade drafts.
+                Finance & Trading MCP for forecasts, risk checks, and gated trade drafts.
               </Text>
             </View>
           </View>
@@ -154,7 +243,10 @@ export const PluginsScreen: React.FC<PluginsScreenProps> = ({
             key={app.slug}
             style={[
               styles.pluginCard,
-              { backgroundColor: theme.surface, borderColor: theme.line },
+              {
+                backgroundColor: theme.surface,
+                borderColor: app.connected ? theme.lineStrong : theme.line,
+              },
             ]}
           >
             <View style={styles.rowLeft}>
@@ -171,6 +263,28 @@ export const PluginsScreen: React.FC<PluginsScreenProps> = ({
                       {app.category}
                     </Text>
                   </View>
+                  {app.connected ? (
+                    <View
+                      style={[
+                        styles.catBadge,
+                        {
+                          backgroundColor: app.enabled ? theme.okBg : theme.sunk,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.catText,
+                          {
+                            color: app.enabled ? theme.okInk : theme.muted,
+                            fontFamily: FONTS.medium,
+                          },
+                        ]}
+                      >
+                        {app.enabled ? "Connected" : "Paused"}
+                      </Text>
+                    </View>
+                  ) : null}
                 </View>
                 <Text
                   numberOfLines={2}
@@ -178,33 +292,71 @@ export const PluginsScreen: React.FC<PluginsScreenProps> = ({
                 >
                   {app.description}
                 </Text>
+                {app.connected && app.accountLabel ? (
+                  <Text style={[styles.accountMeta, { color: theme.muted }]}>
+                    Signed in as {app.accountLabel}
+                  </Text>
+                ) : null}
               </View>
             </View>
 
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => onTogglePlugin(app.slug)}
-              style={[
-                styles.togglePill,
-                {
-                  backgroundColor: app.connected ? theme.okBg : theme.sunk,
-                  borderColor: app.connected ? theme.okInk : theme.lineStrong,
-                },
-              ]}
-            >
-              <Text
+            {app.connected ? (
+              <View style={styles.connectedActions}>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => onTogglePlugin(app.slug)}
+                  style={[
+                    styles.togglePill,
+                    {
+                      backgroundColor: app.enabled ? theme.okBg : theme.sunk,
+                      borderColor: app.enabled ? theme.okInk : theme.lineStrong,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.toggleText,
+                      { color: app.enabled ? theme.okInk : theme.soft },
+                    ]}
+                  >
+                    {app.enabled ? "Disable" : "Enable"}
+                  </Text>
+                </Pressable>
+                {onDisconnectPlugin ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => onDisconnectPlugin(app.slug)}
+                    style={[
+                      styles.togglePill,
+                      {
+                        backgroundColor: theme.dangerBg,
+                        borderColor: theme.dangerBg,
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.toggleText, { color: theme.dangerInk }]}>
+                      Disconnect
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => openConnectModal(app)}
                 style={[
-                  styles.toggleText,
-                  { color: app.connected ? theme.okInk : theme.soft },
+                  styles.togglePill,
+                  {
+                    backgroundColor: theme.accent,
+                    borderColor: theme.accent,
+                  },
                 ]}
               >
-                {app.connected
-                  ? `Connected · ${app.toolCount ?? 1} ${
-                      (app.toolCount ?? 1) === 1 ? "tool" : "tools"
-                    }`
-                  : "Configure on Desktop"}
-              </Text>
-            </Pressable>
+                <Text style={[styles.toggleText, { color: theme.accentInk }]}>
+                  Connect
+                </Text>
+              </Pressable>
+            )}
           </View>
         ))}
       </View>
@@ -222,6 +374,191 @@ export const PluginsScreen: React.FC<PluginsScreenProps> = ({
           </Text>
         </Pressable>
       ) : null}
+
+      {/* 1-Click Browser OAuth Connect Modal */}
+      <Modal
+        visible={Boolean(connectModalPlugin)}
+        transparent
+        animationType="fade"
+        onRequestClose={closeConnectModal}
+      >
+        <View style={[styles.modalBackdrop, { backgroundColor: theme.backdrop }]}>
+          <Pressable
+            style={StyleSheet.absoluteFill}
+            onPress={closeConnectModal}
+          />
+          {connectModalPlugin ? (
+            <View
+              style={[
+                styles.modalCard,
+                {
+                  backgroundColor: theme.surface,
+                  borderColor: theme.lineStrong,
+                },
+              ]}
+            >
+              <View style={styles.rowTop}>
+                <View style={styles.rowLeft}>
+                  <PluginBrandIcon
+                    slug={connectModalPlugin.slug}
+                    name={connectModalPlugin.name}
+                    size={40}
+                  />
+                  <View style={styles.rowCopy}>
+                    <Text style={[styles.modalTitle, { color: theme.ink }]}>
+                      Connect {connectModalPlugin.name}
+                    </Text>
+                    <Text style={[styles.pluginDesc, { color: theme.soft }]}>
+                      Browser sign-in · Sealed in PQ Vault
+                    </Text>
+                  </View>
+                </View>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={closeConnectModal}
+                  style={[styles.closePill, { backgroundColor: theme.sunk }]}
+                >
+                  <Text style={[styles.catText, { color: theme.soft }]}>
+                    Close
+                  </Text>
+                </Pressable>
+              </View>
+
+              {connectModalPlugin.slug === "gmail" ? (
+                <View
+                  style={[
+                    styles.infoBanner,
+                    { backgroundColor: theme.okBg, borderColor: theme.line },
+                  ]}
+                >
+                  <Text style={[styles.infoBannerText, { color: theme.okInk }]}>
+                    Safe scopes: read inbox and create drafts. Sending always asks for your explicit approval.
+                  </Text>
+                </View>
+              ) : null}
+
+              <Pressable
+                accessibilityRole="button"
+                disabled={connecting}
+                onPress={() => {
+                  void handleOneClickOAuth();
+                }}
+                style={[
+                  styles.oauthCtaBtn,
+                  {
+                    backgroundColor: theme.accent,
+                    opacity: connecting ? 0.75 : 1,
+                  },
+                ]}
+              >
+                {connecting ? (
+                  <ActivityIndicator color={theme.accentInk} size="small" />
+                ) : null}
+                <Text
+                  style={[styles.oauthCtaText, { color: theme.accentInk }]}
+                >
+                  {connecting
+                    ? `Waiting for ${oauthProviderDisplay(connectModalPlugin.slug)} sign-in...`
+                    : oauthProviderCtaLabel(connectModalPlugin.slug)}
+                </Text>
+              </Pressable>
+
+              <Text style={[styles.oauthCaption, { color: theme.muted }]}>
+                Opens your browser to sign in securely. Credentials are sealed in your PQ Vault.
+              </Text>
+
+              {connectError ? (
+                <View
+                  style={[
+                    styles.infoBanner,
+                    { backgroundColor: theme.dangerBg, borderColor: theme.dangerBg },
+                  ]}
+                >
+                  <Text style={[styles.infoBannerText, { color: theme.dangerInk }]}>
+                    {connectError}
+                  </Text>
+                </View>
+              ) : null}
+
+              <View
+                style={[
+                  styles.advancedSection,
+                  { borderTopColor: theme.hairlineSubtle },
+                ]}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setAdvancedOpen((prev) => !prev)}
+                  style={styles.advancedToggle}
+                >
+                  <Text style={[styles.advancedToggleText, { color: theme.muted }]}>
+                    {advancedOpen
+                      ? "Advanced: connect manually ▴"
+                      : "Advanced: connect manually ▾"}
+                  </Text>
+                </Pressable>
+
+                {advancedOpen ? (
+                  <View
+                    style={[
+                      styles.advancedCard,
+                      {
+                        backgroundColor: theme.surface2,
+                        borderColor: theme.line,
+                      },
+                    ]}
+                  >
+                    <Text style={[styles.catText, { color: theme.ink }]}>
+                      {connectModalPlugin.slug === "gmail"
+                        ? "Custom Google OAuth Client ID"
+                        : `${connectModalPlugin.name} API Token`}
+                    </Text>
+                    <TextInput
+                      value={manualInput}
+                      onChangeText={setManualInput}
+                      secureTextEntry={connectModalPlugin.slug !== "gmail"}
+                      autoCapitalize="none"
+                      autoCorrect={false}
+                      placeholder={
+                        connectModalPlugin.slug === "gmail"
+                          ? "123456.apps.googleusercontent.com"
+                          : "Paste API token"
+                      }
+                      placeholderTextColor={theme.muted}
+                      style={[
+                        styles.endpointInput,
+                        {
+                          backgroundColor: theme.canvas,
+                          borderColor: theme.line,
+                          color: theme.ink,
+                        },
+                      ]}
+                    />
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={connecting}
+                      onPress={() => {
+                        void handleManualConnect();
+                      }}
+                      style={[
+                        styles.manualBtn,
+                        {
+                          backgroundColor: theme.sunk,
+                          borderColor: theme.lineStrong,
+                        },
+                      ]}
+                    >
+                      <Text style={[styles.toggleText, { color: theme.ink }]}>
+                        Connect manually
+                      </Text>
+                    </Pressable>
+                  </View>
+                ) : null}
+              </View>
+            </View>
+          ) : null}
+        </View>
+      </Modal>
     </>
   );
 
@@ -319,6 +656,10 @@ const styles = StyleSheet.create({
     fontSize: 12.5,
     lineHeight: 17,
   },
+  accountMeta: {
+    fontFamily: FONTS.regular,
+    fontSize: 11.5,
+  },
   statusBadge: {
     paddingHorizontal: 9,
     paddingVertical: 3,
@@ -336,7 +677,7 @@ const styles = StyleSheet.create({
   },
   endpointInput: {
     flex: 1,
-    height: 36,
+    height: 38,
     borderRadius: 9,
     borderWidth: 1,
     paddingHorizontal: 10,
@@ -379,6 +720,12 @@ const styles = StyleSheet.create({
     borderRadius: RADII.lg,
     borderWidth: 1,
   },
+  connectedActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 0,
+  },
   togglePill: {
     paddingHorizontal: 12,
     paddingVertical: 6,
@@ -400,5 +747,84 @@ const styles = StyleSheet.create({
   loadMoreText: {
     fontFamily: FONTS.medium,
     fontSize: 12.5,
+  },
+  modalBackdrop: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 20,
+  },
+  modalCard: {
+    width: "100%",
+    maxWidth: 440,
+    borderRadius: 18,
+    borderWidth: 1,
+    padding: 18,
+    gap: 14,
+  },
+  modalTitle: {
+    fontFamily: FONTS.semibold,
+    fontSize: 16,
+  },
+  closePill: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: 999,
+  },
+  infoBanner: {
+    borderRadius: 10,
+    borderWidth: 1,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  infoBannerText: {
+    fontFamily: FONTS.regular,
+    fontSize: 12,
+    lineHeight: 16.5,
+  },
+  oauthCtaBtn: {
+    width: "100%",
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderRadius: 12,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+  },
+  oauthCtaText: {
+    fontFamily: FONTS.semibold,
+    fontSize: 14,
+  },
+  oauthCaption: {
+    fontFamily: FONTS.regular,
+    fontSize: 12,
+    lineHeight: 17,
+    textAlign: "center",
+  },
+  advancedSection: {
+    borderTopWidth: 1,
+    paddingTop: 10,
+    gap: 10,
+  },
+  advancedToggle: {
+    paddingVertical: 4,
+  },
+  advancedToggleText: {
+    fontFamily: FONTS.medium,
+    fontSize: 12,
+  },
+  advancedCard: {
+    borderRadius: 12,
+    borderWidth: 1,
+    padding: 12,
+    gap: 8,
+  },
+  manualBtn: {
+    alignSelf: "flex-end",
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 999,
+    borderWidth: 1,
   },
 });

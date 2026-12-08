@@ -99,6 +99,8 @@ pub struct PersistedAppState {
     pub deleted_bot_ids: Vec<String>,
     #[serde(default)]
     pub deleted_group_ids: Vec<String>,
+    #[serde(default)]
+    pub deleted_routine_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub org_brand_theme: Option<BrandThemePalette>,
     #[serde(default = "default_true")]
@@ -155,11 +157,18 @@ pub struct PluginSecretRecord {
     pub account_label: Option<String>,
     #[serde(default)]
     pub api_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_source: Option<String>,
     #[serde(default)]
     pub custom_headers: HashMap<String, String>,
 }
 
 impl PluginSecretRecord {
+    pub fn is_eigna_oauth(&self) -> bool {
+        self.auth_source.as_deref() == Some("eigna_oauth")
+    }
     pub fn has_credentials(&self) -> bool {
         self.access_token
             .as_deref()
@@ -975,6 +984,7 @@ mod tests {
             bot_sync_revision: 0,
             deleted_bot_ids: Vec::new(),
             deleted_group_ids: Vec::new(),
+            deleted_routine_ids: Vec::new(),
             org_brand_theme: None,
             use_org_brand_theme: true,
             last_seen_feature_modal_version: None,
@@ -1270,6 +1280,8 @@ mod tests {
                 expires_at_epoch_secs: Some(1_900_000_000),
                 account_label: Some("alex@acme.example".into()),
                 api_token: None,
+                scope: None,
+                auth_source: None,
                 custom_headers: HashMap::new(),
             },
         );
@@ -1411,6 +1423,7 @@ mod tests {
             bot_sync_revision: 0,
             deleted_bot_ids: Vec::new(),
             deleted_group_ids: Vec::new(),
+            deleted_routine_ids: Vec::new(),
             org_brand_theme: None,
             use_org_brand_theme: true,
             last_seen_feature_modal_version: None,

@@ -16,7 +16,7 @@ import {
   ProviderIconVariant,
 } from "./providerCatalog";
 
-export const TRAINING_METHOD_OWN_WEIGHTS = "own_weights_specialist" as const;
+export const TRAINING_METHOD_WSP = "weight_space_programming" as const;
 export const MODEL_CREATIONS_PATH = "/v1/onboarding/model-creations";
 
 export interface SpawnHarnessCandidate {
@@ -57,7 +57,7 @@ export type SpawnDecision =
       suggestedKind: string;
       suggestedName: string;
       modality: BotModality;
-      trainingMethod: typeof TRAINING_METHOD_OWN_WEIGHTS;
+      trainingMethod: typeof TRAINING_METHOD_WSP;
       reason: string;
       confidence: number;
     }
@@ -108,7 +108,7 @@ export interface SpecialistModelCreationRequest {
   suggestedKind: string;
   suggestedName: string;
   modality: BotModality;
-  trainingMethod: typeof TRAINING_METHOD_OWN_WEIGHTS;
+  trainingMethod: typeof TRAINING_METHOD_WSP;
   orgId: string;
 }
 
@@ -804,7 +804,7 @@ function buildCreateSpecialistDecision(
     suggestedKind: domain,
     suggestedName: suggestedSpecialistName(domain, modality),
     modality,
-    trainingMethod: TRAINING_METHOD_OWN_WEIGHTS,
+    trainingMethod: TRAINING_METHOD_WSP,
     reason,
     confidence: 0.91,
   };
@@ -1842,7 +1842,7 @@ export function buildQueuedSpecialistModelItem(
     version: "v1.0.0",
     tier: "company",
     business: suggestedKind,
-    variant: TRAINING_METHOD_OWN_WEIGHTS,
+    variant: TRAINING_METHOD_WSP,
     packKind: suggestedKind,
     readiness: status,
     missing: ["training_run"],

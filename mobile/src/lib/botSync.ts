@@ -19,6 +19,7 @@ import {
 } from "./appState";
 import { mergeWorkspaceDevices } from "./devices";
 import { EIGNA_PROTOCOL_HEADER, EIGNA_PROTOCOL_VERSION } from "./eignaProtocol";
+import { migrateLegacyRoutines, type RoutineSummary } from "./routines";
 import {
   DEFAULT_REASONING_EFFORT,
   DEFAULT_SPEED_TIER,
@@ -128,8 +129,36 @@ export interface SyncedChatMessageWire {
   handoffs?: BotHandoffEvent[];
 }
 
+/** Wire shape matching `desktop-gpui/src/routines.rs::RoutineSummary` (`camelCase`). */
+export interface DesktopRoutineSummaryWire {
+  id: string;
+  agentId: string;
+  botId?: string | null;
+  groupId?: string | null;
+  schedule: string;
+  cron?: string | null;
+  intervalMinutes?: number | null;
+  timezone: string;
+  instruction: string;
+  title?: string | null;
+  channel: {
+    id: string;
+    name?: string | null;
+    title?: string | null;
+    gone?: boolean;
+  };
+  enabled: boolean;
+  nextRunAt: string;
+  lastRun?: {
+    status?: string | null;
+    at?: string | null;
+  } | null;
+  lastRunEpochSecs?: number | null;
+  lastSummary?: string | null;
+}
+
 /**
- * Strictly sanitized cross-device Bot, Group & Conversation snapshot sealed in `EGS1` AES-256-GCM.
+ * Strictly sanitized cross-device Bot, Group, Routine & Conversation snapshot sealed in `EGS1` AES-256-GCM.
  * Byte-for-byte wire compatible with `desktop-gpui/src/bot_sync.rs::BotSyncSnapshot`.
  */
 export interface BotSyncSnapshot {
@@ -141,6 +170,8 @@ export interface BotSyncSnapshot {
   conversations: SyncedConversationSummaryWire[];
   deletedBotIds: string[];
   deletedGroupIds: string[];
+  routines?: DesktopRoutineSummaryWire[];
+  deletedRoutineIds?: string[];
   messagesByConversation?: Record<string, SyncedChatMessageWire[]>;
 }
 
@@ -192,6 +223,9 @@ export interface BotSyncMergeReport {
   addedGroups: number;
   updatedGroups: number;
   removedGroups: number;
+  addedRoutines: number;
+  updatedRoutines: number;
+  removedRoutines: number;
   addedMessages: number;
   updatedMessages: number;
   localHasExtraChanges: boolean;
@@ -1135,10 +1169,108 @@ function normalizeDecodedSnapshot(raw: unknown): BotSyncSnapshot {
       ? obj.deletedGroupIds.filter(Boolean)
       : [],
   };
+  if (Array.isArray(obj.routines) && obj.routines.length > 0) {
+    snap.routines = obj.routines.map(sanitizeSyncedRoutineWire);
+  }
+  if (Array.isArray(obj.deletedRoutineIds) && obj.deletedRoutineIds.length > 0) {
+    snap.deletedRoutineIds = obj.deletedRoutineIds.filter(Boolean);
+  }
   if (Object.keys(messagesByConversation).length > 0) {
     snap.messagesByConversation = messagesByConversation;
   }
   return snap;
+}
+
+function sanitizeSyncedRoutineWire(r: DesktopRoutineSummaryWire): DesktopRoutineSummaryWire {
+  const groupId = r.groupId?.trim() || undefined;
+  const botId = groupId ? undefined : (r.botId?.trim() || r.agentId?.trim() || ORCHESTRATOR_BOT_ID);
+  return {
+    id: String(r.id ?? ""),
+    agentId: String(r.agentId ?? botId ?? ORCHESTRATOR_BOT_ID),
+    ...(botId ? { botId } : {}),
+    ...(groupId ? { groupId } : {}),
+    schedule: String(r.schedule ?? "Scheduled"),
+    ...(r.cron ? { cron: r.cron } : {}),
+    ...(typeof r.intervalMinutes === "number" ? { intervalMinutes: r.intervalMinutes } : {}),
+    timezone: String(r.timezone ?? "Local"),
+    instruction: scrubLocalPaths(String(r.instruction ?? ""), 1000),
+    ...(r.title ? { title: scrubLocalPaths(String(r.title), 120) } : {}),
+    channel: {
+      id: String(r.channel?.id ?? ""),
+      ...(r.channel?.name ? { name: r.channel.name } : {}),
+      ...(r.channel?.title ? { title: r.channel.title } : {}),
+      gone: Boolean(r.channel?.gone),
+    },
+    enabled: r.enabled !== false,
+    nextRunAt: String(r.nextRunAt ?? "Next scheduled slot"),
+    ...(r.lastRun ? { lastRun: r.lastRun } : {}),
+    ...(typeof r.lastRunEpochSecs === "number" ? { lastRunEpochSecs: r.lastRunEpochSecs } : {}),
+    ...(r.lastSummary ? { lastSummary: scrubLocalPaths(String(r.lastSummary), 240) } : {}),
+  };
+}
+
+function mobileRoutineToWire(r: RoutineSummary): DesktopRoutineSummaryWire {
+  const groupId = r.groupId?.trim() || undefined;
+  const botId = groupId ? undefined : (r.coworkerId?.trim() || ORCHESTRATOR_BOT_ID);
+  return sanitizeSyncedRoutineWire({
+    id: r.id,
+    agentId: r.coworkerId || ORCHESTRATOR_BOT_ID,
+    ...(botId ? { botId } : {}),
+    ...(groupId ? { groupId } : {}),
+    schedule: r.schedule,
+    ...(r.cron ? { cron: r.cron } : {}),
+    timezone: r.timezone || "Local",
+    instruction: r.instruction,
+    title: r.title,
+    channel: {
+      id: "",
+      name: r.coworkerName,
+      title: r.title,
+      gone: false,
+    },
+    enabled: r.enabled,
+    nextRunAt: r.nextRunAt || "Next scheduled slot",
+    ...(r.lastRunAt || r.lastRunStatus
+      ? { lastRun: { status: r.lastRunStatus ?? "ran", at: r.lastRunAt ?? null } }
+      : {}),
+    ...(typeof r.lastRunEpochSecs === "number" ? { lastRunEpochSecs: r.lastRunEpochSecs } : {}),
+    ...(r.lastSummary ? { lastSummary: r.lastSummary } : {}),
+  });
+}
+
+function wireRoutineToMobile(
+  wire: DesktopRoutineSummaryWire,
+  coworkers: readonly CoWorker[],
+  groups: readonly BotGroup[]
+): RoutineSummary {
+  const groupId = wire.groupId?.trim() || null;
+  const botId = groupId
+    ? (wire.agentId?.trim() || ORCHESTRATOR_BOT_ID)
+    : (wire.botId?.trim() || wire.agentId?.trim() || ORCHESTRATOR_BOT_ID);
+  const groupName = groupId
+    ? groups.find((g) => g.id === groupId)?.name ?? wire.channel?.name ?? "Group"
+    : null;
+  const botName =
+    coworkers.find((c) => c.id === botId)?.name ?? wire.channel?.name ?? ORCHESTRATOR_BOT_NAME;
+  return {
+    id: wire.id,
+    coworkerId: botId,
+    coworkerName: groupName ?? botName,
+    ...(groupId ? { groupId } : {}),
+    title: wire.title?.trim() || wire.instruction.slice(0, 52),
+    instruction: wire.instruction,
+    schedule: wire.schedule,
+    ...(wire.cron ? { cron: wire.cron } : {}),
+    timezone: wire.timezone || "Local",
+    enabled: wire.enabled !== false,
+    nextRunAt: wire.nextRunAt || "Next scheduled slot",
+    ...(wire.lastRun?.at ? { lastRunAt: wire.lastRun.at } : {}),
+    ...(wire.lastRun?.status ? { lastRunStatus: wire.lastRun.status } : {}),
+    ...(typeof wire.lastRunEpochSecs === "number"
+      ? { lastRunEpochSecs: wire.lastRunEpochSecs }
+      : {}),
+    ...(wire.lastSummary ? { lastSummary: wire.lastSummary } : {}),
+  };
 }
 
 function mobileCoworkerToWire(cw: CoWorker): DesktopCoWorkerWire {
@@ -1272,6 +1404,12 @@ export function snapshotFromAppState(state: AppState): BotSyncSnapshot {
   const deletedGroupIds = Array.from(
     new Set((state.deletedGroupIds ?? []).filter(Boolean))
   ).sort();
+  const routines = (state.routines ?? []).slice(0, 64).map(mobileRoutineToWire);
+  const deletedRoutineIds = Array.from(
+    new Set((state.deletedRoutineIds ?? []).filter(Boolean))
+  )
+    .sort()
+    .slice(-128);
 
   const messagesByConversation: Record<string, SyncedChatMessageWire[]> = {};
   for (const conv of conversations.slice(0, BOT_SYNC_MAX_CONVERSATIONS_WITH_MESSAGES)) {
@@ -1294,6 +1432,12 @@ export function snapshotFromAppState(state: AppState): BotSyncSnapshot {
     deletedBotIds,
     deletedGroupIds,
   };
+  if (routines.length > 0) {
+    snapshot.routines = routines;
+  }
+  if (deletedRoutineIds.length > 0) {
+    snapshot.deletedRoutineIds = deletedRoutineIds;
+  }
   if (Object.keys(messagesByConversation).length > 0) {
     snapshot.messagesByConversation = messagesByConversation;
   }
@@ -1312,6 +1456,8 @@ export function snapshotsSemanticallyEqual(
       conversations: a.conversations,
       deletedBotIds: a.deletedBotIds,
       deletedGroupIds: a.deletedGroupIds,
+      routines: a.routines ?? [],
+      deletedRoutineIds: a.deletedRoutineIds ?? [],
       messagesByConversation: a.messagesByConversation ?? {},
     }) ===
     JSON.stringify({
@@ -1321,6 +1467,8 @@ export function snapshotsSemanticallyEqual(
       conversations: b.conversations,
       deletedBotIds: b.deletedBotIds,
       deletedGroupIds: b.deletedGroupIds,
+      routines: b.routines ?? [],
+      deletedRoutineIds: b.deletedRoutineIds ?? [],
       messagesByConversation: b.messagesByConversation ?? {},
     })
   );
@@ -1418,6 +1566,9 @@ export function mergeBotSyncSnapshots(
   );
   const deletedGroups = new Set<string>(
     [...primary.deletedGroupIds, ...secondary.deletedGroupIds].filter(Boolean)
+  );
+  const deletedRoutines = new Set<string>(
+    [...(primary.deletedRoutineIds ?? []), ...(secondary.deletedRoutineIds ?? [])].filter(Boolean)
   );
 
   const mergedBots: DesktopCoWorkerWire[] = [];
@@ -1526,6 +1677,30 @@ export function mergeBotSyncSnapshots(
     }
   }
 
+  const mergedRoutines: DesktopRoutineSummaryWire[] = [];
+  const routineIdx = new Map<string, number>();
+  const pushRoutine = (r: DesktopRoutineSummaryWire, fromSecondary: boolean) => {
+    if (!r.id || deletedRoutines.has(r.id)) return;
+    if (r.groupId && deletedGroups.has(r.groupId)) return;
+    if (!r.groupId && deletedBots.has(r.botId || r.agentId)) return;
+    const clean = sanitizeSyncedRoutineWire(r);
+    const idx = routineIdx.get(clean.id);
+    if (idx !== undefined) {
+      const incomingNewer =
+        (clean.lastRunEpochSecs ?? 0) > (mergedRoutines[idx].lastRunEpochSecs ?? 0);
+      if ((fromSecondary && !preferPrimaryOnConflict) || incomingNewer) {
+        mergedRoutines[idx] = clean;
+      }
+    } else if (mergedRoutines.length < 64) {
+      routineIdx.set(clean.id, mergedRoutines.length);
+      mergedRoutines.push(clean);
+    }
+  };
+  (primary.routines ?? []).forEach((r) => pushRoutine(r, false));
+  (secondary.routines ?? []).forEach((r) => pushRoutine(r, true));
+
+  const deletedRoutineIdsArr = Array.from(deletedRoutines).sort().slice(-128);
+
   const result: BotSyncSnapshot = {
     schemaVersion: BOT_SYNC_SCHEMA_V1,
     exportedAtEpoch: Math.floor(Date.now() / 1000),
@@ -1536,6 +1711,12 @@ export function mergeBotSyncSnapshots(
     deletedBotIds: capDeletedBotTombstones(Array.from(deletedBots)).sort(),
     deletedGroupIds: Array.from(deletedGroups).sort(),
   };
+  if (mergedRoutines.length > 0) {
+    result.routines = mergedRoutines;
+  }
+  if (deletedRoutineIdsArr.length > 0) {
+    result.deletedRoutineIds = deletedRoutineIdsArr;
+  }
   if (Object.keys(mergedMessages).length > 0) {
     result.messagesByConversation = mergedMessages;
   }
@@ -1558,6 +1739,9 @@ export function mergeSyncedSnapshotIntoAppState(
     addedGroups: 0,
     updatedGroups: 0,
     removedGroups: 0,
+    addedRoutines: 0,
+    updatedRoutines: 0,
+    removedRoutines: 0,
     addedMessages: 0,
     updatedMessages: 0,
     localHasExtraChanges: false,
@@ -1572,6 +1756,8 @@ export function mergeSyncedSnapshotIntoAppState(
   );
   const remoteDeletedGroups = new Set(remote.deletedGroupIds.filter(Boolean));
   const localDeletedGroups = new Set((state.deletedGroupIds ?? []).filter(Boolean));
+  const remoteDeletedRoutines = new Set((remote.deletedRoutineIds ?? []).filter(Boolean));
+  const localDeletedRoutines = new Set((state.deletedRoutineIds ?? []).filter(Boolean));
 
   const deletedBotIds = capDeletedBotTombstones([
     ...localDeletedBots,
@@ -1580,6 +1766,11 @@ export function mergeSyncedSnapshotIntoAppState(
   const deletedGroupIds = Array.from(
     new Set([...localDeletedGroups, ...remoteDeletedGroups])
   ).sort();
+  const deletedRoutineIds = Array.from(
+    new Set([...localDeletedRoutines, ...remoteDeletedRoutines])
+  )
+    .sort()
+    .slice(-128);
   const allDeletedBots = new Set(deletedBotIds);
 
   const bindingsByBotId = new Map<string, DesktopAgentEngineBindingWire>();
@@ -1911,17 +2102,73 @@ export function mergeSyncedSnapshotIntoAppState(
     )
   );
 
+  // Merge synced Bot & Group routines (honoring tombstones + migrating legacy rows).
+  const initialRoutines = migrateLegacyRoutines(state.routines ?? []);
+  const nextRoutines: RoutineSummary[] = initialRoutines.filter((r) => {
+    if (remoteDeletedRoutines.has(r.id)) return false;
+    if (r.groupId) return !remoteDeletedGroups.has(r.groupId);
+    return !remoteDeletedBots.has(r.coworkerId);
+  });
+  report.removedRoutines = Math.max(0, initialRoutines.length - nextRoutines.length);
+
+  for (const incomingWire of remote.routines ?? []) {
+    if (!incomingWire.id) continue;
+    if (
+      localDeletedRoutines.has(incomingWire.id) ||
+      remoteDeletedRoutines.has(incomingWire.id)
+    ) {
+      continue;
+    }
+    if (incomingWire.groupId) {
+      if (
+        localDeletedGroups.has(incomingWire.groupId) ||
+        remoteDeletedGroups.has(incomingWire.groupId)
+      ) {
+        continue;
+      }
+    } else {
+      const bid = incomingWire.botId || incomingWire.agentId || ORCHESTRATOR_BOT_ID;
+      if (localDeletedBots.has(bid) || remoteDeletedBots.has(bid)) {
+        continue;
+      }
+    }
+    const hydrated = wireRoutineToMobile(incomingWire, nextCoworkers, nextGroups);
+    const existingIdx = nextRoutines.findIndex((r) => r.id === hydrated.id);
+    if (existingIdx >= 0) {
+      const existing = nextRoutines[existingIdx];
+      if (JSON.stringify(existing) !== JSON.stringify(hydrated)) {
+        const keepLocalRun =
+          (existing.lastRunEpochSecs ?? 0) > (hydrated.lastRunEpochSecs ?? 0);
+        nextRoutines[existingIdx] = keepLocalRun
+          ? {
+              ...hydrated,
+              lastRunAt: existing.lastRunAt,
+              lastRunStatus: existing.lastRunStatus,
+              lastRunEpochSecs: existing.lastRunEpochSecs,
+              lastSummary: existing.lastSummary,
+            }
+          : hydrated;
+        report.updatedRoutines += 1;
+      }
+    } else {
+      nextRoutines.push(hydrated);
+      report.addedRoutines += 1;
+    }
+  }
+
   let nextState: AppState = {
     ...state,
     coworkers: nextCoworkers,
     groups: nextGroups,
     conversations: nextConversations,
     messagesByConversation: nextMessages,
+    routines: nextRoutines,
     cloudVmsByBotId: nextCloudVmsByBotId,
     selectedCoworkerId,
     activeGroupId,
     deletedBotIds,
     deletedGroupIds,
+    deletedRoutineIds,
     currentDevice: nextCurrentDevice,
     workspaceDevices: nextWorkspaceDevices,
     cloudQuota: {

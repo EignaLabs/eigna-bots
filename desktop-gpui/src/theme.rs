@@ -1,8 +1,9 @@
 use crate::api::BrandThemePalette;
 use crate::engines::EngineKind;
-use gpui::{rgb, rgba, App, AssetSource, Global, Rgba, SharedString};
+use gpui::{rgb, rgba, App, AssetSource, Global, RenderImage, Rgba, SharedString};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::sync::{Arc, OnceLock};
 
 const INTER_REGULAR_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
 const INTER_MEDIUM_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
@@ -95,9 +96,13 @@ pub const EIGNA_VOICE_FRAME_PATHS: [&str; 8] = [
 /// Embedded What's New feature spotlight hero banner PNGs served through `EmbeddedAssets`.
 pub const WHATS_NEW_V0_16_0_HERO_PATH: &str = "whats-new/v0.16.0-hero.png";
 const WHATS_NEW_V0_16_0_HERO_PNG: &[u8] = include_bytes!("../assets/whats-new/v0.16.0-hero.png");
+pub const WHATS_NEW_V0_17_0_HERO_PATH: &str = "whats-new/v0.17.0-hero.png";
+const WHATS_NEW_V0_17_0_HERO_PNG: &[u8] = include_bytes!("../assets/whats-new/v0.17.0-hero.png");
 
-pub const EMBEDDED_MEDIA_ASSETS: [(&str, &[u8]); 1] =
-    [(WHATS_NEW_V0_16_0_HERO_PATH, WHATS_NEW_V0_16_0_HERO_PNG)];
+pub const EMBEDDED_MEDIA_ASSETS: [(&str, &[u8]); 2] = [
+    (WHATS_NEW_V0_16_0_HERO_PATH, WHATS_NEW_V0_16_0_HERO_PNG),
+    (WHATS_NEW_V0_17_0_HERO_PATH, WHATS_NEW_V0_17_0_HERO_PNG),
+];
 
 /// Embedded vector SVG icons served to GPUI `svg().path(...)` without filesystem dependencies.
 pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 51] = [
@@ -186,17 +191,33 @@ impl AssetSource for EmbeddedAssets {
     }
 }
 
-/// Returns an in-memory `gpui::Image` for an embedded What's New hero PNG asset path.
-pub fn embedded_media_image(path: &str) -> Option<std::sync::Arc<gpui::Image>> {
-    EMBEDDED_MEDIA_ASSETS
+static DECODED_EMBEDDED_MEDIA: OnceLock<Vec<(&'static str, Arc<RenderImage>)>> = OnceLock::new();
+
+fn decoded_embedded_media() -> &'static [(&'static str, Arc<RenderImage>)] {
+    DECODED_EMBEDDED_MEDIA.get_or_init(|| {
+        EMBEDDED_MEDIA_ASSETS
+            .iter()
+            .filter_map(|(asset_path, bytes)| {
+                let mut rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+                    .ok()?
+                    .to_rgba8();
+                for px_c in rgba.pixels_mut() {
+                    px_c.0.swap(0, 2);
+                }
+                let frame = image::Frame::new(rgba);
+                Some((*asset_path, Arc::new(RenderImage::new(vec![frame]))))
+            })
+            .collect()
+    })
+}
+
+/// Returns a cached synchronously decoded `Arc<gpui::RenderImage>` for an embedded
+/// What's New hero PNG asset path so frame 1 paints with zero black placeholder flash.
+pub fn embedded_media_image(path: &str) -> Option<Arc<RenderImage>> {
+    decoded_embedded_media()
         .iter()
         .find(|(asset_path, _)| *asset_path == path)
-        .map(|(_, bytes)| {
-            std::sync::Arc::new(gpui::Image::from_bytes(
-                gpui::ImageFormat::Png,
-                bytes.to_vec(),
-            ))
-        })
+        .map(|(_, img)| Arc::clone(img))
 }
 
 /// User-selectable UI typography preference persisted in `state.json`.

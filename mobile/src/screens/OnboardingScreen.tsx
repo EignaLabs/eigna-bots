@@ -20,7 +20,7 @@ interface OnboardingScreenProps {
 }
 
 /**
- * Minimal first screen (Login screen) with strict Workspace Admin Approval Gate.
+ * Minimal first screen (Login screen) with strict P0 HQ Whitelist Gate.
  * Zero unapproved offline bypass.
  */
 export const OnboardingScreen: React.FC<OnboardingScreenProps> = ({

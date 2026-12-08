@@ -28,6 +28,10 @@ import { FONTS } from "../theme/tokens";
 import { useTheme } from "../theme/ThemeContext";
 import type { ReplyQuote } from "../lib/appState";
 import {
+  filterSlashCommands,
+  SlashCommandItem,
+} from "../lib/slashCommands";
+import {
   AnimatedEignaVoiceMark,
   BotIcon,
   EignaMarkIcon,
@@ -79,6 +83,8 @@ interface ComposerProps {
   onDismissNotice?: () => void;
   replyTo?: ReplyQuote | null;
   onClearReply?: () => void;
+  slashCommands?: readonly SlashCommandItem[];
+  onSelectSlashCommand?: (cmd: SlashCommandItem) => void;
 }
 
 export const Composer: React.FC<ComposerProps> = ({
@@ -119,9 +125,12 @@ export const Composer: React.FC<ComposerProps> = ({
   onDismissNotice,
   replyTo = null,
   onClearReply,
+  slashCommands = [],
+  onSelectSlashCommand,
 }) => {
   const { theme } = useTheme();
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
+  const matchingSlashCommands = filterSlashCommands(value, slashCommands);
 
   const resolvedCaps = capabilities ?? textOnlyCapabilities();
   const activeMediaMode = capabilities
@@ -228,6 +237,77 @@ export const Composer: React.FC<ComposerProps> = ({
 
   return (
     <View style={styles.outerWrap}>
+      {matchingSlashCommands.length > 0 ? (
+        <View
+          style={[
+            styles.slashPaletteCard,
+            {
+              backgroundColor: theme.surface2,
+              borderColor: theme.lineStrong,
+            },
+          ]}
+        >
+          <Text style={[styles.slashPaletteHeader, { color: theme.muted }]}>
+            Commands
+          </Text>
+          {matchingSlashCommands.map((cmd, idx) => (
+            <Pressable
+              key={cmd.id}
+              accessibilityRole="button"
+              onPress={() => {
+                if (onSelectSlashCommand) {
+                  onSelectSlashCommand(cmd);
+                } else if (cmd.promptTemplate) {
+                  onChangeText(cmd.promptTemplate);
+                }
+              }}
+              style={[
+                styles.slashRow,
+                idx > 0
+                  ? {
+                      borderTopWidth: 1,
+                      borderTopColor: theme.hairlineSubtle,
+                    }
+                  : null,
+              ]}
+            >
+              <View style={styles.slashRowLeft}>
+                <Text style={[styles.slashTrigger, { color: theme.ink }]}>
+                  {cmd.trigger}
+                </Text>
+                <Text
+                  numberOfLines={1}
+                  style={[styles.slashDesc, { color: theme.muted }]}
+                >
+                  {cmd.description}
+                </Text>
+              </View>
+              <View
+                style={[
+                  styles.slashScopePill,
+                  {
+                    backgroundColor:
+                      cmd.scopeLabel === "Bot" ? theme.infoBg : theme.sunk,
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.slashScopeText,
+                    {
+                      color:
+                        cmd.scopeLabel === "Bot" ? theme.infoInk : theme.soft,
+                    },
+                  ]}
+                >
+                  {cmd.scopeLabel}
+                </Text>
+              </View>
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
+
       <View
         style={[
           styles.card,
@@ -1118,5 +1198,50 @@ const styles = StyleSheet.create({
   replyPreview: {
     fontFamily: FONTS.regular,
     fontSize: 12,
+  },
+  slashPaletteCard: {
+    borderRadius: 14,
+    borderWidth: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  slashPaletteHeader: {
+    fontFamily: FONTS.semibold,
+    fontSize: 10.5,
+    paddingHorizontal: 4,
+    paddingBottom: 4,
+  },
+  slashRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingVertical: 7,
+    paddingHorizontal: 4,
+  },
+  slashRowLeft: {
+    flex: 1,
+    minWidth: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+  },
+  slashTrigger: {
+    fontFamily: FONTS.semibold,
+    fontSize: 12.5,
+  },
+  slashDesc: {
+    flex: 1,
+    fontFamily: FONTS.regular,
+    fontSize: 11.5,
+  },
+  slashScopePill: {
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 999,
+  },
+  slashScopeText: {
+    fontFamily: FONTS.medium,
+    fontSize: 10,
   },
 });

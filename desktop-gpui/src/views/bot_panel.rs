@@ -6,6 +6,7 @@ use crate::cloud_vms::{
 };
 use crate::engines::VideoAspectPreset;
 use crate::permissions::open_target;
+use crate::routines::RoutineReading;
 use crate::state::{
     active_cloud_plan_badge_label, coworker_uses_cybersecurity_model,
     is_immutable_orchestrator_bot, AppState, BotPanelTab, CloudVmPowerState, SandboxRuntimeMode,
@@ -17,6 +18,10 @@ use crate::turns::{extract_sent_files, server_carries_turn};
 use crate::views::approvals::apply_approval_decision;
 use crate::views::chat;
 use crate::views::plan_badge::{render_plan_badge, PlanBadgeSize};
+use crate::views::routines::{
+    apply_cadence_preset, create_routine_for_target, delete_routine_by_id,
+    read_routine_sentence_offline, RoutineTargetScope, PANEL_ROUTINE_CADENCE_PRESETS,
+};
 use crate::views::shell::EignaBotsShell;
 use crate::vm_runtime::{coworker_workspace_path, VmPowerState};
 use gpui::{
@@ -1870,7 +1875,22 @@ pub fn render_bot_right_panel(
             .into_any_element()
     };
 
-    // 5 Segmented Tabs: Screen | Terminal | Files | Vault | Chats
+    // Segmented Tabs:
+    // - Individual Bot: Screen | Terminal | Files | Vault | Routines | Chats
+    // - Bot Group: Routines | Chats (Members live in the card directly above)
+    let visible_tabs: &[BotPanelTab] = if active_group.is_some() {
+        &BotPanelTab::GROUP_TABS
+    } else {
+        &BotPanelTab::ALL
+    };
+    let effective_tab = if visible_tabs.contains(&state.right_panel_tab) {
+        state.right_panel_tab
+    } else if active_group.is_some() {
+        BotPanelTab::Routines
+    } else {
+        BotPanelTab::Screen
+    };
+
     let tab_bar = div()
         .w_full()
         .p(px(2.5))
@@ -1881,8 +1901,8 @@ pub fn render_bot_right_panel(
         .flex()
         .items_center()
         .gap(px(2.0))
-        .children(BotPanelTab::ALL.into_iter().map(|tab| {
-            let active = state.right_panel_tab == tab;
+        .children(visible_tabs.iter().copied().map(|tab| {
+            let active = effective_tab == tab;
             let cw_id_tab = cw_id.clone();
             div()
                 .id(SharedString::from(format!(
@@ -1891,7 +1911,7 @@ pub fn render_bot_right_panel(
                 )))
                 .flex_1()
                 .py(px(5.0))
-                .px_1p5()
+                .px_1()
                 .rounded(px(8.0))
                 .cursor_pointer()
                 .bg(if active {
@@ -1904,9 +1924,9 @@ pub fn render_bot_right_panel(
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap_1()
+                .gap(px(3.0))
                 .whitespace_nowrap()
-                .text_size(px(10.5))
+                .text_size(px(10.0))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -1936,7 +1956,7 @@ pub fn render_bot_right_panel(
                 .child(
                     svg()
                         .path(tab.icon_path())
-                        .size(px(11.5))
+                        .size(px(10.5))
                         .flex_shrink_0()
                         .text_color(if active { theme.ink } else { theme.muted }),
                 )
@@ -1944,7 +1964,7 @@ pub fn render_bot_right_panel(
         }));
 
     // Active tab body
-    let tab_body: AnyElement = match state.right_panel_tab {
+    let tab_body: AnyElement = match effective_tab {
         BotPanelTab::Screen => {
             let ws_path = if is_cloud {
                 "/workspace".to_string()
@@ -4101,6 +4121,453 @@ pub fn render_bot_right_panel(
             }
         }
         BotPanelTab::Vault => render_user_vault_panel(shell, theme, "bot-panel-vault", cx),
+        BotPanelTab::Routines => {
+            let (target_name, target_scope, scoped_routines) = if let Some(group) = active_group {
+                (
+                    group.name.clone(),
+                    RoutineTargetScope::Group(group.id.clone()),
+                    state.routines_for_group(&group.id),
+                )
+            } else {
+                (
+                    cw_name.clone(),
+                    RoutineTargetScope::Bot(cw_id.clone()),
+                    state.routines_for_bot(&cw_id),
+                )
+            };
+            let count = scoped_routines.len();
+            let scope_for_add = target_scope.clone();
+
+            let preset_chips: Vec<_> = PANEL_ROUTINE_CADENCE_PRESETS
+                .iter()
+                .enumerate()
+                .map(|(idx, (chip_label, prefix, default_sentence))| {
+                    let prefix_str = (*prefix).to_string();
+                    let default_str = (*default_sentence).to_string();
+                    let current_lc = state.routine_draft_input.to_ascii_lowercase();
+                    let active_chip = current_lc.starts_with(&prefix_str.to_ascii_lowercase());
+                    div()
+                        .id(SharedString::from(format!("panel-routine-preset-{idx}")))
+                        .px_2()
+                        .py(px(3.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(if active_chip {
+                            theme.accent
+                        } else {
+                            theme.canvas
+                        })
+                        .border_1()
+                        .border_color(if active_chip {
+                            theme.accent
+                        } else {
+                            theme.line
+                        })
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if active_chip {
+                            theme.accent_ink
+                        } else {
+                            theme.soft
+                        })
+                        .hover(|s| {
+                            if active_chip {
+                                s
+                            } else {
+                                s.bg(theme.surface_3).text_color(theme.ink)
+                            }
+                        })
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            let cur = this.routine_input.read(cx).text().to_string();
+                            let next = apply_cadence_preset(&cur, &prefix_str, &default_str);
+                            this.state.routine_draft_input = next.clone();
+                            this.state.set_routine_reading(None);
+                            this.routine_input
+                                .update(cx, |i, cx| i.set_text(next.clone(), cx));
+                            cx.notify();
+                        }))
+                        .child(*chip_label)
+                })
+                .collect();
+
+            let inline_feedback: Option<AnyElement> =
+                state.routine_reading.as_ref().and_then(|reading| match reading {
+                    RoutineReading::NeedsMore { missing, .. } => Some(
+                        div()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(8.0))
+                            .bg(theme.warn_bg)
+                            .text_size(px(11.0))
+                            .text_color(theme.warn_ink)
+                            .child(format!("Add a schedule: {missing}"))
+                            .into_any_element(),
+                    ),
+                    RoutineReading::Refused { detail, fix } => Some(
+                        div()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(8.0))
+                            .bg(theme.danger_bg)
+                            .text_size(px(11.0))
+                            .text_color(theme.danger_ink)
+                            .child(match fix {
+                                Some(hint) => format!("{detail} {hint}"),
+                                None => detail.clone(),
+                            })
+                            .into_any_element(),
+                    ),
+                    RoutineReading::NotRoutine => Some(
+                        div()
+                            .px_2p5()
+                            .py_1p5()
+                            .rounded(px(8.0))
+                            .bg(theme.sunk)
+                            .text_size(px(11.0))
+                            .text_color(theme.soft)
+                            .child("Include a schedule like \"Every 30 minutes\" or pick a preset above.")
+                            .into_any_element(),
+                    ),
+                    RoutineReading::Ready { .. } => None,
+                });
+
+            let routine_cards: Vec<_> = scoped_routines
+                .into_iter()
+                .map(|rtn| {
+                    let title = rtn.title.clone().unwrap_or_else(|| rtn.instruction.clone());
+                    let enabled = rtn.enabled;
+                    let rtn_id_run = rtn.id.clone();
+                    let rtn_id_toggle = rtn.id.clone();
+                    let rtn_id_del = rtn.id.clone();
+                    let last_run_line = match rtn.last_run.as_ref() {
+                        Some(lr) => {
+                            let status = lr.status.as_deref().unwrap_or("ran");
+                            let at = lr.at.as_deref().unwrap_or("recently");
+                            format!("Last run: {at} ({status})")
+                        }
+                        None => "Not run yet".into(),
+                    };
+                    let last_summary = rtn
+                        .last_summary
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let show_instruction =
+                        !rtn.instruction.trim().eq_ignore_ascii_case(title.trim());
+
+                    div()
+                        .w_full()
+                        .p_3()
+                        .rounded(px(12.0))
+                        .bg(theme.surface_2)
+                        .border_1()
+                        .border_color(if enabled {
+                            theme.line
+                        } else {
+                            theme.hairline_subtle
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(if enabled { theme.ok_bg } else { theme.sunk })
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if enabled {
+                                            theme.ok_ink
+                                        } else {
+                                            theme.muted
+                                        })
+                                        .child(if enabled { "Active" } else { "Paused" }),
+                                ),
+                        )
+                        .when(show_instruction, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .line_height(px(15.5))
+                                    .text_color(theme.soft)
+                                    .child(rtn.instruction.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(theme.canvas)
+                                        .border_1()
+                                        .border_color(theme.hairline_subtle)
+                                        .font_family(ui_mono_font_family())
+                                        .text_size(px(10.0))
+                                        .text_color(theme.soft)
+                                        .child(rtn.schedule.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.muted)
+                                        .child(last_run_line),
+                                ),
+                        )
+                        .when_some(last_summary, |el, summary| {
+                            el.child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(7.0))
+                                    .bg(theme.canvas)
+                                    .text_size(px(10.5))
+                                    .line_height(px(14.5))
+                                    .text_color(theme.soft)
+                                    .child(summary),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .pt_0p5()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "panel-run-routine-{}",
+                                            rtn.id
+                                        )))
+                                        .px_2p5()
+                                        .py(px(4.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.accent)
+                                        .text_color(theme.accent_ink)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            this.run_routine_now(rtn_id_run.clone(), cx);
+                                        }))
+                                        .child("Run now"),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "panel-toggle-routine-{}",
+                                            rtn.id
+                                        )))
+                                        .px_2p5()
+                                        .py(px(4.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.canvas)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .hover(|s| s.bg(theme.surface_3))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            if let Some(now_on) =
+                                                this.state.toggle_routine_enabled(&rtn_id_toggle)
+                                            {
+                                                this.persist_state();
+                                                this.trigger_push_bots_sync(cx);
+                                                this.state.status_banner = Some(if now_on {
+                                                    "Routine enabled.".into()
+                                                } else {
+                                                    "Routine paused.".into()
+                                                });
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(if enabled { "Pause" } else { "Enable" }),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "panel-delete-routine-{}",
+                                            rtn.id
+                                        )))
+                                        .px_2p5()
+                                        .py(px(4.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.danger_bg)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.danger_ink)
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            delete_routine_by_id(&mut this.state, &rtn_id_del);
+                                            this.persist_state();
+                                            this.trigger_push_bots_sync(cx);
+                                            cx.notify();
+                                        }))
+                                        .child("Delete"),
+                                ),
+                        )
+                })
+                .collect();
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                // Header: Routines for {Bot or Group name} + count pill
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child(format!("Routines for {target_name}")),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px_2()
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.line)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.soft)
+                                .child(format!(
+                                    "{count} {}",
+                                    if count == 1 { "routine" } else { "routines" }
+                                )),
+                        ),
+                )
+                // Quick creator card
+                .child(
+                    div()
+                        .p_3()
+                        .rounded(px(12.0))
+                        .bg(theme.surface_2)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(shell.routine_input.clone())
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .children(preset_chips),
+                        )
+                        .when_some(inline_feedback, |el, banner| el.child(banner))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .pt_0p5()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.muted)
+                                        .child("24/7 background scheduler"),
+                                )
+                                .child(
+                                    div()
+                                        .id("bot-panel-add-routine-btn")
+                                        .px_3()
+                                        .py(px(5.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.accent)
+                                        .text_color(theme.accent_ink)
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            let raw = this.routine_input.read(cx).text().to_string();
+                                            this.state.routine_draft_input = raw.clone();
+                                            let reading = read_routine_sentence_offline(&raw);
+                                            match reading {
+                                                RoutineReading::Ready { draft } => {
+                                                    create_routine_for_target(
+                                                        &mut this.state,
+                                                        &draft,
+                                                        scope_for_add.clone(),
+                                                    );
+                                                    this.routine_input
+                                                        .update(cx, |i, cx| i.clear(cx));
+                                                    this.persist_state();
+                                                    this.trigger_push_bots_sync(cx);
+                                                }
+                                                other => {
+                                                    this.state.set_routine_reading(Some(other));
+                                                }
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child("Add routine"),
+                                ),
+                        ),
+                )
+                // Scoped routine list
+                .child(if routine_cards.is_empty() {
+                    div()
+                        .p_3p5()
+                        .rounded(px(12.0))
+                        .bg(theme.surface_2)
+                        .border_1()
+                        .border_color(theme.hairline_subtle)
+                        .text_xs()
+                        .text_color(theme.muted)
+                        .child(format!(
+                            "No routines for {target_name} yet. Pick a cadence preset above to add one."
+                        ))
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(routine_cards)
+                        .into_any_element()
+                })
+                .into_any_element()
+        }
         BotPanelTab::Conversations => {
             let scoped_convs = if let Some(group) = active_group {
                 state.conversations_for_group(&group.id)
@@ -4284,10 +4751,10 @@ pub fn render_bot_right_panel(
         }
     };
 
-    // Root right panel container (`aside.comp`, ~400px)
+    // Root right panel container (`aside.comp`, ~420px so all 6 Bot tabs fit cleanly)
     div()
         .id("bot-right-panel")
-        .w(px(400.0))
+        .w(px(420.0))
         .h_full()
         .flex_shrink_0()
         .bg(theme.surface_1)
@@ -4355,33 +4822,38 @@ pub fn render_bot_right_panel(
                         .flex()
                         .items_center()
                         .gap_1()
-                        .child(
-                            div()
-                                .id("bot-panel-vm-expand")
-                                .size(px(26.0))
-                                .rounded_md()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.surface_2))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    if this.state.right_panel_tab == BotPanelTab::Conversations {
-                                        this.state.right_panel_tab = BotPanelTab::Screen;
-                                    }
-                                    if this.state.right_panel_tab == BotPanelTab::Vault {
-                                        this.sync_vault_row_inputs(cx);
-                                    }
-                                    this.state.vm_modal_expanded = true;
-                                    cx.notify();
-                                }))
-                                .child(
-                                    svg()
-                                        .path("icons/maximize-2.svg")
-                                        .size(px(13.5))
-                                        .text_color(theme.muted),
-                                ),
-                        )
+                        .when(active_group.is_none(), |el| {
+                            el.child(
+                                div()
+                                    .id("bot-panel-vm-expand")
+                                    .size(px(26.0))
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.surface_2))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        if matches!(
+                                            this.state.right_panel_tab,
+                                            BotPanelTab::Conversations | BotPanelTab::Routines
+                                        ) {
+                                            this.state.right_panel_tab = BotPanelTab::Screen;
+                                        }
+                                        if this.state.right_panel_tab == BotPanelTab::Vault {
+                                            this.sync_vault_row_inputs(cx);
+                                        }
+                                        this.state.vm_modal_expanded = true;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        svg()
+                                            .path("icons/maximize-2.svg")
+                                            .size(px(13.5))
+                                            .text_color(theme.muted),
+                                    ),
+                            )
+                        })
                         .child(
                             div()
                                 .id("bot-panel-close")
@@ -4463,7 +4935,7 @@ pub fn render_vm_expanded_modal(
     };
     let test_vm_enabled = is_test_vm_enabled(state);
     let active_tab = match state.right_panel_tab {
-        BotPanelTab::Conversations => BotPanelTab::Screen,
+        BotPanelTab::Conversations | BotPanelTab::Routines => BotPanelTab::Screen,
         other => other,
     };
 
@@ -5450,7 +5922,7 @@ pub fn render_vm_expanded_modal(
                 .into_any_element()
         }
         BotPanelTab::Vault => render_user_vault_panel(shell, theme, "vm-modal-vault", cx),
-        BotPanelTab::Conversations => div().into_any_element(),
+        BotPanelTab::Routines | BotPanelTab::Conversations => div().into_any_element(),
     };
 
     div()

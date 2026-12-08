@@ -13,17 +13,36 @@ import {
   View,
 } from "react-native";
 import {
+  ClearCloudVmFilesResult,
   CLOUD_VM_SCREEN_HEIGHT,
   CLOUD_VM_SCREEN_WIDTH,
+  CloudVmFilesResult,
   CloudVmInputPayload,
   CloudVmScreenSnapshot,
   CloudVmTerminalResult,
   CloudVmView,
+  OPEN_ZED_VM_COMMAND,
 } from "../lib/cloudVms";
+import { ConversationSummary } from "../lib/appState";
+import {
+  applyRoutineCadencePreset,
+  readRoutineSentence,
+  ROUTINE_CADENCE_PRESETS,
+  RoutineDraft,
+  RoutineReading,
+  RoutineSummary,
+} from "../lib/routines";
 import { FONTS, RADII } from "../theme/tokens";
 import { useTheme } from "../theme/ThemeContext";
+import { VaultSecretsEditor } from "./VaultSecretsEditor";
 
-export type CloudVmSheetTab = "screen" | "terminal";
+export type CloudVmSheetTab =
+  | "screen"
+  | "terminal"
+  | "files"
+  | "vault"
+  | "routines"
+  | "chats";
 
 interface TerminalHistoryEntry {
   id: string;
@@ -39,15 +58,38 @@ export interface CloudVmSheetProps {
   visible: boolean;
   botId: string;
   botName: string;
+  groupId?: string | null;
+  groupName?: string | null;
+  showVmTabs?: boolean;
+  initialTab?: CloudVmSheetTab;
   isAwake: boolean;
   vmView?: CloudVmView | null;
   busyAction: "waking" | "pausing" | null;
+  vaultSecrets?: Record<string, string>;
+  botConversations?: readonly ConversationSummary[];
+  scopedRoutines?: readonly RoutineSummary[];
+  selectedConversationId?: string;
   onClose: () => void;
   onWake: () => Promise<void>;
   onPause: () => Promise<void>;
   onFetchScreen: () => Promise<CloudVmScreenSnapshot>;
   onSendInput: (payload: CloudVmInputPayload) => Promise<CloudVmScreenSnapshot>;
   onRunTerminal: (command: string) => Promise<CloudVmTerminalResult>;
+  onOpenZed?: () => Promise<void>;
+  onListFiles?: (subpath?: string) => Promise<CloudVmFilesResult>;
+  onClearFiles?: () => Promise<ClearCloudVmFilesResult>;
+  onSaveVaultSecret?: (key: string, value: string) => Promise<void>;
+  onDeleteVaultSecret?: (key: string) => Promise<void>;
+  onSyncVaultToVm?: () => Promise<void>;
+  onCreateRoutine?: (
+    draft: RoutineDraft,
+    target: { kind: "bot"; botId: string } | { kind: "group"; groupId: string }
+  ) => void;
+  onToggleRoutine?: (routineId: string) => void;
+  onRunRoutineNow?: (routineId: string) => void;
+  onDeleteRoutine?: (routineId: string) => void;
+  onSelectConversation?: (conversationId: string) => void;
+  onNewChat?: () => void;
 }
 
 function normalizeNavigateUrl(raw: string): string {
@@ -61,22 +103,54 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
   visible,
   botId,
   botName,
+  groupId = null,
+  groupName = null,
+  showVmTabs = true,
+  initialTab,
   isAwake,
   vmView,
   busyAction,
+  vaultSecrets = {},
+  botConversations = [],
+  scopedRoutines = [],
+  selectedConversationId,
   onClose,
   onWake,
   onPause,
   onFetchScreen,
   onSendInput,
   onRunTerminal,
+  onOpenZed,
+  onListFiles,
+  onClearFiles,
+  onSaveVaultSecret,
+  onDeleteVaultSecret,
+  onSyncVaultToVm,
+  onCreateRoutine,
+  onToggleRoutine,
+  onRunRoutineNow,
+  onDeleteRoutine,
+  onSelectConversation,
+  onNewChat,
 }) => {
   const { theme } = useTheme();
-  const [tab, setTab] = useState<CloudVmSheetTab>("screen");
+  const isGroupMode = Boolean(groupId);
+  const vmTabsEnabled = showVmTabs && !isGroupMode;
+  const targetDisplayName = isGroupMode ? groupName || "Group" : botName;
+  const defaultTab: CloudVmSheetTab =
+    initialTab && (vmTabsEnabled || initialTab === "routines" || initialTab === "chats")
+      ? initialTab
+      : vmTabsEnabled
+        ? "screen"
+        : "routines";
+  const [tab, setTab] = useState<CloudVmSheetTab>(defaultTab);
+  const [routineSentence, setRoutineSentence] = useState("");
+  const [routineFeedback, setRoutineFeedback] = useState<RoutineReading | null>(null);
   const [screen, setScreen] = useState<CloudVmScreenSnapshot | null>(null);
   const [urlInput, setUrlInput] = useState("https://eigna.ai");
   const [typeInput, setTypeInput] = useState("");
   const [screenLoading, setScreenLoading] = useState(false);
+  const [openingZed, setOpeningZed] = useState(false);
   const [screenError, setScreenError] = useState<string | null>(null);
   const [viewportSize, setViewportSize] = useState({ width: 0, height: 0 });
   const [lastTapPct, setLastTapPct] = useState<{ x: number; y: number } | null>(
@@ -89,6 +163,16 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
   const [termCwd, setTermCwd] = useState("/workspace");
   const [termLog, setTermLog] = useState<TerminalHistoryEntry[]>([]);
 
+  const [filesPath, setFilesPath] = useState("");
+  const [filesResult, setFilesResult] = useState<CloudVmFilesResult | null>(null);
+  const [filesLoading, setFilesLoading] = useState(false);
+  const [filesError, setFilesError] = useState<string | null>(null);
+  const [confirmClearFiles, setConfirmClearFiles] = useState(false);
+  const [clearingFiles, setClearingFiles] = useState(false);
+
+  const [vaultSyncing, setVaultSyncing] = useState(false);
+  const [vaultNotice, setVaultNotice] = useState<string | null>(null);
+
   useEffect(() => {
     setScreen(null);
     setScreenError(null);
@@ -96,7 +180,106 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
     setTermError(null);
     setTermCwd("/workspace");
     setLastTapPct(null);
-  }, [botId]);
+    setFilesPath("");
+    setFilesResult(null);
+    setFilesError(null);
+    setConfirmClearFiles(false);
+    setVaultNotice(null);
+    setRoutineSentence("");
+    setRoutineFeedback(null);
+  }, [botId, groupId]);
+
+  useEffect(() => {
+    if (!visible) return;
+    if (
+      initialTab &&
+      (vmTabsEnabled || initialTab === "routines" || initialTab === "chats")
+    ) {
+      setTab(initialTab);
+    } else if (!vmTabsEnabled && tab !== "routines" && tab !== "chats") {
+      setTab("routines");
+    }
+  }, [visible, initialTab, vmTabsEnabled]);
+
+  const loadFiles = useCallback(
+    async (subpath?: string) => {
+      if (!onListFiles) return;
+      const targetPath = subpath !== undefined ? subpath : filesPath;
+      setFilesLoading(true);
+      setFilesError(null);
+      try {
+        const res = await onListFiles(targetPath || undefined);
+        setFilesResult(res);
+        setFilesPath(targetPath);
+      } catch (err) {
+        setFilesError(
+          err instanceof Error ? err.message : "Could not list Eigna Cloud files."
+        );
+      } finally {
+        setFilesLoading(false);
+      }
+    },
+    [onListFiles, filesPath]
+  );
+
+  useEffect(() => {
+    if (visible && tab === "files" && isAwake && !filesResult && !filesLoading && onListFiles) {
+      void loadFiles("");
+    }
+  }, [visible, tab, isAwake, filesResult, filesLoading, onListFiles, loadFiles]);
+
+  const handleOpenZed = async () => {
+    if (openingZed || screenLoading) return;
+    setOpeningZed(true);
+    setScreenError(null);
+    try {
+      if (onOpenZed) {
+        await onOpenZed();
+      } else {
+        await onRunTerminal(OPEN_ZED_VM_COMMAND);
+      }
+      await loadScreen();
+    } catch (err) {
+      setScreenError(
+        err instanceof Error ? err.message : "Could not open Zed inside Eigna Cloud."
+      );
+    } finally {
+      setOpeningZed(false);
+    }
+  };
+
+  const handleClearFilesConfirmed = async () => {
+    if (!onClearFiles || clearingFiles) return;
+    setClearingFiles(true);
+    setFilesError(null);
+    try {
+      await onClearFiles();
+      setConfirmClearFiles(false);
+      await loadFiles("");
+    } catch (err) {
+      setFilesError(
+        err instanceof Error ? err.message : "Could not clear Eigna Cloud files."
+      );
+    } finally {
+      setClearingFiles(false);
+    }
+  };
+
+  const handleSyncVaultNow = async () => {
+    if (!onSyncVaultToVm || vaultSyncing) return;
+    setVaultSyncing(true);
+    setVaultNotice(null);
+    try {
+      await onSyncVaultToVm();
+      setVaultNotice("Vault secrets synced into Eigna Cloud.");
+    } catch (err) {
+      setVaultNotice(
+        err instanceof Error ? err.message : "Could not sync vault secrets."
+      );
+    } finally {
+      setVaultSyncing(false);
+    }
+  };
 
   const loadScreen = useCallback(async () => {
     setScreenLoading(true);
@@ -108,7 +291,7 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
       if (snap.cwd) setTermCwd(snap.cwd);
     } catch (err) {
       setScreenError(
-        err instanceof Error ? err.message : "Could not load Cloud VM screen."
+        err instanceof Error ? err.message : "Could not load Eigna Cloud screen."
       );
     } finally {
       setScreenLoading(false);
@@ -149,7 +332,7 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
       if (snap.url) setUrlInput(snap.url);
     } catch (err) {
       setScreenError(
-        err instanceof Error ? err.message : "Cloud VM input failed."
+        err instanceof Error ? err.message : "Eigna Cloud input failed."
       );
     } finally {
       setScreenLoading(false);
@@ -232,7 +415,7 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
       }
     } catch (err) {
       setScreenError(
-        err instanceof Error ? err.message : "Could not wake Cloud VM."
+        err instanceof Error ? err.message : "Could not wake Eigna Cloud."
       );
     }
   };
@@ -261,75 +444,87 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
           <View style={[styles.header, { borderBottomColor: theme.line }]}>
             <View style={styles.headerLeft}>
               <Text numberOfLines={1} style={[styles.title, { color: theme.ink }]}>
-                {botName}
+                {targetDisplayName}
               </Text>
-              <View
-                style={[
-                  styles.statusChip,
-                  { backgroundColor: isAwake ? theme.okBg : theme.sunk },
-                ]}
-              >
-                <View
-                  style={[
-                    styles.statusDot,
-                    { backgroundColor: isAwake ? theme.okInk : theme.muted },
-                  ]}
-                />
-                <Text
-                  style={[
-                    styles.statusText,
-                    { color: isAwake ? theme.okInk : theme.muted },
-                  ]}
-                >
-                  {isAwake ? "Cloud VM · Awake" : "Cloud VM · Asleep"}
-                </Text>
-              </View>
-              {vmView?.region ? (
-                <View style={[styles.regionChip, { backgroundColor: theme.surface2 }]}>
-                  <Text style={[styles.regionText, { color: theme.muted }]}>
-                    {vmView.region}
+              {vmTabsEnabled ? (
+                <>
+                  <View
+                    style={[
+                      styles.statusChip,
+                      { backgroundColor: isAwake ? theme.okBg : theme.sunk },
+                    ]}
+                  >
+                    <View
+                      style={[
+                        styles.statusDot,
+                        { backgroundColor: isAwake ? theme.okInk : theme.muted },
+                      ]}
+                    />
+                    <Text
+                      style={[
+                        styles.statusText,
+                        { color: isAwake ? theme.okInk : theme.muted },
+                      ]}
+                    >
+                      {isAwake ? "Eigna Cloud · Awake" : "Eigna Cloud · Asleep"}
+                    </Text>
+                  </View>
+                  {vmView?.region ? (
+                    <View style={[styles.regionChip, { backgroundColor: theme.surface2 }]}>
+                      <Text style={[styles.regionText, { color: theme.muted }]}>
+                        {vmView.region}
+                      </Text>
+                    </View>
+                  ) : null}
+                </>
+              ) : (
+                <View style={[styles.statusChip, { backgroundColor: theme.sunk }]}>
+                  <Text style={[styles.statusText, { color: theme.soft }]}>
+                    {isGroupMode ? "Group workspace" : "Bot workspace"}
                   </Text>
                 </View>
-              ) : null}
+              )}
             </View>
             <View style={styles.headerActions}>
-              <Pressable
-                accessibilityRole="button"
-                disabled={busyAction !== null}
-                onPress={() => {
-                  if (isAwake) {
-                    void onPause();
-                  } else {
-                    void handleWakeAndRefresh();
-                  }
-                }}
-                style={[
-                  styles.powerBtn,
-                  {
-                    backgroundColor: isAwake ? theme.surface2 : theme.accent,
-                    borderColor: isAwake ? theme.lineStrong : theme.accent,
-                    opacity: busyAction ? 0.6 : 1,
-                  },
-                ]}
-              >
-                <Text
+              {vmTabsEnabled ? (
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={busyAction !== null}
+                  onPress={() => {
+                    if (isAwake) {
+                      void onPause();
+                    } else {
+                      void handleWakeAndRefresh();
+                    }
+                  }}
                   style={[
-                    styles.powerBtnText,
-                    { color: isAwake ? theme.ink : theme.accentInk },
+                    styles.powerBtn,
+                    {
+                      backgroundColor: isAwake ? theme.surface2 : theme.accent,
+                      borderColor: isAwake ? theme.lineStrong : theme.accent,
+                      opacity: busyAction ? 0.6 : 1,
+                    },
                   ]}
                 >
-                  {busyAction === "waking"
-                    ? "Waking..."
-                    : busyAction === "pausing"
-                      ? "Pausing..."
-                      : isAwake
-                        ? "Pause"
-                        : "Wake"}
-                </Text>
-              </Pressable>
+                  <Text
+                    style={[
+                      styles.powerBtnText,
+                      { color: isAwake ? theme.ink : theme.accentInk },
+                    ]}
+                  >
+                    {busyAction === "waking"
+                      ? "Waking..."
+                      : busyAction === "pausing"
+                        ? "Pausing..."
+                        : isAwake
+                          ? "Pause"
+                          : "Wake"}
+                  </Text>
+                </Pressable>
+              ) : null}
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="Close Cloud VM sheet"
+                accessibilityLabel="Close workspace sheet"
                 onPress={onClose}
                 style={styles.closeBtn}
               >
@@ -338,13 +533,26 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
             </View>
           </View>
 
-          {/* Tabs: Screen | Terminal */}
-          <View style={[styles.tabRow, { borderBottomColor: theme.line }]}>
-            {(
-              [
-                { id: "screen" as const, label: "Screen" },
-                { id: "terminal" as const, label: "Terminal" },
-              ] as const
+          {/* Tabs: Screen | Terminal | Files | Vault | Routines | Chats (or Routines | Chats for Groups/Local Bots) */}
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={[styles.tabScroll, { borderBottomColor: theme.line }]}
+            contentContainerStyle={styles.tabRow}
+          >
+            {(vmTabsEnabled
+              ? ([
+                  { id: "screen" as const, label: "Screen" },
+                  { id: "terminal" as const, label: "Terminal" },
+                  { id: "files" as const, label: "Files" },
+                  { id: "vault" as const, label: "Vault" },
+                  { id: "routines" as const, label: "Routines" },
+                  { id: "chats" as const, label: "Chats" },
+                ] as const)
+              : ([
+                  { id: "routines" as const, label: "Routines" },
+                  { id: "chats" as const, label: "Chats" },
+                ] as const)
             ).map((item) => {
               const active = tab === item.id;
               return (
@@ -377,7 +585,7 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
                 </Pressable>
               );
             })}
-          </View>
+          </ScrollView>
 
           {tab === "screen" ? (
             <ScrollView
@@ -437,6 +645,25 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
                     Refresh
                   </Text>
                 </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  disabled={openingZed || screenLoading}
+                  onPress={() => {
+                    void handleOpenZed();
+                  }}
+                  style={[
+                    styles.smallGhostBtn,
+                    {
+                      backgroundColor: theme.infoBg,
+                      borderColor: theme.infoInk,
+                      opacity: openingZed ? 0.65 : 1,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.smallBtnText, { color: theme.infoInk }]}>
+                    {openingZed ? "Opening..." : "Open Zed"}
+                  </Text>
+                </Pressable>
               </View>
 
               {/* Live interactive browser screen */}
@@ -484,15 +711,15 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
                       <>
                         <ActivityIndicator color={theme.ink} size="small" />
                         <Text style={[styles.emptyText, { color: theme.soft }]}>
-                          Capturing live Cloud VM desktop...
+                          Capturing live Eigna Cloud desktop...
                         </Text>
                       </>
                     ) : (
                       <>
                         <Text style={[styles.emptyTitle, { color: theme.ink }]}>
                           {isAwake
-                            ? "Live Cloud VM browser ready"
-                            : "Cloud VM is asleep"}
+                            ? "Live Eigna Cloud browser ready"
+                            : "Eigna Cloud is asleep"}
                         </Text>
                         <Text style={[styles.emptyText, { color: theme.muted }]}>
                           Tap below to load the Chromium screen and interact by tap.
@@ -525,7 +752,7 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
               <Text style={[styles.hintText, { color: theme.muted }]}>
                 {screen?.title
                   ? `${screen.title} · Tap image to click (${screen.width}x${screen.height})`
-                  : "Tap anywhere on the screenshot to click inside the Cloud VM browser."}
+                  : "Tap anywhere on the screenshot to click inside the Eigna Cloud browser."}
               </Text>
 
               {/* Type & quick keys */}
@@ -610,7 +837,7 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
                 </View>
               ) : null}
             </ScrollView>
-          ) : (
+          ) : tab === "terminal" ? (
             <View style={styles.terminalRoot}>
               <View style={styles.termTopRow}>
                 <View style={[styles.cwdBadge, { backgroundColor: theme.sunk }]}>
@@ -772,6 +999,552 @@ export const CloudVmSheet: React.FC<CloudVmSheetProps> = ({
                 </Pressable>
               </View>
             </View>
+          ) : tab === "files" ? (
+            <ScrollView
+              style={styles.bodyScroll}
+              contentContainerStyle={styles.bodyContent}
+              keyboardShouldPersistTaps="handled"
+            >
+              <View style={styles.termTopRow}>
+                <View style={[styles.cwdBadge, { backgroundColor: theme.sunk }]}>
+                  <Text numberOfLines={1} style={[styles.cwdText, { color: theme.soft }]}>
+                    {filesResult?.path || (filesPath ? `/workspace/${filesPath}` : "/workspace")}
+                  </Text>
+                </View>
+                <View style={styles.quickKeysRow}>
+                  {filesPath ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        const parent = filesPath.split("/").slice(0, -1).join("/");
+                        void loadFiles(parent);
+                      }}
+                      style={[
+                        styles.keyPill,
+                        { backgroundColor: theme.surface2, borderColor: theme.line },
+                      ]}
+                    >
+                      <Text style={[styles.keyPillText, { color: theme.ink }]}>
+                        Up
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={filesLoading}
+                    onPress={() => {
+                      void loadFiles(filesPath);
+                    }}
+                    style={[
+                      styles.keyPill,
+                      { backgroundColor: theme.surface2, borderColor: theme.line },
+                    ]}
+                  >
+                    <Text style={[styles.keyPillText, { color: theme.ink }]}>
+                      {filesLoading ? "Loading..." : "Refresh"}
+                    </Text>
+                  </Pressable>
+                  {onClearFiles ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => setConfirmClearFiles(true)}
+                      style={[
+                        styles.keyPill,
+                        { backgroundColor: theme.dangerBg, borderColor: theme.dangerInk },
+                      ]}
+                    >
+                      <Text style={[styles.keyPillText, { color: theme.dangerInk }]}>
+                        Clear VM files
+                      </Text>
+                    </Pressable>
+                  ) : null}
+                </View>
+              </View>
+
+              {confirmClearFiles ? (
+                <View
+                  style={[
+                    styles.confirmBox,
+                    { backgroundColor: theme.dangerBg, borderColor: theme.dangerInk },
+                  ]}
+                >
+                  <Text style={[styles.confirmTitle, { color: theme.dangerInk }]}>
+                    Clear all files in /workspace?
+                  </Text>
+                  <Text style={[styles.confirmSub, { color: theme.dangerInk }]}>
+                    This permanently deletes all workspace files inside this Cloud VM.
+                  </Text>
+                  <View style={styles.quickKeysRow}>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => setConfirmClearFiles(false)}
+                      style={[
+                        styles.keyPill,
+                        { backgroundColor: theme.surface, borderColor: theme.lineStrong },
+                      ]}
+                    >
+                      <Text style={[styles.keyPillText, { color: theme.ink }]}>
+                        Cancel
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      disabled={clearingFiles}
+                      onPress={() => {
+                        void handleClearFilesConfirmed();
+                      }}
+                      style={[
+                        styles.keyPill,
+                        { backgroundColor: theme.dangerInk, borderColor: theme.dangerInk },
+                      ]}
+                    >
+                      <Text style={[styles.keyPillText, { color: theme.canvas }]}>
+                        {clearingFiles ? "Clearing..." : "Confirm clear"}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ) : null}
+
+              {filesError ? (
+                <View style={[styles.errorBox, { backgroundColor: theme.dangerBg }]}>
+                  <Text style={[styles.errorText, { color: theme.dangerInk }]}>
+                    {filesError}
+                  </Text>
+                </View>
+              ) : null}
+
+              {filesLoading && !filesResult ? (
+                <View style={styles.termEmptyWrap}>
+                  <ActivityIndicator color={theme.ink} size="small" />
+                  <Text style={[styles.emptyText, { color: theme.muted }]}>
+                    Loading workspace files...
+                  </Text>
+                </View>
+              ) : !filesResult || filesResult.entries.length === 0 ? (
+                <View style={styles.termEmptyWrap}>
+                  <Text style={[styles.emptyText, { color: theme.muted }]}>
+                    Workspace directory is empty.
+                  </Text>
+                </View>
+              ) : (
+                <View style={styles.filesList}>
+                  {filesResult.entries.map((entry) => (
+                    <Pressable
+                      key={`${filesPath}/${entry.name}`}
+                      disabled={!entry.is_dir}
+                      onPress={() => {
+                        if (!entry.is_dir) return;
+                        const nextPath = filesPath
+                          ? `${filesPath}/${entry.name}`
+                          : entry.name;
+                        void loadFiles(nextPath);
+                      }}
+                      style={[
+                        styles.fileRow,
+                        { backgroundColor: theme.canvas, borderColor: theme.line },
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.fileName, { color: theme.ink }]}
+                      >
+                        {entry.is_dir ? `📁 ${entry.name}/` : `📄 ${entry.name}`}
+                      </Text>
+                      <Text style={[styles.fileSize, { color: theme.muted }]}>
+                        {entry.is_dir
+                          ? "Folder"
+                          : entry.size >= 1024
+                            ? `${(entry.size / 1024).toFixed(1)} KB`
+                            : `${entry.size} B`}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              )}
+            </ScrollView>
+          ) : tab === "vault" ? (
+            <ScrollView
+              style={styles.bodyScroll}
+              contentContainerStyle={styles.bodyContent}
+              keyboardShouldPersistTaps="handled"
+            >
+              <Text style={[styles.hintText, { color: theme.soft }]}>
+                Per-user encrypted Vault secrets are masked by default and synced
+                to Eigna Cloud via /run/eigna-vault.env.
+              </Text>
+              <VaultSecretsEditor
+                secrets={vaultSecrets}
+                syncing={vaultSyncing}
+                syncLabel="Sync to Eigna Cloud"
+                onSaveSecret={async (key, val) => {
+                  await onSaveVaultSecret?.(key, val);
+                }}
+                onDeleteSecret={async (key) => {
+                  await onDeleteVaultSecret?.(key);
+                }}
+                onSyncSecrets={onSyncVaultToVm ? handleSyncVaultNow : undefined}
+              />
+              {vaultNotice ? (
+                <View style={[styles.errorBox, { backgroundColor: theme.infoBg }]}>
+                  <Text style={[styles.errorText, { color: theme.infoInk }]}>
+                    {vaultNotice}
+                  </Text>
+                </View>
+              ) : null}
+            </ScrollView>
+          ) : tab === "routines" ? (
+            <ScrollView
+              style={styles.bodyScroll}
+              contentContainerStyle={styles.bodyContent}
+              keyboardShouldPersistTaps="handled"
+            >
+              <View style={styles.termTopRow}>
+                <Text style={[styles.emptyTitle, { color: theme.ink }]}>
+                  Routines for {targetDisplayName}
+                </Text>
+                <View
+                  style={[
+                    styles.regionChip,
+                    { backgroundColor: theme.surface2, borderColor: theme.line },
+                  ]}
+                >
+                  <Text style={[styles.regionText, { color: theme.soft }]}>
+                    {scopedRoutines.length}{" "}
+                    {scopedRoutines.length === 1 ? "routine" : "routines"}
+                  </Text>
+                </View>
+              </View>
+
+              <View
+                style={[
+                  styles.routineCreatorCard,
+                  { backgroundColor: theme.surface2, borderColor: theme.line },
+                ]}
+              >
+                <TextInput
+                  value={routineSentence}
+                  onChangeText={(txt) => {
+                    setRoutineSentence(txt);
+                    if (routineFeedback) setRoutineFeedback(null);
+                  }}
+                  placeholder="Every 30 minutes check Gmail and draft replies"
+                  placeholderTextColor={theme.muted}
+                  returnKeyType="done"
+                  style={[
+                    styles.urlInput,
+                    {
+                      backgroundColor: theme.canvas,
+                      borderColor: theme.line,
+                      color: theme.ink,
+                    },
+                  ]}
+                />
+                <View style={styles.quickKeysRow}>
+                  {ROUTINE_CADENCE_PRESETS.map((preset) => {
+                    const activePreset = routineSentence
+                      .trim()
+                      .toLowerCase()
+                      .startsWith(preset.prefix.toLowerCase());
+                    return (
+                      <Pressable
+                        key={preset.label}
+                        accessibilityRole="button"
+                        onPress={() => {
+                          setRoutineSentence((cur) =>
+                            applyRoutineCadencePreset(
+                              cur,
+                              preset.prefix,
+                              preset.defaultSentence
+                            )
+                          );
+                          setRoutineFeedback(null);
+                        }}
+                        style={[
+                          styles.keyPill,
+                          {
+                            backgroundColor: activePreset
+                              ? theme.accent
+                              : theme.canvas,
+                            borderColor: activePreset
+                              ? theme.accent
+                              : theme.line,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.keyPillText,
+                            {
+                              color: activePreset
+                                ? theme.accentInk
+                                : theme.soft,
+                            },
+                          ]}
+                        >
+                          {preset.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+
+                {routineFeedback && routineFeedback.kind === "refused" ? (
+                  <View
+                    style={[styles.errorBox, { backgroundColor: theme.dangerBg }]}
+                  >
+                    <Text style={[styles.errorText, { color: theme.dangerInk }]}>
+                      {routineFeedback.detail} {routineFeedback.fix}
+                    </Text>
+                  </View>
+                ) : routineFeedback && routineFeedback.kind === "needs_more" ? (
+                  <View
+                    style={[styles.errorBox, { backgroundColor: theme.warnBg }]}
+                  >
+                    <Text style={[styles.errorText, { color: theme.warnInk }]}>
+                      Add a schedule: {routineFeedback.missing}
+                    </Text>
+                  </View>
+                ) : routineFeedback && routineFeedback.kind === "not_routine" ? (
+                  <View
+                    style={[styles.errorBox, { backgroundColor: theme.sunk }]}
+                  >
+                    <Text style={[styles.errorText, { color: theme.soft }]}>
+                      Include a schedule like "Every 30 minutes" or tap a preset above.
+                    </Text>
+                  </View>
+                ) : null}
+
+                <View style={styles.termTopRow}>
+                  <Text style={[styles.hintText, { color: theme.muted }]}>
+                    24/7 synced routine
+                  </Text>
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      const reading = readRoutineSentence(routineSentence);
+                      if (reading.kind === "ready") {
+                        onCreateRoutine?.(
+                          reading.draft,
+                          isGroupMode && groupId
+                            ? { kind: "group", groupId }
+                            : { kind: "bot", botId }
+                        );
+                        setRoutineSentence("");
+                        setRoutineFeedback(null);
+                      } else {
+                        setRoutineFeedback(reading);
+                      }
+                    }}
+                    style={[
+                      styles.smallPrimaryBtn,
+                      { backgroundColor: theme.accent },
+                    ]}
+                  >
+                    <Text
+                      style={[styles.smallBtnText, { color: theme.accentInk }]}
+                    >
+                      Add routine
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+
+              {scopedRoutines.length === 0 ? (
+                <Text style={[styles.emptyText, { color: theme.muted }]}>
+                  No routines for {targetDisplayName} yet. Pick a cadence preset above to create one.
+                </Text>
+              ) : (
+                <View style={styles.filesList}>
+                  {scopedRoutines.map((rtn) => (
+                    <View
+                      key={rtn.id}
+                      style={[
+                        styles.routineCard,
+                        { backgroundColor: theme.canvas, borderColor: theme.line },
+                      ]}
+                    >
+                      <View style={styles.termTopRow}>
+                        <Text
+                          numberOfLines={2}
+                          style={[
+                            styles.fileName,
+                            { color: theme.ink, flex: 1 },
+                          ]}
+                        >
+                          {rtn.title}
+                        </Text>
+                        <View
+                          style={[
+                            styles.regionChip,
+                            {
+                              backgroundColor: rtn.enabled
+                                ? theme.okBg
+                                : theme.sunk,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.regionText,
+                              {
+                                color: rtn.enabled ? theme.okInk : theme.muted,
+                              },
+                            ]}
+                          >
+                            {rtn.enabled ? "Active" : "Paused"}
+                          </Text>
+                        </View>
+                      </View>
+                      <Text style={[styles.hintText, { color: theme.soft }]}>
+                        {rtn.schedule} ·{" "}
+                        {rtn.lastRunAt
+                          ? `Last run: ${rtn.lastRunAt} (${rtn.lastRunStatus ?? "ran"})`
+                          : "Not run yet"}
+                      </Text>
+                      {rtn.lastSummary ? (
+                        <Text style={[styles.hintText, { color: theme.muted }]}>
+                          {rtn.lastSummary}
+                        </Text>
+                      ) : null}
+                      <View style={styles.quickKeysRow}>
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => {
+                            onRunRoutineNow?.(rtn.id);
+                            onClose();
+                          }}
+                          style={[
+                            styles.keyPill,
+                            {
+                              backgroundColor: theme.accent,
+                              borderColor: theme.accent,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.keyPillText,
+                              { color: theme.accentInk },
+                            ]}
+                          >
+                            Run now
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => onToggleRoutine?.(rtn.id)}
+                          style={[
+                            styles.keyPill,
+                            {
+                              backgroundColor: theme.surface2,
+                              borderColor: theme.line,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[styles.keyPillText, { color: theme.ink }]}
+                          >
+                            {rtn.enabled ? "Pause" : "Enable"}
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          onPress={() => onDeleteRoutine?.(rtn.id)}
+                          style={[
+                            styles.keyPill,
+                            {
+                              backgroundColor: theme.dangerBg,
+                              borderColor: theme.dangerBg,
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.keyPillText,
+                              { color: theme.dangerInk },
+                            ]}
+                          >
+                            Delete
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  ))}
+                </View>
+              )}
+            </ScrollView>
+          ) : (
+            <ScrollView
+              style={styles.bodyScroll}
+              contentContainerStyle={styles.bodyContent}
+            >
+              <View style={styles.termTopRow}>
+                <Text style={[styles.emptyTitle, { color: theme.ink }]}>
+                  {targetDisplayName} chats ({botConversations.length})
+                </Text>
+                {onNewChat ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    onPress={() => {
+                      onNewChat();
+                      onClose();
+                    }}
+                    style={[styles.smallPrimaryBtn, { backgroundColor: theme.accent }]}
+                  >
+                    <Text style={[styles.smallBtnText, { color: theme.accentInk }]}>
+                      + New chat
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+              {botConversations.length === 0 ? (
+                <Text style={[styles.emptyText, { color: theme.muted }]}>
+                  No conversations with this Bot yet.
+                </Text>
+              ) : (
+                <View style={styles.filesList}>
+                  {botConversations.map((conv) => {
+                    const active = conv.id === selectedConversationId;
+                    return (
+                      <Pressable
+                        key={conv.id}
+                        accessibilityRole="button"
+                        onPress={() => {
+                          onSelectConversation?.(conv.id);
+                          onClose();
+                        }}
+                        style={[
+                          styles.chatRow,
+                          {
+                            backgroundColor: active ? theme.surface2 : theme.canvas,
+                            borderColor: active ? theme.accent : theme.line,
+                          },
+                        ]}
+                      >
+                        <View style={styles.chatRowCopy}>
+                          <Text
+                            numberOfLines={1}
+                            style={[styles.fileName, { color: theme.ink }]}
+                          >
+                            {conv.title}
+                          </Text>
+                          <Text
+                            numberOfLines={1}
+                            style={[styles.fileSize, { color: theme.muted }]}
+                          >
+                            {conv.preview}
+                          </Text>
+                        </View>
+                        <Text style={[styles.fileSize, { color: theme.muted }]}>
+                          {conv.updatedAt}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              )}
+            </ScrollView>
           )}
         </View>
       </View>
@@ -864,13 +1637,16 @@ const styles = StyleSheet.create({
   closeText: {
     fontSize: 20,
   },
+  tabScroll: {
+    borderBottomWidth: 1,
+    flexGrow: 0,
+  },
   tabRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
     paddingHorizontal: 16,
     paddingVertical: 10,
-    borderBottomWidth: 1,
   },
   tabBtn: {
     paddingHorizontal: 14,
@@ -1074,5 +1850,69 @@ const styles = StyleSheet.create({
     fontFamily: "monospace",
     fontSize: 11.5,
     lineHeight: 17,
+  },
+  confirmBox: {
+    borderRadius: RADII.md,
+    borderWidth: 1,
+    padding: 12,
+    gap: 8,
+  },
+  confirmTitle: {
+    fontFamily: FONTS.semibold,
+    fontSize: 13,
+  },
+  confirmSub: {
+    fontFamily: FONTS.regular,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  filesList: {
+    gap: 7,
+  },
+  fileRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: RADII.md,
+    borderWidth: 1,
+  },
+  fileName: {
+    flex: 1,
+    fontFamily: FONTS.medium,
+    fontSize: 12.5,
+  },
+  fileSize: {
+    fontFamily: FONTS.regular,
+    fontSize: 11.5,
+  },
+  chatRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: RADII.md,
+    borderWidth: 1,
+  },
+  chatRowCopy: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  routineCreatorCard: {
+    borderRadius: RADII.lg,
+    borderWidth: 1,
+    padding: 12,
+    gap: 10,
+  },
+  routineCard: {
+    borderRadius: RADII.md,
+    borderWidth: 1,
+    padding: 12,
+    gap: 8,
   },
 });

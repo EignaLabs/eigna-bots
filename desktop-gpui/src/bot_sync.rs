@@ -13,6 +13,7 @@ use crate::cloud_vms::{
     ReqwestCloudTransport,
 };
 use crate::engines::AgentEngineBinding;
+use crate::routines::RoutineSummary;
 use crate::state::{
     cap_deleted_bot_tombstones, is_immutable_orchestrator_bot, AppState, EIGNA_ACCOUNT_ENGINE_ID,
     ORCHESTRATOR_BOT_ID, ORCHESTRATOR_BOT_NAME,
@@ -188,8 +189,23 @@ pub struct BotSyncSnapshot {
     pub deleted_bot_ids: Vec<String>,
     #[serde(default)]
     pub deleted_group_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routines: Vec<RoutineSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_routine_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub messages_by_conversation: BTreeMap<String, Vec<SyncedChatMessage>>,
+}
+
+fn sanitize_synced_routine(rtn: &RoutineSummary) -> RoutineSummary {
+    let mut clean = rtn.clone();
+    clean.instruction = scrub_local_paths(&clean.instruction, 1_000);
+    clean.title = clean.title.as_deref().map(|t| scrub_local_paths(t, 120));
+    clean.last_summary = clean
+        .last_summary
+        .as_deref()
+        .map(|s| scrub_local_paths(s, 240));
+    clean
 }
 
 fn current_epoch_secs() -> u64 {
@@ -422,6 +438,19 @@ impl BotSyncSnapshot {
         let mut deleted_group_ids: Vec<String> = state.deleted_group_ids.clone();
         deleted_group_ids.sort();
         deleted_group_ids.dedup();
+        let routines: Vec<RoutineSummary> = state
+            .routines
+            .iter()
+            .take(64)
+            .map(sanitize_synced_routine)
+            .collect();
+        let mut deleted_routine_ids: Vec<String> = state.deleted_routine_ids.clone();
+        deleted_routine_ids.sort();
+        deleted_routine_ids.dedup();
+        if deleted_routine_ids.len() > 128 {
+            let drain = deleted_routine_ids.len() - 128;
+            deleted_routine_ids.drain(..drain);
+        }
 
         // Capture latest bounded, scrubbed message histories for up to 32 active conversations.
         let mut messages_by_conversation: BTreeMap<String, Vec<SyncedChatMessage>> =
@@ -456,6 +485,8 @@ impl BotSyncSnapshot {
             conversations,
             deleted_bot_ids,
             deleted_group_ids,
+            routines,
+            deleted_routine_ids,
             messages_by_conversation,
         }
     }
@@ -468,6 +499,8 @@ impl BotSyncSnapshot {
             && self.conversations == other.conversations
             && self.deleted_bot_ids == other.deleted_bot_ids
             && self.deleted_group_ids == other.deleted_group_ids
+            && self.routines == other.routines
+            && self.deleted_routine_ids == other.deleted_routine_ids
             && self.messages_by_conversation == other.messages_by_conversation
     }
 }
@@ -600,6 +633,9 @@ pub struct BotSyncMergeReport {
     pub added_groups: usize,
     pub updated_groups: usize,
     pub removed_groups: usize,
+    pub added_routines: usize,
+    pub updated_routines: usize,
+    pub removed_routines: usize,
     pub added_messages: usize,
     pub updated_messages: usize,
     pub local_has_extra_changes: bool,
@@ -613,6 +649,9 @@ impl BotSyncMergeReport {
             || self.added_groups > 0
             || self.updated_groups > 0
             || self.removed_groups > 0
+            || self.added_routines > 0
+            || self.updated_routines > 0
+            || self.removed_routines > 0
             || self.added_messages > 0
             || self.updated_messages > 0
     }
@@ -638,6 +677,12 @@ pub fn merge_bot_sync_snapshots(
         .deleted_group_ids
         .iter()
         .chain(secondary.deleted_group_ids.iter())
+        .cloned()
+        .collect();
+    let deleted_routines: HashSet<String> = primary
+        .deleted_routine_ids
+        .iter()
+        .chain(secondary.deleted_routine_ids.iter())
         .cloned()
         .collect();
     // Never delete the built-in primary orchestrator Bot.
@@ -794,11 +839,56 @@ pub fn merge_bot_sync_snapshots(
         }
     }
 
+    let mut merged_routines: Vec<RoutineSummary> = Vec::new();
+    let mut routine_index: HashMap<String, usize> = HashMap::new();
+    for rtn in &primary.routines {
+        if deleted_routines.contains(&rtn.id) {
+            continue;
+        }
+        if let Some(ref gid) = rtn.group_id {
+            if deleted_groups.contains(gid) {
+                continue;
+            }
+        } else if deleted_bots.contains(rtn.effective_bot_id()) {
+            continue;
+        }
+        routine_index.insert(rtn.id.clone(), merged_routines.len());
+        merged_routines.push(sanitize_synced_routine(rtn));
+    }
+    for rtn in &secondary.routines {
+        if deleted_routines.contains(&rtn.id) {
+            continue;
+        }
+        if let Some(ref gid) = rtn.group_id {
+            if deleted_groups.contains(gid) {
+                continue;
+            }
+        } else if deleted_bots.contains(rtn.effective_bot_id()) {
+            continue;
+        }
+        if let Some(&idx) = routine_index.get(&rtn.id) {
+            let incoming_newer = rtn.last_run_epoch_secs.unwrap_or(0)
+                > merged_routines[idx].last_run_epoch_secs.unwrap_or(0);
+            if !prefer_primary_on_conflict || incoming_newer {
+                merged_routines[idx] = sanitize_synced_routine(rtn);
+            }
+        } else if merged_routines.len() < 64 {
+            routine_index.insert(rtn.id.clone(), merged_routines.len());
+            merged_routines.push(sanitize_synced_routine(rtn));
+        }
+    }
+
     let mut del_bots_vec: Vec<String> = deleted_bots.into_iter().collect();
     cap_deleted_bot_tombstones(&mut del_bots_vec);
     del_bots_vec.sort();
     let mut del_groups_vec: Vec<String> = deleted_groups.into_iter().collect();
     del_groups_vec.sort();
+    let mut del_routines_vec: Vec<String> = deleted_routines.into_iter().collect();
+    del_routines_vec.sort();
+    if del_routines_vec.len() > 128 {
+        let drain = del_routines_vec.len() - 128;
+        del_routines_vec.drain(..drain);
+    }
 
     BotSyncSnapshot {
         schema_version: BOT_SYNC_SCHEMA_V1.to_string(),
@@ -809,6 +899,8 @@ pub fn merge_bot_sync_snapshots(
         conversations: merged_convs,
         deleted_bot_ids: del_bots_vec,
         deleted_group_ids: del_groups_vec,
+        routines: merged_routines,
+        deleted_routine_ids: del_routines_vec,
         messages_by_conversation: merged_messages,
     }
 }
@@ -846,6 +938,13 @@ pub fn merge_synced_bots_snapshot(
         .map(String::as_str)
         .collect();
     let local_deleted_groups: HashSet<String> = state.deleted_group_ids.iter().cloned().collect();
+    let remote_deleted_routines: HashSet<&str> = remote
+        .deleted_routine_ids
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let local_deleted_routines: HashSet<String> =
+        state.deleted_routine_ids.iter().cloned().collect();
 
     // Propagate remote tombstones onto local Bots/Groups (never removing Orchestrator Bot).
     let before_bot_len = state.coworkers.len();
@@ -1241,6 +1340,64 @@ pub fn merge_synced_bots_snapshot(
             }
         }
     }
+
+    // Merge synced Bot & Group routines (honoring tombstones + migrating any unscoped legacy rows).
+    for id in &remote.deleted_routine_ids {
+        if !state.deleted_routine_ids.contains(id) {
+            state.deleted_routine_ids.push(id.clone());
+        }
+    }
+    let before_rtn_len = state.routines.len();
+    state.routines.retain(|r| {
+        if remote_deleted_routines.contains(r.id.as_str()) {
+            return false;
+        }
+        if let Some(ref gid) = r.group_id {
+            !remote_deleted_groups.contains(gid.as_str())
+        } else {
+            !remote_deleted_bots.contains(r.effective_bot_id())
+        }
+    });
+    report.removed_routines = before_rtn_len.saturating_sub(state.routines.len());
+
+    for incoming in &remote.routines {
+        if local_deleted_routines.contains(&incoming.id)
+            || remote_deleted_routines.contains(incoming.id.as_str())
+        {
+            continue;
+        }
+        if let Some(ref gid) = incoming.group_id {
+            if local_deleted_groups.contains(gid) || remote_deleted_groups.contains(gid.as_str()) {
+                continue;
+            }
+        } else {
+            let bid = incoming.effective_bot_id();
+            if local_deleted_bots.contains(bid) || remote_deleted_bots.contains(bid) {
+                continue;
+            }
+        }
+        let clean = sanitize_synced_routine(incoming);
+        if let Some(existing) = state.routines.iter_mut().find(|r| r.id == clean.id) {
+            if *existing != clean {
+                let keep_local_run = existing.last_run_epoch_secs.unwrap_or(0)
+                    > clean.last_run_epoch_secs.unwrap_or(0);
+                let prev_last_run = existing.last_run.clone();
+                let prev_last_epoch = existing.last_run_epoch_secs;
+                let prev_last_summary = existing.last_summary.clone();
+                *existing = clean;
+                if keep_local_run {
+                    existing.last_run = prev_last_run;
+                    existing.last_run_epoch_secs = prev_last_epoch;
+                    existing.last_summary = prev_last_summary;
+                }
+                report.updated_routines += 1;
+            }
+        } else {
+            state.routines.push(clean);
+            report.added_routines += 1;
+        }
+    }
+    state.migrate_legacy_routines();
 
     // Guarantee the mandatory Orchestrator Bot is always present & canonically named.
     if state.ensure_orchestrator_bot() {
@@ -2243,6 +2400,8 @@ mod tests {
             }],
             deleted_bot_ids: Vec::new(),
             deleted_group_ids: Vec::new(),
+            routines: Vec::new(),
+            deleted_routine_ids: Vec::new(),
             messages_by_conversation: msgs,
         };
         let fixed_nonce = [
@@ -2390,6 +2549,8 @@ mod tests {
             }],
             deleted_bot_ids: vec![ORCHESTRATOR_BOT_ID.into()],
             deleted_group_ids: Vec::new(),
+            routines: Vec::new(),
+            deleted_routine_ids: Vec::new(),
             messages_by_conversation: BTreeMap::new(),
         };
 
@@ -2433,5 +2594,103 @@ mod tests {
         assert!(device_b
             .deleted_bot_ids
             .contains(&"cw-video-maker".to_string()));
+    }
+
+    #[test]
+    fn bot_and_group_routines_roundtrip_encrypted_bot_sync_and_honor_tombstones() {
+        let mut device_a = AppState::bootstrap();
+        let mut coding = device_a.coworkers[0].clone();
+        coding.id = "cw-coding".into();
+        coding.name = "Code Specialist".into();
+        coding.is_orchestrator = false;
+        device_a.coworkers.push(coding);
+        let group = device_a
+            .create_bot_group(
+                "Launch Squad".into(),
+                vec![ORCHESTRATOR_BOT_ID.to_string(), "cw-coding".into()],
+            )
+            .unwrap();
+        device_a.routines.push(RoutineSummary {
+            id: "rtn-bot-inbox".into(),
+            agent_id: ORCHESTRATOR_BOT_ID.into(),
+            bot_id: Some(ORCHESTRATOR_BOT_ID.into()),
+            group_id: None,
+            schedule: "Every 30m (*/30 * * * *)".into(),
+            cron: Some("*/30 * * * *".into()),
+            interval_minutes: None,
+            timezone: "Local".into(),
+            instruction: "Every 30 minutes check Gmail and draft replies".into(),
+            title: Some("Inbox check".into()),
+            channel: crate::routines::RoutineChannel {
+                id: "conv-1".into(),
+                name: Some(ORCHESTRATOR_BOT_NAME.into()),
+                title: Some("Inbox check".into()),
+                gone: false,
+            },
+            enabled: true,
+            next_run_at: "Every 30 minutes".into(),
+            last_run: None,
+            last_run_epoch_secs: Some(1_796_720_400),
+            last_summary: Some("Drafted 2 replies".into()),
+        });
+        device_a.routines.push(RoutineSummary {
+            id: "rtn-group-standup".into(),
+            agent_id: ORCHESTRATOR_BOT_ID.into(),
+            bot_id: None,
+            group_id: Some(group.id.clone()),
+            schedule: "Weekdays 8:30 (30 8 * * 1-5)".into(),
+            cron: Some("30 8 * * 1-5".into()),
+            interval_minutes: None,
+            timezone: "Local".into(),
+            instruction: "Weekdays at 8:30 run Launch Squad standup summary".into(),
+            title: Some("Launch standup".into()),
+            channel: crate::routines::RoutineChannel {
+                id: group.active_conversation_id.clone().unwrap_or_default(),
+                name: Some(group.name.clone()),
+                title: Some("Launch standup".into()),
+                gone: false,
+            },
+            enabled: true,
+            next_run_at: "Weekdays 08:30".into(),
+            last_run: None,
+            last_run_epoch_secs: None,
+            last_summary: None,
+        });
+
+        let snap = BotSyncSnapshot::from_state(&device_a);
+        assert_eq!(snap.routines.len(), 2);
+        let sealed = seal_bot_sync_snapshot("org-eigna-1", "alex@acme.example", &snap).unwrap();
+        let opened = open_bot_sync_snapshot("org-eigna-1", "alex@acme.example", &sealed).unwrap();
+        assert_eq!(opened.routines.len(), 2);
+
+        let mut device_b = AppState::bootstrap();
+        let report = merge_synced_bots_snapshot(&mut device_b, &opened);
+        assert_eq!(report.added_routines, 2);
+        assert_eq!(device_b.routines_for_bot(ORCHESTRATOR_BOT_ID).len(), 1);
+        assert_eq!(device_b.routines_for_group(&group.id).len(), 1);
+
+        // Deleting a routine on Device B tombstones it and prevents resurrection from stale snapshot.
+        assert!(device_b.delete_routine("rtn-bot-inbox"));
+        let _ = merge_synced_bots_snapshot(&mut device_b, &opened);
+        assert!(device_b.routines_for_bot(ORCHESTRATOR_BOT_ID).is_empty());
+        assert_eq!(device_b.routines_for_group(&group.id).len(), 1);
+        assert!(device_b
+            .deleted_routine_ids
+            .contains(&"rtn-bot-inbox".to_string()));
+
+        // Backwards compatibility: old snapshot JSON lacking `routines` / `deletedRoutineIds` decodes cleanly.
+        let legacy_json = r#"{
+            "schemaVersion": "eigna_bots_sync_v1",
+            "exportedAtEpoch": 1765100000,
+            "coworkers": [],
+            "groups": [],
+            "coworkerEngineBindings": [],
+            "conversations": [],
+            "deletedBotIds": [],
+            "deletedGroupIds": []
+        }"#;
+        let legacy_snap: BotSyncSnapshot = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy_snap.routines.is_empty());
+        assert!(legacy_snap.deleted_routine_ids.is_empty());
     }
 }

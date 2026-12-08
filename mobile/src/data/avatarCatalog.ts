@@ -19,7 +19,7 @@ export interface AvatarMeta {
 }
 
 /**
- * The 10 3D machined graphite-metal Bot avatars matching shared/eigna-bot-art.json.
+ * Roman's 10 3D machined graphite-metal Bot avatars matching shared/eigna-bot-art.json.
  */
 export const AVATAR_CATALOG: readonly AvatarMeta[] = [
   {

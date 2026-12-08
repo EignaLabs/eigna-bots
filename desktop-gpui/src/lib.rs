@@ -20,6 +20,7 @@ pub mod local_sessions;
 pub mod mcp_client;
 pub mod permissions;
 pub mod plugin_icons;
+pub mod plugin_oauth_client;
 pub mod plugin_runtime;
 pub mod plugins;
 pub mod pq_auth;
@@ -43,7 +44,7 @@ pub mod zk_data;
 #[cfg(test)]
 mod tests {
     #[test]
-    fn crate_version_matches_release_v0_16_1() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.16.1");
+    fn crate_version_matches_release_v0_17_0() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.17.0");
     }
 }
