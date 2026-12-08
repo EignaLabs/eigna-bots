@@ -541,7 +541,7 @@ jobs:
     name: Build & Upload iOS (TestFlight)
     needs: prepare
     if: needs.prepare.outputs.run_ios == 'true'
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 90
     steps:
       - name: Checkout repository
@@ -565,6 +565,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          ls -d /Applications/Xcode*.app || true
           xcodebuild -version
           pod --version
 
@@ -809,35 +810,36 @@ jobs:
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
             chmod 600 "$KEYSTORE_PATH"
 
-            node - "$BUILD_GRADLE" <<'NODE'
-            const fs = require("node:fs");
-            const gradlePath = process.argv[2];
-            let gradle = fs.readFileSync(gradlePath, "utf8");
-            const releaseConfig = `
-                    release {
-                        storeFile file(System.getenv("EIGNA_ANDROID_KEYSTORE_PATH"))
-                        storePassword System.getenv("EIGNA_ANDROID_KEYSTORE_PASSWORD")
-                        keyAlias System.getenv("EIGNA_ANDROID_KEY_ALIAS")
-                        keyPassword System.getenv("EIGNA_ANDROID_KEY_PASSWORD")
-                    }`;
-            gradle = gradle.replace(/signingConfigs\s*\{/, `signingConfigs {${releaseConfig}`);
-            const btIdx = gradle.indexOf("buildTypes");
-            if (btIdx === -1) {
-              throw new Error("Could not find buildTypes block in build.gradle");
-            }
-            const beforeBt = gradle.slice(0, btIdx);
-            const afterBt = gradle
-              .slice(btIdx)
-              .replace(
-                /(\brelease\s*\{[^{}]*?)signingConfig\s+signingConfigs\.debug/,
-                "$1signingConfig signingConfigs.release"
-              );
-            if (afterBt === gradle.slice(btIdx)) {
-              throw new Error("Could not switch buildTypes.release signingConfig to signingConfigs.release");
-            }
-            gradle = beforeBt + afterBt;
-            fs.writeFileSync(gradlePath, gradle, "utf8");
-            NODE
+            node -e '
+              const fs = require("node:fs");
+              const gradlePath = process.argv[1];
+              let gradle = fs.readFileSync(gradlePath, "utf8");
+              const releaseConfig = [
+                "",
+                "        release {",
+                "            storeFile file(System.getenv(\"EIGNA_ANDROID_KEYSTORE_PATH\"))",
+                "            storePassword System.getenv(\"EIGNA_ANDROID_KEYSTORE_PASSWORD\")",
+                "            keyAlias System.getenv(\"EIGNA_ANDROID_KEY_ALIAS\")",
+                "            keyPassword System.getenv(\"EIGNA_ANDROID_KEY_PASSWORD\")",
+                "        }",
+              ].join("\n");
+              gradle = gradle.replace(/signingConfigs\s*\{/, "signingConfigs {" + releaseConfig);
+              const btIdx = gradle.indexOf("buildTypes");
+              if (btIdx === -1) {
+                throw new Error("Could not find buildTypes block in build.gradle");
+              }
+              const beforeBt = gradle.slice(0, btIdx);
+              const afterBt = gradle
+                .slice(btIdx)
+                .replace(
+                  /(\brelease\s*\{[^{}]*?)signingConfig\s+signingConfigs\.debug/,
+                  "$1signingConfig signingConfigs.release"
+                );
+              if (afterBt === gradle.slice(btIdx)) {
+                throw new Error("Could not switch buildTypes.release signingConfig to signingConfigs.release");
+              }
+              fs.writeFileSync(gradlePath, beforeBt + afterBt, "utf8");
+            ' "$BUILD_GRADLE"
 
             echo "has_release_keystore=true" >> "$GITHUB_OUTPUT"
             echo "Configured Android release keystore from GitHub Actions secrets."
