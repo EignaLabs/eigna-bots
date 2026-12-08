@@ -3,6 +3,7 @@ import {
   CloudVmApiError,
   CYBERSECURITY_CLOUD_BLOCKED_MSG,
   deleteCloudVm,
+  deleteCloudVmIfExists,
   execCloudVm,
   fetchCloudVmScreen,
   isForbiddenCloudVmModel,
@@ -557,5 +558,38 @@ describe("cloudVms client & fail-closed cybersecurity guard", () => {
       isCloudVm: false,
       isCurrentDevice: false,
     });
+  });
+
+  it("deleteCloudVmIfExists calls DELETE /v1/cloud-vms/:botId and treats 404 as clean success", async () => {
+    const calls: Array<{ method: string; url: string }> = [];
+    const responses: Response[] = [
+      mockJsonResponse(200, { deleted: true, bot_id: "cw-video", vm_id: "vm-1" }),
+      mockJsonResponse(404, { error: { code: "not_found", message: "VM not found" } }),
+    ];
+    const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ method: init?.method ?? "GET", url: String(input) });
+      return responses.shift()!;
+    }) as typeof fetch;
+
+    const auth = { sessionCookie: "__Host-eigna=live-cookie" };
+    const destroyed = await deleteCloudVmIfExists(
+      "https://api.eigna.ai",
+      auth,
+      "cw-video",
+      mockFetch
+    );
+    expect(destroyed).toEqual({ deleted: true, bot_id: "cw-video", vm_id: "vm-1" });
+
+    const missing = await deleteCloudVmIfExists(
+      "https://api.eigna.ai",
+      auth,
+      "cw-local",
+      mockFetch
+    );
+    expect(missing).toBeNull();
+    expect(calls).toEqual([
+      { method: "DELETE", url: "https://api.eigna.ai/v1/cloud-vms/cw-video" },
+      { method: "DELETE", url: "https://api.eigna.ai/v1/cloud-vms/cw-local" },
+    ]);
   });
 });

@@ -290,6 +290,55 @@ pub fn bot_workspace_dir(bot_id: &str) -> Result<PathBuf, String> {
     bot_workspace_dir_in(&home_dir(), bot_id)
 }
 
+fn remove_workspace_child_strict(workspaces_root: &Path, clean_id: &str) -> Result<bool, String> {
+    if !workspaces_root.exists() {
+        return Ok(false);
+    }
+    let target = workspaces_root.join(clean_id);
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("Failed inspecting Bot workspace: {err}")),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err("Refusing to remove non-directory or symlink Bot workspace.".into());
+    }
+    let root_canon = fs::canonicalize(workspaces_root)
+        .map_err(|err| format!("Failed resolving workspaces root: {err}"))?;
+    let target_canon = fs::canonicalize(&target)
+        .map_err(|err| format!("Failed resolving Bot workspace path: {err}"))?;
+    if target_canon == root_canon || !target_canon.starts_with(&root_canon) {
+        return Err("Refusing to remove path outside Bot workspaces directory.".into());
+    }
+    fs::remove_dir_all(&target_canon)
+        .map_err(|err| format!("Failed removing Bot workspace directory: {err}"))?;
+    Ok(true)
+}
+
+/// Safely removes a deleted Bot's local workspace folder(s) inside `<home>/.config/eigna/workspaces`
+/// and `<home>/.config/eigna-bots/workspaces`, strictly verifying sanitized ID and canonical prefix.
+pub fn remove_bot_workspace_dir_in(home: &Path, bot_id: &str) -> Result<bool, String> {
+    if bot_id.trim() == "cw-general" {
+        return Err("Cannot remove workspace for Orchestrator Bot.".into());
+    }
+    let clean = crate::vm_runtime::sanitize_coworker_workspace_id(bot_id)?;
+    let mut removed = false;
+    for root in [
+        home.join(".config").join("eigna").join("workspaces"),
+        home.join(".config").join("eigna-bots").join("workspaces"),
+    ] {
+        if remove_workspace_child_strict(&root, &clean)? {
+            removed = true;
+        }
+    }
+    Ok(removed)
+}
+
+/// Safely removes a deleted Bot's local workspace folder for the current user.
+pub fn remove_bot_workspace_dir(bot_id: &str) -> Result<bool, String> {
+    remove_bot_workspace_dir_in(&home_dir(), bot_id)
+}
+
 /// Legacy plaintext state path (automatically migrated into encrypted `state.pqc.json`).
 pub fn state_file_path(dir: &Path) -> PathBuf {
     dir.join("state.json")
@@ -885,5 +934,42 @@ mod tests {
         assert!(state_pqc_file_path(&dir).exists());
         assert!(!state_file_path(&dir).exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_bot_workspace_dir_deletes_bot_folder_and_blocks_traversal_and_orchestrator() {
+        let fake_home = unique_temp_dir("bot-ws-cleanup");
+        let ws = bot_workspace_dir_in(&fake_home, "cw-forged-video").unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("draft.txt"), b"hello").unwrap();
+
+        let alt_ws = fake_home
+            .join(".config")
+            .join("eigna-bots")
+            .join("workspaces")
+            .join("cw-forged-video");
+        fs::create_dir_all(&alt_ws).unwrap();
+        fs::write(alt_ws.join("clip.mp4"), b"data").unwrap();
+
+        // Unrelated sibling state file must remain untouched.
+        let pqc_marker = fake_home
+            .join(".config")
+            .join("eigna-bots")
+            .join("state.pqc.json");
+        fs::write(&pqc_marker, b"keep-me").unwrap();
+
+        assert!(remove_bot_workspace_dir_in(&fake_home, "cw-forged-video").unwrap());
+        assert!(!ws.exists());
+        assert!(!alt_ws.exists());
+        assert!(pqc_marker.exists());
+
+        // Idempotent when already absent.
+        assert!(!remove_bot_workspace_dir_in(&fake_home, "cw-forged-video").unwrap());
+
+        // Refuses path traversal and Orchestrator Bot.
+        assert!(remove_bot_workspace_dir_in(&fake_home, "../eigna-bots").is_err());
+        assert!(remove_bot_workspace_dir_in(&fake_home, "cw-general").is_err());
+
+        let _ = fs::remove_dir_all(&fake_home);
     }
 }

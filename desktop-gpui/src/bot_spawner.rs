@@ -266,7 +266,7 @@ pub fn verify_orchestrator_caller<'a>(
             .iter()
             .find(|cw| cw.is_orchestrator)
             .map(|cw| cw.name.clone())
-            .unwrap_or_else(|| "Eigna".to_string());
+            .unwrap_or_else(|| crate::state::ORCHESTRATOR_BOT_NAME.to_string());
         return Err(BotActionRefusal::OrchestratorOnly {
             caller_bot_id: caller.id.clone(),
             caller_bot_name: caller.name.clone(),

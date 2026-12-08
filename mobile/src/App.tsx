@@ -52,6 +52,7 @@ import {
   createForgedCoworker,
   createInitialAppState,
   decideInlineApproval,
+  deleteCoworker,
   dismissSpawnProposal,
   effectiveBindingForConversation,
   effectiveModelLabelForConversation,
@@ -97,6 +98,7 @@ import {
   CloudVmScreenSnapshot,
   CloudVmTerminalResult,
   CYBERSECURITY_CLOUD_BLOCKED_MSG,
+  deleteCloudVmIfExists,
   fetchCloudVmScreen,
   listCloudVms,
   pauseCloudVm,
@@ -621,6 +623,48 @@ const AppShell: React.FC<{
       throw err;
     } finally {
       setCloudBotBusy(botId, null);
+    }
+  };
+
+  const handleDeleteCoworker = async (botId: string) => {
+    const cur = stateRef.current;
+    const target = cur.coworkers.find((c) => c.id === botId);
+    if (!target) return;
+
+    const outcome = deleteCoworker(cur, botId);
+    if (!outcome.deleted) {
+      if (outcome.error) {
+        setState((prev) => ({ ...prev, statusBanner: outcome.error }));
+      }
+      return;
+    }
+
+    const auth = cloudAuthFor(cur);
+    const shouldDestroyCloudVm =
+      Boolean(auth.apiKey || auth.sessionCookie) &&
+      (outcome.hadCloudVm || cur.cloudQuota.plan !== "free_local");
+
+    setState(outcome.nextState);
+    void pushBotSyncNow(outcome.nextState);
+
+    if (shouldDestroyCloudVm) {
+      try {
+        const res = await deleteCloudVmIfExists(cur.gatewayUrl, auth, botId);
+        setState((prev) => ({
+          ...prev,
+          statusBanner: res
+            ? `Deleted ${target.name} and destroyed its Cloud microVM.`
+            : `Deleted ${target.name}.`,
+        }));
+      } catch (err) {
+        if (outcome.hadCloudVm) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setState((prev) => ({
+            ...prev,
+            statusBanner: `Deleted ${target.name} locally; Cloud microVM cleanup deferred: ${msg}`,
+          }));
+        }
+      }
     }
   };
 
@@ -2400,6 +2444,9 @@ const AppShell: React.FC<{
             onOpenCloudVm={(botId) => {
               handleOpenCoworker(botId);
               setCloudVmSheetOpen(true);
+            }}
+            onDeleteCoworker={(botId) => {
+              void handleDeleteCoworker(botId);
             }}
             onSyncNow={() => {
               void handleSyncDevices(true);

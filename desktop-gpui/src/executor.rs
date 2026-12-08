@@ -2229,25 +2229,33 @@ where
     )?;
 
     let mut client = AcpClient::new(transport);
-    let init = client.initialize(AcpClientCapabilities::eigna_default(true))?;
+    let init = client
+        .initialize(AcpClientCapabilities::eigna_default(true))
+        .map_err(|e| humanize_acp_turn_error(&e))?;
     if let Some(method_id) = session_cfg.auth_method_id.as_deref() {
         let should_auth =
             init.auth_methods.is_empty() || init.auth_methods.iter().any(|m| m.id == method_id);
         if should_auth {
-            let _ = client.authenticate(method_id, &session_cfg.audience, None)?;
+            let _ = client
+                .authenticate(method_id, &session_cfg.audience, None)
+                .map_err(|e| humanize_acp_turn_error(&e))?;
         }
     }
-    let session = client.new_session(&session_cfg)?;
+    let session = client
+        .new_session(&session_cfg)
+        .map_err(|e| humanize_acp_turn_error(&e))?;
     let mut policy = DefaultAcpPermissionPolicy::SafeWorkspaceReadOnly;
-    let report = client.prompt_turn(
-        &session.session_id,
-        &session_cfg,
-        outbound_system.as_deref(),
-        &outbound_history,
-        &restore_map,
-        &req.cancel,
-        &mut policy,
-    )?;
+    let report = client
+        .prompt_turn(
+            &session.session_id,
+            &session_cfg,
+            outbound_system.as_deref(),
+            &outbound_history,
+            &restore_map,
+            &req.cancel,
+            &mut policy,
+        )
+        .map_err(|e| humanize_acp_turn_error(&e))?;
 
     let turn_meta = client
         .transport_mut()
@@ -2460,6 +2468,37 @@ where
             ..Default::default()
         })
     })
+}
+
+/// Unwraps internal ACP JSON-RPC error prefixes (such as `"ACP JSON-RPC error -32000: "`)
+/// into clean user-facing error text and normalizes `401` / `unauthorized` into the friendly
+/// session-expired reconnect prompt.
+pub fn humanize_acp_turn_error(raw: &str) -> String {
+    let mut text = raw.trim();
+    const PREFIX: &str = "ACP JSON-RPC error ";
+    while let Some(rest) = text.strip_prefix(PREFIX) {
+        if let Some((code_part, after_colon)) = rest.split_once(':') {
+            let code_trimmed = code_part.trim();
+            if !code_trimmed.is_empty()
+                && code_trimmed
+                    .strip_prefix('-')
+                    .unwrap_or(code_trimmed)
+                    .chars()
+                    .all(|c| c.is_ascii_digit())
+            {
+                text = after_colon.trim();
+                continue;
+            }
+        }
+        break;
+    }
+    if crate::api::is_eigna_session_expired_error(text) {
+        return crate::api::EIGNA_SESSION_EXPIRED_MSG.to_string();
+    }
+    if text.is_empty() {
+        return "The request could not be completed. Please try again.".to_string();
+    }
+    text.to_string()
 }
 
 /// Executes an Eigna media generation turn (video/motion/swap/image) over ACP v1
@@ -3442,8 +3481,10 @@ struct EignaChatPostOutcome {
     cleared_stale_delegation: bool,
 }
 
-/// Builds gateway authentication headers, automatically signing with `X-Eigna-PQ-Auth`
-/// Proof-of-Possession whenever an `eigna_pq1_...` key is configured.
+/// Builds gateway authentication headers. When signed into Eigna with a live `session_cookie`,
+/// prefers `Cookie` first so org switches always authenticate against the active workspace;
+/// otherwise falls back to `api_key` (signing with `X-Eigna-PQ-Auth` Proof-of-Possession for
+/// `eigna_pq1_...` keys).
 pub fn build_eigna_gateway_auth_headers(
     method: &str,
     url: &str,
@@ -3452,6 +3493,15 @@ pub fn build_eigna_gateway_auth_headers(
     session_cookie: Option<&str>,
     explicit_uri: Option<&str>,
 ) -> Result<Vec<(String, String)>, String> {
+    if let Some(cookie) = session_cookie.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut headers = Vec::with_capacity(2);
+        if let Some(uri) = explicit_uri.map(str::trim).filter(|s| !s.is_empty()) {
+            headers.push((EIGNA_URI_HEADER.to_string(), uri.to_string()));
+        }
+        headers.push(("Cookie".to_string(), cookie.to_string()));
+        return Ok(headers);
+    }
+
     if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
         if is_pq_api_key(key) {
             let signed = sign_pq_request(key, method, url, body, explicit_uri, None)?;
@@ -3465,12 +3515,9 @@ pub fn build_eigna_gateway_auth_headers(
         return Ok(headers);
     }
 
-    let mut headers = Vec::with_capacity(2);
+    let mut headers = Vec::with_capacity(1);
     if let Some(uri) = explicit_uri.map(str::trim).filter(|s| !s.is_empty()) {
         headers.push((EIGNA_URI_HEADER.to_string(), uri.to_string()));
-    }
-    if let Some(cookie) = session_cookie.map(str::trim).filter(|s| !s.is_empty()) {
-        headers.push(("Cookie".to_string(), cookie.to_string()));
     }
     Ok(headers)
 }
@@ -3524,15 +3571,15 @@ fn post_eigna_chat(
         Ok((status, text))
     };
 
-    // Prefer explicit API key -> verified session cookie (direct, never expires after 15m) -> delegation token.
-    let explicit_key = api_key.map(str::trim).filter(|s| !s.is_empty());
+    // Prefer live session cookie first (tracks active org after switch-org) -> API key -> delegation token.
     let clean_cookie = session_cookie.map(str::trim).filter(|s| !s.is_empty());
+    let explicit_key = api_key.map(str::trim).filter(|s| !s.is_empty());
     let clean_delegation = delegation_token.map(str::trim).filter(|s| !s.is_empty());
 
-    let (mut use_bearer, mut use_cookie, mut used_delegation) = if let Some(k) = explicit_key {
-        (Some(k), None, false)
-    } else if let Some(c) = clean_cookie {
+    let (mut use_bearer, mut use_cookie, mut used_delegation) = if let Some(c) = clean_cookie {
         (None, Some(c), false)
+    } else if let Some(k) = explicit_key {
+        (Some(k), None, false)
     } else if let Some(d) = clean_delegation {
         (Some(d), None, true)
     } else {
@@ -4193,6 +4240,9 @@ fn format_video_progress_status(mode: Option<&str>, status: &str, progress: Opti
 }
 
 fn extract_media_error_message(body: &str, status: u16) -> String {
+    if status == 401 {
+        return crate::api::EIGNA_SESSION_EXPIRED_MSG.to_string();
+    }
     if status == 503 {
         let lower = body.to_ascii_lowercase();
         if lower.contains("warm") || lower.contains("asleep") || lower.contains("not_ready") {
@@ -4216,18 +4266,18 @@ fn extract_media_error_message(body: &str, status: u16) -> String {
     format!("Media generation failed (HTTP {status}).")
 }
 
-fn resolve_eigna_media_auth<'a>(
+pub(crate) fn resolve_eigna_media_auth<'a>(
     api_key: Option<&'a str>,
     session_cookie: Option<&'a str>,
     delegation_token: Option<&'a str>,
 ) -> Result<(Option<&'a str>, Option<&'a str>), String> {
-    let explicit_key = api_key.map(str::trim).filter(|s| !s.is_empty());
     let clean_cookie = session_cookie.map(str::trim).filter(|s| !s.is_empty());
+    let explicit_key = api_key.map(str::trim).filter(|s| !s.is_empty());
     let clean_delegation = delegation_token.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(k) = explicit_key {
-        Ok((Some(k), None))
-    } else if let Some(c) = clean_cookie {
+    if let Some(c) = clean_cookie {
         Ok((None, Some(c)))
+    } else if let Some(k) = explicit_key {
+        Ok((Some(k), None))
     } else if let Some(d) = clean_delegation {
         Ok((Some(d), None))
     } else {
@@ -5786,7 +5836,7 @@ mod tests {
             "https://api.eigna.ai/v1/chat/completions",
             body,
             Some(&cred),
-            Some("__Host-eigna=ignored"),
+            None,
             Some("eigna://base/eigna-base"),
         )
         .unwrap();
@@ -5809,6 +5859,23 @@ mod tests {
             now,
         )
         .is_ok());
+
+        // When signed into Eigna with a live session cookie, Cookie takes priority over an older API key.
+        let cookie_headers = build_eigna_gateway_auth_headers(
+            "POST",
+            "https://api.eigna.ai/v1/videos",
+            body,
+            Some(&cred),
+            Some("__Host-eigna=live-org-session"),
+            Some("eigna://bot/cw-video"),
+        )
+        .unwrap();
+        assert!(cookie_headers
+            .iter()
+            .any(|(k, v)| k == "Cookie" && v == "__Host-eigna=live-org-session"));
+        assert!(cookie_headers.iter().all(
+            |(k, _)| !k.eq_ignore_ascii_case("authorization") && !k.starts_with("x-eigna-pq-")
+        ));
 
         // Legacy API keys keep Authorization: Bearer without PQ headers.
         let legacy_headers = build_eigna_gateway_auth_headers(
@@ -7869,5 +7936,69 @@ mod tests {
         assert!(err.contains("acme-legal-v3"));
         assert!(err.contains("Eigna Base"));
         assert!(!err.contains("12 min"));
+    }
+
+    #[test]
+    fn resolve_eigna_media_auth_prefers_live_session_cookie_over_stale_api_key() {
+        let (bearer, cookie) = resolve_eigna_media_auth(
+            Some("eigna_stale_old_org_key"),
+            Some("__Host-eigna=live-session-cookie"),
+            Some("del_tok_123"),
+        )
+        .unwrap();
+        assert_eq!(bearer, None);
+        assert_eq!(cookie, Some("__Host-eigna=live-session-cookie"));
+
+        let (bearer_fallback, cookie_none) =
+            resolve_eigna_media_auth(Some("eigna_valid_key"), Some("   "), Some("del_tok_123"))
+                .unwrap();
+        assert_eq!(bearer_fallback, Some("eigna_valid_key"));
+        assert_eq!(cookie_none, None);
+
+        let (deleg_fallback, cookie_none_2) =
+            resolve_eigna_media_auth(None, None, Some("del_tok_123")).unwrap();
+        assert_eq!(deleg_fallback, Some("del_tok_123"));
+        assert_eq!(cookie_none_2, None);
+
+        assert!(resolve_eigna_media_auth(None, None, None).is_err());
+    }
+
+    #[test]
+    fn humanize_acp_turn_error_strips_jsonrpc_prefix_and_flags_unauthorized_cleanly() {
+        let unauth = humanize_acp_turn_error("ACP JSON-RPC error -32000: unauthorized");
+        assert_eq!(unauth, crate::api::EIGNA_SESSION_EXPIRED_MSG);
+        assert!(!unauth.contains("-32000"));
+        assert!(crate::api::is_eigna_session_expired_error(&unauth));
+        assert!(crate::api::is_eigna_session_expired_error(
+            "ACP JSON-RPC error -32000: unauthorized"
+        ));
+
+        let http401 =
+            humanize_acp_turn_error("ACP JSON-RPC error -32000: HTTP 401: session expired");
+        assert_eq!(http401, crate::api::EIGNA_SESSION_EXPIRED_MSG);
+
+        let clean =
+            humanize_acp_turn_error("ACP JSON-RPC error -32000: Media model is warming up.");
+        assert_eq!(clean, "Media model is warming up.");
+        assert!(!crate::api::is_eigna_session_expired_error(&clean));
+
+        // Media ACP wrapper never leaks raw `-32000` JSON-RPC prefixes to the caller.
+        let acp_err = execute_media_via_pq_acp(
+            "cw-video",
+            "eigna-media-studio-video-v1",
+            "Video Studio",
+            "A cinematic sunrise",
+            "video",
+            Arc::new(AtomicBool::new(false)),
+            |_cancel| Err("unauthorized".to_string()),
+        )
+        .unwrap_err();
+        assert_eq!(acp_err, crate::api::EIGNA_SESSION_EXPIRED_MSG);
+        assert!(!acp_err.contains("-32000"));
+
+        assert_eq!(
+            extract_media_error_message(r#"{"error":"unauthorized"}"#, 401),
+            crate::api::EIGNA_SESSION_EXPIRED_MSG
+        );
     }
 }

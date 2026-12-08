@@ -701,6 +701,30 @@ pub fn delete_cloud_vm(
     delete_cloud_vm_with_transport(gateway_url, auth, bot_id, &transport)
 }
 
+/// Destroys a Bot's isolated Cloud microVM via `DELETE /v1/cloud-vms/{bot_id}`, treating
+/// `404 not_found` as already-clean idempotent success (`Ok(None)`).
+pub fn delete_cloud_vm_if_exists_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+    transport: &dyn CloudHttpTransport,
+) -> Result<Option<DeleteCloudVmResult>, CloudVmError> {
+    match delete_cloud_vm_with_transport(gateway_url, auth, bot_id, transport) {
+        Ok(result) => Ok(Some(result)),
+        Err(CloudVmError::NotFound) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+pub fn delete_cloud_vm_if_exists(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+) -> Result<Option<DeleteCloudVmResult>, CloudVmError> {
+    let transport = ReqwestCloudTransport::new().map_err(CloudVmError::Other)?;
+    delete_cloud_vm_if_exists_with_transport(gateway_url, auth, bot_id, &transport)
+}
+
 /// Result of waking (if needed) and executing one command inside a Bot's isolated Cloud microVM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloudVmAcpExecOutcome {
@@ -2002,5 +2026,66 @@ mod tests {
         });
         assert!(!sanitized.contains("-fly"));
         assert!(!sanitized.contains("fly.io"));
+    }
+
+    #[test]
+    fn delete_cloud_vm_if_exists_destroys_vm_and_treats_404_as_already_clean() {
+        let auth = CloudGatewayAuth {
+            session_cookie: Some("__Host-eigna=live-cookie".into()),
+            api_key: Some("eigna_stale_key".into()),
+            delegation_token: None,
+        };
+        let transport = RecordedMockTransport::new(vec![
+            CloudHttpResponse {
+                status: 200,
+                body: r#"{"bot_id":"cw-forged-video","vm_id":"vm-video-1","deleted":true}"#.into(),
+            },
+            CloudHttpResponse {
+                status: 404,
+                body: r#"{"error":{"code":"not_found","message":"VM not found"}}"#.into(),
+            },
+        ]);
+
+        let destroyed = delete_cloud_vm_if_exists_with_transport(
+            "https://api.eigna.ai",
+            &auth,
+            "cw-forged-video",
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(
+            destroyed,
+            Some(DeleteCloudVmResult {
+                bot_id: "cw-forged-video".into(),
+                vm_id: "vm-video-1".into(),
+                deleted: true,
+            })
+        );
+
+        let already_clean = delete_cloud_vm_if_exists_with_transport(
+            "https://api.eigna.ai",
+            &auth,
+            "cw-forged-local",
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(already_clean, None);
+
+        let reqs = transport.recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].method, "DELETE");
+        assert_eq!(
+            reqs[0].url,
+            "https://api.eigna.ai/v1/cloud-vms/cw-forged-video"
+        );
+        assert!(reqs[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Cookie" && v == "__Host-eigna=live-cookie"));
+        assert_eq!(reqs[1].method, "DELETE");
+        assert_eq!(
+            reqs[1].url,
+            "https://api.eigna.ai/v1/cloud-vms/cw-forged-local"
+        );
     }
 }

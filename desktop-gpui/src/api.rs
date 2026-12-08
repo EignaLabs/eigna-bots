@@ -34,9 +34,18 @@ pub const EIGNA_SESSION_EXPIRED_MSG: &str =
 
 /// Returns `true` when an Eigna gateway error represents an expired/unauthorized session (`401`).
 pub fn is_eigna_session_expired_error(err: &str) -> bool {
-    err == EIGNA_SESSION_EXPIRED_MSG
-        || err.contains("HTTP 401")
-        || err.to_ascii_lowercase().contains("session expired")
+    let trimmed = err.trim();
+    if trimmed == EIGNA_SESSION_EXPIRED_MSG {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("http 401")
+        || lower.contains("session expired")
+        || lower == "unauthorized"
+        || lower.ends_with(": unauthorized")
+        || lower.contains("401 unauthorized")
+        || lower.contains("\"error\":\"unauthorized\"")
+        || lower.contains("\"error\": \"unauthorized\"")
 }
 
 /// Maps non-2xx HTTP status codes from session-authenticated Eigna endpoints into clean copy,

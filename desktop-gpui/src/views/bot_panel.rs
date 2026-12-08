@@ -7,8 +7,9 @@ use crate::cloud_vms::{
 use crate::engines::VideoAspectPreset;
 use crate::permissions::open_target;
 use crate::state::{
-    active_cloud_plan_badge_label, coworker_uses_cybersecurity_model, AppState, BotPanelTab,
-    CloudVmPowerState, SandboxRuntimeMode,
+    active_cloud_plan_badge_label, coworker_uses_cybersecurity_model,
+    is_immutable_orchestrator_bot, AppState, BotPanelTab, CloudVmPowerState, SandboxRuntimeMode,
+    ORCHESTRATOR_BOT_ID, ORCHESTRATOR_BOT_NAME,
 };
 use crate::storage::bot_workspace_dir;
 use crate::theme::{ui_mono_font_family, EignaBotsTheme};
@@ -477,18 +478,20 @@ pub fn render_bot_right_panel(
     cx: &mut Context<EignaBotsShell>,
 ) -> AnyElement {
     let state = &shell.state;
-    let (cw_id, cw_name, cw_outfit, runtime_mode) = match active_cw {
+    let (cw_id, cw_name, cw_outfit, runtime_mode, cw_is_immutable) = match active_cw {
         Some(cw) => (
             cw.id.clone(),
             cw.name.clone(),
             cw.outfit_id.as_deref(),
             cw.runtime_mode,
+            is_immutable_orchestrator_bot(cw),
         ),
         None => (
-            "cw-general".to_string(),
-            "Eigna".to_string(),
+            ORCHESTRATOR_BOT_ID.to_string(),
+            ORCHESTRATOR_BOT_NAME.to_string(),
             Some("b01"),
             SandboxRuntimeMode::LocalFree,
+            true,
         ),
     };
     let bot_dna = derive_coworker_bot_dna(&state.company, &cw_id, cw_outfit);
@@ -971,6 +974,104 @@ pub fn render_bot_right_panel(
                                 .child("Subscribe"),
                         ),
                 )
+            })
+            .child({
+                let confirming_delete =
+                    state.confirm_delete_bot_id.as_deref() == Some(cw_id.as_str());
+                let cw_id_prompt = cw_id.clone();
+                let cw_id_confirm = cw_id.clone();
+                div()
+                    .pt_1p5()
+                    .border_t_1()
+                    .border_color(theme.hairline_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .when(cw_is_immutable, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme.muted)
+                                .child("Built-in Bot · cannot be renamed or deleted"),
+                        )
+                    })
+                    .when(!cw_is_immutable && !confirming_delete, |row| {
+                        row.child(div().text_size(px(10.5)).text_color(theme.muted).child(
+                            if is_cloud {
+                                "Removes Bot and destroys its Cloud microVM"
+                            } else {
+                                "Removes Bot and its local workspace"
+                            },
+                        ))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("bot-panel-del-{cw_id}")))
+                                .flex_shrink_0()
+                                .px_2p5()
+                                .py(px(3.5))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.danger_bg)
+                                .text_color(theme.danger_ink)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.state.confirm_delete_bot_id = Some(cw_id_prompt.clone());
+                                    cx.notify();
+                                }))
+                                .child("Delete Bot"),
+                        )
+                    })
+                    .when(!cw_is_immutable && confirming_delete, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.danger_ink)
+                                .child("Confirm delete?"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id("bot-panel-del-cancel")
+                                        .px_2()
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.canvas)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .text_size(px(10.5))
+                                        .text_color(theme.ink)
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.state.confirm_delete_bot_id = None;
+                                            cx.notify();
+                                        }))
+                                        .child("Cancel"),
+                                )
+                                .child(
+                                    div()
+                                        .id("bot-panel-del-confirm")
+                                        .px_2p5()
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.danger_ink)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.canvas)
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            this.delete_bot_and_cleanup(&cw_id_confirm, cx);
+                                        }))
+                                        .child("Delete"),
+                                ),
+                        )
+                    })
             })
             .into_any_element()
     };

@@ -1,6 +1,9 @@
 use crate::avatar::derive_coworker_bot_dna;
 use crate::harness_icons::{render_harness_avatar_badge, render_harness_inline_icon};
-use crate::state::{AppState, CloudVmPowerState, Route, SandboxRuntimeMode, SettingsTab};
+use crate::state::{
+    is_immutable_orchestrator_bot, AppState, CloudVmPowerState, Route, SandboxRuntimeMode,
+    SettingsTab,
+};
 use crate::theme::EignaBotsTheme;
 use crate::views::shell::EignaBotsShell;
 use gpui::{div, img, prelude::*, px, AnyElement, Context, FontWeight, ObjectFit, SharedString};
@@ -57,7 +60,9 @@ pub fn render_coworkers(
             let cw_id_open = cw.id.clone();
             let cw_id_inspect = cw.id.clone();
             let cw_id_del = cw.id.clone();
-            let cw_name_del = cw.name.clone();
+            let cw_id_del_prompt = cw.id.clone();
+            let is_immutable = is_immutable_orchestrator_bot(cw);
+            let confirming_del = state.confirm_delete_bot_id.as_deref() == Some(cw.id.as_str());
             let ownership_badge = coworker_ownership_badge(cw.ownerless);
             let plugin_policy = coworker_plugin_policy_note(cw.ownerless);
             let engine_label = shell.effective_engine_label(&cw.id);
@@ -139,8 +144,7 @@ pub fn render_coworkers(
                                 .flex_shrink_0()
                                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                                     cx.stop_propagation();
-                                    this.state.inspected_coworker_id = Some(cw_id_inspect.clone());
-                                    cx.notify();
+                                    this.open_bot_inspector(cw_id_inspect.clone(), cx);
                                 }))
                                 .child(
                                     div()
@@ -358,7 +362,15 @@ pub fn render_coworkers(
                         .flex()
                         .items_center()
                         .gap_2()
-                        .when(can_delete && cw.id.starts_with("cw-forged-"), |el| {
+                        .when(is_immutable, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.muted)
+                                    .child("Built-in · locked"),
+                            )
+                        })
+                        .when(can_delete && !is_immutable && !confirming_del, |el| {
                             el.child(
                                 div()
                                     .id(SharedString::from(format!("cw-del-{}", cw.id)))
@@ -371,15 +383,49 @@ pub fn render_coworkers(
                                     .text_xs()
                                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                                         cx.stop_propagation();
-                                        if this.state.delete_coworker(&cw_id_del) {
-                                            this.persist_state();
-                                            this.trigger_push_bots_sync(cx);
-                                            this.state.status_banner =
-                                                Some(format!("Removed {cw_name_del}."));
-                                        }
+                                        this.state.confirm_delete_bot_id =
+                                            Some(cw_id_del_prompt.clone());
                                         cx.notify();
                                     }))
-                                    .child("Remove"),
+                                    .child("Delete Bot"),
+                            )
+                        })
+                        .when(can_delete && !is_immutable && confirming_del, |el| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("cw-del-cancel-{}", cw.id)))
+                                    .px_2()
+                                    .py(px(4.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.sunk)
+                                    .border_1()
+                                    .border_color(theme.line)
+                                    .text_color(theme.ink)
+                                    .text_xs()
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.state.confirm_delete_bot_id = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("cw-del-confirm-{}", cw.id)))
+                                    .px_2p5()
+                                    .py(px(4.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.danger_ink)
+                                    .text_color(theme.canvas)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        cx.stop_propagation();
+                                        this.delete_bot_and_cleanup(&cw_id_del, cx);
+                                    }))
+                                    .child("Confirm delete"),
                             )
                         })
                         .child(div().text_size(px(16.0)).text_color(theme.muted).child("›")),

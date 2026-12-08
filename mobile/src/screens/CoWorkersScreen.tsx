@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { Avatar } from "../components/Avatar";
 import { HarnessAvatarBadge } from "../components/HarnessBrandIcon";
@@ -6,6 +6,7 @@ import {
   AppState,
   botPlacementDisplayLabel,
   effectiveModelLabelForCoworker,
+  isImmutableOrchestratorBot,
   resolvedHarnessKindForCoworker,
   SandboxRuntimeMode,
 } from "../lib/appState";
@@ -23,6 +24,7 @@ interface CoWorkersScreenProps {
   onWakeCloudVm?: (coworkerId: string) => void;
   onPauseCloudVm?: (coworkerId: string) => void;
   onOpenCloudVm?: (coworkerId: string) => void;
+  onDeleteCoworker?: (coworkerId: string) => void;
   onSyncNow?: () => void;
   busyCloudBotIds?: Record<string, "waking" | "pausing">;
 }
@@ -38,10 +40,12 @@ export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
   onWakeCloudVm,
   onPauseCloudVm,
   onOpenCloudVm,
+  onDeleteCoworker,
   onSyncNow,
   busyCloudBotIds,
 }) => {
   const { theme } = useTheme();
+  const [confirmDeleteBotId, setConfirmDeleteBotId] = useState<string | null>(null);
 
   return (
     <ScrollView
@@ -321,6 +325,60 @@ export const CoWorkersScreen: React.FC<CoWorkersScreenProps> = ({
                       </Text>
                     </Pressable>
                   ) : null}
+                  {isImmutableOrchestratorBot(cw) ? (
+                    <Text style={[styles.builtInHint, { color: theme.muted }]}>
+                      Built-in Bot · cannot be renamed or deleted
+                    </Text>
+                  ) : onDeleteCoworker ? (
+                    confirmDeleteBotId === cw.id ? (
+                      <>
+                        <Pressable
+                          onPress={(ev) => {
+                            ev.stopPropagation();
+                            setConfirmDeleteBotId(null);
+                          }}
+                          style={[
+                            styles.runtimePill,
+                            { backgroundColor: theme.surface2, borderColor: theme.line },
+                          ]}
+                        >
+                          <Text style={[styles.runtimePillText, { color: theme.ink }]}>
+                            Cancel
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          onPress={(ev) => {
+                            ev.stopPropagation();
+                            setConfirmDeleteBotId(null);
+                            onDeleteCoworker(cw.id);
+                          }}
+                          style={[
+                            styles.runtimePill,
+                            { backgroundColor: theme.dangerInk, borderColor: theme.dangerInk },
+                          ]}
+                        >
+                          <Text style={[styles.runtimePillText, { color: theme.canvas }]}>
+                            Confirm delete
+                          </Text>
+                        </Pressable>
+                      </>
+                    ) : (
+                      <Pressable
+                        onPress={(ev) => {
+                          ev.stopPropagation();
+                          setConfirmDeleteBotId(cw.id);
+                        }}
+                        style={[
+                          styles.runtimePill,
+                          { backgroundColor: theme.dangerBg, borderColor: theme.dangerBg },
+                        ]}
+                      >
+                        <Text style={[styles.runtimePillText, { color: theme.dangerInk }]}>
+                          Delete Bot
+                        </Text>
+                      </Pressable>
+                    )
+                  ) : null}
                 </View>
               </View>
               <Text style={[styles.chevron, { color: theme.muted }]}>›</Text>
@@ -365,6 +423,11 @@ const styles = StyleSheet.create({
   syncPillText: {
     fontFamily: FONTS.medium,
     fontSize: 12.5,
+  },
+  builtInHint: {
+    fontFamily: FONTS.medium,
+    fontSize: 11,
+    paddingVertical: 4,
   },
   title: {
     fontFamily: FONTS.bold,

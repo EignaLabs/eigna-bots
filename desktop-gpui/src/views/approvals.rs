@@ -126,9 +126,7 @@ pub fn render_approvals(
                                         .on_click({
                                             let inspect_id = item.coworker_id.clone();
                                             cx.listener(move |this, _ev, _window, cx| {
-                                                this.state.inspected_coworker_id =
-                                                    Some(inspect_id.clone());
-                                                cx.notify();
+                                                this.open_bot_inspector(inspect_id.clone(), cx);
                                             })
                                         })
                                         .child(
@@ -407,7 +405,7 @@ mod tests {
         assert_eq!(state.pending_approvals_count(), 0);
         assert!(receipt.contains("Approved"));
         assert!(receipt.contains("apr-1"));
-        assert!(receipt.contains("Eigna"));
+        assert!(receipt.contains(crate::state::ORCHESTRATOR_BOT_NAME));
         assert_eq!(state.status_banner.as_deref(), Some(receipt.as_str()));
     }
 

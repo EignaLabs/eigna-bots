@@ -1,15 +1,21 @@
 import { AVATAR_CATALOG, type AvatarId } from "../data/avatarCatalog";
-import type {
-  AppState,
-  BotGroup,
-  BotHandoffEvent,
-  ChatMessage,
-  CloudVmPowerState,
-  ConversationSummary,
-  CoWorker,
-  CoWorkerModelChoice,
-  ReplyQuote,
-  SandboxRuntimeMode,
+import {
+  capDeletedBotTombstones,
+  ensureOrchestratorBot,
+  isImmutableOrchestratorBot,
+  ORCHESTRATOR_BOT_ID,
+  ORCHESTRATOR_BOT_NAME,
+  reconcileStaleEignaModelPins,
+  type AppState,
+  type BotGroup,
+  type BotHandoffEvent,
+  type ChatMessage,
+  type CloudVmPowerState,
+  type ConversationSummary,
+  type CoWorker,
+  type CoWorkerModelChoice,
+  type ReplyQuote,
+  type SandboxRuntimeMode,
 } from "./appState";
 import { mergeWorkspaceDevices } from "./devices";
 import { EIGNA_PROTOCOL_HEADER, EIGNA_PROTOCOL_VERSION } from "./eignaProtocol";
@@ -1130,9 +1136,10 @@ function normalizeDecodedSnapshot(raw: unknown): BotSyncSnapshot {
 function mobileCoworkerToWire(cw: CoWorker): DesktopCoWorkerWire {
   const modelId =
     cw.modelChoice.kind === "eigna" ? cw.modelChoice.modelId : null;
+  const isOrchestrator = isImmutableOrchestratorBot(cw);
   const wire: DesktopCoWorkerWire = {
     id: cw.id,
-    name: cw.name,
+    name: isOrchestrator ? ORCHESTRATOR_BOT_NAME : cw.name,
     role: cw.role,
     status: "idle",
     responsibilities: cw.summary.trim() ? [cw.summary.trim()] : [],
@@ -1146,8 +1153,8 @@ function mobileCoworkerToWire(cw: CoWorker): DesktopCoWorkerWire {
     runtime_mode: cw.runtimeMode,
     cloud_vm_state: cw.cloudVmState,
     ...(cw.hostDeviceId ? { host_device_id: cw.hostDeviceId } : {}),
-    is_orchestrator: Boolean(cw.isOrchestrator),
-    pinned: cw.pinned ?? true,
+    is_orchestrator: isOrchestrator,
+    pinned: isOrchestrator ? true : (cw.pinned ?? true),
   };
   return wire;
 }
@@ -1156,6 +1163,8 @@ function wireCoworkerToMobile(
   wire: DesktopCoWorkerWire,
   binding?: DesktopAgentEngineBindingWire
 ): CoWorker {
+  const isOrchestrator = Boolean(wire.is_orchestrator) || wire.id === ORCHESTRATOR_BOT_ID;
+  const resolvedName = isOrchestrator ? ORCHESTRATOR_BOT_NAME : wire.name || "Bot";
   const boundModel = binding?.modelOverride?.trim() || wire.model_id?.trim() || null;
   const modelChoice: CoWorkerModelChoice = boundModel
     ? { kind: "eigna", modelId: boundModel }
@@ -1172,21 +1181,21 @@ function wireCoworkerToMobile(
 
   return {
     id: wire.id,
-    name: wire.name || "Bot",
+    name: resolvedName,
     role: wire.role || "Assistant",
     summary,
     outfitId: coerceAvatarId(wire.outfit_id),
     systemPrompt:
       wire.system_prompt?.trim() ||
-      `You are ${wire.name || "Bot"}, focused on ${wire.role || "workspace tasks"}.`,
+      `You are ${resolvedName}, focused on ${wire.role || "workspace tasks"}.`,
     modelChoice,
     reasoningEffort: effort === "none" ? "low" : effort,
     speedTier,
     runtimeMode: coerceRuntimeMode(wire.runtime_mode),
     cloudVmState: coerceCloudPowerState(wire.cloud_vm_state),
     hostDeviceId: wire.host_device_id ?? null,
-    isOrchestrator: Boolean(wire.is_orchestrator) || wire.id === "cw-general",
-    pinned: wire.pinned ?? true,
+    isOrchestrator,
+    pinned: isOrchestrator ? true : (wire.pinned ?? true),
   };
 }
 
@@ -1506,7 +1515,7 @@ export function mergeBotSyncSnapshots(
     groups: mergedGroups,
     coworkerEngineBindings: mergedBindings,
     conversations: mergedConvs,
-    deletedBotIds: Array.from(deletedBots).sort(),
+    deletedBotIds: capDeletedBotTombstones(Array.from(deletedBots)).sort(),
     deletedGroupIds: Array.from(deletedGroups).sort(),
   };
   if (Object.keys(mergedMessages).length > 0) {
@@ -1546,39 +1555,61 @@ export function mergeSyncedSnapshotIntoAppState(
   const remoteDeletedGroups = new Set(remote.deletedGroupIds.filter(Boolean));
   const localDeletedGroups = new Set((state.deletedGroupIds ?? []).filter(Boolean));
 
-  const deletedBotIds = Array.from(
-    new Set([...localDeletedBots, ...remoteDeletedBots])
-  ).sort();
+  const deletedBotIds = capDeletedBotTombstones([
+    ...localDeletedBots,
+    ...remoteDeletedBots,
+  ]).sort();
   const deletedGroupIds = Array.from(
     new Set([...localDeletedGroups, ...remoteDeletedGroups])
   ).sort();
+  const allDeletedBots = new Set(deletedBotIds);
 
   const bindingsByBotId = new Map<string, DesktopAgentEngineBindingWire>();
   for (const b of remote.coworkerEngineBindings) {
     const clean = sanitizeSyncedBindingWire(b);
-    if (clean) bindingsByBotId.set(clean.agentId, clean);
+    if (clean && !allDeletedBots.has(clean.agentId)) bindingsByBotId.set(clean.agentId, clean);
   }
 
-  // Propagate remote tombstones (never deleting cw-general).
+  // Propagate remote tombstones (never deleting Orchestrator Bot).
   let nextCoworkers = state.coworkers.filter(
-    (cw) => cw.id === "cw-general" || !remoteDeletedBots.has(cw.id)
+    (cw) => isImmutableOrchestratorBot(cw) || !remoteDeletedBots.has(cw.id)
   );
   report.removedBots = state.coworkers.length - nextCoworkers.length;
 
-  let nextGroups = state.groups.filter((g) => !remoteDeletedGroups.has(g.id));
+  let nextGroups = state.groups
+    .filter((g) => !remoteDeletedGroups.has(g.id))
+    .map((g) => ({
+      ...g,
+      memberBotIds: g.memberBotIds.filter((id) => !allDeletedBots.has(id)),
+    }));
   report.removedGroups = state.groups.length - nextGroups.length;
 
-  const nextConversations: ConversationSummary[] = state.conversations.map((c) => ({
-    ...c,
-  }));
+  const removedConvIds = new Set(
+    state.conversations
+      .filter((c) => !c.groupId && allDeletedBots.has(c.coworkerId))
+      .map((c) => c.id)
+  );
+  const nextConversations: ConversationSummary[] = state.conversations
+    .filter((c) => !removedConvIds.has(c.id))
+    .map((c) => ({ ...c }));
   const nextMessages: Record<string, ChatMessage[]> = {};
   for (const [cid, list] of Object.entries(state.messagesByConversation)) {
+    if (removedConvIds.has(cid)) continue;
     nextMessages[cid] = list.map((m) => ({ ...m }));
+  }
+  const nextCloudVmsByBotId = { ...state.cloudVmsByBotId };
+  for (const deletedId of allDeletedBots) {
+    delete nextCloudVmsByBotId[deletedId];
   }
 
   // Union-merge Bots.
   for (const remoteCw of remote.coworkers) {
-    if (localDeletedBots.has(remoteCw.id) || remoteDeletedBots.has(remoteCw.id)) {
+    const remoteImmutable =
+      Boolean(remoteCw.is_orchestrator) || remoteCw.id === ORCHESTRATOR_BOT_ID;
+    if (
+      !remoteImmutable &&
+      (localDeletedBots.has(remoteCw.id) || remoteDeletedBots.has(remoteCw.id))
+    ) {
       continue;
     }
     const remoteBinding = bindingsByBotId.get(remoteCw.id);
@@ -1586,6 +1617,7 @@ export function mergeSyncedSnapshotIntoAppState(
     const existingIdx = nextCoworkers.findIndex((c) => c.id === remoteCw.id);
     if (existingIdx >= 0) {
       const localCw = nextCoworkers[existingIdx];
+      const immutable = isImmutableOrchestratorBot(localCw);
       // Preserve device-local third-party harness choice if already configured locally.
       const nextModelChoice: CoWorkerModelChoice =
         localCw.modelChoice.kind === "harness"
@@ -1593,7 +1625,8 @@ export function mergeSyncedSnapshotIntoAppState(
           : converted.modelChoice;
       const updated: CoWorker = {
         ...localCw,
-        name: converted.name,
+        name: immutable ? ORCHESTRATOR_BOT_NAME : converted.name,
+        isOrchestrator: immutable ? true : converted.isOrchestrator,
         role: converted.role,
         summary: converted.summary || localCw.summary,
         outfitId: converted.outfitId,
@@ -1609,7 +1642,7 @@ export function mergeSyncedSnapshotIntoAppState(
           remoteCw.host_device_id !== undefined
             ? remoteCw.host_device_id
             : localCw.hostDeviceId,
-        pinned: converted.pinned,
+        pinned: immutable ? true : converted.pinned,
       };
       if (JSON.stringify(updated) !== JSON.stringify(localCw)) {
         nextCoworkers[existingIdx] = updated;
@@ -1848,12 +1881,13 @@ export function mergeSyncedSnapshotIntoAppState(
     )
   );
 
-  const nextState: AppState = {
+  let nextState: AppState = {
     ...state,
     coworkers: nextCoworkers,
     groups: nextGroups,
     conversations: nextConversations,
     messagesByConversation: nextMessages,
+    cloudVmsByBotId: nextCloudVmsByBotId,
     selectedCoworkerId,
     activeGroupId,
     deletedBotIds,
@@ -1866,6 +1900,12 @@ export function mergeSyncedSnapshotIntoAppState(
       activeCloudVms,
     },
   };
+  nextState = ensureOrchestratorBot(nextState);
+  const reconciled = reconcileStaleEignaModelPins(nextState);
+  nextState = reconciled.nextState;
+  if (reconciled.migratedCount > 0) {
+    report.updatedBots += reconciled.migratedCount;
+  }
 
   const afterSnap = snapshotFromAppState(nextState);
   report.localHasExtraChanges =

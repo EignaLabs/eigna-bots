@@ -264,7 +264,8 @@ export const Drawer: React.FC<DrawerProps> = ({
               >
                 {cw.name}
               </Text>
-              {cw.isOrchestrator ? (
+              {cw.isOrchestrator &&
+              !cw.name.toLowerCase().includes("orchestrator") ? (
                 <View
                   style={[styles.orchPill, { backgroundColor: theme.infoBg }]}
                 >

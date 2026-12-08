@@ -13,7 +13,10 @@ use crate::cloud_vms::{
     ReqwestCloudTransport,
 };
 use crate::engines::AgentEngineBinding;
-use crate::state::{AppState, EIGNA_ACCOUNT_ENGINE_ID};
+use crate::state::{
+    cap_deleted_bot_tombstones, is_immutable_orchestrator_bot, AppState, EIGNA_ACCOUNT_ENGINE_ID,
+    ORCHESTRATOR_BOT_ID, ORCHESTRATOR_BOT_NAME,
+};
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use aws_lc_rs::hkdf::{KeyType, Salt, HKDF_SHA384};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
@@ -371,6 +374,11 @@ fn sanitize_synced_coworker(cw: &CoWorker) -> CoWorker {
     if clean.status == "working" {
         clean.status = "idle".to_string();
     }
+    if is_immutable_orchestrator_bot(&clean) {
+        clean.is_orchestrator = true;
+        clean.pinned = true;
+        clean.name = ORCHESTRATOR_BOT_NAME.to_string();
+    }
     clean
 }
 
@@ -402,12 +410,8 @@ impl BotSyncSnapshot {
                 group_id: c.group_id.clone(),
             })
             .collect();
-        let mut deleted_bot_ids: Vec<String> = state
-            .deleted_bot_ids
-            .iter()
-            .filter(|id| id.as_str() != "cw-general")
-            .cloned()
-            .collect();
+        let mut deleted_bot_ids = state.deleted_bot_ids.clone();
+        cap_deleted_bot_tombstones(&mut deleted_bot_ids);
         deleted_bot_ids.sort();
         deleted_bot_ids.dedup();
         let mut deleted_group_ids: Vec<String> = state.deleted_group_ids.clone();
@@ -680,6 +684,9 @@ pub fn merge_bot_sync_snapshots(
             merged_groups.push(g.clone());
         }
     }
+    for g in &mut merged_groups {
+        g.member_bot_ids.retain(|id| !deleted_bots.contains(id));
+    }
 
     let mut merged_bindings: Vec<AgentEngineBinding> = Vec::new();
     let mut binding_index: HashMap<String, usize> = HashMap::new();
@@ -783,6 +790,7 @@ pub fn merge_bot_sync_snapshots(
     }
 
     let mut del_bots_vec: Vec<String> = deleted_bots.into_iter().collect();
+    cap_deleted_bot_tombstones(&mut del_bots_vec);
     del_bots_vec.sort();
     let mut del_groups_vec: Vec<String> = deleted_groups.into_iter().collect();
     del_groups_vec.sort();
@@ -834,12 +842,56 @@ pub fn merge_synced_bots_snapshot(
         .collect();
     let local_deleted_groups: HashSet<String> = state.deleted_group_ids.iter().cloned().collect();
 
-    // Propagate remote tombstones onto local Bots/Groups (never removing cw-general).
+    // Propagate remote tombstones onto local Bots/Groups (never removing Orchestrator Bot).
     let before_bot_len = state.coworkers.len();
-    state
+    let removed_bot_ids: HashSet<String> = state
         .coworkers
-        .retain(|cw| cw.id == "cw-general" || !remote_deleted_bots.contains(cw.id.as_str()));
+        .iter()
+        .filter(|cw| {
+            !is_immutable_orchestrator_bot(cw) && remote_deleted_bots.contains(cw.id.as_str())
+        })
+        .map(|cw| cw.id.clone())
+        .collect();
+    state.coworkers.retain(|cw| {
+        is_immutable_orchestrator_bot(cw) || !remote_deleted_bots.contains(cw.id.as_str())
+    });
     report.removed_bots = before_bot_len.saturating_sub(state.coworkers.len());
+
+    // Remove direct conversations, messages, bindings, group memberships, and VM caches for tombstoned Bots.
+    let all_deleted_bots: HashSet<String> = remote_deleted_bots
+        .iter()
+        .map(|id| (*id).to_string())
+        .chain(local_deleted_bots.iter().cloned())
+        .chain(removed_bot_ids.iter().cloned())
+        .filter(|id| id != ORCHESTRATOR_BOT_ID)
+        .collect();
+    if !all_deleted_bots.is_empty() {
+        let removed_conv_ids: HashSet<String> = state
+            .conversations
+            .iter()
+            .filter(|c| c.group_id.is_none() && all_deleted_bots.contains(&c.coworker_id))
+            .map(|c| c.id.clone())
+            .collect();
+        state
+            .conversations
+            .retain(|c| !removed_conv_ids.contains(&c.id));
+        state
+            .messages_by_conversation
+            .retain(|cid, _| !removed_conv_ids.contains(cid));
+        state
+            .coworker_engine_bindings
+            .retain(|b| !all_deleted_bots.contains(&b.agent_id));
+        for group in &mut state.groups {
+            group
+                .member_bot_ids
+                .retain(|id| !all_deleted_bots.contains(id));
+        }
+        for deleted_id in &all_deleted_bots {
+            state.cloud_vm_records.remove(deleted_id);
+            state.cloud_vm_last_output_by_bot.remove(deleted_id);
+            state.cloud_vm_terminals.remove(deleted_id);
+        }
+    }
 
     let before_group_len = state.groups.len();
     state
@@ -848,10 +900,11 @@ pub fn merge_synced_bots_snapshot(
     report.removed_groups = before_group_len.saturating_sub(state.groups.len());
 
     for id in &remote.deleted_bot_ids {
-        if id != "cw-general" && !state.deleted_bot_ids.contains(id) {
+        if id != ORCHESTRATOR_BOT_ID && !state.deleted_bot_ids.contains(id) {
             state.deleted_bot_ids.push(id.clone());
         }
     }
+    cap_deleted_bot_tombstones(&mut state.deleted_bot_ids);
     for id in &remote.deleted_group_ids {
         if !state.deleted_group_ids.contains(id) {
             state.deleted_group_ids.push(id.clone());
@@ -860,14 +913,24 @@ pub fn merge_synced_bots_snapshot(
 
     // Union-merge Bots by id.
     for remote_cw in &remote.coworkers {
-        if local_deleted_bots.contains(&remote_cw.id)
-            || remote_deleted_bots.contains(remote_cw.id.as_str())
+        if !is_immutable_orchestrator_bot(remote_cw)
+            && (local_deleted_bots.contains(&remote_cw.id)
+                || remote_deleted_bots.contains(remote_cw.id.as_str()))
         {
             continue;
         }
         if let Some(local_cw) = state.coworkers.iter_mut().find(|c| c.id == remote_cw.id) {
             let mut changed = false;
-            if local_cw.name != remote_cw.name {
+            if is_immutable_orchestrator_bot(local_cw) {
+                if local_cw.name != ORCHESTRATOR_BOT_NAME {
+                    local_cw.name = ORCHESTRATOR_BOT_NAME.to_string();
+                    changed = true;
+                }
+                if !local_cw.is_orchestrator {
+                    local_cw.is_orchestrator = true;
+                    changed = true;
+                }
+            } else if local_cw.name != remote_cw.name {
                 local_cw.name = remote_cw.name.clone();
                 changed = true;
             }
@@ -1155,14 +1218,41 @@ pub fn merge_synced_bots_snapshot(
         }
     }
 
-    // Ensure selected Bot remains valid if a remote tombstone removed it.
+    // Guarantee the mandatory Orchestrator Bot is always present & canonically named.
+    if state.ensure_orchestrator_bot() {
+        report.updated_bots += 1;
+    }
+
+    // Reconcile any cross-org or retired Eigna model pins pulled from another device/org.
+    let migrated_pins = state.reconcile_stale_eigna_model_pins();
+    if migrated_pins > 0 {
+        report.updated_bots += migrated_pins;
+    }
+
+    // Ensure selected Bot & conversation remain valid if a remote tombstone removed them.
     if !state
         .coworkers
         .iter()
         .any(|c| c.id == state.selected_coworker_id)
     {
-        if let Some(first) = state.coworkers.first() {
-            state.selected_coworker_id = first.id.clone();
+        state.selected_coworker_id = ORCHESTRATOR_BOT_ID.to_string();
+    }
+    if !state
+        .conversations
+        .iter()
+        .any(|c| c.id == state.selected_conversation_id)
+    {
+        let fallback_bot = state.selected_coworker_id.clone();
+        if let Some(existing) = state
+            .conversations
+            .iter()
+            .find(|c| c.coworker_id == fallback_bot && c.group_id.is_none())
+            .map(|c| c.id.clone())
+        {
+            state.selected_conversation_id = existing;
+        } else {
+            let fresh = state.create_conversation(&fallback_bot, None);
+            state.selected_conversation_id = fresh;
         }
     }
     if let Some(ref active_gid) = state.active_group_id {
@@ -2147,5 +2237,162 @@ mod tests {
         let reopened =
             open_bot_sync_snapshot("org-eigna-1", "alex@example.com", &wire_b64).unwrap();
         assert_eq!(reopened, golden_snap);
+    }
+
+    #[test]
+    fn merge_synced_bots_reconciles_cross_org_video_model_locks_orchestrator_and_enforces_delete_tombstones(
+    ) {
+        use crate::api::{EignaModelTier, ModelItem};
+        use crate::engines::{ReasoningEffort, SpeedTier};
+        use crate::state::{CloudVmPowerState, SandboxRuntimeMode};
+
+        // Device B is signed into `eigna-recursive` with active media model `eigna-media-studio-video-v1`.
+        let mut device_b = AppState::bootstrap();
+        device_b.models = vec![
+            ModelItem {
+                id: "eigna-base".into(),
+                name: "Eigna Base".into(),
+                kind: "base".into(),
+                version: "v1".into(),
+                tier: EignaModelTier::Base,
+                status: "ready".into(),
+                auto_learning_units: 0,
+                auto_learning_target: 100,
+                business: None,
+                variant: None,
+                pack_kind: None,
+                readiness: None,
+                missing: Vec::new(),
+                serving_state: None,
+                capabilities: None,
+                protocol_uri: None,
+            },
+            ModelItem {
+                id: "eigna-media-studio-video-v1".into(),
+                name: "Media Studio Video".into(),
+                kind: "media".into(),
+                version: "v1".into(),
+                tier: EignaModelTier::Company,
+                status: "ready".into(),
+                auto_learning_units: 0,
+                auto_learning_target: 100,
+                business: Some("media".into()),
+                variant: None,
+                pack_kind: Some("media".into()),
+                readiness: None,
+                missing: Vec::new(),
+                serving_state: None,
+                capabilities: None,
+                protocol_uri: None,
+            },
+        ];
+
+        // Remote snapshot from an older device carries legacy name `"Eigna"` on cw-general and
+        // stale cross-org video pin `wl-31-video-v2.1` on `Video maker`, plus an attempted tombstone on cw-general.
+        let remote_with_stale_model = BotSyncSnapshot {
+            schema_version: BOT_SYNC_SCHEMA_V1.into(),
+            exported_at_epoch: 100,
+            coworkers: vec![
+                CoWorker {
+                    id: ORCHESTRATOR_BOT_ID.into(),
+                    name: "Eigna".into(),
+                    role: "Default orchestrator".into(),
+                    status: "idle".into(),
+                    responsibilities: vec!["Runs tasks".into()],
+                    ownerless: false,
+                    outfit_id: Some("b01".into()),
+                    system_prompt: None,
+                    model_id: None,
+                    harness_id: None,
+                    reasoning_effort: ReasoningEffort::Medium,
+                    speed_tier: SpeedTier::Standard,
+                    runtime_mode: SandboxRuntimeMode::LocalFree,
+                    cloud_vm_state: CloudVmPowerState::LocalOnly,
+                    host_device_id: None,
+                    is_orchestrator: true,
+                    pinned: true,
+                },
+                CoWorker {
+                    id: "cw-video-maker".into(),
+                    name: "Video maker".into(),
+                    role: "Video producer".into(),
+                    status: "idle".into(),
+                    responsibilities: vec!["Generates videos".into()],
+                    ownerless: false,
+                    outfit_id: Some("b04".into()),
+                    system_prompt: None,
+                    model_id: Some("wl-31-video-v2.1".into()),
+                    harness_id: None,
+                    reasoning_effort: ReasoningEffort::Medium,
+                    speed_tier: SpeedTier::Standard,
+                    runtime_mode: SandboxRuntimeMode::EignaCloud,
+                    cloud_vm_state: CloudVmPowerState::Awake,
+                    host_device_id: None,
+                    is_orchestrator: false,
+                    pinned: true,
+                },
+            ],
+            groups: Vec::new(),
+            coworker_engine_bindings: vec![AgentEngineBinding {
+                agent_id: "cw-video-maker".into(),
+                engine_account_id: Some(EIGNA_ACCOUNT_ENGINE_ID.into()),
+                model_override: Some("wl-31-video-v2.1".into()),
+                reasoning_effort: ReasoningEffort::Medium,
+                speed_tier: SpeedTier::Standard,
+                updated_at: Some("Now".into()),
+            }],
+            conversations: vec![SyncedConversationSummary {
+                id: "conv-video-1".into(),
+                title: "Video clips".into(),
+                coworker_id: "cw-video-maker".into(),
+                preview: "Ready".into(),
+                updated_at: "Now".into(),
+                group_id: None,
+            }],
+            deleted_bot_ids: vec![ORCHESTRATOR_BOT_ID.into()],
+            deleted_group_ids: Vec::new(),
+            messages_by_conversation: BTreeMap::new(),
+        };
+
+        let report = merge_synced_bots_snapshot(&mut device_b, &remote_with_stale_model);
+        assert!(report.any_local_state_change());
+        // Orchestrator Bot cannot be tombstoned and always locks to "Orchestrator Bot".
+        assert_eq!(
+            device_b
+                .coworker_by_id(ORCHESTRATOR_BOT_ID)
+                .map(|c| c.name.as_str()),
+            Some(ORCHESTRATOR_BOT_NAME)
+        );
+        assert!(!device_b
+            .deleted_bot_ids
+            .iter()
+            .any(|id| id == ORCHESTRATOR_BOT_ID));
+        // Stale cross-org video model pin automatically migrated to active org's video model!
+        assert_eq!(
+            device_b
+                .coworker_by_id("cw-video-maker")
+                .and_then(|c| c.model_id.as_deref()),
+            Some("eigna-media-studio-video-v1")
+        );
+        assert_eq!(
+            device_b
+                .engine_binding_for("cw-video-maker")
+                .and_then(|b| b.model_override.as_deref()),
+            Some("eigna-media-studio-video-v1")
+        );
+
+        // Now delete `cw-video-maker` on Device B and merge the stale remote snapshot again:
+        // tombstone MUST prevent resurrection across devices!
+        assert!(device_b.delete_coworker("cw-video-maker"));
+        let _report_after_del = merge_synced_bots_snapshot(&mut device_b, &remote_with_stale_model);
+        assert!(device_b.coworker_by_id("cw-video-maker").is_none());
+        assert!(device_b.conversation_by_id("conv-video-1").is_none());
+        assert!(!device_b
+            .coworker_engine_bindings
+            .iter()
+            .any(|b| b.agent_id == "cw-video-maker"));
+        assert!(device_b
+            .deleted_bot_ids
+            .contains(&"cw-video-maker".to_string()));
     }
 }

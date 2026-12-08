@@ -20,12 +20,13 @@ use crate::chat_selection::{
     select_all_conversation_bounds, ChatSelectionState, ChatTextLayoutRegistry,
 };
 use crate::cloud_vms::{
-    decode_screen_base64_to_render_image, exec_cloud_vm, fetch_cloud_vm_screen,
-    format_cloud_vm_exec_output, is_forbidden_cloud_vm_model, list_cloud_vm_files, list_cloud_vms,
-    normalize_browser_url, pause_cloud_vm, provision_cloud_vm, run_cloud_vm_terminal,
-    send_cloud_vm_input, wake_cloud_vm, CloudGatewayAuth, CloudVmError, CloudVmFileEntry,
-    CloudVmInputPayload, CloudVmRemotePowerState, CloudVmScreenResponse, CreateCloudVmPayload,
-    CYBERSECURITY_CLOUD_BLOCKED_MSG, DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS, DEFAULT_CLOUD_VM_TEST_CMD,
+    decode_screen_base64_to_render_image, delete_cloud_vm_if_exists, exec_cloud_vm,
+    fetch_cloud_vm_screen, format_cloud_vm_exec_output, is_forbidden_cloud_vm_model,
+    list_cloud_vm_files, list_cloud_vms, normalize_browser_url, pause_cloud_vm, provision_cloud_vm,
+    run_cloud_vm_terminal, send_cloud_vm_input, valid_cloud_bot_id, wake_cloud_vm,
+    CloudGatewayAuth, CloudVmError, CloudVmFileEntry, CloudVmInputPayload, CloudVmRemotePowerState,
+    CloudVmScreenResponse, CreateCloudVmPayload, CYBERSECURITY_CLOUD_BLOCKED_MSG,
+    DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS, DEFAULT_CLOUD_VM_TEST_CMD,
 };
 use crate::cross_harness_learning::{
     append_observation_jsonl, capture_external_harness_turn, clear_observations_jsonl,
@@ -43,7 +44,7 @@ use crate::engines::{
 };
 use crate::executor::{
     execute_chat, execute_media_via_pq_acp, generate_eigna_image, generate_eigna_video,
-    resolve_execution_target, sync_eigna_models, test_engine_target,
+    humanize_acp_turn_error, resolve_execution_target, sync_eigna_models, test_engine_target,
     validate_reference_video_bytes, BotAcpBroker, BotAcpDelegationOutcome, BotAcpDelegationPolicy,
     BotAcpDelegationRequest, ChatExecutionRequest, CloudVmAcpContext, EignaImageGenerationRequest,
     EignaVideoGenerationRequest, ExecutionTarget, MAX_REFERENCE_VIDEO_BYTES,
@@ -63,13 +64,15 @@ use crate::router::{route_turn, RouteRequest};
 use crate::state::{
     active_cloud_plan_badge_label, asset_skeleton_kind_for, cloud_subscribe_url,
     coworker_uses_cybersecurity_model, directives_require_bots_sync, initials_for_name,
-    sidebar_bot_host_tag, sidebar_profile_lines, ActiveMediaGeneration, AppState,
-    AssetSkeletonKind, BotPanelTab, CloudPlanTier, CloudVmPowerState, EignaSignInState,
-    PlannedBotAcpDelegation, QuotaError, Route, SandboxRuntimeMode, SettingsTab,
+    is_immutable_orchestrator_bot, sidebar_bot_host_tag, sidebar_profile_lines,
+    ActiveMediaGeneration, AppState, AssetSkeletonKind, BotPanelTab, CloudPlanTier,
+    CloudVmPowerState, EignaSignInState, PlannedBotAcpDelegation, QuotaError, Route,
+    SandboxRuntimeMode, SettingsTab, ORCHESTRATOR_BOT_NAME,
 };
 use crate::storage::{
     default_config_dir, export_encrypted_backup, issue_and_store_hq_entitlement,
-    load_secrets_with_status, save_secrets_to_dir, verify_stored_hq_entitlement, SecretStore,
+    load_secrets_with_status, remove_bot_workspace_dir, save_secrets_to_dir,
+    verify_stored_hq_entitlement, SecretStore,
 };
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::{EignaBotsTheme, ThemeMode, UiFontFamily};
@@ -200,6 +203,7 @@ pub struct EignaBotsShell {
     pub settings_markets_mcp_input: Entity<TextInput>,
     pub vm_ssh_host_input: Entity<TextInput>,
     pub create_group_name_input: Entity<TextInput>,
+    pub bot_rename_input: Entity<TextInput>,
     // Live Cloud microVM desktop controls (`Screen` URL bar, `Terminal` input, `Take over` focus & framebuffers)
     pub vm_url_input: Entity<TextInput>,
     pub vm_terminal_input: Entity<TextInput>,
@@ -574,6 +578,17 @@ impl EignaBotsShell {
             }),
         );
 
+        let bot_rename_input = cx.new(|cx| {
+            TextInput::new("bot-rename-input", "Bot name", cx)
+                .compact(true)
+                .min_height(30.0)
+        });
+        subscriptions.push(cx.subscribe(&bot_rename_input, |this, _, event, cx| {
+            if let TextInputEvent::Submit(_) = event {
+                this.save_inspected_bot_name(cx);
+            }
+        }));
+
         let vm_url_input = cx.new(|cx| {
             TextInput::new("vm-url-input", "https://...", cx)
                 .borderless(true)
@@ -657,6 +672,7 @@ impl EignaBotsShell {
             settings_markets_mcp_input,
             vm_ssh_host_input,
             create_group_name_input,
+            bot_rename_input,
             vm_url_input,
             vm_terminal_input,
             vm_screen_focus,
@@ -917,6 +933,9 @@ impl EignaBotsShell {
         );
 
         let conv_id = if scenario == "bot-narrow"
+            || scenario == "orchestrator-chat"
+            || scenario == "orchestrator-inspector"
+            || scenario == "bot-delete-inspector"
             || scenario == "cloud-screen"
             || scenario == "cloud-terminal"
             || scenario == "cloud-files"
@@ -925,6 +944,7 @@ impl EignaBotsShell {
             if scenario == "cloud-screen"
                 || scenario == "cloud-terminal"
                 || scenario == "cloud-files"
+                || scenario == "bot-delete-inspector"
             {
                 state.selected_coworker_id = "cw-cloud-fixture".into();
                 state.active_group_id = None;
@@ -937,12 +957,23 @@ impl EignaBotsShell {
                 if scenario == "cloud-screen" {
                     state.right_panel_takeover = true;
                 }
+                if scenario == "bot-delete-inspector" {
+                    state.inspected_coworker_id = Some("cw-cloud-fixture".into());
+                    state.confirm_delete_bot_id = Some("cw-cloud-fixture".into());
+                }
                 state.create_conversation("cw-cloud-fixture", Some("Cloud Runner".into()))
             } else {
                 state.selected_coworker_id = lead_id.clone();
                 state.active_group_id = None;
                 state.right_panel_open = true;
                 state.right_panel_tab = BotPanelTab::Screen;
+                if scenario == "orchestrator-inspector" {
+                    state.inspected_coworker_id = Some(lead_id.clone());
+                }
+                if scenario == "orchestrator-chat" {
+                    state.helpful_message_ids.insert("fx-2".into());
+                    state.saved_message_ids.insert("fx-3".into());
+                }
                 state.selected_conversation_id.clone()
             }
         } else {
@@ -1042,6 +1073,54 @@ impl EignaBotsShell {
                     msg_idx: 1,
                     char_offset: 92,
                 },
+            );
+        } else if scenario == "orchestrator-chat" {
+            state.messages_by_conversation.insert(
+                conv_id.clone(),
+                vec![
+                    ChatMessage {
+                        id: "fx-1".into(),
+                        role: "user".into(),
+                        content: "Audit the PQ envelope transport and verify the Cloud microVM workspace check.".into(),
+                        timestamp: "14:20".into(),
+                        engine_label: None,
+                        routing_receipt: None,
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: None,
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                    ChatMessage {
+                        id: "fx-2".into(),
+                        role: "assistant".into(),
+                        content: "Verified **X25519+ML-KEM-1024** envelope sealing and isolated Cloud microVM workspace checks across devices.".into(),
+                        timestamp: "14:20".into(),
+                        engine_label: Some("Eigna API · eigna-base".into()),
+                        routing_receipt: Some("ACP · eigna://".into()),
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: Some(lead_id.clone()),
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                    ChatMessage {
+                        id: "fx-3".into(),
+                        role: "assistant".into(),
+                        content: "Ready to spawn specialist Bots or coordinate Groups whenever you need.".into(),
+                        timestamp: "14:21".into(),
+                        engine_label: Some("Eigna API · eigna-base".into()),
+                        routing_receipt: Some("ACP · eigna://".into()),
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: Some(lead_id),
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                ],
             );
         } else {
             state.messages_by_conversation.insert(
@@ -1155,6 +1234,12 @@ impl EignaBotsShell {
             settings_markets_mcp_input: make_input("fx-smcp", "MCP", cx),
             vm_ssh_host_input: make_input("fx-vm", "Host", cx),
             create_group_name_input: make_input("fx-grp", "Group", cx),
+            bot_rename_input: cx.new(|cx| {
+                TextInput::new("fx-rename", "Bot name", cx)
+                    .with_initial("Cloud Runner")
+                    .compact(true)
+                    .min_height(30.0)
+            }),
             vm_url_input: cx.new(|cx| {
                 TextInput::new("fx-vm-url", "https://...", cx)
                     .with_initial("https://app.eigna.ai/models")
@@ -2663,6 +2748,7 @@ impl EignaBotsShell {
             &self.settings_markets_mcp_input,
             &self.vm_ssh_host_input,
             &self.create_group_name_input,
+            &self.bot_rename_input,
             &self.vm_url_input,
             &self.vm_terminal_input,
         ]
@@ -2670,12 +2756,136 @@ impl EignaBotsShell {
         .any(|input| input.read(cx).is_focused(window))
     }
 
+    pub fn open_bot_inspector(&mut self, coworker_id: String, cx: &mut Context<Self>) {
+        self.state.confirm_delete_bot_id = None;
+        self.state.inspected_coworker_id = Some(coworker_id.clone());
+        let initial_name = self
+            .state
+            .coworker_by_id(&coworker_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        self.bot_rename_input
+            .update(cx, |input, cx| input.set_text(initial_name, cx));
+        cx.notify();
+    }
+
+    pub fn save_inspected_bot_name(&mut self, cx: &mut Context<Self>) {
+        let Some(bot_id) = self.state.inspected_coworker_id.clone() else {
+            return;
+        };
+        let next_name = self.bot_rename_input.read(cx).text().to_string();
+        match self.state.update_coworker_name(&bot_id, &next_name) {
+            Ok(true) => {
+                self.persist_state();
+                self.trigger_push_bots_sync(cx);
+                let clean = next_name.trim().to_string();
+                self.state.status_banner = Some(format!("Renamed Bot to {clean}."));
+            }
+            Ok(false) => {}
+            Err(err) => {
+                self.state.status_banner = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Deletes a non-orchestrator Bot, destroys its isolated Cloud microVM via `DELETE /v1/cloud-vms/{bot_id}`
+    /// (treating `404` as already-clean success), removes all local state/VM caches/workspace folder,
+    /// records a cross-device tombstone, and immediately pushes encrypted Bot sync.
+    pub fn delete_bot_and_cleanup(&mut self, coworker_id: &str, cx: &mut Context<Self>) -> bool {
+        let Some(cw) = self.state.coworker_by_id(coworker_id).cloned() else {
+            return false;
+        };
+        if is_immutable_orchestrator_bot(&cw) {
+            self.state.confirm_delete_bot_id = None;
+            self.state.status_banner = Some(format!("{ORCHESTRATOR_BOT_NAME} cannot be deleted."));
+            cx.notify();
+            return false;
+        }
+
+        let bot_id = cw.id.clone();
+        let bot_name = cw.name.clone();
+        let had_cloud_vm = cw.runtime_mode == SandboxRuntimeMode::EignaCloud
+            || cw.cloud_vm_state != CloudVmPowerState::LocalOnly
+            || self.state.cloud_vm_records.contains_key(&bot_id)
+            || self.vm_screens.contains_key(&bot_id)
+            || self.vm_files.contains_key(&bot_id);
+        let auth = self.cloud_gateway_auth();
+        let should_destroy_cloud_vm = auth.has_credentials()
+            && valid_cloud_bot_id(&bot_id)
+            && (had_cloud_vm || self.state.cloud_quota.plan != CloudPlanTier::FreeLocal);
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+
+        // Clear Shell-level Cloud VM live screen/files caches before removing state.
+        self.vm_screens.remove(&bot_id);
+        self.vm_files.remove(&bot_id);
+
+        if !self.state.delete_coworker(&bot_id) {
+            return false;
+        }
+        self.persist_state();
+        self.trigger_push_bots_sync(cx);
+        self.state.status_banner = Some(if had_cloud_vm {
+            format!("Deleted {bot_name} · cleaning up Cloud microVM…")
+        } else {
+            format!("Deleted {bot_name}.")
+        });
+        cx.notify();
+
+        let bot_id_bg = bot_id.clone();
+        let bot_name_bg = bot_name.clone();
+        cx.spawn(async move |this, cx| {
+            let cloud_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _ = remove_bot_workspace_dir(&bot_id_bg);
+                    if should_destroy_cloud_vm {
+                        Some(delete_cloud_vm_if_exists(&gateway_url, &auth, &bot_id_bg))
+                    } else {
+                        None
+                    }
+                })
+                .await;
+
+            if let Some(res) = cloud_res {
+                let _ = this.update(cx, |shell, cx| {
+                    match res {
+                        Ok(Some(_)) => {
+                            shell.state.status_banner = Some(format!(
+                                "Deleted {bot_name_bg} and destroyed its Cloud microVM."
+                            ));
+                        }
+                        Ok(None) => {
+                            if had_cloud_vm {
+                                shell.state.status_banner = Some(format!("Deleted {bot_name_bg}."));
+                            }
+                        }
+                        Err(CloudVmError::Unauthorized) => {
+                            shell.state.session_expired = true;
+                            shell.state.status_banner = Some(EIGNA_SESSION_EXPIRED_MSG.to_string());
+                        }
+                        Err(err) => {
+                            if had_cloud_vm {
+                                shell.state.status_banner = Some(format!(
+                                    "Deleted {bot_name_bg} locally; Cloud microVM cleanup deferred: {err}"
+                                ));
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        true
+    }
+
     fn active_conversation_speaker_messages(&self) -> Vec<(String, String)> {
         let active_cw_name = self
             .state
             .coworker_by_id(&self.state.selected_coworker_id)
             .map(|c| c.name.as_str())
-            .unwrap_or("Eigna");
+            .unwrap_or(ORCHESTRATOR_BOT_NAME);
         self.state
             .active_messages()
             .iter()
@@ -4387,11 +4597,17 @@ impl EignaBotsShell {
                             }
                         }
                         Err(err) => {
-                            shell.state.status_banner = Some(err.clone());
+                            let clean_err = humanize_acp_turn_error(&err);
+                            if is_eigna_session_expired_error(&err)
+                                || is_eigna_session_expired_error(&clean_err)
+                            {
+                                shell.state.session_expired = true;
+                            }
+                            shell.state.status_banner = Some(clean_err.clone());
                             ChatMessage {
                                 id: format!("m-{next_num}"),
                                 role: "assistant".into(),
-                                content: format!("Error: {err}"),
+                                content: format!("Error: {clean_err}"),
                                 timestamp: "Just now".into(),
                                 engine_label: Some("Error".into()),
                                 routing_receipt: None,
@@ -4706,16 +4922,25 @@ impl EignaBotsShell {
                             true,
                         )
                     }
-                    Err(err) => (
-                        format!("Error: {err}"),
-                        None,
-                        Some("Error".into()),
-                        None,
-                        None,
-                        Vec::new(),
-                        None,
-                        false,
-                    ),
+                    Err(err) => {
+                        let clean_err = humanize_acp_turn_error(&err);
+                        if is_eigna_session_expired_error(&err)
+                            || is_eigna_session_expired_error(&clean_err)
+                        {
+                            shell.state.session_expired = true;
+                            shell.state.status_banner = Some(clean_err.clone());
+                        }
+                        (
+                            format!("Error: {clean_err}"),
+                            None,
+                            Some("Error".into()),
+                            None,
+                            None,
+                            Vec::new(),
+                            None,
+                            false,
+                        )
+                    }
                 };
 
                 if let Some(active_bot) = shell
@@ -5258,16 +5483,23 @@ impl EignaBotsShell {
                         elapsed_ms,
                         transport_label,
                     } => {
+                        let clean_err = humanize_acp_turn_error(&error);
+                        if is_eigna_session_expired_error(&error)
+                            || is_eigna_session_expired_error(&clean_err)
+                        {
+                            shell.state.session_expired = true;
+                        }
                         shell.state.update_handoff_in_conversation(
                             &conv_id_bg,
                             &handoff_id_bg,
                             HandoffStatus::Refused,
-                            Some(format!("ACP delegation failed: {error}")),
+                            Some(format!("ACP delegation failed: {clean_err}")),
                             Some(transport_label),
                             Some(elapsed_ms),
                         );
-                        shell.state.status_banner =
-                            Some(format!("{to_bot_name_bg} ACP delegation failed: {error}"));
+                        shell.state.status_banner = Some(format!(
+                            "{to_bot_name_bg} ACP delegation failed: {clean_err}"
+                        ));
                     }
                     BotAcpDelegationOutcome::Executed {
                         result,
@@ -7743,8 +7975,7 @@ impl Render for EignaBotsShell {
                         .flex_shrink_0()
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                             cx.stop_propagation();
-                            this.state.inspected_coworker_id = Some(inspect_cw_id.clone());
-                            cx.notify();
+                            this.open_bot_inspector(inspect_cw_id.clone(), cx);
                         }))
                         .child(
                             div()
@@ -7800,20 +8031,27 @@ impl Render for EignaBotsShell {
                                                 .text_color(theme.ink)
                                                 .child(cw.name.clone()),
                                         )
-                                        .when(is_orchestrator, |el| {
-                                            el.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .px_1p5()
-                                                    .py(px(0.5))
-                                                    .rounded_full()
-                                                    .bg(theme.info_bg)
-                                                    .text_size(px(9.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(theme.info_ink)
-                                                    .child("Orchestrator"),
-                                            )
-                                        }),
+                                        .when(
+                                            is_orchestrator
+                                                && !cw
+                                                    .name
+                                                    .to_ascii_lowercase()
+                                                    .contains("orchestrator"),
+                                            |el| {
+                                                el.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px_1p5()
+                                                        .py(px(0.5))
+                                                        .rounded_full()
+                                                        .bg(theme.info_bg)
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.info_ink)
+                                                        .child("Orchestrator"),
+                                                )
+                                            },
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -9140,13 +9378,14 @@ impl Render for EignaBotsShell {
                         .state
                         .coworker_by_id(&inspect_id)
                         .or_else(|| self.state.coworkers.first());
-                    let (cw_target_id, name, role, outfit_override, runtime_mode) = match cw {
+                    let (cw_target_id, name, role, outfit_override, runtime_mode, is_immutable) = match cw {
                         Some(c) => (
                             c.id.clone(),
                             c.name.clone(),
                             c.role.clone(),
                             c.outfit_id.as_deref(),
                             c.runtime_mode,
+                            is_immutable_orchestrator_bot(c),
                         ),
                         None => (
                             inspect_id.clone(),
@@ -9154,6 +9393,7 @@ impl Render for EignaBotsShell {
                             "Assistant".to_string(),
                             None,
                             SandboxRuntimeMode::LocalFree,
+                            false,
                         ),
                     };
                     let cloud_status = self.state.coworker_cloud_status(&cw_target_id);
@@ -9168,6 +9408,10 @@ impl Render for EignaBotsShell {
                     let is_cloud = runtime_mode == SandboxRuntimeMode::EignaCloud;
                     let cw_id_local = cw_target_id.clone();
                     let cw_id_cloud = cw_target_id.clone();
+                    let cw_id_del_prompt = cw_target_id.clone();
+                    let cw_id_del_confirm = cw_target_id.clone();
+                    let confirm_del_active = self.state.confirm_delete_bot_id.as_deref()
+                        == Some(cw_target_id.as_str());
                     let inspector_devices: Vec<(String, String, bool)> = self
                         .state
                         .workspace_devices
@@ -9189,12 +9433,13 @@ impl Render for EignaBotsShell {
                             .justify_center()
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 this.state.inspected_coworker_id = None;
+                                this.state.confirm_delete_bot_id = None;
                                 cx.notify();
                             }))
                             .child(
                                 div()
                                     .id("bot-inspector-card")
-                                    .w(px(380.0))
+                                    .w(px(396.0))
                                     .p_6()
                                     .rounded(px(20.0))
                                     .bg(theme.surface_2)
@@ -9209,7 +9454,7 @@ impl Render for EignaBotsShell {
                                     })
                                     .child(
                                         div()
-                                            .size(px(280.0))
+                                            .size(px(220.0))
                                             .rounded(px(20.0))
                                             .overflow_hidden()
                                             .border_1()
@@ -9223,20 +9468,84 @@ impl Render for EignaBotsShell {
                                     )
                                     .child(
                                         div()
+                                            .w_full()
                                             .flex()
                                             .flex_col()
                                             .items_center()
-                                            .gap_1()
+                                            .gap_1p5()
+                                            .when(is_immutable, |el| {
+                                                el.child(
+                                                    div()
+                                                        .w_full()
+                                                        .px_3()
+                                                        .py_1p5()
+                                                        .rounded(px(10.0))
+                                                        .bg(theme.surface_1)
+                                                        .border_1()
+                                                        .border_color(theme.line)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .text_sm()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(theme.ink)
+                                                                .child(name.clone()),
+                                                        )
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/lock.svg")
+                                                                .size(px(13.0))
+                                                                .text_color(theme.muted),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.muted)
+                                                        .child("Built-in Bot · cannot be renamed or deleted"),
+                                                )
+                                            })
+                                            .when(!is_immutable, |el| {
+                                                el.child(
+                                                    div()
+                                                        .w_full()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .child(self.bot_rename_input.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("inspector-save-bot-name")
+                                                                .flex_shrink_0()
+                                                                .px_3()
+                                                                .py(px(6.0))
+                                                                .rounded(px(8.0))
+                                                                .cursor_pointer()
+                                                                .bg(theme.sunk)
+                                                                .border_1()
+                                                                .border_color(theme.line)
+                                                                .hover(|s| s.border_color(theme.line_strong))
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme.ink)
+                                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                                    this.save_inspected_bot_name(cx);
+                                                                }))
+                                                                .child("Rename"),
+                                                        ),
+                                                )
+                                            })
                                             .child(
                                                 div()
-                                                    .text_size(px(18.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme.ink)
-                                                    .child(name),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.0))
+                                                    .text_size(px(12.5))
                                                     .text_color(theme.soft)
                                                     .child(format!("{role} · {}", dna.outfit.name)),
                                             )
@@ -9480,51 +9789,154 @@ impl Render for EignaBotsShell {
                                                 )
                                             }),
                                     )
+                                    .when(!is_immutable && confirm_del_active, |el| {
+                                        let cw_del_ok = cw_id_del_confirm.clone();
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .p_2p5()
+                                                .rounded_xl()
+                                                .bg(theme.danger_bg)
+                                                .border_1()
+                                                .border_color(theme.danger_ink)
+                                                .flex()
+                                                .flex_col()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.danger_ink)
+                                                        .child(if is_cloud {
+                                                            "Delete this Bot, destroy its Cloud microVM, and remove its local workspace?"
+                                                        } else {
+                                                            "Delete this Bot, its conversations, and its local workspace?"
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_end()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .id("inspector-cancel-delete-bot")
+                                                                .px_3()
+                                                                .py_1()
+                                                                .rounded_full()
+                                                                .cursor_pointer()
+                                                                .bg(theme.surface_2)
+                                                                .border_1()
+                                                                .border_color(theme.line)
+                                                                .text_xs()
+                                                                .text_color(theme.ink)
+                                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                                    this.state.confirm_delete_bot_id = None;
+                                                                    cx.notify();
+                                                                }))
+                                                                .child("Cancel"),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("inspector-confirm-delete-bot")
+                                                                .px_3()
+                                                                .py_1()
+                                                                .rounded_full()
+                                                                .cursor_pointer()
+                                                                .bg(theme.danger_ink)
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(theme.canvas)
+                                                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                                    this.delete_bot_and_cleanup(&cw_del_ok, cx);
+                                                                }))
+                                                                .child("Confirm delete"),
+                                                        ),
+                                                ),
+                                        )
+                                    })
                                     .child(
                                         div()
+                                            .w_full()
                                             .flex()
                                             .items_center()
+                                            .justify_between()
                                             .gap_2()
                                             .child(
                                                 div()
-                                                    .id("customize-bot-btn")
-                                                    .px_4()
-                                                    .py_2()
-                                                    .rounded_full()
-                                                    .cursor_pointer()
-                                                    .bg(theme.sunk)
-                                                    .border_1()
-                                                    .border_color(theme.line)
-                                                    .text_color(theme.ink)
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .on_click(cx.listener(
-                                                        |this, _ev, _window, cx| {
-                                                            this.state.inspected_coworker_id = None;
-                                                            this.state.route = Route::Forge;
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                    .child("Edit look"),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .when(!is_immutable && !confirm_del_active, |el| {
+                                                        let cw_del_btn = cw_id_del_prompt.clone();
+                                                        el.child(
+                                                            div()
+                                                                .id("inspector-delete-bot-btn")
+                                                                .px_3()
+                                                                .py_2()
+                                                                .rounded_full()
+                                                                .cursor_pointer()
+                                                                .bg(theme.danger_bg)
+                                                                .text_color(theme.danger_ink)
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                                    this.state.confirm_delete_bot_id =
+                                                                        Some(cw_del_btn.clone());
+                                                                    cx.notify();
+                                                                }))
+                                                                .child("Delete Bot"),
+                                                        )
+                                                    }),
                                             )
                                             .child(
                                                 div()
-                                                    .id("close-bot-inspector")
-                                                    .px_4()
-                                                    .py_2()
-                                                    .rounded_full()
-                                                    .cursor_pointer()
-                                                    .bg(theme.accent)
-                                                    .text_color(theme.accent_ink)
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .on_click(cx.listener(
-                                                        |this, _ev, _window, cx| {
-                                                            this.state.inspected_coworker_id = None;
-                                                            cx.notify();
-                                                        },
-                                                    ))
-                                                    .child("Close"),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .id("customize-bot-btn")
+                                                            .px_4()
+                                                            .py_2()
+                                                            .rounded_full()
+                                                            .cursor_pointer()
+                                                            .bg(theme.sunk)
+                                                            .border_1()
+                                                            .border_color(theme.line)
+                                                            .text_color(theme.ink)
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .on_click(cx.listener(
+                                                                |this, _ev, _window, cx| {
+                                                                    this.state.inspected_coworker_id = None;
+                                                                    this.state.confirm_delete_bot_id = None;
+                                                                    this.state.route = Route::Forge;
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child("Edit look"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("close-bot-inspector")
+                                                            .px_4()
+                                                            .py_2()
+                                                            .rounded_full()
+                                                            .cursor_pointer()
+                                                            .bg(theme.accent)
+                                                            .text_color(theme.accent_ink)
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .on_click(cx.listener(
+                                                                |this, _ev, _window, cx| {
+                                                                    this.state.inspected_coworker_id = None;
+                                                                    this.state.confirm_delete_bot_id = None;
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child("Close"),
+                                                    ),
                                             ),
                                     ),
                             ),

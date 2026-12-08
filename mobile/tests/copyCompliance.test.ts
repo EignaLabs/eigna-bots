@@ -182,7 +182,7 @@ describe("Design tokens, assets, and Eigna public copy compliance", () => {
 
     expect(DEFAULT_COWORKERS).toHaveLength(1);
     expect(DEFAULT_COWORKERS[0].id).toBe("cw-general");
-    expect(DEFAULT_COWORKERS[0].name).toBe("Eigna");
+    expect(DEFAULT_COWORKERS[0].name).toBe("Orchestrator Bot");
     expect(DEFAULT_COWORKERS[0].isOrchestrator).toBe(true);
     expect(DEFAULT_COWORKERS[0].pinned).toBe(true);
     for (const bot of DEFAULT_COWORKERS) {

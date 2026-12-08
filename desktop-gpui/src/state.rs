@@ -52,6 +52,32 @@ use std::path::Path;
 
 pub const EIGNA_ACCOUNT_ENGINE_ID: &str = "eng-eigna-account";
 pub const EIGNA_CLOUD_BILLING_URL: &str = "https://app.eigna.ai/billing/cloud";
+pub const ORCHESTRATOR_BOT_ID: &str = "cw-general";
+pub const ORCHESTRATOR_BOT_NAME: &str = "Orchestrator Bot";
+pub const MAX_DELETED_BOT_TOMBSTONES: usize = 128;
+
+pub fn is_immutable_orchestrator_bot(cw: &CoWorker) -> bool {
+    cw.is_orchestrator || cw.id == ORCHESTRATOR_BOT_ID
+}
+
+pub fn cap_deleted_bot_tombstones(tombstones: &mut Vec<String>) {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut cleaned: Vec<String> = Vec::with_capacity(tombstones.len());
+    for id in tombstones.iter() {
+        let trimmed = id.trim();
+        if trimmed.is_empty() || trimmed == ORCHESTRATOR_BOT_ID {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            cleaned.push(trimmed.to_string());
+        }
+    }
+    if cleaned.len() > MAX_DELETED_BOT_TOMBSTONES {
+        let drop_n = cleaned.len() - MAX_DELETED_BOT_TOMBSTONES;
+        cleaned.drain(0..drop_n);
+    }
+    *tombstones = cleaned;
+}
 
 /// Scheduled live Bot-to-Bot ACP delegation emitted from `[ASK_BOT: ...]` or `@BotName`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +149,14 @@ pub fn pick_replacement_eigna_model(
         return Some(exact.id.clone());
     }
 
+    let inferred_caps = parse_eigna_model_capabilities(clean, stale_kind, None);
+    let wants_video = stale_caps.video_gen
+        || stale_caps.video_edit
+        || inferred_caps.video_gen
+        || inferred_caps.video_edit;
+    let wants_image = !wants_video && (stale_caps.image_gen || inferred_caps.image_gen);
+    let wants_duplex = stale_caps.audio_duplex_live || inferred_caps.audio_duplex_live;
+
     let lower_stale = clean.to_ascii_lowercase();
     let min_prefix = if lower_stale.starts_with("eigna-") {
         "eigna-".len() + 1
@@ -137,9 +171,9 @@ pub fn pick_replacement_eigna_model(
         }
         let is_company = m.tier != crate::api::EignaModelTier::Base;
         let cand_caps = m.effective_capabilities();
-        let same_media = (stale_caps.video_gen && cand_caps.video_gen)
-            || (stale_caps.image_gen && cand_caps.image_gen)
-            || (stale_caps.audio_duplex_live && cand_caps.audio_duplex_live);
+        let same_media = (wants_video && (cand_caps.video_gen || cand_caps.video_edit))
+            || (wants_image && cand_caps.image_gen)
+            || (wants_duplex && cand_caps.audio_duplex_live);
         let better = match best_prefix {
             None => true,
             Some((best_len, best_media, best_company, _)) => {
@@ -154,24 +188,31 @@ pub fn pick_replacement_eigna_model(
         return Some(id.to_string());
     }
 
-    if stale_caps.video_gen || stale_caps.video_edit {
+    if wants_video {
         if let Some(m) = synced.iter().find(|m| {
             let c = m.effective_capabilities();
-            c.video_gen || c.video_edit
+            let id_l = m.id.to_ascii_lowercase();
+            c.video_gen
+                || c.video_edit
+                || m.kind.eq_ignore_ascii_case("media")
+                || id_l.contains("video")
+                || id_l.contains("media")
         }) {
             return Some(m.id.clone());
         }
         if let Some(m) = synced.iter().find(|m| m.effective_capabilities().image_gen) {
             return Some(m.id.clone());
         }
-    } else if stale_caps.image_gen {
-        if let Some(m) = synced.iter().find(|m| m.effective_capabilities().image_gen) {
+    } else if wants_image {
+        if let Some(m) = synced.iter().find(|m| {
+            m.effective_capabilities().image_gen || m.id.to_ascii_lowercase().contains("image")
+        }) {
             return Some(m.id.clone());
         }
         if let Some(m) = synced.iter().find(|m| m.effective_capabilities().video_gen) {
             return Some(m.id.clone());
         }
-    } else if stale_caps.audio_duplex_live {
+    } else if wants_duplex {
         if let Some(m) = synced
             .iter()
             .find(|m| m.effective_capabilities().audio_duplex_live)
@@ -636,9 +677,11 @@ pub struct AppState {
     pub models: Vec<ModelItem>,
     pub auto_learning_items: Vec<AutoLearningItem>,
     pub helpful_message_ids: HashSet<String>,
+    pub saved_message_ids: HashSet<String>,
     pub computer: ComputerState,
     pub status_banner: Option<String>,
     pub inspected_coworker_id: Option<String>,
+    pub confirm_delete_bot_id: Option<String>,
     pub show_plugins_notice: bool,
     pub bot_reaction_index: usize,
     pub forge_selected_outfit: String,
@@ -840,14 +883,16 @@ impl AppState {
             models: Vec::new(),
             auto_learning_items: Vec::new(),
             helpful_message_ids: HashSet::new(),
+            saved_message_ids: HashSet::new(),
             computer: ComputerState {
                 status: "awake".into(),
-                active_coworker: "Eigna".into(),
+                active_coworker: ORCHESTRATOR_BOT_NAME.into(),
                 uptime_label: "Local Mac runtime".into(),
                 recent_events: vec!["Desktop app ready".into()],
             },
             status_banner: None,
             inspected_coworker_id: None,
+            confirm_delete_bot_id: None,
             show_plugins_notice: true,
             bot_reaction_index: 0,
             forge_selected_outfit: "b01".into(),
@@ -984,7 +1029,8 @@ impl AppState {
             || self.sidebar_create_menu_open
             || self.create_group_modal_open
             || self.cloud_subscribe_modal_open
-            || self.inspected_coworker_id.is_some();
+            || self.inspected_coworker_id.is_some()
+            || self.confirm_delete_bot_id.is_some();
         self.engine_picker_open = false;
         self.composer_plus_menu_open = false;
         self.effort_anim_from = None;
@@ -997,6 +1043,7 @@ impl AppState {
         self.cloud_subscribe_modal_open = false;
         self.cloud_subscribe_status = None;
         self.inspected_coworker_id = None;
+        self.confirm_delete_bot_id = None;
         any_open
     }
 
@@ -1203,13 +1250,10 @@ impl AppState {
                 self.coworkers = default_coworkers();
             }
             refresh_legacy_builtin_coworker_copy(&mut self.coworkers);
-            // Legacy migration: ensure `cw-general` is marked orchestrator when loading pre-v0.5.1 state.
-            if !self.coworkers.iter().any(|c| c.is_orchestrator) {
-                for cw in &mut self.coworkers {
-                    cw.is_orchestrator = cw.id == "cw-general";
-                }
-            }
+            // Guarantee the mandatory immutable Orchestrator Bot exists and carries its canonical name.
+            self.ensure_orchestrator_bot();
         }
+        self.ensure_orchestrator_bot();
         self.engine_accounts = saved.engine_accounts;
         for acc in &mut self.engine_accounts {
             if acc.kind == EngineKind::Antigravity {
@@ -1437,7 +1481,9 @@ impl AppState {
             .filter(|gid| self.groups.iter().any(|g| g.id == *gid));
         self.bot_sync_revision = saved.bot_sync_revision.max(0);
         self.deleted_bot_ids = saved.deleted_bot_ids;
+        cap_deleted_bot_tombstones(&mut self.deleted_bot_ids);
         self.deleted_group_ids = saved.deleted_group_ids;
+        self.ensure_orchestrator_bot();
         if let Some(cw) = self.coworker_by_id(&self.selected_coworker_id) {
             self.computer.active_coworker = cw.name.clone();
         }
@@ -3208,6 +3254,16 @@ impl AppState {
         migrated
     }
 
+    /// Reconciles any stale cross-org or retired Eigna model pins across workspace selection,
+    /// Eigna Bots/bindings, and Eigna conversations against the currently active org's `self.models`.
+    pub fn reconcile_stale_eigna_model_pins(&mut self) -> usize {
+        if self.models.is_empty() {
+            return 0;
+        }
+        let synced = self.models.clone();
+        self.apply_synced_eigna_models(synced)
+    }
+
     /// Applies a completed workspace-approved Eigna browser sign-in handoff: stores user/org metadata,
     /// populates synced Eigna models, and connects the `Eigna` engine account automatically.
     pub fn apply_eigna_sign_in(&mut self, account: EignaAccount, models: Vec<ModelItem>) {
@@ -3550,9 +3606,137 @@ impl AppState {
         self.sync_cloud_quota_counts();
     }
 
-    /// Deletes a user-created Bot and records a tombstone for encrypted cross-device Bot sync.
+    /// Guarantees the mandatory built-in `Orchestrator Bot` (`cw-general`, `is_orchestrator: true`)
+    /// is always present, pinned, never tombstoned, and locked to its canonical name.
+    pub fn ensure_orchestrator_bot(&mut self) -> bool {
+        let mut changed = false;
+        let before_tombstones = self.deleted_bot_ids.len();
+        self.deleted_bot_ids.retain(|id| id != ORCHESTRATOR_BOT_ID);
+        if self.deleted_bot_ids.len() != before_tombstones {
+            changed = true;
+        }
+
+        let canonical = default_coworkers().into_iter().next().unwrap();
+        let mut found_orchestrator = false;
+        for cw in &mut self.coworkers {
+            if cw.id == ORCHESTRATOR_BOT_ID || cw.is_orchestrator {
+                found_orchestrator = true;
+                if !cw.is_orchestrator {
+                    cw.is_orchestrator = true;
+                    changed = true;
+                }
+                if !cw.pinned {
+                    cw.pinned = true;
+                    changed = true;
+                }
+                if cw.name != ORCHESTRATOR_BOT_NAME {
+                    cw.name = ORCHESTRATOR_BOT_NAME.to_string();
+                    changed = true;
+                }
+                if cw.system_prompt.as_deref().is_some_and(|p| {
+                    p.starts_with("You are Eigna,")
+                        || p.starts_with("You are General Assistant")
+                        || p.to_ascii_lowercase().contains(concat!("co", "worker"))
+                }) {
+                    cw.system_prompt = canonical.system_prompt.clone();
+                    changed = true;
+                }
+            }
+        }
+        if !found_orchestrator {
+            self.coworkers.insert(0, canonical);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Updates a Bot's name/role/prompt. Strictly refuses renaming `Orchestrator Bot`.
+    pub fn update_coworker(
+        &mut self,
+        coworker_id: &str,
+        new_name: Option<&str>,
+        new_role: Option<&str>,
+        new_system_prompt: Option<Option<String>>,
+    ) -> Result<bool, String> {
+        let Some(cw) = self.coworkers.iter_mut().find(|c| c.id == coworker_id) else {
+            return Err("Bot not found.".into());
+        };
+        let immutable = is_immutable_orchestrator_bot(cw);
+        let mut changed = false;
+
+        if let Some(raw_name) = new_name {
+            let trimmed = raw_name.trim();
+            if immutable {
+                cw.name = ORCHESTRATOR_BOT_NAME.to_string();
+                if new_role.is_none() && new_system_prompt.is_none() {
+                    return Err("Orchestrator Bot cannot be renamed.".into());
+                }
+            } else {
+                if trimmed.is_empty() {
+                    return Err("Bot name cannot be empty.".into());
+                }
+                let clean: String = trimmed.chars().take(64).collect();
+                if cw.name != clean {
+                    cw.name = clean;
+                    changed = true;
+                }
+            }
+        }
+        if let Some(raw_role) = new_role {
+            let clean = raw_role.trim();
+            if !clean.is_empty() && cw.role != clean {
+                cw.role = clean.to_string();
+                changed = true;
+            }
+        }
+        if let Some(prompt) = new_system_prompt {
+            if cw.system_prompt != prompt {
+                cw.system_prompt = prompt;
+                changed = true;
+            }
+        }
+        if changed && self.selected_coworker_id == coworker_id {
+            if let Some(updated) = self.coworker_by_id(coworker_id) {
+                self.computer.active_coworker = updated.name.clone();
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Renames a user-created Bot. Refuses renaming `Orchestrator Bot`.
+    pub fn update_coworker_name(
+        &mut self,
+        coworker_id: &str,
+        new_name: &str,
+    ) -> Result<bool, String> {
+        self.update_coworker(coworker_id, Some(new_name), None, None)
+    }
+
+    pub fn mark_message_saved(&mut self, msg_id: &str) {
+        self.saved_message_ids.insert(msg_id.to_string());
+    }
+
+    pub fn is_message_saved(&self, msg_id: &str, coworker_id: &str, reply: &str) -> bool {
+        if self.saved_message_ids.contains(msg_id) {
+            return true;
+        }
+        let trimmed = reply.trim();
+        !trimmed.is_empty()
+            && self
+                .auto_learning_items
+                .iter()
+                .any(|item| item.coworker_id == coworker_id && item.response.trim() == trimmed)
+    }
+
+    /// Deletes a user-created Bot, cleans all local conversations/messages/bindings/groups/VM caches,
+    /// selects `Orchestrator Bot` if needed, and records a bounded tombstone for cross-device sync.
+    /// Strictly refuses deleting `Orchestrator Bot` (`is_orchestrator` or `cw-general`).
     pub fn delete_coworker(&mut self, coworker_id: &str) -> bool {
-        if coworker_id == "cw-general" {
+        if coworker_id == ORCHESTRATOR_BOT_ID
+            || self
+                .coworker_by_id(coworker_id)
+                .is_some_and(is_immutable_orchestrator_bot)
+        {
             return false;
         }
         let before = self.coworkers.len();
@@ -3563,11 +3747,67 @@ impl AppState {
         if !self.deleted_bot_ids.iter().any(|id| id == coworker_id) {
             self.deleted_bot_ids.push(coworker_id.to_string());
         }
+        cap_deleted_bot_tombstones(&mut self.deleted_bot_ids);
+
+        // Remove all direct conversations & message histories belonging to the deleted Bot.
+        let removed_conv_ids: HashSet<String> = self
+            .conversations
+            .iter()
+            .filter(|c| c.coworker_id == coworker_id && c.group_id.is_none())
+            .map(|c| c.id.clone())
+            .collect();
+        self.conversations
+            .retain(|c| !removed_conv_ids.contains(&c.id));
+        self.messages_by_conversation
+            .retain(|cid, _| !removed_conv_ids.contains(cid));
+
+        // Remove engine bindings and Group membership references for the deleted Bot.
+        self.coworker_engine_bindings
+            .retain(|b| b.agent_id != coworker_id);
+        for group in &mut self.groups {
+            group.member_bot_ids.retain(|id| id != coworker_id);
+        }
+
+        // Clear all Cloud microVM state caches for the deleted Bot.
         self.cloud_vm_records.remove(coworker_id);
         self.cloud_vm_last_output_by_bot.remove(coworker_id);
+        self.cloud_vm_terminals.remove(coworker_id);
+        if self
+            .cloud_vm_busy_action
+            .as_ref()
+            .is_some_and(|(id, _)| id == coworker_id)
+        {
+            self.cloud_vm_busy_action = None;
+        }
+        if self.inspected_coworker_id.as_deref() == Some(coworker_id) {
+            self.inspected_coworker_id = None;
+        }
+        if self.confirm_delete_bot_id.as_deref() == Some(coworker_id) {
+            self.confirm_delete_bot_id = None;
+        }
+
+        self.ensure_orchestrator_bot();
         if self.selected_coworker_id == coworker_id {
-            if let Some(first) = self.coworkers.first() {
-                self.selected_coworker_id = first.id.clone();
+            self.selected_coworker_id = ORCHESTRATOR_BOT_ID.to_string();
+            self.computer.active_coworker = ORCHESTRATOR_BOT_NAME.to_string();
+        }
+        if removed_conv_ids.contains(&self.selected_conversation_id)
+            || !self
+                .conversations
+                .iter()
+                .any(|c| c.id == self.selected_conversation_id)
+        {
+            let target_bot = self.selected_coworker_id.clone();
+            if let Some(existing) = self
+                .conversations
+                .iter()
+                .find(|c| c.coworker_id == target_bot && c.group_id.is_none())
+                .map(|c| c.id.clone())
+            {
+                self.selected_conversation_id = existing;
+            } else {
+                let fresh_id = self.create_conversation(&target_bot, None);
+                self.selected_conversation_id = fresh_id;
             }
         }
         self.sync_cloud_quota_counts();
@@ -5155,26 +5395,20 @@ fn refresh_legacy_builtin_coworker_copy(coworkers: &mut [CoWorker]) {
     let defaults = default_coworkers();
     for cw in coworkers {
         if let Some(fresh) = defaults.iter().find(|d| d.id == cw.id) {
-            if cw.id == "cw-general" && cw.name.eq_ignore_ascii_case("General Assistant") {
-                cw.name = fresh.name.clone();
+            if cw.id == ORCHESTRATOR_BOT_ID || cw.is_orchestrator {
+                cw.is_orchestrator = true;
+                cw.pinned = true;
+                cw.name = ORCHESTRATOR_BOT_NAME.into();
                 if cw.role.eq_ignore_ascii_case("Everyday work") || cw.role.trim().is_empty() {
                     cw.role = fresh.role.clone();
                 }
                 if cw.system_prompt.as_deref().is_some_and(|p| {
                     p.starts_with("You are General Assistant")
+                        || p.starts_with("You are Eigna,")
                         || p.to_ascii_lowercase().contains(concat!("co", "worker"))
                 }) {
                     cw.system_prompt = fresh.system_prompt.clone();
                 }
-            } else if cw.id == "cw-general" && cw.role.eq_ignore_ascii_case("Everyday work") {
-                cw.role = fresh.role.clone();
-            }
-            if cw
-                .system_prompt
-                .as_deref()
-                .is_some_and(|p| p.to_ascii_lowercase().contains(concat!("co", "worker")))
-            {
-                cw.system_prompt = fresh.system_prompt.clone();
             }
             let is_legacy_summary = cw.responsibilities.first().is_some_and(|s| {
                 matches!(
@@ -5223,15 +5457,15 @@ fn refresh_legacy_builtin_coworker_copy(coworkers: &mut [CoWorker]) {
 
 fn default_coworkers() -> Vec<CoWorker> {
     vec![CoWorker {
-        id: "cw-general".into(),
-        name: "Eigna".into(),
+        id: ORCHESTRATOR_BOT_ID.into(),
+        name: ORCHESTRATOR_BOT_NAME.into(),
         role: "Default orchestrator · runs tasks, spawns specialist Bots and Groups".into(),
         status: "idle".into(),
         responsibilities: vec!["Runs tasks, spawns specialist Bots and Groups.".into()],
         ownerless: false,
         outfit_id: Some("b01".into()),
         system_prompt: Some(
-            "You are Eigna, the default orchestrator Bot. Run tasks directly, or spawn specialist Bots and Groups when helpful.".into(),
+            "You are Orchestrator Bot, the default orchestrator Bot. Run tasks directly, or spawn specialist Bots and Groups when helpful.".into(),
         ),
         model_id: None,
         harness_id: None,
@@ -5337,8 +5571,8 @@ mod tests {
         assert!(state.detected_local_engines.is_empty());
         assert!(state.local_sessions.is_empty());
         assert_eq!(state.coworkers.len(), 1);
-        assert_eq!(state.coworkers[0].id, "cw-general");
-        assert_eq!(state.coworkers[0].name, "Eigna");
+        assert_eq!(state.coworkers[0].id, ORCHESTRATOR_BOT_ID);
+        assert_eq!(state.coworkers[0].name, ORCHESTRATOR_BOT_NAME);
         assert!(state.coworkers[0].is_orchestrator);
         assert!(state.coworkers[0].pinned);
         assert_eq!(state.coworkers[0].outfit_id.as_deref(), Some("b01"));
@@ -6039,7 +6273,7 @@ mod tests {
         assert_eq!(state.coworkers.len(), 1);
         assert_eq!(
             state.coworker_by_id("cw-general").map(|c| c.name.as_str()),
-            Some("Eigna")
+            Some(ORCHESTRATOR_BOT_NAME)
         );
         for bot in &state.coworkers {
             assert!(!bot.name.to_ascii_lowercase().contains(forbidden_lower));
@@ -6758,9 +6992,9 @@ mod tests {
         assert!(!state.coworkers.iter().any(|c| c.id == "cw-markets"));
         assert!(!state.coworkers.iter().any(|c| c.id == "cw-coding"));
 
-        // Legacy "General Assistant" migrated cleanly to "Eigna" orchestrator.
+        // Legacy "General Assistant" migrated cleanly to immutable "Orchestrator Bot".
         let general = state.coworker_by_id("cw-general").unwrap();
-        assert_eq!(general.name, "Eigna");
+        assert_eq!(general.name, ORCHESTRATOR_BOT_NAME);
         assert!(general.role.contains("Default orchestrator"));
         assert!(state.is_orchestrator_bot("cw-general"));
         assert!(!state.is_orchestrator_bot("cw-research"));
@@ -6774,19 +7008,19 @@ mod tests {
             .is_none());
         assert!(state.conversation_by_id("conv-research-used").is_some());
 
-        // Custom user rename on `cw-general` must be preserved across reloads.
+        // Persisted renames (including legacy "Eigna" or custom names) on `cw-general` always lock back to "Orchestrator Bot".
         let mut renamed_persisted = state.to_persisted();
         renamed_persisted
             .coworkers
             .iter_mut()
             .find(|c| c.id == "cw-general")
             .unwrap()
-            .name = "Atlas".into();
+            .name = "Eigna".into();
         let mut renamed_state = AppState::bootstrap();
         renamed_state.apply_persisted(renamed_persisted);
         assert_eq!(
             renamed_state.coworker_by_id("cw-general").unwrap().name,
-            "Atlas"
+            ORCHESTRATOR_BOT_NAME
         );
     }
 
@@ -8364,5 +8598,239 @@ mod tests {
         assert_eq!(term.navigate_history(true).as_deref(), Some("ls -la"));
         assert_eq!(term.navigate_history(false).as_deref(), Some("git status"));
         assert_eq!(term.navigate_history(false).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn orchestrator_bot_is_mandatory_immutable_and_migrates_legacy_eigna_name() {
+        let mut state = AppState::bootstrap();
+        assert_eq!(
+            state.coworker_by_id(ORCHESTRATOR_BOT_ID).unwrap().name,
+            ORCHESTRATOR_BOT_NAME
+        );
+
+        // Cannot delete or rename Orchestrator Bot.
+        assert!(!state.delete_coworker(ORCHESTRATOR_BOT_ID));
+        assert!(state
+            .update_coworker_name(ORCHESTRATOR_BOT_ID, "Renamed")
+            .is_err());
+        assert_eq!(
+            state.coworker_by_id(ORCHESTRATOR_BOT_ID).unwrap().name,
+            ORCHESTRATOR_BOT_NAME
+        );
+        assert!(!state
+            .deleted_bot_ids
+            .iter()
+            .any(|id| id == ORCHESTRATOR_BOT_ID));
+
+        // Even if state is missing cw-general, ensure_orchestrator_bot restores it automatically.
+        state.coworkers.clear();
+        assert!(state.ensure_orchestrator_bot());
+        assert_eq!(state.coworkers.len(), 1);
+        assert_eq!(state.coworkers[0].id, ORCHESTRATOR_BOT_ID);
+        assert_eq!(state.coworkers[0].name, ORCHESTRATOR_BOT_NAME);
+        assert!(state.coworkers[0].is_orchestrator);
+    }
+
+    #[test]
+    fn delete_coworker_cleans_conversations_bindings_groups_vm_caches_and_caps_tombstones() {
+        let mut state = AppState::bootstrap();
+        let bot = CoWorker {
+            id: "cw-forged-video".into(),
+            name: "Video maker".into(),
+            role: "Video producer".into(),
+            status: "idle".into(),
+            responsibilities: vec!["Generates clips".into()],
+            ownerless: false,
+            outfit_id: Some("b04".into()),
+            system_prompt: None,
+            model_id: Some("eigna-media-studio-video-v1".into()),
+            harness_id: None,
+            reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
+            runtime_mode: SandboxRuntimeMode::EignaCloud,
+            cloud_vm_state: CloudVmPowerState::Awake,
+            host_device_id: None,
+            is_orchestrator: false,
+            pinned: true,
+        };
+        state.coworkers.push(bot);
+        state.set_coworker_engine(
+            "cw-forged-video",
+            Some(EIGNA_ACCOUNT_ENGINE_ID.into()),
+            Some("eigna-media-studio-video-v1".into()),
+        );
+        let conv_id = state.create_conversation("cw-forged-video", Some("Clips".into()));
+        state.push_message(
+            &conv_id,
+            ChatMessage {
+                id: "m-clip".into(),
+                role: "user".into(),
+                content: "Make a trailer".into(),
+                timestamp: "Now".into(),
+                engine_label: None,
+                routing_receipt: None,
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
+                attached_image_paths: Vec::new(),
+                reply_to: None,
+            },
+        );
+        state.groups.push(BotGroup {
+            id: "grp-media".into(),
+            name: "Studio".into(),
+            member_bot_ids: vec![ORCHESTRATOR_BOT_ID.into(), "cw-forged-video".into()],
+            pinned: true,
+            created_at: "Now".into(),
+            active_conversation_id: None,
+        });
+        state
+            .cloud_vm_last_output_by_bot
+            .insert("cw-forged-video".into(), "ok".into());
+        state
+            .cloud_vm_terminals
+            .insert("cw-forged-video".into(), CloudVmTerminalSession::default());
+        state.cloud_vm_busy_action = Some(("cw-forged-video".into(), "Waking".into()));
+        state.selected_coworker_id = "cw-forged-video".into();
+        state.selected_conversation_id = conv_id.clone();
+
+        // Can rename non-orchestrator Bot before deletion.
+        assert!(state
+            .update_coworker_name("cw-forged-video", "Video Studio Bot")
+            .unwrap());
+        assert_eq!(
+            state.coworker_by_id("cw-forged-video").unwrap().name,
+            "Video Studio Bot"
+        );
+
+        assert!(state.delete_coworker("cw-forged-video"));
+        assert!(state.coworker_by_id("cw-forged-video").is_none());
+        assert!(state.conversation_by_id(&conv_id).is_none());
+        assert!(!state.messages_by_conversation.contains_key(&conv_id));
+        assert!(!state
+            .coworker_engine_bindings
+            .iter()
+            .any(|b| b.agent_id == "cw-forged-video"));
+        assert_eq!(
+            state.groups[0].member_bot_ids,
+            vec![ORCHESTRATOR_BOT_ID.to_string()]
+        );
+        assert!(!state.cloud_vm_records.contains_key("cw-forged-video"));
+        assert!(!state
+            .cloud_vm_last_output_by_bot
+            .contains_key("cw-forged-video"));
+        assert!(!state.cloud_vm_terminals.contains_key("cw-forged-video"));
+        assert!(state.cloud_vm_busy_action.is_none());
+        assert_eq!(state.selected_coworker_id, ORCHESTRATOR_BOT_ID);
+        assert!(state
+            .deleted_bot_ids
+            .contains(&"cw-forged-video".to_string()));
+
+        // Tombstone list caps cleanly at MAX_DELETED_BOT_TOMBSTONES (128).
+        for idx in 0..160 {
+            state.deleted_bot_ids.push(format!("cw-old-{idx}"));
+        }
+        cap_deleted_bot_tombstones(&mut state.deleted_bot_ids);
+        assert_eq!(state.deleted_bot_ids.len(), MAX_DELETED_BOT_TOMBSTONES);
+        assert_eq!(
+            state.deleted_bot_ids.last().map(String::as_str),
+            Some("cw-old-159")
+        );
+    }
+
+    #[test]
+    fn reconcile_stale_eigna_model_pins_migrates_cross_org_video_model_to_active_org_media_model() {
+        let mut state = AppState::bootstrap();
+        state.models = vec![
+            ModelItem {
+                id: "eigna-base".into(),
+                name: "Eigna Base".into(),
+                kind: "base".into(),
+                version: "v1".into(),
+                tier: crate::api::EignaModelTier::Base,
+                status: "ready".into(),
+                auto_learning_units: 0,
+                auto_learning_target: 100,
+                business: None,
+                variant: None,
+                pack_kind: None,
+                readiness: None,
+                missing: Vec::new(),
+                serving_state: None,
+                capabilities: None,
+                protocol_uri: None,
+            },
+            ModelItem {
+                id: "eigna-media-studio-video-v1".into(),
+                name: "Media Studio Video".into(),
+                kind: "media".into(),
+                version: "v1".into(),
+                tier: crate::api::EignaModelTier::Company,
+                status: "ready".into(),
+                auto_learning_units: 0,
+                auto_learning_target: 100,
+                business: Some("media".into()),
+                variant: None,
+                pack_kind: Some("media".into()),
+                readiness: None,
+                missing: Vec::new(),
+                serving_state: None,
+                capabilities: None,
+                protocol_uri: None,
+            },
+        ];
+        state.coworkers.push(CoWorker {
+            id: "cw-video-maker".into(),
+            name: "Video maker".into(),
+            role: "Video Bot".into(),
+            status: "idle".into(),
+            responsibilities: vec!["Creates videos".into()],
+            ownerless: false,
+            outfit_id: Some("b04".into()),
+            system_prompt: None,
+            model_id: Some("wl-31-video-v2.1".into()),
+            harness_id: None,
+            reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
+            runtime_mode: SandboxRuntimeMode::LocalFree,
+            cloud_vm_state: CloudVmPowerState::LocalOnly,
+            host_device_id: None,
+            is_orchestrator: false,
+            pinned: true,
+        });
+        state.set_coworker_engine(
+            "cw-video-maker",
+            Some(EIGNA_ACCOUNT_ENGINE_ID.into()),
+            Some("wl-31-video-v2.1".into()),
+        );
+        let conv_id = state.create_conversation("cw-video-maker", Some("Promo".into()));
+        state
+            .conversations
+            .iter_mut()
+            .find(|c| c.id == conv_id)
+            .unwrap()
+            .model_override = Some("wl-31-video-v2.1".into());
+
+        let migrated = state.reconcile_stale_eigna_model_pins();
+        assert!(migrated >= 2);
+        assert_eq!(
+            state
+                .coworker_by_id("cw-video-maker")
+                .and_then(|c| c.model_id.as_deref()),
+            Some("eigna-media-studio-video-v1")
+        );
+        assert_eq!(
+            state
+                .engine_binding_for("cw-video-maker")
+                .and_then(|b| b.model_override.as_deref()),
+            Some("eigna-media-studio-video-v1")
+        );
+        assert_eq!(
+            state
+                .conversation_by_id(&conv_id)
+                .and_then(|c| c.model_override.as_deref()),
+            Some("eigna-media-studio-video-v1")
+        );
     }
 }

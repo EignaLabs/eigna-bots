@@ -18,11 +18,13 @@ import {
   createInitialAppState,
   decideInlineApproval,
   deleteBotGroup,
+  deleteCoworker,
   DRAWER_NAV_ITEMS,
   EIGNA_CLOUD_BILLING_URL,
   effectiveBindingForConversation,
   effectiveModelLabelForConversation,
   effectiveModelLabelForCoworker,
+  ensureOrchestratorBot,
   formatPromptWithReply,
   generatedMediaBadgeLabel,
   inlineVideoDimensions,
@@ -32,10 +34,13 @@ import {
   loadMorePlugins,
   loadUiFontPreference,
   markConversationUnread,
+  MAX_DELETED_BOT_TOMBSTONES,
   MAX_REPLY_PREVIEW_CHARS,
   mediaSkeletonDimensions,
   openBotGroup,
   openBotWorkspace,
+  ORCHESTRATOR_BOT_ID,
+  ORCHESTRATOR_BOT_NAME,
   parseProgressPercent,
   pendingApprovalsForConversation,
   profileLabelForState,
@@ -43,6 +48,7 @@ import {
   recordSpawnProposal,
   resolvedHarnessKindForConversation,
   resolveGroupTurnTarget,
+  updateCoworker,
   saveCoworkerPreferences,
   saveUiFontPreference,
   selectConversation,
@@ -467,8 +473,8 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
     expect(state.learnFromExternalHarnesses).toBe(false);
     expect(state.eignaOnlyMode).toBe(false);
     expect(state.coworkers).toHaveLength(1);
-    expect(state.coworkers[0].id).toBe("cw-general");
-    expect(state.coworkers[0].name).toBe("Eigna");
+    expect(state.coworkers[0].id).toBe(ORCHESTRATOR_BOT_ID);
+    expect(state.coworkers[0].name).toBe(ORCHESTRATOR_BOT_NAME);
     expect(state.coworkers[0].pinned).toBe(true);
     expect(isOrchestratorBot(state, "cw-general")).toBe(true);
 
@@ -850,5 +856,66 @@ describe("AppState: unread dots, inline approvals, nav, routines, plugins", () =
       'Replying to You: "Image"\n\nAdjust lighting'
     );
     expect(formatPromptWithReply("Plain prompt", null)).toBe("Plain prompt");
+  });
+
+  it("enforces immutable Orchestrator Bot and cleans up deleted Bots with bounded tombstones", () => {
+    let state = createInitialAppState();
+    expect(state.coworkers[0].name).toBe(ORCHESTRATOR_BOT_NAME);
+
+    // Migrates legacy "Eigna" or missing orchestrator back to Orchestrator Bot.
+    const legacy = ensureOrchestratorBot({
+      ...state,
+      coworkers: [{ ...state.coworkers[0], name: "Eigna" }],
+    });
+    expect(legacy.coworkers[0].name).toBe(ORCHESTRATOR_BOT_NAME);
+
+    const restored = ensureOrchestratorBot({ ...state, coworkers: [] });
+    expect(restored.coworkers[0].id).toBe(ORCHESTRATOR_BOT_ID);
+    expect(restored.coworkers[0].name).toBe(ORCHESTRATOR_BOT_NAME);
+
+    // Refuses rename and delete on Orchestrator Bot.
+    const renameBlocked = updateCoworker(state, ORCHESTRATOR_BOT_ID, { name: "Custom" });
+    expect(renameBlocked.changed).toBe(false);
+    expect(renameBlocked.error).toContain("cannot be renamed");
+
+    const delBlocked = deleteCoworker(state, ORCHESTRATOR_BOT_ID);
+    expect(delBlocked.deleted).toBe(false);
+    expect(delBlocked.error).toContain("cannot be deleted");
+
+    // Non-orchestrator Bot can be renamed and deleted with full local cleanup.
+    const forged = createForgedCoworker(state, {
+      name: "Video maker",
+      role: "Video producer",
+      instructions: "Generate clips",
+      outfitId: "b04",
+      modelChoice: { kind: "eigna", modelId: "eigna-media-studio-video-v1" },
+    });
+    state = forged.nextState;
+    const botId = forged.coworker.id;
+    const renamed = updateCoworker(state, botId, { name: "Video Studio" });
+    expect(renamed.changed).toBe(true);
+    state = renamed.nextState;
+    expect(state.coworkers.find((c) => c.id === botId)?.name).toBe("Video Studio");
+
+    const groupRes = createBotGroup(state, "Studio Crew", [ORCHESTRATOR_BOT_ID, botId]);
+    state = groupRes.nextState;
+
+    const deleted = deleteCoworker(state, botId);
+    expect(deleted.deleted).toBe(true);
+    expect(deleted.nextState.coworkers.some((c) => c.id === botId)).toBe(false);
+    expect(deleted.nextState.conversations.some((c) => c.coworkerId === botId && !c.groupId)).toBe(
+      false
+    );
+    expect(deleted.nextState.groups[0].memberBotIds).toEqual([ORCHESTRATOR_BOT_ID]);
+    expect(deleted.nextState.deletedBotIds).toContain(botId);
+    expect(deleted.nextState.selectedCoworkerId).toBe(ORCHESTRATOR_BOT_ID);
+
+    // Tombstone list caps at 128 entries.
+    const bloated = ensureOrchestratorBot({
+      ...deleted.nextState,
+      deletedBotIds: Array.from({ length: 160 }, (_, i) => `cw-old-${i}`),
+    });
+    expect(bloated.deletedBotIds).toHaveLength(MAX_DELETED_BOT_TOMBSTONES);
+    expect(bloated.deletedBotIds[bloated.deletedBotIds.length - 1]).toBe("cw-old-159");
   });
 });

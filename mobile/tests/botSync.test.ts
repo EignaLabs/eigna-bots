@@ -24,6 +24,9 @@ import {
   createBotGroup,
   createForgedCoworker,
   createInitialAppState,
+  deleteCoworker,
+  ORCHESTRATOR_BOT_ID,
+  ORCHESTRATOR_BOT_NAME,
 } from "../src/lib/appState";
 
 function mockJsonResponse(status: number, body: unknown): Response {
@@ -504,5 +507,129 @@ describe("botSync EGS1 zero-knowledge encryption & cross-device parity", () => {
     );
     expect(outcome.pushed).toBe(true);
     expect(outcome.revision).toBe(1);
+  });
+
+  it("locks Orchestrator Bot name, reconciles cross-org video model pins, and prevents deleted Bot resurrection on sync merge", () => {
+    const baseState = createInitialAppState();
+    const stateWithActiveOrgModels = {
+      ...baseState,
+      models: [
+        {
+          id: "eigna-base",
+          name: "Eigna Base",
+          kind: "base",
+          status: "ready" as const,
+          version: "v1",
+          tier: "base" as const,
+          autoLearningUnits: 0,
+          autoLearningTarget: 100,
+          business: null,
+          variant: null,
+          packKind: null,
+          readiness: null,
+          missing: [],
+          servingState: null,
+          protocolUri: null,
+        },
+        {
+          id: "eigna-media-studio-video-v1",
+          name: "Media Studio Video",
+          kind: "media",
+          status: "ready" as const,
+          version: "v1",
+          tier: "company" as const,
+          business: "media",
+          variant: null,
+          packKind: "media",
+          readiness: null,
+          missing: [],
+          servingState: null,
+          protocolUri: null,
+          autoLearningUnits: 0,
+          autoLearningTarget: 100,
+        },
+      ],
+    };
+
+    const remoteSnap: BotSyncSnapshot = {
+      schemaVersion: BOT_SYNC_SCHEMA_V1,
+      exportedAtEpoch: 1700000100,
+      coworkers: [
+        {
+          id: ORCHESTRATOR_BOT_ID,
+          name: "Eigna",
+          role: "Default orchestrator",
+          status: "idle",
+          responsibilities: ["Runs tasks"],
+          ownerless: false,
+          outfit_id: "b01",
+          system_prompt: null,
+          model_id: null,
+          harness_id: null,
+          reasoning_effort: "medium",
+          speed_tier: "standard",
+          runtime_mode: "local_free",
+          cloud_vm_state: "local_only",
+          is_orchestrator: true,
+          pinned: true,
+        },
+        {
+          id: "cw-video-maker",
+          name: "Video maker",
+          role: "Video producer",
+          status: "idle",
+          responsibilities: ["Generates clips"],
+          ownerless: false,
+          outfit_id: "b04",
+          system_prompt: null,
+          model_id: "wl-31-video-v2.1",
+          harness_id: null,
+          reasoning_effort: "medium",
+          speed_tier: "standard",
+          runtime_mode: "eigna_cloud",
+          cloud_vm_state: "awake",
+          is_orchestrator: false,
+          pinned: true,
+        },
+      ],
+      groups: [],
+      coworkerEngineBindings: [
+        {
+          agentId: "cw-video-maker",
+          engineAccountId: EIGNA_ACCOUNT_ENGINE_ID,
+          modelOverride: "wl-31-video-v2.1",
+          reasoningEffort: "medium",
+          speedTier: "standard",
+        },
+      ],
+      conversations: [
+        {
+          id: "conv-video-1",
+          title: "Video clips",
+          coworkerId: "cw-video-maker",
+          preview: "Ready",
+          updatedAt: "Now",
+        },
+      ],
+      deletedBotIds: [ORCHESTRATOR_BOT_ID],
+      deletedGroupIds: [],
+    };
+
+    const merged = mergeSyncedSnapshotIntoAppState(stateWithActiveOrgModels, remoteSnap);
+    expect(
+      merged.nextState.coworkers.find((c) => c.id === ORCHESTRATOR_BOT_ID)?.name
+    ).toBe(ORCHESTRATOR_BOT_NAME);
+    expect(merged.nextState.deletedBotIds).not.toContain(ORCHESTRATOR_BOT_ID);
+    expect(
+      merged.nextState.coworkers.find((c) => c.id === "cw-video-maker")?.modelChoice
+    ).toEqual({ kind: "eigna", modelId: "eigna-media-studio-video-v1" });
+
+    // Deleting the Bot locally records tombstone and prevents resurrection on subsequent merge.
+    const afterDelete = deleteCoworker(merged.nextState, "cw-video-maker");
+    expect(afterDelete.deleted).toBe(true);
+    const reMerged = mergeSyncedSnapshotIntoAppState(afterDelete.nextState, remoteSnap);
+    expect(reMerged.nextState.coworkers.some((c) => c.id === "cw-video-maker")).toBe(false);
+    expect(reMerged.nextState.conversations.some((c) => c.id === "conv-video-1")).toBe(false);
+    expect(reMerged.nextState.deletedBotIds).toContain("cw-video-maker");
   });
 });

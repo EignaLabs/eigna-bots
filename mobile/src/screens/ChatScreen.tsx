@@ -925,7 +925,8 @@ export const ChatScreen: React.FC<ChatScreenProps> = ({
                 <Text style={[styles.introName, { color: theme.ink }]}>
                   {activeCw.name}
                 </Text>
-                {isOrchestrator ? (
+                {isOrchestrator &&
+                !activeCw.name.toLowerCase().includes("orchestrator") ? (
                   <View
                     style={[
                       styles.routingPill,

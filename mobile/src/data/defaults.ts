@@ -5,12 +5,12 @@ import type { ApprovalItem, ChatMessage, ConversationSummary, CoWorker, HarnessI
 export const DEFAULT_COWORKERS: readonly CoWorker[] = [
   {
     id: "cw-general",
-    name: "Eigna",
+    name: "Orchestrator Bot",
     role: "Default orchestrator · runs tasks, spawns specialist Bots and Groups",
     summary: "Runs tasks, spawns specialist Bots and Groups.",
     outfitId: "b01" as AvatarId,
     systemPrompt:
-      "You are Eigna, the default orchestrator Bot. Run tasks directly, or spawn specialist Bots and Groups when helpful.",
+      "You are Orchestrator Bot, the default orchestrator Bot. Run tasks directly, or spawn specialist Bots and Groups when helpful.",
     modelChoice: { kind: "eigna", modelId: "eigna-base" },
     reasoningEffort: "medium",
     runtimeMode: "local_free",

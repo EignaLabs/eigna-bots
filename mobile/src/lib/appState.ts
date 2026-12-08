@@ -1639,7 +1639,7 @@ export function createBotFromSpawnProposal(
   const caller = state.coworkers.find((c) => c.id === effectiveCallerId);
   if (caller && !caller.isOrchestrator) {
     const orchestratorName =
-      state.coworkers.find((c) => c.isOrchestrator)?.name ?? "Eigna";
+      state.coworkers.find((c) => c.isOrchestrator)?.name ?? ORCHESTRATOR_BOT_NAME;
     const refusal = `${caller.name} cannot spawn new Bots. Only ${orchestratorName} (Orchestrator) can create new Bots.`;
     return {
       nextState: {
@@ -1942,8 +1942,260 @@ export function setCoworkerHostDevice(
   });
 }
 
+export const ORCHESTRATOR_BOT_ID = "cw-general";
+export const ORCHESTRATOR_BOT_NAME = "Orchestrator Bot";
+export const MAX_DELETED_BOT_TOMBSTONES = 128;
+
+export function isImmutableOrchestratorBot(
+  cw: Pick<CoWorker, "id" | "isOrchestrator">
+): boolean {
+  return Boolean(cw.isOrchestrator) || cw.id === ORCHESTRATOR_BOT_ID;
+}
+
+export function capDeletedBotTombstones(ids: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const raw of ids) {
+    const id = raw.trim();
+    if (!id || id === ORCHESTRATOR_BOT_ID || seen.has(id)) continue;
+    seen.add(id);
+    cleaned.push(id);
+  }
+  if (cleaned.length > MAX_DELETED_BOT_TOMBSTONES) {
+    return cleaned.slice(cleaned.length - MAX_DELETED_BOT_TOMBSTONES);
+  }
+  return cleaned;
+}
+
 export function isOrchestratorBot(state: AppState, botId: string): boolean {
-  return Boolean(state.coworkers.find((c) => c.id === botId)?.isOrchestrator);
+  const cw = state.coworkers.find((c) => c.id === botId);
+  return cw ? isImmutableOrchestratorBot(cw) : botId === ORCHESTRATOR_BOT_ID;
+}
+
+export function ensureOrchestratorBot(state: AppState): AppState {
+  const canonical = DEFAULT_COWORKERS[0];
+  let found = false;
+  let changed = false;
+  const nextCoworkers = state.coworkers.map((cw) => {
+    if (!isImmutableOrchestratorBot(cw)) return cw;
+    found = true;
+    const needsPromptMigration =
+      cw.systemPrompt.startsWith("You are Eigna,") ||
+      cw.systemPrompt.startsWith("You are General Assistant");
+    if (
+      cw.name !== ORCHESTRATOR_BOT_NAME ||
+      !cw.isOrchestrator ||
+      cw.pinned === false ||
+      needsPromptMigration
+    ) {
+      changed = true;
+      return {
+        ...cw,
+        name: ORCHESTRATOR_BOT_NAME,
+        isOrchestrator: true,
+        pinned: true,
+        systemPrompt: needsPromptMigration ? canonical.systemPrompt : cw.systemPrompt,
+      };
+    }
+    return cw;
+  });
+  if (!found) {
+    changed = true;
+    nextCoworkers.unshift({ ...canonical });
+  }
+  const nextDeleted = capDeletedBotTombstones(state.deletedBotIds ?? []);
+  if (nextDeleted.length !== (state.deletedBotIds ?? []).length) {
+    changed = true;
+  }
+  if (!changed) return state;
+  return {
+    ...state,
+    coworkers: nextCoworkers,
+    deletedBotIds: nextDeleted,
+  };
+}
+
+export function updateCoworker(
+  state: AppState,
+  coworkerId: string,
+  patch: { name?: string; role?: string; systemPrompt?: string }
+): { nextState: AppState; changed: boolean; error: string | null } {
+  const target = state.coworkers.find((c) => c.id === coworkerId);
+  if (!target) {
+    return { nextState: state, changed: false, error: "Bot not found." };
+  }
+  const immutable = isImmutableOrchestratorBot(target);
+  let nextName = target.name;
+  if (patch.name !== undefined) {
+    if (immutable) {
+      nextName = ORCHESTRATOR_BOT_NAME;
+      if (patch.role === undefined && patch.systemPrompt === undefined) {
+        return {
+          nextState: ensureOrchestratorBot(state),
+          changed: false,
+          error: `${ORCHESTRATOR_BOT_NAME} cannot be renamed.`,
+        };
+      }
+    } else {
+      const clean = patch.name.trim().slice(0, 64);
+      if (!clean) {
+        return { nextState: state, changed: false, error: "Bot name cannot be empty." };
+      }
+      nextName = clean;
+    }
+  }
+  const nextRole =
+    patch.role !== undefined && patch.role.trim() ? patch.role.trim() : target.role;
+  const nextPrompt =
+    patch.systemPrompt !== undefined ? patch.systemPrompt : target.systemPrompt;
+  const changed =
+    nextName !== target.name ||
+    nextRole !== target.role ||
+    nextPrompt !== target.systemPrompt;
+  if (!changed) {
+    return { nextState: state, changed: false, error: null };
+  }
+  return {
+    nextState: {
+      ...state,
+      coworkers: state.coworkers.map((c) =>
+        c.id === coworkerId
+          ? { ...c, name: nextName, role: nextRole, systemPrompt: nextPrompt }
+          : c
+      ),
+    },
+    changed: true,
+    error: null,
+  };
+}
+
+export function deleteCoworker(
+  state: AppState,
+  coworkerId: string
+): { nextState: AppState; deleted: boolean; hadCloudVm: boolean; error: string | null } {
+  const target = state.coworkers.find((c) => c.id === coworkerId);
+  if (!target) {
+    return { nextState: state, deleted: false, hadCloudVm: false, error: null };
+  }
+  if (isImmutableOrchestratorBot(target)) {
+    return {
+      nextState: state,
+      deleted: false,
+      hadCloudVm: false,
+      error: `${ORCHESTRATOR_BOT_NAME} cannot be deleted.`,
+    };
+  }
+
+  const hadCloudVm =
+    target.runtimeMode === "eigna_cloud" ||
+    target.cloudVmState !== "local_only" ||
+    Boolean(state.cloudVmsByBotId[coworkerId]);
+
+  const nextCoworkers = state.coworkers.filter((c) => c.id !== coworkerId);
+  const removedConvIds = new Set(
+    state.conversations
+      .filter((c) => c.coworkerId === coworkerId && !c.groupId)
+      .map((c) => c.id)
+  );
+  const nextConversations = state.conversations.filter((c) => !removedConvIds.has(c.id));
+  const nextMessages: Record<string, ChatMessage[]> = {};
+  for (const [cid, list] of Object.entries(state.messagesByConversation)) {
+    if (!removedConvIds.has(cid)) {
+      nextMessages[cid] = list;
+    }
+  }
+  const nextGroups = state.groups.map((g) => ({
+    ...g,
+    memberBotIds: g.memberBotIds.filter((id) => id !== coworkerId),
+  }));
+  const nextCloudVmsByBotId = { ...state.cloudVmsByBotId };
+  delete nextCloudVmsByBotId[coworkerId];
+
+  const nextDeletedBotIds = capDeletedBotTombstones([
+    ...(state.deletedBotIds ?? []),
+    coworkerId,
+  ]);
+
+  let nextSelectedCoworkerId =
+    state.selectedCoworkerId === coworkerId
+      ? ORCHESTRATOR_BOT_ID
+      : state.selectedCoworkerId;
+  if (!nextCoworkers.some((c) => c.id === nextSelectedCoworkerId)) {
+    nextSelectedCoworkerId = ORCHESTRATOR_BOT_ID;
+  }
+
+  let nextSelectedConvId = state.selectedConversationId;
+  if (
+    removedConvIds.has(nextSelectedConvId) ||
+    !nextConversations.some((c) => c.id === nextSelectedConvId)
+  ) {
+    const existing = nextConversations.find(
+      (c) => c.coworkerId === nextSelectedCoworkerId && !c.groupId
+    );
+    if (existing) {
+      nextSelectedConvId = existing.id;
+    } else {
+      const freshId = `conv-${Date.now()}`;
+      nextConversations.unshift({
+        id: freshId,
+        title: "New conversation",
+        coworkerId: nextSelectedCoworkerId,
+        preview: "Ready when you are.",
+        updatedAt: "Now",
+        hasUnread: false,
+      });
+      nextMessages[freshId] = [];
+      nextSelectedConvId = freshId;
+    }
+  }
+
+  const savedCloudBots = nextCoworkers.filter(
+    (c) => c.runtimeMode === "eigna_cloud"
+  ).length;
+  const activeCloudVms = nextCoworkers.filter(
+    (c) => c.runtimeMode === "eigna_cloud" && c.cloudVmState === "awake"
+  ).length;
+  const localHostedIds = nextCoworkers
+    .filter((cw) => {
+      if (cw.runtimeMode !== "local_free") return false;
+      const pinned = (cw.hostDeviceId ?? "").trim();
+      return !pinned || pinned === state.currentDevice.deviceId;
+    })
+    .map((c) => c.id);
+  const nextCurrentDevice = {
+    ...state.currentDevice,
+    hostedBotIds: localHostedIds,
+  };
+  const nextWorkspaceDevices = mergeWorkspaceDevices(
+    nextCurrentDevice,
+    state.workspaceDevices.filter(
+      (d) => !d.isCurrentDevice && d.deviceId !== nextCurrentDevice.deviceId
+    )
+  );
+
+  const nextState = ensureOrchestratorBot({
+    ...state,
+    coworkers: nextCoworkers,
+    conversations: nextConversations,
+    messagesByConversation: nextMessages,
+    groups: nextGroups,
+    cloudVmsByBotId: nextCloudVmsByBotId,
+    deletedBotIds: nextDeletedBotIds,
+    selectedCoworkerId: nextSelectedCoworkerId,
+    selectedConversationId: nextSelectedConvId,
+    currentDevice: nextCurrentDevice,
+    workspaceDevices: nextWorkspaceDevices,
+    cloudQuota: {
+      ...state.cloudQuota,
+      savedCloudBots,
+      activeCloudVms,
+    },
+    statusBanner: hadCloudVm
+      ? `Deleted ${target.name} · cleaning up Cloud microVM…`
+      : `Deleted ${target.name}.`,
+  });
+
+  return { nextState, deleted: true, hadCloudVm, error: null };
 }
 
 export function toggleBotPin(state: AppState, botId: string): AppState {
@@ -2235,20 +2487,39 @@ export function pickReplacementEignaModel(
   }
   if (best) return best.id;
 
-  if (staleCaps.videoGen || staleCaps.videoEdit) {
+  const inferredCaps = parseEignaModelCapabilities(clean, staleKind ?? undefined);
+  const wantsVideo =
+    staleCaps.videoGen ||
+    staleCaps.videoEdit ||
+    inferredCaps.videoGen ||
+    inferredCaps.videoEdit;
+  const wantsImage = !wantsVideo && (staleCaps.imageGen || inferredCaps.imageGen);
+  const wantsDuplex = staleCaps.audioDuplexLive || inferredCaps.audioDuplexLive;
+
+  if (wantsVideo) {
     const vid = synced.find((m) => {
       const c = effectiveMobileModelCaps(m);
-      return c.videoGen || c.videoEdit;
+      const idL = m.id.toLowerCase();
+      return (
+        c.videoGen ||
+        c.videoEdit ||
+        m.kind.toLowerCase() === "media" ||
+        idL.includes("video") ||
+        idL.includes("media")
+      );
     });
     if (vid) return vid.id;
     const img = synced.find((m) => effectiveMobileModelCaps(m).imageGen);
     if (img) return img.id;
-  } else if (staleCaps.imageGen) {
-    const img = synced.find((m) => effectiveMobileModelCaps(m).imageGen);
+  } else if (wantsImage) {
+    const img = synced.find(
+      (m) =>
+        effectiveMobileModelCaps(m).imageGen || m.id.toLowerCase().includes("image")
+    );
     if (img) return img.id;
     const vid = synced.find((m) => effectiveMobileModelCaps(m).videoGen);
     if (vid) return vid.id;
-  } else if (staleCaps.audioDuplexLive) {
+  } else if (wantsDuplex) {
     const duplex = synced.find((m) => effectiveMobileModelCaps(m).audioDuplexLive);
     if (duplex) return duplex.id;
   }
@@ -2339,6 +2610,15 @@ export function applySyncedEignaModels(
       conversations: nextConversations,
     },
   };
+}
+
+export function reconcileStaleEignaModelPins(
+  state: AppState
+): { nextState: AppState; migratedCount: number } {
+  if (state.models.length === 0) {
+    return { nextState: state, migratedCount: 0 };
+  }
+  return applySyncedEignaModels(state, state.models);
 }
 
 /**

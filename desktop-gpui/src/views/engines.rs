@@ -1053,7 +1053,7 @@ mod tests {
         state.set_coworker_engine("cw-general", Some(created.id.clone()), None);
         assert_eq!(
             bound_coworkers_for_account(&state, &created.id),
-            vec!["Eigna".to_string()]
+            vec![crate::state::ORCHESTRATOR_BOT_NAME.to_string()]
         );
 
         assert!(disconnect_engine_account(&mut state, &created.id));

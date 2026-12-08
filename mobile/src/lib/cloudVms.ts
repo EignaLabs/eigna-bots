@@ -567,3 +567,26 @@ export async function deleteCloudVm(
   }
   return (await resp.json()) as DeleteCloudVmResult;
 }
+
+/**
+ * Destroys a Bot's isolated Cloud microVM via `DELETE /v1/cloud-vms/{botId}`, treating
+ * `404 not_found` as already-clean idempotent success (`null`).
+ */
+export async function deleteCloudVmIfExists(
+  gatewayUrl: string,
+  auth: CloudVmAuth,
+  botId: string,
+  fetchFn: typeof fetch = fetch
+): Promise<DeleteCloudVmResult | null> {
+  try {
+    return await deleteCloudVm(gatewayUrl, auth, botId, fetchFn);
+  } catch (err) {
+    if (
+      err instanceof CloudVmApiError &&
+      (err.status === 404 || err.code === "not_found")
+    ) {
+      return null;
+    }
+    throw err;
+  }
+}

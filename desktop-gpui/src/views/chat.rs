@@ -23,7 +23,7 @@ use crate::permissions::{open_target, reveal_path_in_file_manager};
 use crate::plugin_icons::plugin_icon_for;
 use crate::state::{
     ActiveMediaGeneration, AppState, AssetSkeletonKind, BotPanelTab, SettingsTab,
-    EIGNA_ACCOUNT_ENGINE_ID,
+    EIGNA_ACCOUNT_ENGINE_ID, ORCHESTRATOR_BOT_ID, ORCHESTRATOR_BOT_NAME,
 };
 use crate::theme::{
     harness_effort_palette_for_model, ui_mono_font_family, EignaBotsTheme, HarnessEffortPalette,
@@ -34,15 +34,194 @@ use crate::views::approvals::apply_approval_decision;
 use crate::views::bot_panel;
 use crate::views::shell::EignaBotsShell;
 use gpui::{
-    div, ease_out_quint, hsla, img, point, prelude::*, pulsating_between, px, relative, rgba, svg,
-    Animation, AnimationExt, AnyElement, BoxShadow, ClipboardItem, Context, ElementId, FontWeight,
-    Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Rgba, SharedString,
+    canvas, div, ease_out_quint, hsla, img, point, prelude::*, pulsating_between, px, relative,
+    rgba, svg, Animation, AnimationExt, AnyElement, Bounds, BoxShadow, ClipboardItem, Context,
+    ElementId, FontWeight, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, PathBuilder, Pixels, Point, Rgba, SharedString,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const CHAT_COLUMN_MAX_WIDTH: f32 = 960.0;
 pub const HOME_COLUMN_MAX_WIDTH: f32 = 760.0;
 pub const CHAT_USER_BUBBLE_MAX_WIDTH: f32 = 680.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageActionIcon {
+    Reply,
+    Copy,
+    Check,
+    Helpful,
+    Save,
+}
+
+struct ActionIconTooltip {
+    label: SharedString,
+    theme: EignaBotsTheme,
+}
+
+impl gpui::Render for ActionIconTooltip {
+    fn render(&mut self, _window: &mut gpui::Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py(px(3.0))
+            .rounded_md()
+            .bg(self.theme.raised)
+            .border_1()
+            .border_color(self.theme.line_strong)
+            .text_size(px(11.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(self.theme.ink)
+            .child(self.label.clone())
+    }
+}
+
+fn icon_pt(bounds: Bounds<Pixels>, nx: f32, ny: f32) -> Point<Pixels> {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    point(
+        bounds.left() + px(nx / 14.0 * w),
+        bounds.top() + px(ny / 14.0 * h),
+    )
+}
+
+fn build_thumbs_up_palm(bounds: Bounds<Pixels>, mut b: PathBuilder) -> PathBuilder {
+    b.move_to(icon_pt(bounds, 4.7, 6.2));
+    b.line_to(icon_pt(bounds, 6.8, 2.5));
+    b.curve_to(icon_pt(bounds, 8.0, 3.1), icon_pt(bounds, 7.8, 2.2));
+    b.line_to(icon_pt(bounds, 7.7, 5.5));
+    b.line_to(icon_pt(bounds, 10.6, 5.5));
+    b.curve_to(icon_pt(bounds, 11.7, 6.6), icon_pt(bounds, 11.8, 5.5));
+    b.line_to(icon_pt(bounds, 11.0, 10.4));
+    b.curve_to(icon_pt(bounds, 9.8, 11.6), icon_pt(bounds, 10.8, 11.6));
+    b.line_to(icon_pt(bounds, 4.7, 11.6));
+    b.close();
+    b
+}
+
+fn build_bookmark_ribbon(bounds: Bounds<Pixels>, mut b: PathBuilder) -> PathBuilder {
+    b.move_to(icon_pt(bounds, 4.5, 2.2));
+    b.line_to(icon_pt(bounds, 9.5, 2.2));
+    b.curve_to(icon_pt(bounds, 10.6, 3.3), icon_pt(bounds, 10.6, 2.2));
+    b.line_to(icon_pt(bounds, 10.6, 11.8));
+    b.line_to(icon_pt(bounds, 7.0, 9.2));
+    b.line_to(icon_pt(bounds, 3.4, 11.8));
+    b.line_to(icon_pt(bounds, 3.4, 3.3));
+    b.curve_to(icon_pt(bounds, 4.5, 2.2), icon_pt(bounds, 3.4, 2.2));
+    b.close();
+    b
+}
+
+/// Renders a crisp 14x14px minimalist vector icon using GPUI `canvas()` + `PathBuilder`.
+fn render_message_action_icon(icon: MessageActionIcon, color: Rgba, filled: bool) -> AnyElement {
+    canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds, _, window, _cx| {
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            if w <= 2.0 || h <= 2.0 {
+                return;
+            }
+            let stroke_w = px(1.35);
+            match icon {
+                MessageActionIcon::Reply => {
+                    let mut head = PathBuilder::stroke(stroke_w);
+                    head.move_to(icon_pt(bounds, 5.4, 3.0));
+                    head.line_to(icon_pt(bounds, 2.2, 5.8));
+                    head.line_to(icon_pt(bounds, 5.4, 8.6));
+                    if let Ok(path) = head.build() {
+                        window.paint_path(path, color);
+                    }
+                    let mut stem = PathBuilder::stroke(stroke_w);
+                    stem.move_to(icon_pt(bounds, 2.5, 5.8));
+                    stem.line_to(icon_pt(bounds, 8.0, 5.8));
+                    stem.curve_to(icon_pt(bounds, 11.6, 9.4), icon_pt(bounds, 11.6, 5.8));
+                    stem.line_to(icon_pt(bounds, 11.6, 11.0));
+                    if let Ok(path) = stem.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+                MessageActionIcon::Copy => {
+                    let mut front = PathBuilder::stroke(px(1.3));
+                    front.move_to(icon_pt(bounds, 6.6, 5.2));
+                    front.line_to(icon_pt(bounds, 10.4, 5.2));
+                    front.curve_to(icon_pt(bounds, 11.8, 6.6), icon_pt(bounds, 11.8, 5.2));
+                    front.line_to(icon_pt(bounds, 11.8, 10.4));
+                    front.curve_to(icon_pt(bounds, 10.4, 11.8), icon_pt(bounds, 11.8, 11.8));
+                    front.line_to(icon_pt(bounds, 6.6, 11.8));
+                    front.curve_to(icon_pt(bounds, 5.2, 10.4), icon_pt(bounds, 5.2, 11.8));
+                    front.line_to(icon_pt(bounds, 5.2, 6.6));
+                    front.curve_to(icon_pt(bounds, 6.6, 5.2), icon_pt(bounds, 5.2, 5.2));
+                    front.close();
+                    if let Ok(path) = front.build() {
+                        window.paint_path(path, color);
+                    }
+
+                    let mut back = PathBuilder::stroke(px(1.3));
+                    back.move_to(icon_pt(bounds, 8.8, 4.9));
+                    back.line_to(icon_pt(bounds, 8.8, 3.6));
+                    back.curve_to(icon_pt(bounds, 7.4, 2.2), icon_pt(bounds, 8.8, 2.2));
+                    back.line_to(icon_pt(bounds, 3.6, 2.2));
+                    back.curve_to(icon_pt(bounds, 2.2, 3.6), icon_pt(bounds, 2.2, 2.2));
+                    back.line_to(icon_pt(bounds, 2.2, 7.4));
+                    back.curve_to(icon_pt(bounds, 3.6, 8.8), icon_pt(bounds, 2.2, 8.8));
+                    back.line_to(icon_pt(bounds, 4.9, 8.8));
+                    if let Ok(path) = back.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+                MessageActionIcon::Check => {
+                    let mut chk = PathBuilder::stroke(px(1.55));
+                    chk.move_to(icon_pt(bounds, 2.6, 7.4));
+                    chk.line_to(icon_pt(bounds, 5.7, 10.4));
+                    chk.line_to(icon_pt(bounds, 11.4, 3.9));
+                    if let Ok(path) = chk.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+                MessageActionIcon::Helpful => {
+                    if filled {
+                        if let Ok(fill_path) =
+                            build_thumbs_up_palm(bounds, PathBuilder::fill()).build()
+                        {
+                            window.paint_path(fill_path, color);
+                        }
+                    }
+                    if let Ok(palm) =
+                        build_thumbs_up_palm(bounds, PathBuilder::stroke(px(1.3))).build()
+                    {
+                        window.paint_path(palm, color);
+                    }
+                    let mut cuff = PathBuilder::stroke(px(1.3));
+                    cuff.move_to(icon_pt(bounds, 4.7, 6.2));
+                    cuff.line_to(icon_pt(bounds, 2.8, 6.2));
+                    cuff.curve_to(icon_pt(bounds, 2.1, 6.9), icon_pt(bounds, 2.1, 6.2));
+                    cuff.line_to(icon_pt(bounds, 2.1, 10.9));
+                    cuff.curve_to(icon_pt(bounds, 2.8, 11.6), icon_pt(bounds, 2.1, 11.6));
+                    cuff.line_to(icon_pt(bounds, 4.7, 11.6));
+                    if let Ok(path) = cuff.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+                MessageActionIcon::Save => {
+                    if filled {
+                        if let Ok(fill_path) =
+                            build_bookmark_ribbon(bounds, PathBuilder::fill()).build()
+                        {
+                            window.paint_path(fill_path, color);
+                        }
+                    }
+                    if let Ok(outline) =
+                        build_bookmark_ribbon(bounds, PathBuilder::stroke(px(1.3))).build()
+                    {
+                        window.paint_path(outline, color);
+                    }
+                }
+            }
+        },
+    )
+    .size(px(14.0))
+    .into_any_element()
+}
 
 const EFFORT_RAIL_WIDTH: f32 = 310.0; // 336px popover - 24px padding - 2px border
 const EFFORT_RAIL_HEIGHT: f32 = 28.0;
@@ -3482,8 +3661,8 @@ pub fn render_chat(
             cw.outfit_id.as_deref(),
         ),
         None => (
-            "cw-general",
-            "Eigna",
+            ORCHESTRATOR_BOT_ID,
+            ORCHESTRATOR_BOT_NAME,
             "Default orchestrator · runs tasks, spawns specialist Bots and Groups",
             Some("b01"),
         ),
@@ -3719,62 +3898,96 @@ pub fn render_chat(
                             ),
                         ),
                     )
-                    // Subtle right-aligned Reply & Copy actions below the user bubble
-                    .child(
+                    // Subtle right-aligned vector icon Reply & Copy actions below the user bubble
+                    .child({
+                        let reply_tip_theme = *theme;
+                        let copy_tip_theme = *theme;
+                        let copy_tip_label = if user_is_copied { "Copied" } else { "Copy" };
+                        let copy_icon = if user_is_copied {
+                            MessageActionIcon::Check
+                        } else {
+                            MessageActionIcon::Copy
+                        };
+                        let copy_icon_color = if user_is_copied {
+                            theme.ok_ink
+                        } else {
+                            theme.muted
+                        };
                         div()
                             .w_full()
                             .flex()
                             .justify_end()
                             .items_center()
-                            .gap_2()
+                            .gap_1()
                             .pr_1()
-                            .text_xs()
                             .child(
                                 div()
                                     .id(SharedString::from(format!("msg-reply-{}", msg.id)))
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded_md()
+                                    .size(px(26.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
                                     .text_color(theme.muted)
                                     .hover(|s| s.bg(theme.sunk).text_color(theme.ink))
+                                    .tooltip(move |_window, cx| {
+                                        cx.new(|_| ActionIconTooltip {
+                                            label: SharedString::from("Reply"),
+                                            theme: reply_tip_theme,
+                                        })
+                                        .into()
+                                    })
                                     .on_click(cx.listener(move |this, _ev, window, cx| {
                                         this.state.set_pending_reply(user_reply_quote.clone());
                                         let composer = this.chat_composer.clone();
                                         composer.read(cx).focus(window);
                                         cx.notify();
                                     }))
-                                    .child("Reply"),
+                                    .child(render_message_action_icon(
+                                        MessageActionIcon::Reply,
+                                        theme.muted,
+                                        false,
+                                    )),
                             )
                             .when(user_has_copyable_text, |row| {
                                 row.child(
                                     div()
                                         .id(SharedString::from(format!("msg-copy-{}", msg.id)))
-                                        .px_2()
-                                        .py(px(2.0))
-                                        .rounded_md()
+                                        .size(px(26.0))
+                                        .rounded(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .cursor_pointer()
                                         .bg(if user_is_copied {
                                             theme.ok_bg
                                         } else {
                                             gpui::rgba(0x00000000)
                                         })
-                                        .text_color(if user_is_copied {
-                                            theme.ok_ink
-                                        } else {
-                                            theme.muted
-                                        })
+                                        .text_color(copy_icon_color)
                                         .hover(|s| s.bg(theme.sunk).text_color(theme.ink))
+                                        .tooltip(move |_window, cx| {
+                                            cx.new(|_| ActionIconTooltip {
+                                                label: SharedString::from(copy_tip_label),
+                                                theme: copy_tip_theme,
+                                            })
+                                            .into()
+                                        })
                                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 user_copy_text.clone(),
                                             ));
                                             this.mark_message_copied(user_msg_id_copy.clone(), cx);
                                         }))
-                                        .child(if user_is_copied { "✓ Copied" } else { "Copy" }),
+                                        .child(render_message_action_icon(
+                                            copy_icon,
+                                            copy_icon_color,
+                                            false,
+                                        )),
                                 )
-                            }),
-                    )
+                            })
+                    })
                     .when(!handoff_cards.is_empty(), |el| {
                         el.child(div().flex().flex_col().gap_2().children(handoff_cards))
                     })
@@ -4072,76 +4285,124 @@ pub fn render_chat(
                                 .children(file_chips),
                         )
                     })
-                    // Live wired action buttons: Reply, Copy (for text), Helpful, Save
-                    .child(
+                    // Live wired minimalist vector icon buttons: Reply, Copy, Helpful, Save
+                    .child({
+                        let is_saved = state.is_message_saved(&msg.id, &learn_cw_id, &learn_reply);
+                        let msg_id_save = msg.id.clone();
+                        let tip_theme = *theme;
+                        let copy_tip_label = if is_copied { "Copied" } else { "Copy" };
+                        let copy_icon = if is_copied {
+                            MessageActionIcon::Check
+                        } else {
+                            MessageActionIcon::Copy
+                        };
+                        let copy_icon_color = if is_copied { theme.ok_ink } else { theme.muted };
+                        let helpful_icon_color = if is_helpful {
+                            theme.info_ink
+                        } else {
+                            theme.muted
+                        };
+                        let save_icon_color = if is_saved {
+                            theme.info_ink
+                        } else {
+                            theme.muted
+                        };
+                        let save_tip_label = if is_saved { "Saved" } else { "Save" };
+
                         div()
                             .flex()
                             .items_center()
-                            .gap_3()
-                            .text_xs()
+                            .gap_1()
                             .child(
                                 div()
                                     .id(SharedString::from(format!("msg-reply-{}", msg.id)))
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded_md()
+                                    .size(px(26.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
                                     .text_color(theme.muted)
                                     .hover(|s| s.bg(theme.sunk).text_color(theme.ink))
+                                    .tooltip(move |_window, cx| {
+                                        cx.new(|_| ActionIconTooltip {
+                                            label: SharedString::from("Reply"),
+                                            theme: tip_theme,
+                                        })
+                                        .into()
+                                    })
                                     .on_click(cx.listener(move |this, _ev, window, cx| {
                                         this.state.set_pending_reply(bot_reply_quote.clone());
                                         let composer = this.chat_composer.clone();
                                         composer.read(cx).focus(window);
                                         cx.notify();
                                     }))
-                                    .child("Reply"),
+                                    .child(render_message_action_icon(
+                                        MessageActionIcon::Reply,
+                                        theme.muted,
+                                        false,
+                                    )),
                             )
                             .when(bot_has_copyable_text, |row| {
                                 row.child(
                                     div()
                                         .id(SharedString::from(format!("msg-copy-{}", msg.id)))
-                                        .px_2()
-                                        .py(px(2.0))
-                                        .rounded_md()
+                                        .size(px(26.0))
+                                        .rounded(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .cursor_pointer()
                                         .bg(if is_copied {
                                             theme.ok_bg
                                         } else {
                                             gpui::rgba(0x00000000)
                                         })
-                                        .text_color(if is_copied {
-                                            theme.ok_ink
-                                        } else {
-                                            theme.muted
-                                        })
+                                        .text_color(copy_icon_color)
                                         .hover(|s| s.bg(theme.sunk).text_color(theme.ink))
+                                        .tooltip(move |_window, cx| {
+                                            cx.new(|_| ActionIconTooltip {
+                                                label: SharedString::from(copy_tip_label),
+                                                theme: tip_theme,
+                                            })
+                                            .into()
+                                        })
                                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 copy_text.clone(),
                                             ));
                                             this.mark_message_copied(msg_id_copy.clone(), cx);
                                         }))
-                                        .child(if is_copied { "✓ Copied" } else { "Copy" }),
+                                        .child(render_message_action_icon(
+                                            copy_icon,
+                                            copy_icon_color,
+                                            false,
+                                        )),
                                 )
                             })
                             .child(
                                 div()
                                     .id(SharedString::from(format!("msg-helpful-{}", msg.id)))
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded_md()
+                                    .size(px(26.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
                                     .bg(if is_helpful {
-                                        theme.ok_bg
+                                        theme.info_bg
                                     } else {
                                         gpui::rgba(0x00000000)
                                     })
-                                    .text_color(if is_helpful {
-                                        theme.ok_ink
-                                    } else {
-                                        theme.muted
-                                    })
+                                    .text_color(helpful_icon_color)
                                     .hover(|s| s.bg(theme.sunk).text_color(theme.ink))
+                                    .tooltip(move |_window, cx| {
+                                        cx.new(|_| ActionIconTooltip {
+                                            label: SharedString::from("Helpful"),
+                                            theme: tip_theme,
+                                        })
+                                        .into()
+                                    })
                                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                                         let marked =
                                             this.state.toggle_helpful_message(&msg_id_helpful);
@@ -4153,28 +4414,51 @@ pub fn render_chat(
                                         });
                                         cx.notify();
                                     }))
-                                    .child(if is_helpful { "✓ Helpful" } else { "Helpful" }),
+                                    .child(render_message_action_icon(
+                                        MessageActionIcon::Helpful,
+                                        helpful_icon_color,
+                                        is_helpful,
+                                    )),
                             )
                             .child(
                                 div()
                                     .id(SharedString::from(format!("msg-learn-{}", msg.id)))
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded_md()
+                                    .size(px(26.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .cursor_pointer()
-                                    .text_color(theme.muted)
+                                    .bg(if is_saved {
+                                        theme.info_bg
+                                    } else {
+                                        gpui::rgba(0x00000000)
+                                    })
+                                    .text_color(save_icon_color)
                                     .hover(|s| s.bg(theme.sunk).text_color(theme.ink))
+                                    .tooltip(move |_window, cx| {
+                                        cx.new(|_| ActionIconTooltip {
+                                            label: SharedString::from(save_tip_label),
+                                            theme: tip_theme,
+                                        })
+                                        .into()
+                                    })
                                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                                         this.state.add_to_auto_learning(
                                             &learn_cw_id,
                                             prev_prompt.clone(),
                                             learn_reply.clone(),
                                         );
+                                        this.state.mark_message_saved(&msg_id_save);
                                         this.persist_state();
                                         this.state.status_banner = Some("Saved to Models.".into());
                                         cx.notify();
                                     }))
-                                    .child("Save"),
+                                    .child(render_message_action_icon(
+                                        MessageActionIcon::Save,
+                                        save_icon_color,
+                                        is_saved,
+                                    )),
                             )
                             .when_some(learning_obs, |row, obs| {
                                 let obs_id_useful = obs.id.clone();
@@ -4190,6 +4474,7 @@ pub fn render_chat(
                                         .px_2p5()
                                         .py(px(2.0))
                                         .rounded_full()
+                                        .text_xs()
                                         .cursor_pointer()
                                         .bg(if obs_accepted {
                                             theme.ok_bg
@@ -4232,6 +4517,7 @@ pub fn render_chat(
                                         .px_2()
                                         .py(px(2.0))
                                         .rounded_full()
+                                        .text_xs()
                                         .cursor_pointer()
                                         .bg(if obs_skipped {
                                             theme.sunk
@@ -4258,8 +4544,8 @@ pub fn render_chat(
                                             "Skip learning"
                                         }),
                                 )
-                            }),
-                    )
+                            })
+                    })
                     .into_any_element()
             }
         })
@@ -5451,8 +5737,7 @@ pub fn render_chat(
                     .on_click({
                         let id = cw_id.to_string();
                         cx.listener(move |this, _ev, _window, cx| {
-                            this.state.inspected_coworker_id = Some(id.clone());
-                            cx.notify();
+                            this.open_bot_inspector(id.clone(), cx);
                         })
                     })
                     .child(
@@ -5471,20 +5756,23 @@ pub fn render_chat(
                     .text_color(theme.ink)
                     .child(cw_name.to_string()),
             )
-            .when(active_is_orchestrator, |el| {
-                el.child(
-                    div()
-                        .flex_shrink_0()
-                        .px_2()
-                        .py(px(1.5))
-                        .rounded_full()
-                        .bg(theme.info_bg)
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.info_ink)
-                        .child("Orchestrator"),
-                )
-            })
+            .when(
+                active_is_orchestrator && !cw_name.to_ascii_lowercase().contains("orchestrator"),
+                |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_2()
+                            .py(px(1.5))
+                            .rounded_full()
+                            .bg(theme.info_bg)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.info_ink)
+                            .child("Orchestrator"),
+                    )
+                },
+            )
             .child(
                 div()
                     .id("chat-host-device-pill")
@@ -6018,8 +6306,7 @@ pub fn render_chat(
                                         .on_click({
                                             let id = cw_id.to_string();
                                             cx.listener(move |this, _ev, _window, cx| {
-                                                this.state.inspected_coworker_id = Some(id.clone());
-                                                cx.notify();
+                                                this.open_bot_inspector(id.clone(), cx);
                                             })
                                         })
                                         .child(
@@ -7741,10 +8028,17 @@ mod tests {
         assert!(state.pending_reply.is_none());
         assert!(select_conversation(&mut state, &other_conv));
 
-        // 4. Both User and Bot messages wire Reply + Copy controls in chat.rs.
+        // 4. Both User and Bot messages wire vector icon Reply + Copy + Helpful + Save controls in chat.rs.
         let chat_src = include_str!("chat.rs");
         assert!(chat_src.matches("\"msg-reply-{}\"").count() >= 2);
         assert!(chat_src.matches("\"msg-copy-{}\"").count() >= 2);
+        assert!(chat_src.contains("MessageActionIcon::Reply"));
+        assert!(chat_src.contains("MessageActionIcon::Copy"));
+        assert!(chat_src.contains("MessageActionIcon::Check"));
+        assert!(chat_src.contains("MessageActionIcon::Helpful"));
+        assert!(chat_src.contains("MessageActionIcon::Save"));
+        assert!(!chat_src.contains(".child(\"Reply\")"));
+        assert!(!chat_src.contains(".child(\"Save\")"));
     }
 
     #[test]
