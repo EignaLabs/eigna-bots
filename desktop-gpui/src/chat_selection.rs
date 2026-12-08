@@ -232,13 +232,278 @@ pub fn plain_markdown_text(raw: &str) -> ParsedMarkdownText {
     }
 }
 
+/// Column alignment parsed from a GFM Markdown table separator row (`:---`, `:---:`, `---:`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableColumnAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// Parsed contiguous GitHub-Flavored Markdown table (`| Header | ... |` + `| :--- | ... |` + rows).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownTable {
+    pub headers: Vec<String>,
+    pub alignments: Vec<TableColumnAlign>,
+    pub rows: Vec<Vec<String>>,
+}
+
+/// Top-level block inside an assistant chat message (inline Markdown text or structured table).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkdownBlock {
+    Text(String),
+    Table(MarkdownTable),
+}
+
+fn split_markdown_table_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let mut inner = trimmed;
+    if let Some(rest) = inner.strip_prefix('|') {
+        inner = rest;
+    }
+    if inner.ends_with('|') && !inner.ends_with("\\|") {
+        inner = &inner[..inner.len() - 1];
+    }
+
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            chars.next();
+            current.push('|');
+        } else if ch == '|' {
+            cells.push(current.trim().to_string());
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    cells.push(current.trim().to_string());
+    cells
+}
+
+fn parse_table_separator_row(line: &str) -> Option<Vec<TableColumnAlign>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') || !trimmed.contains('-') {
+        return None;
+    }
+    let cells = split_markdown_table_row(trimmed);
+    if cells.is_empty() {
+        return None;
+    }
+    let mut alignments = Vec::with_capacity(cells.len());
+    let mut saw_multi_dash = false;
+    for cell in &cells {
+        if cell.is_empty() {
+            return None;
+        }
+        let left_colon = cell.starts_with(':');
+        let right_colon = cell.ends_with(':');
+        let core = cell.trim_start_matches(':').trim_end_matches(':');
+        if core.is_empty() || !core.bytes().all(|b| b == b'-') {
+            return None;
+        }
+        if core.len() >= 2 {
+            saw_multi_dash = true;
+        }
+        let align = match (left_colon, right_colon) {
+            (true, true) => TableColumnAlign::Center,
+            (false, true) => TableColumnAlign::Right,
+            _ => TableColumnAlign::Left,
+        };
+        alignments.push(align);
+    }
+    if cells.len() == 1 && !saw_multi_dash {
+        return None;
+    }
+    Some(alignments)
+}
+
+fn looks_like_table_header_row(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let cells = split_markdown_table_row(trimmed);
+    let has_outer_pipes = trimmed.starts_with('|') && trimmed.ends_with('|');
+    if cells.len() >= 2 || (has_outer_pipes && !cells.is_empty()) {
+        Some(cells)
+    } else {
+        None
+    }
+}
+
+fn normalize_table_cells(mut cells: Vec<String>, col_count: usize) -> Vec<String> {
+    if cells.len() < col_count {
+        cells.resize(col_count, String::new());
+    } else if cells.len() > col_count {
+        let tail = cells.split_off(col_count);
+        if let Some(last) = cells.last_mut() {
+            for extra in tail {
+                if !extra.is_empty() {
+                    if !last.is_empty() {
+                        last.push_str(" | ");
+                    }
+                    last.push_str(&extra);
+                }
+            }
+        }
+    }
+    cells
+}
+
+/// Splits raw assistant Markdown into contiguous text segments and GFM Markdown tables while
+/// ignoring pipe syntax inside fenced code blocks (`` ``` ``).
+pub fn parse_markdown_blocks(raw: &str) -> Vec<MarkdownBlock> {
+    if !raw.contains('|') {
+        return vec![MarkdownBlock::Text(raw.to_string())];
+    }
+    let lines: Vec<&str> = raw.split('\n').collect();
+    let mut blocks: Vec<MarkdownBlock> = Vec::new();
+    let mut text_lines: Vec<&str> = Vec::new();
+    let mut in_code_fence = false;
+    let mut saw_table = false;
+    let mut i = 0usize;
+
+    let flush_text = |text_lines: &mut Vec<&str>, blocks: &mut Vec<MarkdownBlock>| {
+        while text_lines.first().is_some_and(|l| l.trim().is_empty()) {
+            text_lines.remove(0);
+        }
+        while text_lines.last().is_some_and(|l| l.trim().is_empty()) {
+            text_lines.pop();
+        }
+        if !text_lines.is_empty() {
+            blocks.push(MarkdownBlock::Text(text_lines.join("\n")));
+            text_lines.clear();
+        }
+    };
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            text_lines.push(line);
+            i += 1;
+            continue;
+        }
+
+        if !in_code_fence && i + 1 < lines.len() {
+            if let (Some(header_cells), Some(mut alignments)) = (
+                looks_like_table_header_row(line),
+                parse_table_separator_row(lines[i + 1]),
+            ) {
+                let col_count = header_cells.len().max(alignments.len());
+                if col_count >= 2 || (header_cells.len() == alignments.len() && col_count >= 1) {
+                    flush_text(&mut text_lines, &mut blocks);
+                    saw_table = true;
+                    let headers = normalize_table_cells(header_cells, col_count);
+                    alignments.resize(col_count, TableColumnAlign::Left);
+
+                    let mut rows = Vec::new();
+                    let mut j = i + 2;
+                    while j < lines.len() {
+                        let row_line = lines[j];
+                        let row_trimmed = row_line.trim();
+                        if row_trimmed.is_empty()
+                            || !row_trimmed.contains('|')
+                            || row_trimmed.starts_with("```")
+                            || parse_table_separator_row(row_trimmed).is_some()
+                        {
+                            break;
+                        }
+                        rows.push(normalize_table_cells(
+                            split_markdown_table_row(row_line),
+                            col_count,
+                        ));
+                        j += 1;
+                    }
+
+                    blocks.push(MarkdownBlock::Table(MarkdownTable {
+                        headers,
+                        alignments,
+                        rows,
+                    }));
+                    i = j;
+                    continue;
+                }
+            }
+        }
+
+        text_lines.push(line);
+        i += 1;
+    }
+
+    if !saw_table {
+        return vec![MarkdownBlock::Text(raw.to_string())];
+    }
+    flush_text(&mut text_lines, &mut blocks);
+    blocks
+}
+
+/// Computes normalized column width weights summing to `1.0` based on visible header and cell text
+/// lengths so compact columns (`Case ID`, `Priority`) stay snug while narrative columns get room.
+pub fn markdown_table_column_weights(table: &MarkdownTable) -> Vec<f32> {
+    let cols = table.headers.len();
+    if cols == 0 {
+        return Vec::new();
+    }
+    let mut raw_weights = vec![6.0_f32; cols];
+    for (idx, h) in table.headers.iter().enumerate() {
+        let len = parse_inline_markdown(h).display_text.chars().count() as f32;
+        raw_weights[idx] = raw_weights[idx].max(len.clamp(6.0, 28.0));
+    }
+    for row in &table.rows {
+        for (idx, cell) in row.iter().take(cols).enumerate() {
+            let len = parse_inline_markdown(cell).display_text.chars().count() as f32;
+            raw_weights[idx] = raw_weights[idx].max(len.clamp(6.0, 34.0));
+        }
+    }
+    let total: f32 = raw_weights.iter().sum::<f32>().max(1.0);
+    raw_weights.into_iter().map(|w| w / total).collect()
+}
+
+/// Formats a parsed [`MarkdownTable`] into clean tab-separated plain text for copy/selection.
+pub fn markdown_table_plain_text(table: &MarkdownTable) -> String {
+    let mut out_lines = Vec::with_capacity(table.rows.len() + 1);
+    let header_line = table
+        .headers
+        .iter()
+        .map(|c| parse_inline_markdown(c).display_text)
+        .collect::<Vec<_>>()
+        .join("\t");
+    out_lines.push(header_line);
+    for row in &table.rows {
+        let line = row
+            .iter()
+            .map(|c| parse_inline_markdown(c).display_text)
+            .collect::<Vec<_>>()
+            .join("\t");
+        out_lines.push(line);
+    }
+    out_lines.join("\n")
+}
+
 /// Returns the visible display text rendered for a message (`parse_markdown = true` for Bot turns).
 pub fn message_display_text(raw: &str, parse_markdown: bool) -> String {
-    if parse_markdown {
-        parse_inline_markdown(raw).display_text
-    } else {
-        raw.to_string()
+    if !parse_markdown {
+        return raw.to_string();
     }
+    let blocks = parse_markdown_blocks(raw);
+    if blocks.len() == 1 {
+        if let MarkdownBlock::Text(text) = &blocks[0] {
+            return parse_inline_markdown(text).display_text;
+        }
+    }
+    blocks
+        .into_iter()
+        .map(|block| match block {
+            MarkdownBlock::Text(text) => parse_inline_markdown(&text).display_text,
+            MarkdownBlock::Table(table) => markdown_table_plain_text(&table),
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 /// Character position inside a conversation's message list.
@@ -478,10 +743,11 @@ pub fn select_all_conversation_bounds(
     ))
 }
 
-/// Cached GPUI shaped line geometry for one rendered chat message body.
+/// Cached GPUI shaped line geometry for one rendered chat message body (or block segment).
 #[derive(Clone)]
 pub struct MessageTextLayoutEntry {
     pub msg_idx: usize,
+    pub char_offset_base: usize,
     pub display_text: String,
     pub lines: Vec<WrappedLine>,
     pub line_height: Pixels,
@@ -544,7 +810,8 @@ pub fn hit_test_chat_text_position(
             let byte_off = entry.byte_offset_for_window_position(window_position);
             return Some(ChatTextPos {
                 msg_idx: entry.msg_idx,
-                char_offset: byte_offset_to_char_offset(&entry.display_text, byte_off),
+                char_offset: entry.char_offset_base
+                    + byte_offset_to_char_offset(&entry.display_text, byte_off),
             });
         }
     }
@@ -559,13 +826,14 @@ pub fn hit_test_chat_text_position(
         f32::from(a.bounds.top())
             .total_cmp(&f32::from(b.bounds.top()))
             .then_with(|| a.msg_idx.cmp(&b.msg_idx))
+            .then_with(|| a.char_offset_base.cmp(&b.char_offset_base))
     });
 
     if let Some(first) = ordered.first() {
         if window_position.y < first.bounds.top() {
             return Some(ChatTextPos {
                 msg_idx: first.msg_idx,
-                char_offset: 0,
+                char_offset: first.char_offset_base,
             });
         }
     }
@@ -582,7 +850,8 @@ pub fn hit_test_chat_text_position(
             };
             return Some(ChatTextPos {
                 msg_idx: entry.msg_idx,
-                char_offset: byte_offset_to_char_offset(&entry.display_text, byte_off),
+                char_offset: entry.char_offset_base
+                    + byte_offset_to_char_offset(&entry.display_text, byte_off),
             });
         }
 
@@ -594,12 +863,12 @@ pub fn hit_test_chat_text_position(
                 return if dist_prev <= dist_next {
                     Some(ChatTextPos {
                         msg_idx: entry.msg_idx,
-                        char_offset: entry.char_len(),
+                        char_offset: entry.char_offset_base + entry.char_len(),
                     })
                 } else {
                     Some(ChatTextPos {
                         msg_idx: next.msg_idx,
-                        char_offset: 0,
+                        char_offset: next.char_offset_base,
                     })
                 };
             }
@@ -608,7 +877,7 @@ pub fn hit_test_chat_text_position(
 
     ordered.last().map(|last| ChatTextPos {
         msg_idx: last.msg_idx,
-        char_offset: last.char_len(),
+        char_offset: last.char_offset_base + last.char_len(),
     })
 }
 
@@ -753,11 +1022,28 @@ pub fn should_reshape_for_bounds(
     }
 }
 
+/// Combines Taffy's probed `container_width` with an optional explicit `max_wrap_width` cap so
+/// shrink-to-fit user bubbles NEVER measure an unwrapped single line on `MaxContent` probes and
+/// always commit the exact multi-line height on pass 1 (preserving `py_3` bottom padding).
+pub fn effective_wrap_width(
+    container_width: Option<Pixels>,
+    max_wrap_width: Option<Pixels>,
+) -> Option<Pixels> {
+    match (container_width, max_wrap_width) {
+        (Some(cw), Some(mw)) => Some(cw.min(mw)),
+        (Some(cw), None) => Some(cw),
+        (None, Some(mw)) => Some(mw),
+        (None, None) => None,
+    }
+}
+
 /// Custom GPUI text element rendering selectable, wrappable chat message text with inline Markdown.
 pub struct SelectableMessageText {
     msg_idx: usize,
+    char_offset_base: usize,
     parsed: ParsedMarkdownText,
     shrink_to_fit: bool,
+    max_wrap_width: Option<Pixels>,
     selection_bytes: Option<Range<usize>>,
     text_color: Hsla,
     code_color: Hsla,
@@ -792,8 +1078,10 @@ impl SelectableMessageText {
         });
         Self {
             msg_idx,
+            char_offset_base: 0,
             parsed,
             shrink_to_fit,
+            max_wrap_width: None,
             selection_bytes,
             text_color,
             code_color,
@@ -801,6 +1089,19 @@ impl SelectableMessageText {
             selection_bg,
             layout_registry,
         }
+    }
+
+    /// Caps wrap measurement even when Taffy probes with `AvailableSpace::MaxContent`.
+    pub fn with_max_wrap_width(mut self, width: Pixels) -> Self {
+        self.max_wrap_width = Some(width.max(px(16.0)));
+        self
+    }
+
+    /// Offsets hit-test character indices when a single message spans multiple text blocks
+    /// (for example prose above and below a rendered Markdown table).
+    pub fn with_char_offset_base(mut self, base: usize) -> Self {
+        self.char_offset_base = base;
+        self
     }
 }
 
@@ -856,6 +1157,7 @@ impl Element for SelectableMessageText {
             self.selection_bg,
         );
         let shrink_to_fit = self.shrink_to_fit;
+        let max_wrap_width = self.max_wrap_width;
         let slot: Rc<RefCell<Option<SelectableTextLayout>>> = Rc::new(RefCell::new(None));
         let slot_for_measure = slot.clone();
 
@@ -881,9 +1183,10 @@ impl Element for SelectableMessageText {
                     WrapProbeMode::Definite(w) => Some(w),
                     WrapProbeMode::MaxContent | WrapProbeMode::MinContent => None,
                 };
-                // Subtract 1px safety epsilon from wrap_width so glyph rounding never triggers
+                let effective_width = effective_wrap_width(container_width, max_wrap_width);
+                // Subtract 2px safety epsilon from wrap_width so glyph rounding never triggers
                 // an extra wrap at paint time that mismatches Taffy's committed height.
-                let wrap_width = container_width.map(|w| (w - px(1.0)).max(px(16.0)));
+                let wrap_width = effective_width.map(|w| (w - px(2.0)).max(px(16.0)));
 
                 let lines = window
                     .text_system()
@@ -907,11 +1210,11 @@ impl Element for SelectableMessageText {
                     px(0.0)
                 };
                 let measured_width = if shrink_to_fit {
-                    container_width
+                    effective_width
                         .map(|cw| natural_w.min(cw.floor().max(px(16.0))))
                         .unwrap_or(natural_w)
                 } else {
-                    container_width.unwrap_or(natural_w)
+                    effective_width.unwrap_or(natural_w)
                 };
 
                 // Only commit Definite (or first) layouts into the slot so a later MaxContent probe
@@ -985,7 +1288,7 @@ impl Element for SelectableMessageText {
                 self.code_bg,
                 self.selection_bg,
             );
-            let target_wrap = Some((bounds.size.width - px(1.0)).max(px(16.0)));
+            let target_wrap = Some((bounds.size.width - px(2.0)).max(px(16.0)));
             if let Ok(lines) = window.text_system().shape_text(
                 SharedString::from(self.parsed.display_text.clone()),
                 font_size,
@@ -1011,6 +1314,7 @@ impl Element for SelectableMessageText {
             .borrow_mut()
             .push(MessageTextLayoutEntry {
                 msg_idx: self.msg_idx,
+                char_offset_base: self.char_offset_base,
                 display_text: self.parsed.display_text.clone(),
                 lines: layout.lines.clone(),
                 line_height: layout.line_height,
@@ -1240,5 +1544,100 @@ mod tests {
             px(240.0),
             px(242.0)
         ));
+    }
+
+    #[test]
+    fn effective_wrap_width_caps_max_content_probes_to_bubble_inner_width() {
+        // On maximized screens Taffy probes shrink-to-fit bubbles with MaxContent (`None`).
+        // Honoring `max_wrap_width` guarantees exact multi-line height on pass 1!
+        assert_eq!(effective_wrap_width(None, Some(px(386.0))), Some(px(386.0)));
+        assert_eq!(
+            effective_wrap_width(Some(px(640.0)), Some(px(386.0))),
+            Some(px(386.0))
+        );
+        assert_eq!(
+            effective_wrap_width(Some(px(280.0)), Some(px(386.0))),
+            Some(px(280.0))
+        );
+        assert_eq!(effective_wrap_width(Some(px(500.0)), None), Some(px(500.0)));
+        assert_eq!(effective_wrap_width(None, None), None);
+    }
+
+    #[test]
+    fn markdown_blocks_parse_recorded_pathology_worklist_table_and_preserve_surrounding_prose() {
+        let recorded = "\
+### Pathology Triage Summary
+
+| Slide ID | Tissue Class | Probability | QC Status | Pathologist Action |
+| :--- | :--- | :---: | :---: | ---: |
+| **WSI-2041** | Invasive ductal carcinoma | `94.2%` | Passed | Priority 40x review |
+| **WSI-2042** | Benign stroma | `88.7%` | Passed | Standard queue |
+| **WSI-2043** | Necrotic focus | `71.4%` | Focal blur | Rescan ROI #2 |
+
+Confirm margin clearance on `WSI-2041` before sign-out.
+
+```text
+| raw | pipe | inside fence |
+| :--- | :--- | :--- |
+| stay | literal | text |
+```";
+
+        let blocks = parse_markdown_blocks(recorded);
+        assert_eq!(blocks.len(), 3);
+        match &blocks[0] {
+            MarkdownBlock::Text(t) => assert_eq!(t, "### Pathology Triage Summary"),
+            other => panic!("expected intro Text block, got {other:?}"),
+        }
+        match &blocks[1] {
+            MarkdownBlock::Table(table) => {
+                assert_eq!(
+                    table.headers,
+                    vec![
+                        "Slide ID",
+                        "Tissue Class",
+                        "Probability",
+                        "QC Status",
+                        "Pathologist Action"
+                    ]
+                );
+                assert_eq!(
+                    table.alignments,
+                    vec![
+                        TableColumnAlign::Left,
+                        TableColumnAlign::Left,
+                        TableColumnAlign::Center,
+                        TableColumnAlign::Center,
+                        TableColumnAlign::Right
+                    ]
+                );
+                assert_eq!(table.rows.len(), 3);
+                assert_eq!(table.rows[0][0], "**WSI-2041**");
+                assert_eq!(table.rows[0][2], "`94.2%`");
+                assert_eq!(table.rows[2][4], "Rescan ROI #2");
+
+                let weights = markdown_table_column_weights(table);
+                assert_eq!(weights.len(), 5);
+                let sum: f32 = weights.iter().sum();
+                assert!((sum - 1.0).abs() < 1e-4);
+                // Tissue Class column gets more space than compact Probability column.
+                assert!(weights[1] > weights[2]);
+            }
+            other => panic!("expected Table block, got {other:?}"),
+        }
+        match &blocks[2] {
+            MarkdownBlock::Text(t) => {
+                assert!(t.contains("Confirm margin clearance"));
+                assert!(t.contains("| raw | pipe | inside fence |"));
+            }
+            other => panic!("expected outro Text block, got {other:?}"),
+        }
+
+        let flat = message_display_text(recorded, true);
+        assert!(flat.contains("Pathology Triage Summary"));
+        assert!(flat.contains("WSI-2041\tInvasive ductal carcinoma\t94.2%"));
+        assert!(flat.contains("Confirm margin clearance"));
+        // The real table's separator row was stripped while the fenced code block stayed literal.
+        assert!(!flat.contains("| :--- | :--- | :---: | :---: | ---: |"));
+        assert!(flat.contains("| stay | literal | text |"));
     }
 }

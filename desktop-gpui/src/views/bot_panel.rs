@@ -1098,28 +1098,11 @@ pub fn render_bot_right_panel(
             })
             .collect();
 
-        let host_desc = if is_cloud {
-            if cloud_awake {
-                format!(
-                    "Isolated microVM running in Eigna Cloud ({cloud_region}). Auto-pauses to $0/sec when idle."
-                )
-            } else {
-                "Isolated microVM in Eigna Cloud · Asleep ($0/sec). Wakes on demand and pauses when idle."
-                    .to_string()
-            }
-        } else if is_cybersecurity {
-            format!(
-                "Runs on {}, in its own workspace. Cybersecurity models stay local or on a dedicated GPU.",
-                placement.label
-            )
-        } else {
-            format!("Runs on {}, in its own workspace.", placement.label)
-        };
         let header_place_label = if is_cloud {
             if cloud_awake {
-                format!("Cloud VM · {cloud_region} · running")
+                format!("Eigna Cloud · {cloud_region} · running")
             } else {
-                "Cloud VM · asleep ($0/sec)".to_string()
+                "Eigna Cloud · asleep ($0/sec)".to_string()
             }
         } else {
             placement.label.clone()
@@ -1131,6 +1114,39 @@ pub fn render_bot_right_panel(
         };
         let upgrade_note = state.cloud_upgrade_notice.clone();
 
+        let active_voice = active_cw
+            .map(CoWorker::effective_voice_id)
+            .unwrap_or(crate::bot_voice::DEFAULT_BOT_VOICE_ID);
+        let active_voice_label =
+            crate::bot_voice::voice_display_name(Some(active_voice), &state.available_voices);
+        let inherit_host = active_cw.map(|c| c.inherit_host_skills).unwrap_or(true);
+        let bound_harness_kind = state
+            .coworker_engine_bindings
+            .iter()
+            .find(|b| b.agent_id == cw_id)
+            .and_then(|b| b.engine_account_id.as_deref())
+            .and_then(|aid| state.engine_accounts.iter().find(|a| a.id == aid))
+            .map(|acc| acc.kind);
+        let cap_snap = crate::bot_skills::ensure_bot_capability_dirs_for_bot(&cw_id)
+            .ok()
+            .map(|dirs| {
+                crate::bot_skills::discover_bot_capabilities(
+                    &dirs.workspace_dir,
+                    bound_harness_kind,
+                    inherit_host,
+                )
+            })
+            .unwrap_or_default();
+        let bot_skill_count = cap_snap.bot_owned_count();
+        let inherited_count = cap_snap.inherited_count();
+        let total_skills = bot_skill_count + inherited_count;
+        let details_summary = if total_skills == 1 {
+            format!("{active_voice_label} · 1 skill")
+        } else {
+            format!("{active_voice_label} · {total_skills} skills")
+        };
+        let details_open = state.bot_panel_details_open;
+
         let cw_id_edit_btn = cw_id.clone();
         div()
             .p_3()
@@ -1140,17 +1156,14 @@ pub fn render_bot_right_panel(
             .border_color(theme.line)
             .flex()
             .flex_col()
-            .gap_2p5()
-            // Bot identity row with quick Edit Bot Name & Icon button
+            .gap_2()
+            // Compact Bot identity row: Avatar + Name + single-line status + Edit pill
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .pb_2()
-                    .border_b_1()
-                    .border_color(theme.hairline_subtle)
                     .child(
                         div()
                             .flex_1()
@@ -1160,7 +1173,7 @@ pub fn render_bot_right_panel(
                             .gap_2()
                             .child(
                                 div()
-                                    .size(px(26.0))
+                                    .size(px(28.0))
                                     .flex_shrink_0()
                                     .rounded_full()
                                     .overflow_hidden()
@@ -1175,11 +1188,40 @@ pub fn render_bot_right_panel(
                             )
                             .child(
                                 div()
-                                    .truncate()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.ink)
-                                    .child(cw_name.clone()),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.ink)
+                                            .child(cw_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .min_w_0()
+                                            .child(div().size(px(5.5)).flex_shrink_0().rounded_full().bg(
+                                                if header_place_online {
+                                                    theme.ok_ink
+                                                } else {
+                                                    theme.muted
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.soft)
+                                                    .child(header_place_label),
+                                            ),
+                                    ),
                             ),
                     )
                     .child(
@@ -1210,51 +1252,6 @@ pub fn render_bot_right_panel(
                                     .text_color(theme.soft),
                             )
                             .child("Edit"),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme.ink)
-                                    .child("Devices"),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.soft)
-                                    .child(div().size(px(6.0)).rounded_full().bg(
-                                        if header_place_online {
-                                            theme.ok_ink
-                                        } else {
-                                            theme.muted
-                                        },
-                                    ))
-                                    .child(header_place_label),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .line_height(px(15.0))
-                            .text_color(theme.muted)
-                            .child(host_desc),
                     ),
             )
             // Segmented switch: This computer · Free vs Eigna Cloud · Isolated VM
@@ -1355,15 +1352,17 @@ pub fn render_bot_right_panel(
                             .child("Eigna Cloud · Isolated VM"),
                     ),
             )
-            // Devices selector chips
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_1p5()
-                    .children(device_chips),
-            )
+            // Local host device chips (shown ONLY when running locally; hidden on Eigna Cloud)
+            .when(is_local && !device_chips.is_empty(), |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .children(device_chips),
+                )
+            })
             .when_some(upgrade_note, |el, note| {
                 el.child(
                     div()
@@ -1407,76 +1406,100 @@ pub fn render_bot_right_panel(
                         ),
                 )
             })
-            // Bot Voice selector (Aria, Atlas, + org cloned voices with Preview & + Clone voice)
-            .child({
-                let active_voice = active_cw
-                    .map(CoWorker::effective_voice_id)
-                    .unwrap_or(crate::bot_voice::DEFAULT_BOT_VOICE_ID);
+            // Compact collapsible summary toggle row (collapsed by default to maximize workspace space)
+            .child(
                 div()
-                    .pt_2()
+                    .pt_1p5()
                     .border_t_1()
                     .border_color(theme.hairline_subtle)
-                    .child(crate::views::forge::render_voice_picker_row(
-                        crate::views::forge::VoicePickerTarget::BotPanel(cw_id.clone()),
-                        active_voice,
-                        &state.available_voices,
-                        state.voice_previewing_id.as_deref(),
-                        theme,
-                        cx,
-                    ))
-            })
-            // Bot Skills & Commands section (counts, Inherit toggle, + New skill / + New command, Open folder)
-            .child({
-                let inherit_host = active_cw.map(|c| c.inherit_host_skills).unwrap_or(true);
-                let bound_harness_kind = state
-                    .coworker_engine_bindings
-                    .iter()
-                    .find(|b| b.agent_id == cw_id)
-                    .and_then(|b| b.engine_account_id.as_deref())
-                    .and_then(|aid| state.engine_accounts.iter().find(|a| a.id == aid))
-                    .map(|acc| acc.kind);
-                let cap_snap = crate::bot_skills::ensure_bot_capability_dirs_for_bot(&cw_id)
-                    .ok()
-                    .map(|dirs| {
-                        crate::bot_skills::discover_bot_capabilities(
-                            &dirs.workspace_dir,
-                            bound_harness_kind,
-                            inherit_host,
-                        )
-                    })
-                    .unwrap_or_default();
-                let bot_skill_count = cap_snap.bot_owned_count();
-                let inherited_count = cap_snap.inherited_count();
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(theme.muted)
+                            .child(details_summary),
+                    )
+                    .child(
+                        div()
+                            .id("bot-panel-toggle-details")
+                            .flex_shrink_0()
+                            .px_2()
+                            .py(px(2.5))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(theme.canvas)
+                            .border_1()
+                            .border_color(theme.line)
+                            .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.soft)
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.state.bot_panel_details_open =
+                                    !this.state.bot_panel_details_open;
+                                cx.notify();
+                            }))
+                            .child(if details_open {
+                                "Hide ▴"
+                            } else {
+                                "Configure ▾"
+                            }),
+                    ),
+            )
+            // Expanded Bot configuration: Voice, Skills & Commands, Clear VM files, Delete/Hide Bot
+            .when(details_open, |card| {
                 let cw_id_toggle = cw_id.clone();
                 let cw_id_open = cw_id.clone();
                 let cw_id_save = cw_id.clone();
                 let creator_open = state.bot_skill_creator_open;
                 let creator_is_cmd = state.bot_skill_creator_is_command;
                 let creator_err = state.bot_skill_creator_error.clone();
-
-                div()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(theme.hairline_subtle)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
+                card
+                    // Bot Voice selector (Aria, Atlas, + org cloned voices with Preview & + Clone voice)
                     .child(
                         div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(theme.hairline_subtle)
+                            .child(crate::views::forge::render_voice_picker_row(
+                                crate::views::forge::VoicePickerTarget::BotPanel(cw_id.clone()),
+                                active_voice,
+                                &state.available_voices,
+                                state.voice_loading_id.as_deref(),
+                                state.voice_previewing_id.as_deref(),
+                                theme,
+                                cx,
+                            )),
+                    )
+                    // Bot Skills & Commands section (counts, Inherit toggle, + New skill / + New command, Open folder)
+                    .child(
+                        div()
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(theme.hairline_subtle)
                             .flex()
-                            .items_center()
-                            .justify_between()
+                            .flex_col()
                             .gap_2()
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .gap(px(1.0))
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
                                     .child(
                                         div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(theme.soft)
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.soft)
                                             .child("Skills & Commands"),
                                     )
                                     .child(
@@ -1693,9 +1716,9 @@ pub fn render_bot_right_panel(
                                         ),
                                 ),
                         )
-                    })
-            })
-            .child({
+                    }),
+                    )
+                    .child({
                 let cw_id_clear_files = cw_id.clone();
                 let cw_id_prompt = cw_id.clone();
                 let clearing_now =
@@ -1768,11 +1791,49 @@ pub fn render_bot_right_panel(
                             .justify_between()
                             .gap_2()
                             .when(cw_is_immutable, |row| {
+                                let orch_hidden = state.hide_orchestrator_bot;
                                 row.child(
                                     div()
                                         .text_size(px(10.5))
                                         .text_color(theme.muted)
                                         .child("Orchestrator Bot cannot be deleted"),
+                                )
+                                .child(
+                                    div()
+                                        .id("bot-panel-toggle-hide-orchestrator")
+                                        .flex_shrink_0()
+                                        .px_2p5()
+                                        .py(px(3.5))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.surface_1)
+                                        .border_1()
+                                        .border_color(theme.line_strong)
+                                        .hover(|s| s.bg(theme.surface_3))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            this.set_hide_orchestrator_bot(!orch_hidden, cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path(if orch_hidden {
+                                                    "icons/eye.svg"
+                                                } else {
+                                                    "icons/eye-off.svg"
+                                                })
+                                                .size(px(11.0))
+                                                .text_color(theme.soft),
+                                        )
+                                        .child(if orch_hidden {
+                                            "Show in sidebar"
+                                        } else {
+                                            "Hide from sidebar"
+                                        }),
                                 )
                             })
                             .when(!cw_is_immutable, |row| {
@@ -1804,6 +1865,7 @@ pub fn render_bot_right_panel(
                                 )
                             }),
                     )
+                    })
             })
             .into_any_element()
     };
@@ -1952,11 +2014,11 @@ pub fn render_bot_right_panel(
                 if let Some(scr) = live_screen.filter(|s| !s.url.trim().is_empty()) {
                     scr.url.clone()
                 } else if is_carrying_turn {
-                    format!("Cloud VM ({cloud_region}) · running")
+                    format!("Eigna Cloud ({cloud_region}) · running")
                 } else if cloud_awake {
-                    format!("Cloud VM ({cloud_region}) · /workspace")
+                    format!("Eigna Cloud ({cloud_region}) · /workspace")
                 } else {
-                    "Cloud VM · asleep ($0/sec)".to_string()
+                    "Eigna Cloud · asleep ($0/sec)".to_string()
                 }
             } else if is_carrying_turn {
                 format!("{} · running", placement.label)
@@ -5395,6 +5457,10 @@ pub fn render_vm_expanded_modal(
         .id("vm-expanded-modal-backdrop")
         .absolute()
         .inset_0()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+            cx.stop_propagation();
+        })
         .bg(rgba(0x0b0c0e88))
         .flex()
         .items_center()

@@ -720,7 +720,7 @@ pub fn render_plugins(
                         .into_any_element()
                 }),
         )
-        // Local Markets MCP sidecar card
+        // Edel Markets MCP (Finance & Trading) sidecar card
         .child(
             div()
                 .p_4()
@@ -742,7 +742,11 @@ pub fn render_plugins(
                                 .flex()
                                 .items_center()
                                 .gap_3()
-                                .child(render_plugin_brand_tile("eigna", "Markets MCP", theme))
+                                .child(render_plugin_brand_tile(
+                                    "eigna",
+                                    "Edel Markets MCP",
+                                    theme,
+                                ))
                                 .child(
                                     div()
                                         .flex()
@@ -750,16 +754,36 @@ pub fn render_plugins(
                                         .gap(px(2.0))
                                         .child(
                                             div()
-                                                .text_size(px(14.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.ink)
-                                                .child("Markets MCP"),
+                                                .flex()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(14.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.ink)
+                                                        .child("Edel Markets MCP"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px_2()
+                                                        .py(px(1.5))
+                                                        .rounded_full()
+                                                        .bg(theme.sunk)
+                                                        .border_1()
+                                                        .border_color(theme.hairline_subtle)
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.soft)
+                                                        .child("Finance & Trading"),
+                                                ),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(12.5))
                                                 .text_color(theme.soft)
-                                                .child("Local sidecar for forecasts, risk checks, and gated trade drafts."),
+                                                .child("Finance & Trading MCP for forecasts, risk checks, and gated trade drafts."),
                                         ),
                                 ),
                         )
@@ -833,6 +857,7 @@ pub fn render_plugin_connect_modal(
         .id("plugin-connect-backdrop")
         .absolute()
         .inset_0()
+        .occlude()
         .bg(gpui::rgba(0x00000088))
         .flex()
         .items_center()
@@ -1071,6 +1096,7 @@ pub fn render_add_mcp_modal(
         .id("add-mcp-backdrop")
         .absolute()
         .inset_0()
+        .occlude()
         .bg(gpui::rgba(0x00000088))
         .flex()
         .items_center()

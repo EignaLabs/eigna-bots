@@ -61,7 +61,7 @@ impl DeviceKind {
             Self::Windows => "Windows",
             Self::Ios => "iOS",
             Self::Android => "Android",
-            Self::CloudVm => "Cloud VM",
+            Self::CloudVm => "Eigna Cloud",
         }
     }
 
@@ -712,7 +712,7 @@ pub fn resolve_bot_host_device(
 ) -> BotDevicePlacement {
     if bot.runtime_mode == SandboxRuntimeMode::EignaCloud {
         return BotDevicePlacement {
-            label: "Cloud VM".to_string(),
+            label: "Eigna Cloud".to_string(),
             device_id: None,
             online: bot.cloud_vm_state == CloudVmPowerState::Awake,
             is_cloud_vm: true,
@@ -1805,7 +1805,7 @@ Unknown adapter Tailscale:
         assert!(!remote_place.is_current_device);
         assert_eq!(remote_place.transport, DeviceTransport::TailscaleDirect);
 
-        // Cloud VM Bot resolves to "Cloud VM"
+        // Cloud Bot resolves to "Eigna Cloud"
         let cloud_bot = sample_bot(
             "cw-cloud",
             SandboxRuntimeMode::EignaCloud,
@@ -1813,7 +1813,7 @@ Unknown adapter Tailscale:
             Some("dev-studio"),
         );
         let cloud_place = resolve_bot_host_device(&cloud_bot, &local, &devices);
-        assert_eq!(cloud_place.label, "Cloud VM");
+        assert_eq!(cloud_place.label, "Eigna Cloud");
         assert!(cloud_place.is_cloud_vm);
         assert!(cloud_place.online);
         assert!(cloud_place.device_id.is_none());

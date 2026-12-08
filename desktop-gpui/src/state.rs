@@ -5,10 +5,10 @@ use crate::api::{
     DEFAULT_EIGNA_MODEL_ID,
 };
 use crate::bot_spawner::{
-    build_bot_to_bot_handoffs, build_queued_specialist_model_item, classify_bot_request,
-    parse_ask_bot_directives, parse_create_group_directives, parse_spawn_bot_directives,
-    resolve_existing_bot, verify_orchestrator_caller, BotActionRefusal, BotModality,
-    BotSpawnProposal, CreateGroupDirective, SpawnBotDirective, SpawnDecision, SpawnProposalStatus,
+    build_bot_to_bot_handoffs, build_queued_specialist_model_item, parse_ask_bot_directives,
+    parse_create_group_directives, parse_spawn_bot_directives, resolve_existing_bot,
+    verify_orchestrator_caller, BotActionRefusal, BotModality, BotSpawnProposal,
+    CreateGroupDirective, SpawnBotDirective, SpawnDecision, SpawnProposalStatus,
     SpecialistModelCreationRequest, TRAINING_METHOD_OWN_WEIGHTS,
 };
 use crate::cloud_vms::{is_forbidden_cloud_vm_model, CloudVmView, CYBERSECURITY_CLOUD_BLOCKED_MSG};
@@ -599,7 +599,7 @@ pub struct SidebarBotHostTag {
     pub is_online: bool,
 }
 
-/// Derives the compact sidebar host tag (`Cloud VM` with awake/asleep dot, peer device short name
+/// Derives the compact sidebar host tag (`Eigna Cloud` with awake/asleep dot, peer device short name
 /// like `MacBook Air`, or `Local`) from a Bot's resolved device placement.
 pub fn sidebar_bot_host_tag(
     placement: &BotDevicePlacement,
@@ -607,7 +607,7 @@ pub fn sidebar_bot_host_tag(
 ) -> SidebarBotHostTag {
     if placement.is_cloud_vm {
         SidebarBotHostTag {
-            label: "Cloud VM".to_string(),
+            label: "Eigna Cloud".to_string(),
             is_cloud: true,
             is_peer: false,
             is_online: cloud_state == CloudVmPowerState::Awake,
@@ -826,6 +826,7 @@ pub struct AppState {
     pub forge_custom_avatar_b64: Option<String>,
     pub forge_avatar_generating: bool,
     pub forge_avatar_error: Option<String>,
+    pub forge_carousel_index: usize,
     // v0.15.0 Edit Bot Name & Icon modal (for ANY Bot, including Orchestrator Bot)
     pub edit_bot_modal_id: Option<String>,
     pub edit_bot_selected_outfit: String,
@@ -834,6 +835,7 @@ pub struct AppState {
     pub edit_bot_avatar_generating: bool,
     pub edit_bot_avatar_error: Option<String>,
     pub edit_bot_error: Option<String>,
+    pub edit_bot_carousel_index: usize,
     // v0.15.0 Expanded VM Workspace modal & Clear VM files confirmation modal
     pub vm_modal_expanded: bool,
     pub confirm_clear_vm_files_bot_id: Option<String>,
@@ -861,7 +863,9 @@ pub struct AppState {
     pub voice_clone_sample_name: Option<String>,
     pub voice_clone_sample_bytes: Option<Vec<u8>>,
     pub voice_clone_notice: Option<String>,
+    pub voice_loading_id: Option<String>,
     pub voice_previewing_id: Option<String>,
+    pub speaking_message_loading_id: Option<String>,
     pub speaking_message_id: Option<String>,
     pub duplex_voice_active: bool,
     pub duplex_voice_muted: bool,
@@ -878,6 +882,9 @@ pub struct AppState {
     pub last_seen_feature_modal_version: Option<String>,
     pub whats_new_modal_open: bool,
     pub changelog_modal_open: bool,
+    // v0.16.1 Optional sidebar visibility toggle for non-deletable Orchestrator Bot & compact right Bot card
+    pub hide_orchestrator_bot: bool,
+    pub bot_panel_details_open: bool,
 }
 
 impl AppState {
@@ -1131,6 +1138,7 @@ impl AppState {
             forge_custom_avatar_b64: None,
             forge_avatar_generating: false,
             forge_avatar_error: None,
+            forge_carousel_index: 0,
             edit_bot_modal_id: None,
             edit_bot_selected_outfit: "b01".into(),
             edit_bot_custom_avatar_b64: None,
@@ -1138,6 +1146,7 @@ impl AppState {
             edit_bot_avatar_generating: false,
             edit_bot_avatar_error: None,
             edit_bot_error: None,
+            edit_bot_carousel_index: 0,
             vm_modal_expanded: false,
             confirm_clear_vm_files_bot_id: None,
             clearing_vm_files_bot_id: None,
@@ -1165,7 +1174,9 @@ impl AppState {
             voice_clone_sample_name: None,
             voice_clone_sample_bytes: None,
             voice_clone_notice: None,
+            voice_loading_id: None,
             voice_previewing_id: None,
+            speaking_message_loading_id: None,
             speaking_message_id: None,
             duplex_voice_active: false,
             duplex_voice_muted: false,
@@ -1180,6 +1191,8 @@ impl AppState {
             last_seen_feature_modal_version: None,
             whats_new_modal_open: false,
             changelog_modal_open: false,
+            hide_orchestrator_bot: false,
+            bot_panel_details_open: false,
         }
     }
 
@@ -1228,6 +1241,23 @@ impl AppState {
             self.sidebar_create_menu_open = false;
             self.effort_anim_from = None;
         }
+    }
+
+    /// Returns `true` whenever a full-screen modal overlay is open so underlying chat views never
+    /// steal focus or start drag-to-select behind an active modal dialog.
+    pub fn has_blocking_modal_open(&self) -> bool {
+        self.edit_bot_modal_id.is_some()
+            || self.confirm_delete_bot_id.is_some()
+            || self.confirm_clear_vm_files_bot_id.is_some()
+            || self.whats_new_modal_open
+            || self.changelog_modal_open
+            || self.vm_modal_expanded
+            || self.create_group_modal_open
+            || self.cloud_subscribe_modal_open
+            || self.plugin_connect_modal_slug.is_some()
+            || self.add_mcp_modal_open
+            || self.update_modal_open
+            || self.inspected_coworker_id.is_some()
     }
 
     /// Dismisses every open popover / modal (used on Escape and route changes).
@@ -1724,6 +1754,7 @@ impl AppState {
         self.org_brand_theme = saved.org_brand_theme.and_then(|t| t.validated().ok());
         self.use_org_brand_theme = saved.use_org_brand_theme;
         self.last_seen_feature_modal_version = saved.last_seen_feature_modal_version;
+        self.hide_orchestrator_bot = saved.hide_orchestrator_bot;
         if let Some(ref palette) = self.org_brand_theme {
             self.theming_draft = palette.clone();
         }
@@ -1799,6 +1830,7 @@ impl AppState {
             org_brand_theme: self.org_brand_theme.clone(),
             use_org_brand_theme: self.use_org_brand_theme,
             last_seen_feature_modal_version: self.last_seen_feature_modal_version.clone(),
+            hide_orchestrator_bot: self.hide_orchestrator_bot,
         }
     }
 
@@ -2602,7 +2634,7 @@ impl AppState {
             .map(|c| c.coworker_id.as_str())
             .unwrap_or(&self.selected_coworker_id);
         if agent_id == "cw-markets" {
-            return "Markets MCP".into();
+            return "Edel Markets MCP".into();
         }
         if let Some(mid) = &self.selected_model_id {
             if let Some(m) = self.models.iter().find(|m| &m.id == mid) {
@@ -2664,7 +2696,7 @@ impl AppState {
             .map(|c| c.coworker_id.as_str())
             .unwrap_or(&self.selected_coworker_id);
         if agent_id == "cw-markets" {
-            return "Markets MCP".into();
+            return "Edel Markets MCP".into();
         }
         if self.auto_router_enabled {
             return if self.eigna_only_mode {
@@ -3095,7 +3127,7 @@ impl AppState {
             return mid.to_string();
         }
         if agent_id == "cw-markets" {
-            return "Markets MCP".into();
+            return "Edel Markets MCP".into();
         }
         if let Some(mid) = &self.selected_model_id {
             if let Some(m) = self.models.iter().find(|m| &m.id == mid) {
@@ -3683,7 +3715,7 @@ impl AppState {
     /// Resolves the concise display badge for a Bot's bound subscription or router mode.
     pub fn display_coworker_binding_label(&self, agent_id: &str, has_eigna_auth: bool) -> String {
         if agent_id == "cw-markets" {
-            return "Markets MCP".into();
+            return "Edel Markets MCP".into();
         }
         if let Some(acc) = self.resolved_engine_account_for(agent_id) {
             let chosen_model = self
@@ -4338,6 +4370,88 @@ impl AppState {
 
     /// Deletes a user-created Bot, cleans all local conversations/messages/bindings/groups/VM caches,
     /// selects `Orchestrator Bot` if needed, and records a bounded tombstone for cross-device sync.
+    /// Toggles sidebar visibility for the non-deletable built-in `Orchestrator Bot`.
+    ///
+    /// When hiding while `Orchestrator Bot` is actively selected, cleanly switches to the next
+    /// available non-orchestrator Bot (or Home when no other Bot exists yet).
+    pub fn set_hide_orchestrator_bot(&mut self, hide: bool) {
+        self.hide_orchestrator_bot = hide;
+        if hide
+            && self.active_group_id.is_none()
+            && (self.selected_coworker_id == ORCHESTRATOR_BOT_ID
+                || self.is_orchestrator_bot(&self.selected_coworker_id))
+        {
+            if let Some(next_id) = self
+                .coworkers
+                .iter()
+                .find(|cw| !is_immutable_orchestrator_bot(cw))
+                .map(|cw| cw.id.clone())
+            {
+                let next_conv = self
+                    .conversations
+                    .iter()
+                    .find(|c| c.group_id.is_none() && c.coworker_id == next_id)
+                    .map(|c| c.id.clone())
+                    .unwrap_or_else(|| self.create_conversation(&next_id, None));
+                self.selected_coworker_id = next_id.clone();
+                self.selected_conversation_id = next_conv;
+                if let Some(cw) = self.coworker_by_id(&next_id) {
+                    self.computer.active_coworker = cw.name.clone();
+                }
+            } else {
+                self.route = Route::Home;
+                self.right_panel_open = false;
+            }
+            if self
+                .inspected_coworker_id
+                .as_deref()
+                .is_some_and(|id| id == ORCHESTRATOR_BOT_ID || self.is_orchestrator_bot(id))
+            {
+                self.inspected_coworker_id = None;
+            }
+        }
+    }
+
+    /// Transitions a voice preview into `Loading` (synthesis in flight) without prematurely showing `Stop`.
+    pub fn start_voice_preview_loading(&mut self, voice_id: String) {
+        self.voice_loading_id = Some(voice_id);
+        self.voice_previewing_id = None;
+        self.speaking_message_loading_id = None;
+        self.speaking_message_id = None;
+    }
+
+    /// Transitions a voice preview into `Playing` once native WAV playback starts.
+    pub fn start_voice_preview_playing(&mut self, voice_id: String) {
+        self.voice_loading_id = None;
+        self.voice_previewing_id = Some(voice_id);
+        self.speaking_message_loading_id = None;
+        self.speaking_message_id = None;
+    }
+
+    /// Transitions a chat message Read Aloud button into `Loading` while TTS synthesis runs.
+    pub fn start_message_voice_loading(&mut self, msg_id: String) {
+        self.voice_loading_id = None;
+        self.voice_previewing_id = None;
+        self.speaking_message_loading_id = Some(msg_id);
+        self.speaking_message_id = None;
+    }
+
+    /// Transitions a chat message Read Aloud button into `Playing` once audio playback begins.
+    pub fn start_message_voice_playing(&mut self, msg_id: String) {
+        self.voice_loading_id = None;
+        self.voice_previewing_id = None;
+        self.speaking_message_loading_id = None;
+        self.speaking_message_id = Some(msg_id);
+    }
+
+    /// Clears all voice loading and playback indicators back to `Idle`.
+    pub fn clear_voice_playback_state(&mut self) {
+        self.voice_loading_id = None;
+        self.voice_previewing_id = None;
+        self.speaking_message_loading_id = None;
+        self.speaking_message_id = None;
+    }
+
     /// Strictly refuses deleting `Orchestrator Bot` (`is_orchestrator` or `cw-general`).
     pub fn delete_coworker(&mut self, coworker_id: &str) -> bool {
         if coworker_id == ORCHESTRATOR_BOT_ID
@@ -4906,13 +5020,25 @@ impl AppState {
             }
         };
 
-        let profile = classify_bot_request(
-            if directive.instructions.trim().is_empty() {
-                &directive.name
-            } else {
-                &directive.instructions
-            },
+        let combined_hint = [
+            directive.name.as_str(),
+            directive.role.as_str(),
+            directive.instructions.as_str(),
+            directive.harness.as_deref().unwrap_or(""),
+            directive.model.as_deref().unwrap_or(""),
+        ]
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+
+        let (profile, spawn_decision) = crate::bot_spawner::evaluate_bot_spawn_request(
+            &combined_hint,
             (!directive.role.trim().is_empty()).then_some(directive.role.trim()),
+            &self.models,
+            &self.engine_accounts,
+            &self.detected_local_engines,
         );
         let clean_name = if directive.name.trim().is_empty() {
             profile.proposed_name
@@ -4935,6 +5061,27 @@ impl AppState {
             .filter(|o| !o.is_empty())
             .unwrap_or(profile.outfit_id);
 
+        let (bound_acc_id, bound_model_id) = match spawn_decision {
+            SpawnDecision::UseHarnessModel {
+                engine_account_id,
+                model_id,
+                auto_connect_kind,
+                ..
+            } => {
+                let clean_model = (!model_id.trim().is_empty()).then_some(model_id);
+                let resolved_acc = if let Some(acc_id) = engine_account_id {
+                    Some(acc_id)
+                } else if let Some(connect_kind) = auto_connect_kind {
+                    let acc = self.ensure_local_engine_account(connect_kind, clean_model.clone());
+                    Some(acc.id)
+                } else {
+                    None
+                };
+                (resolved_acc, clean_model)
+            }
+            _ => (None, None),
+        };
+
         let new_id = self.next_spawned_bot_id();
         let coworker = CoWorker {
             id: new_id.clone(),
@@ -4946,8 +5093,8 @@ impl AppState {
             outfit_id: Some(outfit_id),
             custom_avatar_b64: None,
             system_prompt: Some(clean_instructions),
-            model_id: None,
-            harness_id: None,
+            model_id: bound_model_id.clone(),
+            harness_id: bound_acc_id.clone(),
             reasoning_effort: ReasoningEffort::default(),
             speed_tier: SpeedTier::default(),
             runtime_mode: SandboxRuntimeMode::LocalFree,
@@ -4960,6 +5107,9 @@ impl AppState {
         };
         self.coworkers.push(coworker.clone());
         self.refresh_local_device_hosted_bots();
+        if bound_acc_id.is_some() || bound_model_id.is_some() {
+            self.set_coworker_engine(&new_id, bound_acc_id, bound_model_id);
+        }
 
         let new_conv_id = self.next_conversation_id();
         let new_conv = ConversationSummary {
@@ -5239,6 +5389,40 @@ impl AppState {
             .filter(|s| !s.is_empty())
         {
             parts.push(base.to_string());
+        }
+
+        if self.is_orchestrator_bot(bot_id) {
+            let mut connected_harnesses: Vec<String> = self
+                .engine_accounts
+                .iter()
+                .filter(|acc| acc.kind != EngineKind::Eigna)
+                .map(|acc| {
+                    let models = acc.available_models();
+                    if models.is_empty() {
+                        acc.label.clone()
+                    } else {
+                        let sample: Vec<&str> = models.iter().take(3).map(String::as_str).collect();
+                        format!("{} ({})", acc.label, sample.join(", "))
+                    }
+                })
+                .collect();
+            for det in &self.detected_local_engines {
+                if det.installed && !self.engine_accounts.iter().any(|acc| acc.kind == det.kind) {
+                    connected_harnesses.push(format!("{} (detected locally)", det.name));
+                }
+            }
+            let harness_clause = if connected_harnesses.is_empty() {
+                "Supported external harnesses include Claude Code, Codex, AGY, Cursor, and OpenCode."
+                    .to_string()
+            } else {
+                format!(
+                    "Connected or detected local harnesses available now: {}.",
+                    connected_harnesses.join("; ")
+                )
+            };
+            parts.push(format!(
+                "Bot creation capability: You CAN create new Bots backed either by Eigna own-weight models OR by connected local/external harnesses routed behind the Eigna Privacy Firewall. {harness_clause} NEVER tell the user that you cannot create Bots backed by connected local harnesses or external models. When spawning a Bot directly, emit [SPAWN_BOT: {{\"name\": \"...\", \"role\": \"...\", \"instructions\": \"...\", \"harness\": \"optional harness\", \"model\": \"optional model\"}}]."
+            ));
         }
 
         if include_delegation_hint {
@@ -6114,7 +6298,7 @@ fn default_coworkers() -> Vec<CoWorker> {
         outfit_id: Some("b01".into()),
         custom_avatar_b64: None,
         system_prompt: Some(
-            "You are Orchestrator Bot, the default orchestrator Bot. Run tasks directly, or spawn specialist Bots and Groups when helpful.".into(),
+            "You are Orchestrator Bot, the default orchestrator Bot. Run tasks directly, or spawn specialist Bots (backed by Eigna own-weight models or connected local harnesses behind the Eigna Privacy Firewall) and Groups when helpful.".into(),
         ),
         model_id: None,
         harness_id: None,
@@ -7635,6 +7819,8 @@ mod tests {
                     role: "AppSec".into(),
                     instructions: "Audit auth and encryption boundaries.".into(),
                     outfit_id: Some("b07".into()),
+                    harness: None,
+                    model: None,
                 },
             )
             .expect("orchestrator should be allowed to spawn");
@@ -7661,6 +7847,8 @@ mod tests {
                 role: String::new(),
                 instructions: String::new(),
                 outfit_id: None,
+                harness: None,
+                model: None,
             },
         );
         assert!(matches!(
@@ -7695,6 +7883,8 @@ mod tests {
                     role: "Engineering".into(),
                     instructions: "Write and review code.".into(),
                     outfit_id: Some("b02".into()),
+                    harness: None,
+                    model: None,
                 },
             )
             .expect("spawn coding bot");
@@ -7707,6 +7897,8 @@ mod tests {
                     role: "Research".into(),
                     instructions: "Compare benchmarks.".into(),
                     outfit_id: Some("b06".into()),
+                    harness: None,
+                    model: None,
                 },
             )
             .expect("spawn research bot");
@@ -7873,6 +8065,8 @@ mod tests {
                     role: "Engineering".into(),
                     instructions: "Write code.".into(),
                     outfit_id: Some("b02".into()),
+                    harness: None,
+                    model: None,
                 },
             )
             .expect("spawn coding bot");
@@ -7928,6 +8122,8 @@ mod tests {
                     role: "Engineering".into(),
                     instructions: "Review diffs.".into(),
                     outfit_id: Some("b02".into()),
+                    harness: None,
+                    model: None,
                 },
             )
             .expect("spawn coding bot");
@@ -7940,6 +8136,8 @@ mod tests {
                     role: "Research".into(),
                     instructions: "Compare options.".into(),
                     outfit_id: Some("b06".into()),
+                    harness: None,
+                    model: None,
                 },
             )
             .expect("spawn research bot");
@@ -9232,7 +9430,7 @@ mod tests {
             },
             CloudVmPowerState::Awake,
         );
-        assert_eq!(cloud_tag.label, "Cloud VM");
+        assert_eq!(cloud_tag.label, "Eigna Cloud");
         assert!(cloud_tag.is_cloud && cloud_tag.is_online);
 
         let sleeping_cloud = sidebar_bot_host_tag(
@@ -9246,7 +9444,7 @@ mod tests {
             },
             CloudVmPowerState::Sleeping,
         );
-        assert_eq!(sleeping_cloud.label, "Cloud VM");
+        assert_eq!(sleeping_cloud.label, "Eigna Cloud");
         assert!(sleeping_cloud.is_cloud && !sleeping_cloud.is_online);
 
         let peer_tag = sidebar_bot_host_tag(
@@ -9546,5 +9744,212 @@ mod tests {
                 .and_then(|c| c.model_override.as_deref()),
             Some("eigna-media-studio-video-v1")
         );
+    }
+
+    #[test]
+    fn hide_and_show_orchestrator_bot_switches_selection_persists_and_stays_non_deletable() {
+        let mut state = AppState::bootstrap();
+        assert!(!state.hide_orchestrator_bot);
+        assert_eq!(state.selected_coworker_id, ORCHESTRATOR_BOT_ID);
+
+        // When Orchestrator Bot is the only Bot, hiding switches cleanly to Home.
+        state.route = Route::Chat;
+        state.set_hide_orchestrator_bot(true);
+        assert!(state.hide_orchestrator_bot);
+        assert_eq!(state.route, Route::Home);
+        assert!(!state.delete_coworker(ORCHESTRATOR_BOT_ID));
+
+        // Restore -> visible again.
+        state.set_hide_orchestrator_bot(false);
+        assert!(!state.hide_orchestrator_bot);
+
+        // With another Bot present, hiding Orchestrator Bot switches cleanly to the next Bot.
+        state.coworkers.push(CoWorker {
+            id: "cw-specialist-1".into(),
+            name: "Pathology Bot".into(),
+            role: "Pathology triage".into(),
+            status: "idle".into(),
+            responsibilities: vec!["Triage biopsy slides.".into()],
+            ownerless: false,
+            outfit_id: Some("b02".into()),
+            custom_avatar_b64: None,
+            system_prompt: None,
+            model_id: None,
+            harness_id: None,
+            reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
+            runtime_mode: SandboxRuntimeMode::LocalFree,
+            cloud_vm_state: CloudVmPowerState::LocalOnly,
+            host_device_id: None,
+            is_orchestrator: false,
+            pinned: true,
+            voice_id: None,
+            inherit_host_skills: true,
+        });
+        state.route = Route::Chat;
+        state.selected_coworker_id = ORCHESTRATOR_BOT_ID.into();
+        state.set_hide_orchestrator_bot(true);
+        assert!(state.hide_orchestrator_bot);
+        assert_eq!(state.selected_coworker_id, "cw-specialist-1");
+        assert_eq!(state.route, Route::Chat);
+
+        // Persists cleanly through PersistedAppState round-trip.
+        let persisted = state.to_persisted();
+        assert!(persisted.hide_orchestrator_bot);
+        let mut restored = AppState::bootstrap();
+        restored.apply_persisted(persisted);
+        assert!(restored.hide_orchestrator_bot);
+        assert!(restored.coworker_by_id(ORCHESTRATOR_BOT_ID).is_some());
+    }
+
+    #[test]
+    fn orchestrator_system_prompt_and_spawn_directive_support_connected_external_harnesses() {
+        let mut state = AppState::bootstrap();
+        state.upsert_engine_account(EngineAccount {
+            id: "eng-claude-local".into(),
+            kind: EngineKind::ClaudeCode,
+            label: "Local Claude Code".into(),
+            auth_mode: Some(AuthMode::LocalSubscription),
+            endpoint: None,
+            model_id: Some("claude-sonnet-4-6".into()),
+            discovered_models: vec!["claude-opus-5-5".into(), "claude-sonnet-4-6".into()],
+            has_secret: false,
+            created_at: "Now".into(),
+            updated_at: "Now".into(),
+        });
+
+        let prompt = state
+            .build_bot_system_prompt(ORCHESTRATOR_BOT_ID, None, &[], true, false)
+            .expect("orchestrator system prompt");
+        assert!(prompt.contains("Local Claude Code"));
+        assert!(prompt.contains("Privacy Firewall"));
+        assert!(prompt.contains("NEVER tell the user"));
+
+        let conv_id = state.selected_conversation_id.clone();
+        let (spawned, _, _) = state
+            .spawn_bot_from_directive(
+                ORCHESTRATOR_BOT_ID,
+                &conv_id,
+                SpawnBotDirective {
+                    name: "Opus Reviewer".into(),
+                    role: "Code review".into(),
+                    instructions: "Review Rust PRs using Claude Opus 5.5.".into(),
+                    outfit_id: None,
+                    harness: Some("claude-code".into()),
+                    model: Some("claude-opus-5-5".into()),
+                },
+            )
+            .expect("orchestrator directive spawn succeeds");
+        assert_eq!(spawned.harness_id.as_deref(), Some("eng-claude-local"));
+        assert_eq!(spawned.model_id.as_deref(), Some("claude-opus-5-5"));
+        let binding = state.engine_binding_for(&spawned.id).expect("engine bound");
+        assert_eq!(
+            binding.engine_account_id.as_deref(),
+            Some("eng-claude-local")
+        );
+        assert_eq!(binding.model_override.as_deref(), Some("claude-opus-5-5"));
+    }
+
+    #[test]
+    fn voice_playback_state_transitions_loading_playing_idle_without_overlap() {
+        let mut state = AppState::bootstrap();
+        state.start_voice_preview_loading("eigna-aria".into());
+        assert_eq!(state.voice_loading_id.as_deref(), Some("eigna-aria"));
+        assert_eq!(state.voice_previewing_id, None);
+
+        state.start_voice_preview_playing("eigna-aria".into());
+        assert_eq!(state.voice_loading_id, None);
+        assert_eq!(state.voice_previewing_id.as_deref(), Some("eigna-aria"));
+
+        state.start_message_voice_loading("m-42".into());
+        assert_eq!(state.voice_previewing_id, None);
+        assert_eq!(state.speaking_message_loading_id.as_deref(), Some("m-42"));
+        assert_eq!(state.speaking_message_id, None);
+
+        state.start_message_voice_playing("m-42".into());
+        assert_eq!(state.speaking_message_loading_id, None);
+        assert_eq!(state.speaking_message_id.as_deref(), Some("m-42"));
+
+        state.clear_voice_playback_state();
+        assert_eq!(state.voice_loading_id, None);
+        assert_eq!(state.voice_previewing_id, None);
+        assert_eq!(state.speaking_message_loading_id, None);
+        assert_eq!(state.speaking_message_id, None);
+    }
+
+    #[test]
+    fn editing_cloud_bot_updates_identity_voice_skills_persists_and_survives_bot_sync_merge() {
+        let mut state = AppState::bootstrap();
+        state.coworkers.push(CoWorker {
+            id: "cw-cloud-edit-1".into(),
+            name: "Cloud Runner".into(),
+            role: "Isolated VM QA".into(),
+            status: "idle".into(),
+            responsibilities: vec!["Run cloud workspace checks.".into()],
+            ownerless: false,
+            outfit_id: Some("b01".into()),
+            custom_avatar_b64: None,
+            system_prompt: Some("You are Cloud Runner.".into()),
+            model_id: Some("eigna-base".into()),
+            harness_id: None,
+            reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
+            runtime_mode: SandboxRuntimeMode::EignaCloud,
+            cloud_vm_state: CloudVmPowerState::Sleeping,
+            host_device_id: None,
+            is_orchestrator: false,
+            pinned: true,
+            voice_id: Some("eigna-aria".into()),
+            inherit_host_skills: true,
+        });
+
+        // Edit Cloud Bot identity, outfit/custom avatar, voice, and host skills inheritance.
+        state
+            .update_coworker_identity(
+                "cw-cloud-edit-1",
+                "Pathology Cloud Lead",
+                Some("Digital Pathology Triage"),
+                Some("b07".into()),
+                Some("iVBORw0KGgo=".into()),
+            )
+            .expect("cloud bot identity update succeeds");
+        assert!(state.set_coworker_voice("cw-cloud-edit-1", Some("eigna-org-abc-omar-01".into())));
+        assert!(state.set_coworker_inherit_host_skills("cw-cloud-edit-1", false));
+
+        // Persists cleanly through PersistedAppState round-trip.
+        let persisted = state.to_persisted();
+        let mut reloaded = AppState::bootstrap();
+        reloaded.apply_persisted(persisted);
+        let edited = reloaded
+            .coworker_by_id("cw-cloud-edit-1")
+            .expect("edited cloud bot persists");
+        assert_eq!(edited.name, "Pathology Cloud Lead");
+        assert_eq!(edited.role, "Digital Pathology Triage");
+        assert_eq!(edited.runtime_mode, SandboxRuntimeMode::EignaCloud);
+        assert_eq!(edited.outfit_id.as_deref(), Some("b07"));
+        assert_eq!(edited.custom_avatar_b64.as_deref(), Some("iVBORw0KGgo="));
+        assert_eq!(edited.voice_id.as_deref(), Some("eigna-org-abc-omar-01"));
+        assert!(!edited.inherit_host_skills);
+
+        // Survives cross-device bot_sync merge cleanly into a peer device.
+        let snapshot = crate::bot_sync::BotSyncSnapshot::from_state(&reloaded);
+        let mut peer = AppState::bootstrap();
+        crate::bot_sync::merge_synced_bots_snapshot(&mut peer, &snapshot);
+        let synced = peer
+            .coworker_by_id("cw-cloud-edit-1")
+            .expect("edited cloud bot syncs to peer");
+        assert_eq!(synced.name, "Pathology Cloud Lead");
+        assert_eq!(synced.role, "Digital Pathology Triage");
+        assert_eq!(synced.runtime_mode, SandboxRuntimeMode::EignaCloud);
+        assert_eq!(synced.outfit_id.as_deref(), Some("b07"));
+        assert_eq!(synced.custom_avatar_b64.as_deref(), Some("iVBORw0KGgo="));
+        assert_eq!(synced.voice_id.as_deref(), Some("eigna-org-abc-omar-01"));
+        assert!(!synced.inherit_host_skills);
+
+        // Blocking modal check covers Edit Bot modal and defaults to false.
+        assert!(!state.has_blocking_modal_open());
+        state.edit_bot_modal_id = Some("cw-cloud-edit-1".into());
+        assert!(state.has_blocking_modal_open());
+        assert!(!state.bot_panel_details_open);
     }
 }

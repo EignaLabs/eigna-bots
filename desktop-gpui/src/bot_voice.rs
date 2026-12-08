@@ -571,6 +571,107 @@ pub fn decode_audio_b64(raw: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Explicit 3-state indicator for Bot voice previews and chat message Read Aloud buttons so UI
+/// never flips prematurely from `Preview` to `Stop` while GPU synthesis is still in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoicePlaybackState {
+    Idle,
+    Loading,
+    Playing,
+}
+
+/// Resolves whether a voice preview or message speaker control is `Idle`, `Loading`, or `Playing`.
+pub fn voice_playback_state_for(
+    target_id: &str,
+    loading_id: Option<&str>,
+    playing_id: Option<&str>,
+) -> VoicePlaybackState {
+    if loading_id == Some(target_id) {
+        VoicePlaybackState::Loading
+    } else if playing_id == Some(target_id) {
+        VoicePlaybackState::Playing
+    } else {
+        VoicePlaybackState::Idle
+    }
+}
+
+/// Sanitizes a voice ID into a safe filename stem for local preview WAV caching (prevents traversal).
+pub fn sanitize_voice_cache_key(voice_id: &str) -> String {
+    let mut out = String::with_capacity(voice_id.len().min(96));
+    let mut last_was_sep = false;
+    for ch in voice_id.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            last_was_sep = false;
+        } else if !last_was_sep && !out.is_empty() {
+            out.push('_');
+            last_was_sep = true;
+        }
+        if out.len() >= 96 {
+            break;
+        }
+    }
+    let clean = out.trim_matches(['_', '-']).to_string();
+    if clean.is_empty() {
+        "default".to_string()
+    } else {
+        clean
+    }
+}
+
+/// Resolves `<base_dir>/cache/voice-previews/<sanitized_voice_id>.wav`.
+pub fn voice_preview_cache_path_in(base_dir: &Path, voice_id: &str) -> PathBuf {
+    base_dir
+        .join("cache")
+        .join("voice-previews")
+        .join(format!("{}.wav", sanitize_voice_cache_key(voice_id)))
+}
+
+/// Reads a previously synthesized preview WAV clip from `<base_dir>/cache/voice-previews/`.
+pub fn load_cached_voice_preview_in(base_dir: &Path, voice_id: &str) -> Option<Vec<u8>> {
+    let path = voice_preview_cache_path_in(base_dir, voice_id);
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() >= 44 && bytes.starts_with(b"RIFF") {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+/// Writes a synthesized preview WAV clip to `<base_dir>/cache/voice-previews/` for instant replay.
+pub fn save_cached_voice_preview_in(
+    base_dir: &Path,
+    voice_id: &str,
+    wav_bytes: &[u8],
+) -> Result<PathBuf, String> {
+    if wav_bytes.len() < 44 || !wav_bytes.starts_with(b"RIFF") {
+        return Err("Refusing to cache invalid WAV preview bytes.".into());
+    }
+    let path = voice_preview_cache_path_in(base_dir, voice_id);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating voice preview cache dir: {e}"))?;
+    }
+    let tmp_path = path.with_extension("wav.tmp");
+    fs::write(&tmp_path, wav_bytes)
+        .map_err(|e| format!("Failed writing voice preview cache temp file: {e}"))?;
+    fs::rename(&tmp_path, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Failed committing voice preview cache file: {e}")
+    })?;
+    Ok(path)
+}
+
+/// Loads a cached voice preview WAV from `~/.config/eigna-bots/cache/voice-previews/`.
+pub fn load_cached_voice_preview(voice_id: &str) -> Option<Vec<u8>> {
+    load_cached_voice_preview_in(&default_config_dir(), voice_id)
+}
+
+/// Saves a synthesized voice preview WAV to `~/.config/eigna-bots/cache/voice-previews/`.
+pub fn save_cached_voice_preview(voice_id: &str, wav_bytes: &[u8]) -> Result<PathBuf, String> {
+    save_cached_voice_preview_in(&default_config_dir(), voice_id, wav_bytes)
+}
+
 /// Non-blocking native WAV playback controller with RAII cleanup so starting a new voice reply
 /// cleanly stops any prior audio process.
 ///
@@ -1253,5 +1354,62 @@ mod tests {
         let err = fetch_bot_voices_with_transport("https://api.eigna.ai", &test_auth(), &mock)
             .unwrap_err();
         assert_eq!(err, EIGNA_SESSION_EXPIRED_MSG);
+    }
+
+    #[test]
+    fn voice_preview_cache_sanitizes_keys_persists_wav_and_resolves_three_playback_states() {
+        assert_eq!(sanitize_voice_cache_key("eigna-aria"), "eigna-aria");
+        assert_eq!(
+            sanitize_voice_cache_key("../../Evil Voice/ID!"),
+            "evil_voice_id"
+        );
+        assert_eq!(sanitize_voice_cache_key("   "), "default");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "eigna-voice-preview-cache-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let path = voice_preview_cache_path_in(&tmp, "eigna-org-abc-omar-01");
+        assert!(path.ends_with(
+            Path::new("cache")
+                .join("voice-previews")
+                .join("eigna-org-abc-omar-01.wav")
+        ));
+        assert!(load_cached_voice_preview_in(&tmp, "eigna-org-abc-omar-01").is_none());
+
+        // Reject invalid non-WAV payloads
+        assert!(save_cached_voice_preview_in(&tmp, "eigna-aria", b"not-a-wav").is_err());
+
+        // Save and reload a valid RIFF WAV clip
+        let mut fake_wav = Vec::with_capacity(64);
+        fake_wav.extend_from_slice(b"RIFF");
+        fake_wav.extend_from_slice(&[0u8; 60]);
+        save_cached_voice_preview_in(&tmp, "eigna-org-abc-omar-01", &fake_wav).unwrap();
+        let loaded = load_cached_voice_preview_in(&tmp, "eigna-org-abc-omar-01").unwrap();
+        assert_eq!(loaded, fake_wav);
+        let _ = fs::remove_dir_all(&tmp);
+
+        // 3-state Idle -> Loading -> Playing -> Idle transition
+        assert_eq!(
+            voice_playback_state_for("eigna-aria", None, None),
+            VoicePlaybackState::Idle
+        );
+        assert_eq!(
+            voice_playback_state_for("eigna-aria", Some("eigna-aria"), None),
+            VoicePlaybackState::Loading
+        );
+        assert_eq!(
+            voice_playback_state_for("eigna-atlas", Some("eigna-aria"), None),
+            VoicePlaybackState::Idle
+        );
+        assert_eq!(
+            voice_playback_state_for("eigna-aria", None, Some("eigna-aria")),
+            VoicePlaybackState::Playing
+        );
+        assert_eq!(
+            voice_playback_state_for("eigna-aria", None, None),
+            VoicePlaybackState::Idle
+        );
     }
 }

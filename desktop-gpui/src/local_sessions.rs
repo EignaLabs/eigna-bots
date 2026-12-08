@@ -3,7 +3,7 @@ use crate::imports::{LocalSessionSummary, LocalSessionsResponse};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,6 +12,7 @@ const MAX_FILES_PER_SOURCE: usize = 350;
 const MAX_SUMMARY_SESSIONS: usize = 36;
 const MAX_SCAN_BYTES: u64 = 384 * 1024;
 const MAX_IMPORT_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_JSONL_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PREVIEW_CHARS: usize = 150;
 const MAX_TITLE_CHARS: usize = 84;
 
@@ -66,6 +67,7 @@ pub struct ParsedSession {
     pub title: String,
     pub preview: String,
     pub messages: Vec<ChatMessage>,
+    pub is_subagent: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -200,12 +202,24 @@ fn collect_candidates(home_dir: &Path) -> Vec<CandidateFile> {
                     }
                     continue;
                 }
-                if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMPORT_BYTES {
+                if !meta.is_file() || meta.len() == 0 {
                     continue;
                 }
                 let Some(file_name) = entry_path.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
+                let is_jsonl = entry_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+                let size_cap = if is_jsonl {
+                    MAX_JSONL_FILE_BYTES
+                } else {
+                    MAX_IMPORT_BYTES
+                };
+                if meta.len() > size_cap {
+                    continue;
+                }
                 let rel_to_root = entry_path
                     .strip_prefix(&real_root)
                     .ok()
@@ -248,6 +262,53 @@ fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
     let mut buf = Vec::new();
     file.take(max_bytes).read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Reads up to the most recent `max_bytes` tail of a JSONL file. When the file exceeds
+/// `max_bytes`, seeks to `file_len - max_bytes` and skips through the first `\n` so parsing
+/// always starts cleanly on a complete UTF-8 / JSONL line boundary.
+pub fn read_tail_bounded_utf8(path: &Path, max_bytes: u64) -> Option<String> {
+    if max_bytes == 0 {
+        return Some(String::new());
+    }
+    let mut file = File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len <= max_bytes {
+        let mut buf = Vec::with_capacity(file_len as usize);
+        file.read_to_end(&mut buf).ok()?;
+        return Some(String::from_utf8_lossy(&buf).into_owned());
+    }
+    let seek_pos = file_len.saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(seek_pos)).ok()?;
+    let mut buf = Vec::with_capacity(max_bytes as usize);
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    let slice = if let Some(first_nl) = buf.iter().position(|&b| b == b'\n') {
+        &buf[first_nl + 1..]
+    } else {
+        &buf[..]
+    };
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
+fn is_subagent_or_handoff_boilerplate(raw: &str) -> bool {
+    let cleaned = raw
+        .replace("<USER_REQUEST>", "")
+        .replace("</USER_REQUEST>", "")
+        .replace("<SYSTEM_MESSAGE>", "")
+        .replace("</SYSTEM_MESSAGE>", "");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("<hc ")
+        || lower.starts_with("[message] timestamp=")
+        || lower.starts_with("mission:")
+        || lower.starts_with("you are worker")
+        || lower.starts_with("you are eigna bots")
+        || lower.starts_with("waiting for the ")
+        || lower.starts_with("i am compiling")
+        || lower.contains("<hc from=")
 }
 
 fn truncate_single_line(raw: &str, max_chars: usize) -> String {
@@ -491,7 +552,7 @@ fn parse_jsonl_session(source: &str, raw: &str, fallback_title: &str) -> ParsedS
         });
     }
 
-    finalize_parsed_session(title, messages, fallback_title)
+    finalize_parsed_session(source, title, messages, fallback_title)
 }
 
 fn parse_json_or_markdown_session(source: &str, raw: &str, fallback_title: &str) -> ParsedSession {
@@ -628,10 +689,11 @@ fn parse_json_or_markdown_session(source: &str, raw: &str, fallback_title: &str)
         }
     }
 
-    finalize_parsed_session(title, messages, fallback_title)
+    finalize_parsed_session(source, title, messages, fallback_title)
 }
 
 fn finalize_parsed_session(
+    source: &str,
     explicit_title: Option<String>,
     messages: Vec<ChatMessage>,
     fallback_title: &str,
@@ -643,16 +705,34 @@ fn finalize_parsed_session(
         .map(|m| m.content.as_str())
         .unwrap_or("");
 
+    let substantive_antigravity_user = if source == "antigravity" {
+        messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user" && !is_subagent_or_handoff_boilerplate(&m.content))
+            .map(|m| m.content.as_str())
+    } else {
+        None
+    };
+
+    let is_subagent = source == "antigravity"
+        && substantive_antigravity_user.is_none()
+        && messages
+            .iter()
+            .any(|m| m.role == "user" && is_subagent_or_handoff_boilerplate(&m.content));
+
+    let title_candidate = if let Some(recent_substantive) = substantive_antigravity_user {
+        recent_substantive
+    } else if !first_user.is_empty() {
+        first_user
+    } else {
+        fallback_title
+    };
+
     let title = explicit_title
         .filter(|t| !t.trim().is_empty())
         .map(|t| truncate_single_line(&t, MAX_TITLE_CHARS))
-        .unwrap_or_else(|| {
-            if first_user.is_empty() {
-                truncate_single_line(fallback_title, MAX_TITLE_CHARS)
-            } else {
-                truncate_single_line(first_user, MAX_TITLE_CHARS)
-            }
-        });
+        .unwrap_or_else(|| truncate_single_line(title_candidate, MAX_TITLE_CHARS));
 
     let last_msg = messages
         .last()
@@ -664,11 +744,11 @@ fn finalize_parsed_session(
         title,
         preview,
         messages,
+        is_subagent,
     }
 }
 
 pub fn parse_session_file(source: &str, path: &Path, max_bytes: u64) -> Option<ParsedSession> {
-    let raw = read_bounded_utf8(path, max_bytes)?;
     let fallback_title = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -678,6 +758,12 @@ pub fn parse_session_file(source: &str, path: &Path, max_bytes: u64) -> Option<P
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
+
+    let raw = if ext == "jsonl" {
+        read_tail_bounded_utf8(path, max_bytes)?
+    } else {
+        read_bounded_utf8(path, max_bytes)?
+    };
 
     let parsed = if ext == "jsonl" {
         parse_jsonl_session(source, &raw, fallback_title)
@@ -699,26 +785,35 @@ pub fn scan_local_sessions_in_home(home_dir: &Path) -> LocalSessionsResponse {
         .unwrap_or(0);
 
     let candidates = collect_candidates(home_dir);
-    let mut sessions = Vec::new();
+    let mut ranked: Vec<(bool, u64, LocalSessionSummary)> = Vec::new();
 
-    for cand in candidates.into_iter().take(MAX_SUMMARY_SESSIONS * 2) {
-        if sessions.len() >= MAX_SUMMARY_SESSIONS {
-            break;
-        }
+    for cand in candidates.into_iter().take(MAX_SUMMARY_SESSIONS * 3) {
         let Some(parsed) = parse_session_file(cand.source, &cand.path, MAX_SCAN_BYTES) else {
             continue;
         };
-        sessions.push(LocalSessionSummary {
-            id: format!("{}:{}", cand.source, cand.path_hash),
-            source: cand.source.to_string(),
-            title: parsed.title,
-            path_hash: cand.path_hash,
-            message_count: parsed.messages.len(),
-            updated_at: format_relative_age(cand.mtime_secs, now_secs),
-            preview: parsed.preview,
-            file_path: Some(cand.path.to_string_lossy().into_owned()),
-        });
+        ranked.push((
+            parsed.is_subagent,
+            cand.mtime_secs,
+            LocalSessionSummary {
+                id: format!("{}:{}", cand.source, cand.path_hash),
+                source: cand.source.to_string(),
+                title: parsed.title,
+                path_hash: cand.path_hash,
+                message_count: parsed.messages.len(),
+                updated_at: format_relative_age(cand.mtime_secs, now_secs),
+                preview: parsed.preview,
+                file_path: Some(cand.path.to_string_lossy().into_owned()),
+            },
+        ));
     }
+
+    // Prioritize interactive main sessions ahead of subagent runs, keeping newest first in each tier.
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let sessions: Vec<LocalSessionSummary> = ranked
+        .into_iter()
+        .take(MAX_SUMMARY_SESSIONS)
+        .map(|(_, _, summary)| summary)
+        .collect();
 
     LocalSessionsResponse {
         available: true,
@@ -831,6 +926,80 @@ mod tests {
             .expect("antigravity session found");
         assert_eq!(agy.message_count, 2);
         assert!(agy.title.contains("Build native GPUI text input"));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn tail_bounded_jsonl_reads_most_recent_messages_and_prioritizes_interactive_sessions() {
+        let home = unique_home("tail");
+
+        // 1. Large Antigravity transcript exceeding max_bytes with multibyte UTF-8 chars across boundary.
+        let main_dir = home.join(".gemini/antigravity-cli/brain/main-conv/.system_generated/logs");
+        fs::create_dir_all(&main_dir).unwrap();
+        let main_file = main_dir.join("transcript.jsonl");
+        let mut big = String::new();
+        for idx in 0..80 {
+            big.push_str(&format!(
+                r#"{{"type":"USER_INPUT","content":"Old turn {idx} — español 🚀 padding {}"}}"#,
+                "x".repeat(120)
+            ));
+            big.push('\n');
+        }
+        big.push_str(
+            r#"{"type":"USER_INPUT","content":"<hc from=lead>Internal handoff preamble</hc>"}"#,
+        );
+        big.push('\n');
+        big.push_str(
+            r#"{"type":"USER_INPUT","content":"Import my latest email reader automation thread"}"#,
+        );
+        big.push('\n');
+        big.push_str(
+            r#"{"type":"PLANNER_RESPONSE","response":"Ready to configure Email reader Bot with tail import."}"#,
+        );
+        big.push('\n');
+        fs::write(&main_file, &big).unwrap();
+
+        // Reading only the last 1024 bytes MUST skip partial UTF-8/JSONL lines cleanly and keep recent tail.
+        let parsed_tail = parse_session_file("antigravity", &main_file, 1024)
+            .expect("tail parse succeeds cleanly");
+        assert!(!parsed_tail.is_subagent);
+        assert_eq!(
+            parsed_tail.title,
+            "Import my latest email reader automation thread"
+        );
+        assert!(parsed_tail
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .contains("Email reader Bot"));
+        assert!(!parsed_tail
+            .messages
+            .iter()
+            .any(|m| m.content.contains("Old turn 0")));
+
+        // 2. Subagent-only transcript with boilerplate MUST be ranked AFTER the main interactive session.
+        let sub_dir = home.join(".gemini/antigravity-cli/brain/sub-conv/.system_generated/logs");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(
+            sub_dir.join("transcript.jsonl"),
+            concat!(
+                r#"{"type":"USER_INPUT","content":"MISSION: You are Worker C19 running audit"}"#,
+                "\n",
+                r#"{"type":"PLANNER_RESPONSE","response":"I am compiling the audit receipt now."}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let resp = scan_local_sessions_in_home(&home);
+        assert_eq!(resp.sessions.len(), 2);
+        assert_eq!(
+            resp.sessions[0].title,
+            "Import my latest email reader automation thread"
+        );
+        assert!(resp.sessions[1].title.starts_with("MISSION:"));
 
         let _ = fs::remove_dir_all(&home);
     }

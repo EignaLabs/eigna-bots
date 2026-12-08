@@ -117,8 +117,8 @@ use base64::Engine as _;
 use gpui::{
     div, img, prelude::*, px, rgba, svg, AnyElement, Bounds, ClipboardItem, Context, Entity,
     FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Render, RenderImage, Rgba, ScrollHandle,
-    SharedString, Subscription, Window,
+    MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Render, RenderImage, Rgba, SharedString,
+    Subscription, Window,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -214,11 +214,9 @@ pub struct EignaBotsShell {
     pub forge_instructions_input: Entity<TextInput>,
     pub forge_api_key_input: Entity<TextInput>,
     pub forge_avatar_prompt_input: Entity<TextInput>,
-    pub forge_carousel_scroll: ScrollHandle,
     pub edit_bot_name_input: Entity<TextInput>,
     pub edit_bot_role_input: Entity<TextInput>,
     pub edit_bot_avatar_prompt_input: Entity<TextInput>,
-    pub edit_bot_carousel_scroll: ScrollHandle,
     pub routine_input: Entity<TextInput>,
     pub settings_user_input: Entity<TextInput>,
     pub settings_company_input: Entity<TextInput>,
@@ -897,6 +895,31 @@ impl EignaBotsShell {
             }
         }));
 
+        subscriptions.push(cx.subscribe(
+            &edit_bot_name_input,
+            |this, _entity, event: &TextInputEvent, cx| {
+                if matches!(event, TextInputEvent::Submit(_)) {
+                    this.save_edit_bot_modal(cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &edit_bot_role_input,
+            |this, _entity, event: &TextInputEvent, cx| {
+                if matches!(event, TextInputEvent::Submit(_)) {
+                    this.save_edit_bot_modal(cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &edit_bot_avatar_prompt_input,
+            |this, _entity, event: &TextInputEvent, cx| {
+                if matches!(event, TextInputEvent::Submit(_)) {
+                    this.trigger_generate_bot_avatar(LookCarouselTarget::EditBot, cx);
+                }
+            },
+        ));
+
         let mut shell = Self {
             state,
             secrets,
@@ -911,11 +934,9 @@ impl EignaBotsShell {
             forge_instructions_input,
             forge_api_key_input,
             forge_avatar_prompt_input,
-            forge_carousel_scroll: ScrollHandle::new(),
             edit_bot_name_input,
             edit_bot_role_input,
             edit_bot_avatar_prompt_input,
-            edit_bot_carousel_scroll: ScrollHandle::new(),
             routine_input,
             settings_user_input,
             settings_company_input,
@@ -1221,6 +1242,7 @@ impl EignaBotsShell {
         let conv_id = if scenario == "bot-narrow"
             || scenario == "orchestrator-chat"
             || scenario == "orchestrator-inspector"
+            || scenario == "v0161-orchestrator-hide"
             || scenario == "bot-delete-inspector"
             || scenario == "cloud-screen"
             || scenario == "cloud-terminal"
@@ -1748,6 +1770,206 @@ impl EignaBotsShell {
                     },
                 ],
             );
+        } else if scenario == "v0161-forge-carousel" {
+            state.route = Route::Forge;
+            state.right_panel_open = false;
+            state.forge_advanced_open = true;
+            state.forge_prompt_yours_open = false;
+            state.forge_carousel_index = 2;
+            state.status_banner = None;
+            state.models = vec![
+                crate::api::ModelItem {
+                    id: "eigna-base".into(),
+                    name: "Eigna Base".into(),
+                    kind: "general".into(),
+                    tier: crate::api::EignaModelTier::Base,
+                    version: "v2.4".into(),
+                    status: "ready".into(),
+                    auto_learning_units: 0,
+                    auto_learning_target: 100,
+                    business: None,
+                    variant: None,
+                    pack_kind: None,
+                    readiness: None,
+                    missing: Vec::new(),
+                    serving_state: None,
+                    protocol_uri: Some("eigna://base".into()),
+                    capabilities: None,
+                },
+                crate::api::ModelItem {
+                    id: "eigna-pathology-v1".into(),
+                    name: "Pathology Triage v1".into(),
+                    kind: "pathology".into(),
+                    tier: crate::api::EignaModelTier::Company,
+                    version: "v1.2".into(),
+                    status: "ready".into(),
+                    auto_learning_units: 64,
+                    auto_learning_target: 100,
+                    business: None,
+                    variant: None,
+                    pack_kind: None,
+                    readiness: None,
+                    missing: Vec::new(),
+                    serving_state: None,
+                    protocol_uri: Some("eigna://acme/pathology-v1".into()),
+                    capabilities: None,
+                },
+                crate::api::ModelItem {
+                    id: "eigna-coding-v1".into(),
+                    name: "Eigna Coding Specialist".into(),
+                    kind: "coding".into(),
+                    tier: crate::api::EignaModelTier::Company,
+                    version: "v3.1".into(),
+                    status: "ready".into(),
+                    auto_learning_units: 88,
+                    auto_learning_target: 100,
+                    business: None,
+                    variant: None,
+                    pack_kind: None,
+                    readiness: None,
+                    missing: Vec::new(),
+                    serving_state: None,
+                    protocol_uri: Some("eigna://acme/coding-v1".into()),
+                    capabilities: None,
+                },
+                crate::api::ModelItem {
+                    id: "eigna-media-studio-video-v1".into(),
+                    name: "Video & Voice Studio".into(),
+                    kind: "media".into(),
+                    tier: crate::api::EignaModelTier::Custom,
+                    version: "v1.0".into(),
+                    status: "ready".into(),
+                    auto_learning_units: 0,
+                    auto_learning_target: 100,
+                    business: None,
+                    variant: None,
+                    pack_kind: None,
+                    readiness: None,
+                    missing: Vec::new(),
+                    serving_state: None,
+                    protocol_uri: Some("eigna://acme/media-studio-v1".into()),
+                    capabilities: None,
+                },
+            ];
+            state.upsert_engine_account(crate::engines::EngineAccount {
+                id: "eng-claude-fx".into(),
+                kind: crate::engines::EngineKind::ClaudeCode,
+                label: "Local Claude Code".into(),
+                auth_mode: Some(crate::engines::AuthMode::LocalSubscription),
+                endpoint: None,
+                model_id: Some("claude-opus-5-5".into()),
+                discovered_models: vec!["claude-opus-5-5".into(), "claude-sonnet-4-6".into()],
+                has_secret: false,
+                created_at: "Now".into(),
+                updated_at: "Now".into(),
+            });
+            state.upsert_engine_account(crate::engines::EngineAccount {
+                id: "eng-codex-fx".into(),
+                kind: crate::engines::EngineKind::Codex,
+                label: "Local Codex".into(),
+                auth_mode: Some(crate::engines::AuthMode::LocalSubscription),
+                endpoint: None,
+                model_id: Some("gpt-5-codex".into()),
+                discovered_models: vec!["gpt-5-codex".into()],
+                has_secret: false,
+                created_at: "Now".into(),
+                updated_at: "Now".into(),
+            });
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+        } else if scenario == "v0161-chat-table-image" {
+            state.route = Route::Chat;
+            state.selected_coworker_id = "cw-cloud-fixture".into();
+            state.active_group_id = None;
+            state.right_panel_open = false;
+            state.status_banner = None;
+            // Synthesize a realistic 320x320 H&E stained histology biopsy patch PNG on disk for QA.
+            let he_path = std::env::temp_dir().join("eigna-v0161-he-biopsy.png");
+            {
+                let mut he_img = image::RgbImage::new(320, 320);
+                for (x, y, px_rgb) in he_img.enumerate_pixels_mut() {
+                    let xf = x as f32 / 320.0;
+                    let yf = y as f32 / 320.0;
+                    let wave = ((xf * 19.0).sin() * (yf * 17.0).cos() + 1.0) * 0.5;
+                    let nuclei = ((x.wrapping_mul(37) ^ y.wrapping_mul(53)) % 29) < 4;
+                    let (r, g, b) = if nuclei {
+                        (96u8, 42u8, 134u8) // Hematoxylin purple nuclei
+                    } else {
+                        let r = (212.0 + wave * 34.0) as u8;
+                        let g = (138.0 + wave * 42.0) as u8;
+                        let b = (176.0 + wave * 36.0) as u8;
+                        (r, g, b) // Eosin pink stroma
+                    };
+                    *px_rgb = image::Rgb([r, g, b]);
+                }
+                let _ = he_img.save(&he_path);
+            }
+            let table_conv =
+                state.create_conversation("cw-cloud-fixture", Some("Pathology Worklist".into()));
+            state.selected_conversation_id = table_conv.clone();
+            state.messages_by_conversation.insert(
+                table_conv,
+                vec![
+                    ChatMessage {
+                        id: "fx-v0161-u1".into(),
+                        role: "user".into(),
+                        content: "Analyze this 20x H&E biopsy patch. Give me the top tissue class probabilities, QC check, and recommended pathologist review action."
+                            .into(),
+                        timestamp: "17:42".into(),
+                        engine_label: None,
+                        routing_receipt: None,
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: None,
+                        generated_media: None,
+                        attached_image_paths: vec![he_path.to_string_lossy().into_owned()],
+                        reply_to: None,
+                    },
+                    ChatMessage {
+                        id: "fx-v0161-a1".into(),
+                        role: "assistant".into(),
+                        content: "### Pathology Triage Worklist\n\nSlide patch `HE-20X-041` passed automated QC (**96.4%** usable tissue area, zero out-of-focus regions, crisp hematoxylin-eosin contrast).\n\n| Case / ROI | Tissue Class | Probability | QC Status | Pathologist Action |\n| :--- | :--- | :---: | :---: | ---: |\n| **ROI #1** | Invasive ductal carcinoma | `94.2%` | Passed | Priority 40x review |\n| **ROI #2** | Desmoplastic stroma | `86.8%` | Passed | Assess inked margin |\n| **ROI #3** | Focal cribriform nests | `78.5%` | Passed | Order `ER/PR/HER2` IHC |\n| **ROI #4** | Benign adipose rim | `11.3%` | Passed | Standard archive |\n\nRecommended action: place this specimen at the top of the digital pathology sign-out queue and verify architectural grading plus margin clearance at 40x magnification."
+                            .into(),
+                        timestamp: "17:42".into(),
+                        engine_label: Some("Pathology Triage v1".into()),
+                        routing_receipt: Some("Eigna Private · eigna-pathology-v1".into()),
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: Some("cw-cloud-fixture".into()),
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                ],
+            );
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+        } else if scenario == "v0161-orchestrator-hide" {
+            state.route = Route::Chat;
+            state.selected_coworker_id = lead_id.clone();
+            state.active_group_id = None;
+            state.right_panel_open = true;
+            state.right_panel_tab = BotPanelTab::Screen;
+            state.bot_panel_details_open = true;
+            state.status_banner = None;
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+        } else if scenario == "v0161-bot-panel-compact" {
+            state.route = Route::Chat;
+            state.selected_coworker_id = "cw-cloud-fixture".into();
+            state.active_group_id = None;
+            state.right_panel_open = true;
+            state.right_panel_tab = BotPanelTab::Screen;
+            state.bot_panel_details_open = false;
+            state.status_banner = None;
+            if let Some(cw) = state
+                .coworkers
+                .iter_mut()
+                .find(|c| c.id == "cw-cloud-fixture")
+            {
+                cw.cloud_vm_state = CloudVmPowerState::Sleeping;
+            }
+            let compact_conv =
+                state.create_conversation("cw-cloud-fixture", Some("Cloud Runner".into()));
+            state.selected_conversation_id = compact_conv;
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
         } else if scenario == "badges-showcase" || scenario == "settings-security" {
             state.route = Route::Settings;
             state.settings_tab = SettingsTab::General;
@@ -2021,7 +2243,6 @@ impl EignaBotsShell {
                     .compact(true)
                     .min_height(30.0)
             }),
-            forge_carousel_scroll: ScrollHandle::new(),
             edit_bot_name_input: cx.new(|cx| {
                 TextInput::new("fx-edit-bot-name", "Bot name", cx)
                     .with_initial("Cloud Runner")
@@ -2043,7 +2264,6 @@ impl EignaBotsShell {
                 .compact(true)
                 .min_height(30.0)
             }),
-            edit_bot_carousel_scroll: ScrollHandle::new(),
             routine_input: cx.new(|cx| {
                 TextInput::new(
                     "fx-rt",
@@ -2378,7 +2598,7 @@ impl EignaBotsShell {
                     Err(err) => {
                         shell.state.markets_mcp_status = Some("Offline".into());
                         shell.state.status_banner =
-                            Some(format!("Markets MCP offline at {endpoint}: {err}"));
+                            Some(format!("Edel Markets MCP offline at {endpoint}: {err}"));
                     }
                 }
                 cx.notify();
@@ -3898,6 +4118,20 @@ impl EignaBotsShell {
         true
     }
 
+    pub fn set_hide_orchestrator_bot(&mut self, hide: bool, cx: &mut Context<Self>) {
+        self.state.set_hide_orchestrator_bot(hide);
+        self.update_composer_placeholder(cx);
+        self.persist_state();
+        self.state.status_banner = Some(if hide {
+            format!(
+                "{ORCHESTRATOR_BOT_NAME} hidden from sidebar. Restore anytime via + or Settings -> General."
+            )
+        } else {
+            format!("{ORCHESTRATOR_BOT_NAME} shown in sidebar.")
+        });
+        cx.notify();
+    }
+
     pub fn open_edit_bot_modal(
         &mut self,
         coworker_id: String,
@@ -3910,6 +4144,7 @@ impl EignaBotsShell {
         self.state.inspected_coworker_id = None;
         self.state.confirm_delete_bot_id = None;
         self.state.edit_bot_modal_id = Some(cw.id.clone());
+        self.state.edit_bot_carousel_index = 0;
         self.state.edit_bot_selected_outfit =
             derive_coworker_bot_dna(&self.state.company, &cw.id, cw.outfit_id.as_deref())
                 .outfit
@@ -5727,8 +5962,7 @@ impl EignaBotsShell {
         self.state.live_duplex_active = false;
         self.state.duplex_voice_muted = false;
         self.bot_voice_player.stop();
-        self.state.speaking_message_id = None;
-        self.state.voice_previewing_id = None;
+        self.state.clear_voice_playback_state();
         self.state.status_banner = Some("Duplex Voice stopped.".into());
         cx.notify();
     }
@@ -5736,8 +5970,7 @@ impl EignaBotsShell {
     pub fn stop_bot_voice_playback(&mut self, cx: &mut Context<Self>) {
         self.voice_play_run_id = self.voice_play_run_id.wrapping_add(1);
         self.bot_voice_player.stop();
-        self.state.voice_previewing_id = None;
-        self.state.speaking_message_id = None;
+        self.state.clear_voice_playback_state();
         cx.notify();
     }
 
@@ -5778,33 +6011,57 @@ impl EignaBotsShell {
     }
 
     pub fn trigger_preview_voice(&mut self, voice_id: String, cx: &mut Context<Self>) {
+        self.voice_play_run_id = self.voice_play_run_id.wrapping_add(1);
+        let run_id = self.voice_play_run_id;
+        self.bot_voice_player.stop();
+        self.state.voices_error = None;
+        let label =
+            crate::bot_voice::voice_display_name(Some(&voice_id), &self.state.available_voices);
+
+        // Instant 0 ms local disk cache replay when previously synthesized on this device.
+        if let Some(cached_wav) = crate::bot_voice::load_cached_voice_preview(&voice_id) {
+            if let Err(err) = self.bot_voice_player.play_wav_bytes(&cached_wav) {
+                self.state.clear_voice_playback_state();
+                self.state.voices_error = Some(err);
+            } else {
+                self.state.start_voice_preview_playing(voice_id);
+                self.state.status_banner = Some(format!("Playing voice preview: {label}."));
+                self.schedule_voice_playback_watch(run_id, cx);
+            }
+            cx.notify();
+            return;
+        }
+
         let auth = self.cloud_gateway_auth();
         if !auth.has_credentials() {
+            self.state.clear_voice_playback_state();
             self.state.status_banner = Some("Sign in to preview Bot voices.".into());
             cx.notify();
             return;
         }
-        self.voice_play_run_id = self.voice_play_run_id.wrapping_add(1);
-        let run_id = self.voice_play_run_id;
-        self.bot_voice_player.stop();
-        self.state.speaking_message_id = None;
-        self.state.voice_previewing_id = Some(voice_id.clone());
-        self.state.voices_error = None;
+        self.state.start_voice_preview_loading(voice_id.clone());
+        self.state.status_banner = Some(format!("Synthesizing voice preview: {label}…"));
         let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
         cx.notify();
 
+        let voice_id_for_state = voice_id.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    crate::bot_voice::synthesize_bot_speech(
+                    let speech = crate::bot_voice::synthesize_bot_speech(
                         &gateway_url,
                         &auth,
                         crate::bot_voice::DEFAULT_VOICE_PREVIEW_LINE,
                         Some(&voice_id),
                         None,
                         None,
-                    )
+                    )?;
+                    let wav_bytes = crate::bot_voice::decode_audio_b64(&speech.audio_b64)?;
+                    let _ = crate::bot_voice::save_cached_voice_preview(&voice_id, &wav_bytes);
+                    Ok::<(crate::bot_voice::BotSpeechResponse, Vec<u8>), String>((
+                        speech, wav_bytes,
+                    ))
                 })
                 .await;
             let _ = this.update(cx, |shell, cx| {
@@ -5812,22 +6069,25 @@ impl EignaBotsShell {
                     return;
                 }
                 match res {
-                    Ok(speech) => {
-                        if let Err(err) = shell.bot_voice_player.play_b64_wav(&speech.audio_b64) {
-                            shell.state.voice_previewing_id = None;
+                    Ok((speech, wav_bytes)) => {
+                        if let Err(err) = shell.bot_voice_player.play_wav_bytes(&wav_bytes) {
+                            shell.state.clear_voice_playback_state();
                             shell.state.voices_error = Some(err);
                         } else {
-                            let label = crate::bot_voice::voice_display_name(
+                            let spoken_label = crate::bot_voice::voice_display_name(
                                 Some(&speech.voice_id),
                                 &shell.state.available_voices,
                             );
+                            shell
+                                .state
+                                .start_voice_preview_playing(voice_id_for_state.clone());
                             shell.state.status_banner =
-                                Some(format!("Playing voice preview: {label}."));
+                                Some(format!("Playing voice preview: {spoken_label}."));
                             shell.schedule_voice_playback_watch(run_id, cx);
                         }
                     }
                     Err(err) => {
-                        shell.state.voice_previewing_id = None;
+                        shell.state.clear_voice_playback_state();
                         if is_eigna_session_expired_error(&err) {
                             shell.expire_eigna_session(cx);
                             return;
@@ -5860,12 +6120,12 @@ impl EignaBotsShell {
         self.voice_play_run_id = self.voice_play_run_id.wrapping_add(1);
         let run_id = self.voice_play_run_id;
         self.bot_voice_player.stop();
-        self.state.voice_previewing_id = None;
-        self.state.speaking_message_id = Some(msg_id);
+        self.state.start_message_voice_loading(msg_id.clone());
         self.state.status_banner = Some(format!("Synthesizing reply in {voice_label}'s voice…"));
         let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
         cx.notify();
 
+        let msg_id_play = msg_id;
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -5887,16 +6147,17 @@ impl EignaBotsShell {
                 match res {
                     Ok(speech) => {
                         if let Err(err) = shell.bot_voice_player.play_b64_wav(&speech.audio_b64) {
-                            shell.state.speaking_message_id = None;
+                            shell.state.clear_voice_playback_state();
                             shell.state.status_banner = Some(err);
                         } else {
+                            shell.state.start_message_voice_playing(msg_id_play.clone());
                             shell.state.status_banner =
                                 Some(format!("Speaking reply as {voice_label}."));
                             shell.schedule_voice_playback_watch(run_id, cx);
                         }
                     }
                     Err(err) => {
-                        shell.state.speaking_message_id = None;
+                        shell.state.clear_voice_playback_state();
                         if is_eigna_session_expired_error(&err) {
                             shell.expire_eigna_session(cx);
                             return;
@@ -5921,8 +6182,7 @@ impl EignaBotsShell {
                         return false;
                     }
                     if !shell.bot_voice_player.is_playing() {
-                        shell.state.voice_previewing_id = None;
-                        shell.state.speaking_message_id = None;
+                        shell.state.clear_voice_playback_state();
                         cx.notify();
                         return false;
                     }
@@ -6602,6 +6862,7 @@ impl EignaBotsShell {
             return;
         }
         // Conversational Bot-Spawns-Bot (strictly orchestrator-only!) and autonomous Group creation (ANY Bot).
+        let mut handled_spawn_proposal = false;
         let proposal_id = format!("sp-{}-{}", conv_id, self.state.spawn_proposals.len() + 1);
         match build_bot_spawn_proposal_for_caller(
             &cw_id,
@@ -6614,7 +6875,29 @@ impl EignaBotsShell {
             proposal_id,
         ) {
             Ok(Some(proposal)) => {
+                let reply_text =
+                    crate::bot_spawner::format_spawn_proposal_reply(&proposal, &combined);
+                let next_num = self.state.messages_for(&conv_id).len() + 1;
+                let badge_label = proposal.effective_decision().badge_label();
                 self.state.record_spawn_proposal(proposal);
+                self.state.push_message(
+                    &conv_id,
+                    ChatMessage {
+                        id: format!("m-{next_num}"),
+                        role: "assistant".into(),
+                        content: reply_text,
+                        timestamp: "Just now".into(),
+                        engine_label: Some(ORCHESTRATOR_BOT_NAME.into()),
+                        routing_receipt: Some(badge_label),
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: Some(cw_id.clone()),
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                );
+                handled_spawn_proposal = true;
             }
             Ok(None) => {}
             Err(refusal) => {
@@ -6652,6 +6935,11 @@ impl EignaBotsShell {
         self.state.composer_plus_menu_open = false;
         self.persist_state();
         self.trigger_push_bots_sync(cx);
+
+        if handled_spawn_proposal {
+            cx.notify();
+            return;
+        }
 
         // Live Duplex Bot Voice dispatch (`POST /v1/bots/voice/duplex`) using this Bot's permanent
         // assigned `voice_id` and automatically playing the synthesized WAV reply.
@@ -11499,6 +11787,9 @@ impl Render for EignaBotsShell {
         }
 
         for cw in &self.state.coworkers {
+            if self.state.hide_orchestrator_bot && is_immutable_orchestrator_bot(cw) {
+                continue;
+            }
             let matches = query.is_empty()
                 || cw.name.to_ascii_lowercase().contains(&query)
                 || cw.role.to_ascii_lowercase().contains(&query)
@@ -12714,6 +13005,10 @@ impl Render for EignaBotsShell {
                             .id("bot-inspector-backdrop")
                             .absolute()
                             .inset_0()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                                cx.stop_propagation();
+                            })
                             .bg(rgba(0x0b0c0e66))
                             .flex()
                             .items_center()
@@ -13232,6 +13527,7 @@ impl Render for EignaBotsShell {
                         .id("user-menu-backdrop")
                         .absolute()
                         .inset_0()
+                        .occlude()
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.state.user_menu_open = false;
                             cx.notify();
@@ -13627,6 +13923,10 @@ impl Render for EignaBotsShell {
                         .id("update-modal-backdrop")
                         .absolute()
                         .inset_0()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                            cx.stop_propagation();
+                        })
                         .bg(rgba(0x0b0c0e66))
                         .flex()
                         .items_center()
@@ -13793,6 +14093,7 @@ impl Render for EignaBotsShell {
                         .id("sidebar-create-backdrop")
                         .absolute()
                         .inset_0()
+                        .occlude()
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.state.sidebar_create_menu_open = false;
                             cx.notify();
@@ -13803,7 +14104,7 @@ impl Render for EignaBotsShell {
                                 .absolute()
                                 .top(menu_top)
                                 .left(px(96.0))
-                                .w(px(196.0))
+                                .w(px(210.0))
                                 .p_1p5()
                                 .rounded(px(14.0))
                                 .bg(theme.surface_2)
@@ -13812,6 +14113,10 @@ impl Render for EignaBotsShell {
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
+                                .occlude()
+                                .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .on_click(|_ev, _window, cx| {
                                     cx.stop_propagation();
                                 })
@@ -13896,7 +14201,54 @@ impl Render for EignaBotsShell {
                                                         .child("Combine existing Bots"),
                                                 ),
                                         ),
-                                ),
+                                )
+                                .when(self.state.hide_orchestrator_bot, |menu| {
+                                    menu.child(
+                                        div()
+                                            .id("sidebar-create-show-orchestrator")
+                                            .w_full()
+                                            .px_2p5()
+                                            .py_2()
+                                            .rounded(px(9.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme.surface_3))
+                                            .flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.state.sidebar_create_menu_open = false;
+                                                this.set_hide_orchestrator_bot(false, cx);
+                                                this.open_bot_workspace(
+                                                    crate::state::ORCHESTRATOR_BOT_ID,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path("icons/eye.svg")
+                                                    .size(px(15.0))
+                                                    .text_color(theme.ink),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(theme.ink)
+                                                            .child("Show Orchestrator Bot"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(theme.muted)
+                                                            .child("Restore to sidebar"),
+                                                    ),
+                                            ),
+                                    )
+                                }),
                         ),
                 )
             })
@@ -14018,6 +14370,10 @@ impl Render for EignaBotsShell {
                         .id("create-group-backdrop")
                         .absolute()
                         .inset_0()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                            cx.stop_propagation();
+                        })
                         .bg(rgba(0x0b0c0e66))
                         .flex()
                         .items_center()
@@ -14398,6 +14754,10 @@ impl Render for EignaBotsShell {
                         .id("cloud-subscribe-backdrop")
                         .absolute()
                         .inset_0()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                            cx.stop_propagation();
+                        })
                         .p_6()
                         .bg(rgba(0x0b0c0e88))
                         .flex()
@@ -14671,7 +15031,7 @@ impl Render for EignaBotsShell {
                     self.state.edit_bot_avatar_generating,
                     self.state.edit_bot_avatar_error.as_deref(),
                     self.edit_bot_avatar_prompt_input.clone(),
-                    self.edit_bot_carousel_scroll.clone(),
+                    self.state.edit_bot_carousel_index,
                     &theme,
                     cx,
                 );
@@ -14681,11 +15041,15 @@ impl Render for EignaBotsShell {
                         .id("edit-bot-modal-backdrop")
                         .absolute()
                         .inset_0()
+                        .occlude()
                         .bg(rgba(0x0b0c0e88))
                         .flex()
                         .items_center()
                         .justify_center()
                         .p_6()
+                        .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                            cx.stop_propagation();
+                        })
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.state.edit_bot_modal_id = None;
                             this.state.edit_bot_prompt_yours_open = false;
@@ -14705,6 +15069,10 @@ impl Render for EignaBotsShell {
                                 .flex()
                                 .flex_col()
                                 .gap_4()
+                                .occlude()
+                                .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .on_click(|_ev, _window, cx| {
                                     cx.stop_propagation();
                                 })
@@ -14843,6 +15211,7 @@ impl Render for EignaBotsShell {
                                         .as_deref()
                                         .unwrap_or(crate::bot_voice::DEFAULT_BOT_VOICE_ID),
                                     &self.state.available_voices,
+                                    self.state.voice_loading_id.as_deref(),
                                     self.state.voice_previewing_id.as_deref(),
                                     &theme,
                                     cx,
@@ -14939,16 +15308,69 @@ impl Render for EignaBotsShell {
                                         .flex_wrap()
                                         .gap_2()
                                         .child(if is_immutable {
+                                            let orch_hidden = self.state.hide_orchestrator_bot;
                                             div()
-                                                .px_3()
-                                                .py(px(6.0))
-                                                .rounded_full()
-                                                .bg(theme.surface_1)
-                                                .border_1()
-                                                .border_color(theme.line)
-                                                .text_size(px(11.0))
-                                                .text_color(theme.muted)
-                                                .child("Orchestrator Bot cannot be deleted")
+                                                .flex()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .px_3()
+                                                        .py(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(theme.surface_1)
+                                                        .border_1()
+                                                        .border_color(theme.line)
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.muted)
+                                                        .child("Orchestrator Bot cannot be deleted"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("edit-bot-toggle-hide-orchestrator")
+                                                        .px_3()
+                                                        .py(px(6.0))
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .bg(theme.surface_1)
+                                                        .border_1()
+                                                        .border_color(theme.line_strong)
+                                                        .hover(|s| s.bg(theme.surface_3))
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.ink)
+                                                        .on_click(cx.listener(
+                                                            move |this, _ev, _window, cx| {
+                                                                let next_hide = !orch_hidden;
+                                                                if next_hide {
+                                                                    this.state.edit_bot_modal_id =
+                                                                        None;
+                                                                }
+                                                                this.set_hide_orchestrator_bot(
+                                                                    next_hide, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            svg()
+                                                                .path(if orch_hidden {
+                                                                    "icons/eye.svg"
+                                                                } else {
+                                                                    "icons/eye-off.svg"
+                                                                })
+                                                                .size(px(12.0))
+                                                                .text_color(theme.soft),
+                                                        )
+                                                        .child(if orch_hidden {
+                                                            "Show in sidebar"
+                                                        } else {
+                                                            "Hide from sidebar"
+                                                        }),
+                                                )
                                                 .into_any_element()
                                         } else if can_delete {
                                             div()
@@ -15056,6 +15478,10 @@ impl Render for EignaBotsShell {
                             .id("clear-vm-files-modal-backdrop")
                             .absolute()
                             .inset_0()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                                cx.stop_propagation();
+                            })
                             .bg(rgba(0x0b0c0e88))
                             .flex()
                             .items_center()
@@ -15194,6 +15620,10 @@ impl Render for EignaBotsShell {
                             .id("delete-bot-modal-backdrop")
                             .absolute()
                             .inset_0()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                                cx.stop_propagation();
+                            })
                             .bg(rgba(0x0b0c0e88))
                             .flex()
                             .items_center()
@@ -15376,6 +15806,10 @@ impl Render for EignaBotsShell {
                             .id("whats-new-modal-backdrop")
                             .absolute()
                             .inset_0()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                                cx.stop_propagation();
+                            })
                             .bg(rgba(0x0b0c0e88))
                             .flex()
                             .items_center()
@@ -15696,6 +16130,10 @@ impl Render for EignaBotsShell {
                         .id("changelog-modal-backdrop")
                         .absolute()
                         .inset_0()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                            cx.stop_propagation();
+                        })
                         .bg(rgba(0x0b0c0e88))
                         .flex()
                         .items_center()

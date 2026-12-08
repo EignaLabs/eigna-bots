@@ -231,6 +231,10 @@ pub struct SpawnBotDirective {
     pub instructions: String,
     #[serde(default)]
     pub outfit_id: Option<String>,
+    #[serde(default)]
+    pub harness: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// Structured `[CREATE_GROUP: ...]` directive (allowed from ANY Bot).
@@ -351,6 +355,8 @@ pub fn parse_spawn_bot_directives(text: &str) -> Vec<SpawnBotDirective> {
                     role: String::new(),
                     instructions: String::new(),
                     outfit_id: None,
+                    harness: None,
+                    model: None,
                 });
             }
         }
@@ -708,43 +714,160 @@ pub fn detect_spawn_intent(prompt: &str) -> bool {
         "create another ",
         "create new ",
         "create my ",
+        "create one ",
         "create bot",
         "make a ",
         "make an ",
         "make me a ",
         "make another ",
+        "make bot",
         "spin up ",
         "spawn a ",
         "spawn an ",
         "spawn another ",
+        "spawn new ",
         "spawn bot",
         "build a ",
         "build an ",
         "build me a ",
+        "build bot",
         "add a ",
         "add an ",
         "add another ",
+        "add new ",
         "set up a ",
+        "setup a ",
         "launch a ",
         "new bot",
         "crea un ",
         "crea una ",
         "crea otro ",
+        "crea otra ",
+        "crea nuevo ",
+        "crea nueva ",
+        "crea bot",
         "crear un ",
         "crear una ",
         "crear otro ",
+        "crear otra ",
+        "crear nuevo ",
+        "crear nueva ",
+        "crear bot",
+        "creame un ",
+        "creame una ",
+        "cree un ",
+        "cree una ",
         "haz un ",
         "haz una ",
+        "haz bot",
         "hazme un ",
         "hazme una ",
         "monta un ",
+        "monta una ",
         "lanza un ",
+        "lanza una ",
         "anade un ",
+        "anade una ",
+        "agrega un ",
+        "agrega una ",
+        "configura un ",
+        "configura una ",
+        "arma un ",
+        "arma una ",
         "nuevo bot",
+        "nueva bot",
         "quiero un bot",
+        "quiero una bot",
         "quiero crear un bot",
+        "necesito un bot",
+        "necesito crear un bot",
+        "puedes crear un bot",
+        "podrias crear un bot",
     ];
     verbs.iter().any(|v| normalized.contains(v))
+}
+
+/// Formats a crisp Orchestrator Bot assistant reply summarizing a prepared `BotSpawnProposal`
+/// (in Spanish when the user wrote in Spanish/Spanglish, otherwise English), pointing directly
+/// to the inline **Create Bot** card below so Orchestrator Bot never falls through to an LLM
+/// refusal when binding connected external harnesses behind the Privacy Firewall.
+pub fn format_spawn_proposal_reply(proposal: &BotSpawnProposal, prompt: &str) -> String {
+    let lower = normalize_search_text(prompt);
+    let is_spanish = [
+        "crea ",
+        "crear ",
+        "creame ",
+        "haz ",
+        "hazme ",
+        "quiero ",
+        "necesito ",
+        "nuevo bot",
+        "nueva bot",
+        "usando ",
+        "asistente",
+        " con ",
+        " para ",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+
+    let name = &proposal.proposed_name;
+    match proposal.effective_decision() {
+        SpawnDecision::UseHarnessModel {
+            engine_label,
+            model_label,
+            auto_connect_kind,
+            ..
+        } => {
+            let model_clean = model_label.trim();
+            let target = if model_clean.is_empty() || engine_label.contains(model_clean) {
+                format!("**{engine_label}**")
+            } else {
+                format!("**{engine_label}** (`{model_clean}`)")
+            };
+            if is_spanish {
+                if auto_connect_kind.is_some() {
+                    format!(
+                        "Preparé **{name}** con {target} detrás del Eigna Privacy Firewall (conectará el harness automáticamente al crearlo). Haz clic en **Create Bot** abajo para lanzarlo."
+                    )
+                } else {
+                    format!(
+                        "Preparé **{name}** usando tu harness conectado {target} detrás del Eigna Privacy Firewall. Haz clic en **Create Bot** abajo para lanzarlo."
+                    )
+                }
+            } else if auto_connect_kind.is_some() {
+                format!(
+                    "Prepared **{name}** bound to {target} behind the Eigna Privacy Firewall (will connect the harness automatically on create). Click **Create Bot** below to launch it."
+                )
+            } else {
+                format!(
+                    "Prepared **{name}** using your connected {target} harness behind the Eigna Privacy Firewall. Click **Create Bot** below to launch it."
+                )
+            }
+        }
+        SpawnDecision::ReuseExistingModel { model_name, .. } => {
+            if is_spanish {
+                format!(
+                    "Preparé **{name}** reutilizando tu modelo **{model_name}** (sin entrenamiento adicional). Haz clic en **Create Bot** abajo para lanzarlo."
+                )
+            } else {
+                format!(
+                    "Prepared **{name}** reusing your existing **{model_name}** model ($0 extra training). Click **Create Bot** below to launch it."
+                )
+            }
+        }
+        SpawnDecision::CreateNewSpecialistModel { suggested_name, .. } => {
+            if is_spanish {
+                format!(
+                    "Preparé **{name}** con un nuevo modelo especialista propio **{suggested_name}**. Haz clic en **Create Bot** abajo para lanzarlo."
+                )
+            } else {
+                format!(
+                    "Prepared **{name}** with a dedicated own-weight specialist **{suggested_name}**. Click **Create Bot** below to launch it."
+                )
+            }
+        }
+    }
 }
 
 fn normalize_search_text(raw: &str) -> String {
@@ -3405,5 +3528,150 @@ Also ping @Research Scout to compare benchmarks. Ignore email user@coding.bot"#,
         assert_eq!(unicode_handoffs.len(), 1);
         assert_eq!(unicode_handoffs[0].to_bot_id.as_deref(), Some("cw-coding"));
         assert!(unicode_handoffs[0].summary.contains("código español"));
+    }
+
+    #[test]
+    fn orchestrator_spawns_connected_external_harnesses_in_en_and_es_without_refusal() {
+        let bots = vec![sample_bot("cw-general", "Orchestrator Bot", true)];
+        let models = vec![sample_model(
+            "eigna-base",
+            "Eigna Base",
+            "base",
+            EignaModelTier::Base,
+            None,
+        )];
+        let accounts = vec![
+            EngineAccount {
+                id: "eng-claude".into(),
+                kind: EngineKind::ClaudeCode,
+                label: "Local Claude Code".into(),
+                auth_mode: Some(crate::engines::AuthMode::LocalSubscription),
+                endpoint: None,
+                model_id: Some("claude-sonnet-4-6".into()),
+                discovered_models: vec!["claude-opus-5-5".into(), "claude-sonnet-4-6".into()],
+                has_secret: false,
+                created_at: "Now".into(),
+                updated_at: "Now".into(),
+            },
+            EngineAccount {
+                id: "eng-codex".into(),
+                kind: EngineKind::Codex,
+                label: "Local Codex".into(),
+                auth_mode: Some(crate::engines::AuthMode::LocalSubscription),
+                endpoint: None,
+                model_id: Some("gpt-5-codex".into()),
+                discovered_models: vec!["gpt-5-codex".into()],
+                has_secret: false,
+                created_at: "Now".into(),
+                updated_at: "Now".into(),
+            },
+            EngineAccount {
+                id: "eng-agy".into(),
+                kind: EngineKind::Antigravity,
+                label: "Local AGY".into(),
+                auth_mode: Some(crate::engines::AuthMode::LocalSubscription),
+                endpoint: None,
+                model_id: Some("gemini-3-pro".into()),
+                discovered_models: vec!["gemini-3-pro".into()],
+                has_secret: false,
+                created_at: "Now".into(),
+                updated_at: "Now".into(),
+            },
+        ];
+
+        // 1. Mixed EN/ES exact user prompt: "Create a new bot con claude para opus 5.5"
+        let p1 = build_bot_spawn_proposal_for_caller(
+            "cw-general",
+            &bots,
+            "conv-1",
+            "Create a new bot con claude para opus 5.5",
+            &models,
+            &accounts,
+            &[],
+            "sp-es-claude".into(),
+        )
+        .expect("orchestrator allowed")
+        .expect("spawn intent detected");
+        match &p1.recommended {
+            SpawnDecision::UseHarnessModel {
+                engine_account_id,
+                engine_kind,
+                model_id,
+                ..
+            } => {
+                assert_eq!(engine_account_id.as_deref(), Some("eng-claude"));
+                assert_eq!(*engine_kind, EngineKind::ClaudeCode);
+                assert_eq!(model_id, "claude-opus-5-5");
+            }
+            other => panic!("expected UseHarnessModel for Claude Opus 5.5, got {other:?}"),
+        }
+        let reply1 = format_spawn_proposal_reply(&p1, "Create a new bot con claude para opus 5.5");
+        assert!(reply1.contains("Privacy Firewall"));
+        assert!(reply1.contains("Local Claude Code"));
+        assert!(reply1.contains("claude-opus-5-5"));
+
+        // 2. Spanish Codex prompt: "Crea un bot con Codex"
+        let p2 = build_bot_spawn_proposal_for_caller(
+            "cw-general",
+            &bots,
+            "conv-1",
+            "Crea un bot con Codex",
+            &models,
+            &accounts,
+            &[],
+            "sp-es-codex".into(),
+        )
+        .expect("orchestrator allowed")
+        .expect("ES Codex spawn intent detected");
+        match &p2.recommended {
+            SpawnDecision::UseHarnessModel {
+                engine_account_id,
+                engine_kind,
+                ..
+            } => {
+                assert_eq!(engine_account_id.as_deref(), Some("eng-codex"));
+                assert_eq!(*engine_kind, EngineKind::Codex);
+            }
+            other => panic!("expected UseHarnessModel for Codex, got {other:?}"),
+        }
+        let reply2 = format_spawn_proposal_reply(&p2, "Crea un bot con Codex");
+        assert!(reply2.contains("Preparé"));
+        assert!(reply2.contains("Local Codex"));
+
+        // 3. English Claude Code prompt: "Create a bot using Claude Code"
+        let p3 = build_bot_spawn_proposal_for_caller(
+            "cw-general",
+            &bots,
+            "conv-1",
+            "Create a bot using Claude Code",
+            &models,
+            &accounts,
+            &[],
+            "sp-en-claude".into(),
+        )
+        .expect("orchestrator allowed")
+        .expect("EN Claude Code spawn intent detected");
+        assert_eq!(p3.recommended.harness_kind(), Some(EngineKind::ClaudeCode));
+        let reply3 = format_spawn_proposal_reply(&p3, "Create a bot using Claude Code");
+        assert!(reply3.starts_with("Prepared "));
+        assert!(reply3.contains("Privacy Firewall"));
+
+        // 4. Additional ES & EN verbs + AGY/Cursor/OpenCode
+        for prompt in [
+            "Haz un bot con AGY",
+            "Spawn new bot with Cursor",
+            "Necesito un bot con OpenCode",
+            "Creame un bot con claude sonnet",
+        ] {
+            assert!(detect_spawn_intent(prompt), "missed spawn intent: {prompt}");
+        }
+
+        // 5. Directive JSON supports optional `harness` and `model` fields
+        let directives = parse_spawn_bot_directives(
+            r#"[SPAWN_BOT: {"name": "Claude Reviewer", "role": "Code review", "instructions": "Review PRs", "harness": "claude-code", "model": "claude-opus-5-5"}]"#,
+        );
+        assert_eq!(directives.len(), 1);
+        assert_eq!(directives[0].harness.as_deref(), Some("claude-code"));
+        assert_eq!(directives[0].model.as_deref(), Some("claude-opus-5-5"));
     }
 }

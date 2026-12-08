@@ -24,6 +24,7 @@ describe("whatsNew strict SemVer spotlight gate", () => {
     expect(shouldShowFeatureModal("0.16.0", "0.15.0", true, true)).toBe(true);
     expect(shouldShowFeatureModal("0.16.0", null, false, true)).toBe(false);
     expect(shouldShowFeatureModal("0.16.1", null, true, true)).toBe(false);
+    expect(shouldShowFeatureModal("0.16.1", "0.16.0", true, true)).toBe(false);
     expect(shouldShowFeatureModal("0.13.2", null, true, true)).toBe(false);
     expect(shouldShowFeatureModal("0.16.0", "0.16.0", true, true)).toBe(false);
     expect(shouldShowFeatureModal("0.17.0", null, true, false)).toBe(false);

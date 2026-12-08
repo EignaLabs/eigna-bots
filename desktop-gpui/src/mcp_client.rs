@@ -856,7 +856,7 @@ pub fn execute_markets_turn(prompt: &str, endpoint: &str) -> MarketsTurnOutput {
         Err(err) => {
             return MarketsTurnOutput {
                 reply: format!(
-                    "Markets Specialist local MCP sidecar is not running at {}.\n\nDetails: {err}\n\nTo run real calibrated forecasts and risk bounds locally (with zero external LLM calls and zero synthetic numbers):\n1. Start the local Markets MCP sidecar on port 8765 (uv run eigna-sidecar on 127.0.0.1:8765).\n2. Or update the MCP endpoint in Plugins or Settings.\n3. Attach closed OHLCV bars with + and re-send your prompt.",
+                    "Edel Markets MCP sidecar is not running at {}.\n\nDetails: {err}\n\nTo run real calibrated forecasts and risk bounds locally (with zero external LLM calls and zero synthetic numbers):\n1. Start the local Edel Markets MCP sidecar on port 8765 (uv run eigna-sidecar on 127.0.0.1:8765).\n2. Or update the MCP endpoint in Plugins or Settings.\n3. Attach closed OHLCV bars with + and re-send your prompt.",
                     client.endpoint
                 ),
                 engine_label: "Markets Specialist · Local MCP offline".into(),
@@ -937,7 +937,7 @@ pub fn execute_markets_turn(prompt: &str, endpoint: &str) -> MarketsTurnOutput {
                     pending_approval: Some(pending.to_approval_item()),
                 },
                 Err(err) => MarketsTurnOutput {
-                    reply: format!("Markets MCP call failed: {err}"),
+                    reply: format!("Edel Markets MCP call failed: {err}"),
                     engine_label: "Markets Specialist · Local MCP error".into(),
                     pending_approval: None,
                 },
@@ -990,7 +990,7 @@ pub fn execute_markets_turn(prompt: &str, endpoint: &str) -> MarketsTurnOutput {
                     pending_approval: Some(pending.to_approval_item()),
                 },
                 Err(err) => MarketsTurnOutput {
-                    reply: format!("Markets MCP call failed: {err}"),
+                    reply: format!("Edel Markets MCP call failed: {err}"),
                     engine_label: "Markets Specialist · Local MCP error".into(),
                     pending_approval: None,
                 },
@@ -1027,7 +1027,7 @@ pub fn execute_markets_turn(prompt: &str, endpoint: &str) -> MarketsTurnOutput {
                     pending_approval: Some(pending.to_approval_item()),
                 },
                 Err(err) => MarketsTurnOutput {
-                    reply: format!("Markets MCP call failed: {err}"),
+                    reply: format!("Edel Markets MCP call failed: {err}"),
                     engine_label: "Markets Specialist · Local MCP error".into(),
                     pending_approval: None,
                 },

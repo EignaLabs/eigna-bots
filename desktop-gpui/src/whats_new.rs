@@ -83,6 +83,21 @@ pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[FeatureSpotlight {
 
 pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
     ReleaseChangelogEntry {
+        version: "0.16.1",
+        date: "2026-12-08",
+        kind: ReleaseKind::Fix,
+        title: "Polish Patch: Edit Modal Focus, Compact Bot Panel, Tables & Harness Spawning",
+        bullets: &[
+            "Fixed Edit Bot modal input focus so clicking Name, Role, or Prompt yours never gets stolen by the chat thread underneath.",
+            "Added Hide from sidebar and Show Orchestrator Bot controls in the Bot panel, Edit Bot modal, sidebar + menu, and Settings -> General while keeping Orchestrator Bot non-deletable.",
+            "Fixed Orchestrator Bot creation prompts in English and Spanish so Bots backed by connected external harnesses (Claude Code, Codex, AGY, Cursor, OpenCode) resolve behind the Privacy Firewall.",
+            "Fixed Look carousel navigation arrows and viewport clipping across all 11 looks in New Bot and Edit Bot.",
+            "Added the Eigna Labs mark to every Eigna model card in New Bot Routing, Models, and the chat composer picker.",
+            "Added native Markdown table rendering in assistant replies, tightened user image bubble width and bottom padding on maximized screens, and compacted the right-hand Bot panel with Eigna Cloud badges.",
+            "Added 3-state Loading to Stop voice preview controls with instant local WAV preview caching, renamed Edel Markets MCP (Finance & Trading), and switched Settings -> Imports to tail-read large JSONL transcripts.",
+        ],
+    },
+    ReleaseChangelogEntry {
         version: "0.16.0",
         date: "2026-12-08",
         kind: ReleaseKind::Feature,
@@ -233,7 +248,15 @@ mod tests {
 
         // Patch release -> FALSE even when signed in and unseen
         assert!(!should_show_feature_modal("0.16.1", None, true, true));
+        assert!(!should_show_feature_modal(
+            "0.16.1",
+            Some("0.16.0"),
+            true,
+            true
+        ));
         assert!(!should_show_feature_modal("0.13.2", None, true, true));
+        assert_eq!(RELEASE_CHANGELOG[0].version, "0.16.1");
+        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Fix);
 
         // Already seen -> FALSE
         assert!(!should_show_feature_modal(

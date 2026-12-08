@@ -57,7 +57,8 @@ pub fn canonical_plugin_icon_key(slug_or_name: &str) -> Option<&'static str> {
         "figma" | "plg-figma" => Some("figma"),
         "discord" | "plg-discord" => Some("discord"),
         "postgres" | "postgresql" | "pg" | "plg-postgres" => Some("postgres"),
-        "eigna" | "markets" | "markets-mcp" | "eigna-markets" => Some("eigna"),
+        "eigna" | "markets" | "markets-mcp" | "eigna-markets" | "edel-markets-mcp"
+        | "edel-markets" => Some("eigna"),
         _ => None,
     }
 }
@@ -125,6 +126,7 @@ mod tests {
         );
         assert_eq!(canonical_plugin_icon_key("postgresql"), Some("postgres"));
         assert_eq!(canonical_plugin_icon_key("Markets MCP"), Some("eigna"));
+        assert_eq!(canonical_plugin_icon_key("Edel Markets MCP"), Some("eigna"));
         assert_eq!(canonical_plugin_icon_key("unknown-custom-tool"), None);
         assert!(plugin_icon_for("unknown-custom-tool").is_none());
 

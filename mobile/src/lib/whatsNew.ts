@@ -18,6 +18,17 @@ export interface ReleaseChangelogEntry {
 
 export const RELEASE_CHANGELOG: readonly ReleaseChangelogEntry[] = [
   {
+    version: "0.16.1",
+    date: "2026-12-08",
+    kind: "fix",
+    title: "Polish Patch: Edit Modal Focus, Compact Bot Panel, Tables & Harness Spawning",
+    bullets: [
+      "Fixed Edit Bot modal input focus, Look carousel navigation across all 11 looks, and Hide/Show Orchestrator Bot sidebar controls.",
+      "Fixed Orchestrator Bot external harness spawning in English and Spanish behind the Privacy Firewall.",
+      "Added native Markdown table rendering, snug user image bubbles on wide screens, Eigna Labs marks on all Eigna model cards, compact Bot panel with Eigna Cloud badges, instant local voice preview caching, Edel Markets MCP branding, and tail-reading for large local session imports.",
+    ],
+  },
+  {
     version: "0.16.0",
     date: "2026-12-08",
     kind: "feature",

@@ -1,8 +1,8 @@
 use crate::api::{EignaModelTier, ModelItem};
 use crate::state::Route;
-use crate::theme::EignaBotsTheme;
+use crate::theme::{EignaBotsTheme, EIGNA_MARK_ICON_PATH};
 use crate::views::shell::EignaBotsShell;
-use gpui::{div, prelude::*, px, relative, AnyElement, Context, FontWeight, SharedString};
+use gpui::{div, prelude::*, px, relative, svg, AnyElement, Context, FontWeight, SharedString};
 
 pub fn auto_learning_ratio(units: u32, target: u32) -> f32 {
     if target == 0 {
@@ -68,10 +68,23 @@ fn render_model_card(
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_size(px(14.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.ink)
-                                        .child(model.name.clone()),
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            svg()
+                                                .path(EIGNA_MARK_ICON_PATH)
+                                                .size(px(14.0))
+                                                .flex_shrink_0()
+                                                .text_color(theme.ink),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(14.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink)
+                                                .child(model.name.clone()),
+                                        ),
                                 )
                                 .child(
                                     div()

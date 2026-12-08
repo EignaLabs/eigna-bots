@@ -43,7 +43,7 @@ pub mod zk_data;
 #[cfg(test)]
 mod tests {
     #[test]
-    fn crate_version_matches_release_v0_16_0() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.16.0");
+    fn crate_version_matches_release_v0_16_1() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.16.1");
     }
 }

@@ -990,6 +990,7 @@ impl Render for TextInput {
                     } else {
                         this.state.selected_all = false;
                     }
+                    cx.stop_propagation();
                     cx.notify();
                 }),
             )

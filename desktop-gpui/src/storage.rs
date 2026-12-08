@@ -105,6 +105,8 @@ pub struct PersistedAppState {
     pub use_org_brand_theme: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_feature_modal_version: Option<String>,
+    #[serde(default)]
+    pub hide_orchestrator_bot: bool,
 }
 
 fn default_schema_version() -> u32 {
@@ -976,6 +978,7 @@ mod tests {
             org_brand_theme: None,
             use_org_brand_theme: true,
             last_seen_feature_modal_version: None,
+            hide_orchestrator_bot: false,
         };
 
         save_state_to_dir(&dir, &persisted).unwrap();
@@ -1411,6 +1414,7 @@ mod tests {
             org_brand_theme: None,
             use_org_brand_theme: true,
             last_seen_feature_modal_version: None,
+            hide_orchestrator_bot: false,
         })
         .unwrap();
         assert!(!state_json.contains("userVaultSecrets"));

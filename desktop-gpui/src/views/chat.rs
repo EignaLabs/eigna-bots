@@ -4,9 +4,12 @@ use crate::api::{
 };
 use crate::avatar::{derive_coworker_bot_dna, embedded_image_for, image_for_coworker};
 use crate::bot_spawner::SpawnDecision;
+use crate::bot_voice::{voice_playback_state_for, VoicePlaybackState};
 use crate::chat_selection::{
-    format_full_conversation_text, hit_test_chat_text_position, message_display_text,
-    word_char_bounds, ChatTextPos, SelectableMessageText,
+    format_full_conversation_text, hit_test_chat_text_position, markdown_table_column_weights,
+    markdown_table_plain_text, message_display_text, parse_inline_markdown, parse_markdown_blocks,
+    word_char_bounds, ChatTextPos, InlineStyle, MarkdownBlock, MarkdownTable,
+    SelectableMessageText, TableColumnAlign,
 };
 use crate::engines::{
     capabilities_for_model, composer_plus_menu_items, deduplicate_antigravity_models,
@@ -20,7 +23,6 @@ use crate::executor::{
 };
 use crate::harness_icons::{render_harness_avatar_badge, render_harness_inline_icon};
 use crate::permissions::{open_target, reveal_path_in_file_manager};
-use crate::plugin_icons::plugin_icon_for;
 use crate::state::{
     ActiveMediaGeneration, AppState, AssetSkeletonKind, BotPanelTab, SettingsTab,
     EIGNA_ACCOUNT_ENGINE_ID, ORCHESTRATOR_BOT_ID, ORCHESTRATOR_BOT_NAME,
@@ -36,14 +38,158 @@ use crate::views::shell::EignaBotsShell;
 use gpui::{
     canvas, div, ease_out_quint, hsla, img, point, prelude::*, pulsating_between, px, relative,
     rgba, svg, Animation, AnimationExt, AnyElement, Bounds, BoxShadow, ClipboardItem, Context,
-    ElementId, FontWeight, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, PathBuilder, Pixels, Point, Rgba, SharedString,
+    ElementId, FontStyle, FontWeight, HighlightStyle, Hsla, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point, Rgba, SharedString,
+    StyledText,
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const CHAT_COLUMN_MAX_WIDTH: f32 = 960.0;
 pub const HOME_COLUMN_MAX_WIDTH: f32 = 760.0;
 pub const CHAT_USER_BUBBLE_MAX_WIDTH: f32 = 680.0;
+pub const CHAT_USER_IMAGE_BUBBLE_MAX_WIDTH: f32 = 420.0;
+
+/// Computes the snug outer max-width for a user chat bubble so attached image messages never
+/// leave an awkward blank void beside the photo on wide/maximized viewports.
+pub fn user_bubble_max_width(image_count: usize, caption_chars: usize) -> f32 {
+    if image_count == 0 {
+        CHAT_USER_BUBBLE_MAX_WIDTH
+    } else if image_count == 1 && caption_chars <= 48 {
+        244.0
+    } else {
+        CHAT_USER_IMAGE_BUBBLE_MAX_WIDTH
+    }
+}
+
+fn render_markdown_table_cell(raw: &str, is_header: bool, theme: &EignaBotsTheme) -> AnyElement {
+    let parsed = parse_inline_markdown(raw);
+    if parsed.display_text.is_empty() {
+        return div().child(" ").into_any_element();
+    }
+    let mut highlights = Vec::new();
+    for span in &parsed.spans {
+        let style = match span.style {
+            InlineStyle::Plain => continue,
+            InlineStyle::Bold => HighlightStyle {
+                font_weight: Some(FontWeight::SEMIBOLD),
+                ..Default::default()
+            },
+            InlineStyle::Italic => HighlightStyle {
+                font_style: Some(FontStyle::Italic),
+                ..Default::default()
+            },
+            InlineStyle::Code => HighlightStyle {
+                color: Some(theme.info_ink.into()),
+                background_color: Some(if is_header {
+                    theme.surface_3.into()
+                } else {
+                    theme.surface_2.into()
+                }),
+                ..Default::default()
+            },
+        };
+        highlights.push((span.byte_range.clone(), style));
+    }
+    if highlights.is_empty() {
+        div().child(parsed.display_text).into_any_element()
+    } else {
+        StyledText::new(parsed.display_text)
+            .with_highlights(highlights)
+            .into_any_element()
+    }
+}
+
+fn render_markdown_table(
+    table: &MarkdownTable,
+    msg_id: &str,
+    table_idx: usize,
+    theme: &EignaBotsTheme,
+) -> AnyElement {
+    let weights = markdown_table_column_weights(table);
+    let col_count = table.headers.len().max(1);
+    let wide_table = col_count >= 6;
+    let min_wide_px = (col_count as f32 * 140.0).max(760.0);
+
+    let align_cell = |col_idx: usize| -> TableColumnAlign {
+        table
+            .alignments
+            .get(col_idx)
+            .copied()
+            .unwrap_or(TableColumnAlign::Left)
+    };
+
+    let build_row = |cells: &[String], is_header: bool, has_bottom_border: bool| -> AnyElement {
+        let mut row = div().w_full().min_w_0().flex().flex_row().bg(if is_header {
+            theme.surface_2
+        } else {
+            theme.surface_1
+        });
+        if has_bottom_border {
+            row = row.border_b_1().border_color(if is_header {
+                theme.line
+            } else {
+                theme.hairline_subtle
+            });
+        }
+        row.children(cells.iter().enumerate().map(|(c_idx, cell)| {
+            let weight = weights
+                .get(c_idx)
+                .copied()
+                .unwrap_or(1.0 / col_count as f32);
+            let mut cell_div = div()
+                .w(relative(weight))
+                .min_w_0()
+                .px_3()
+                .py_2()
+                .text_size(if is_header { px(12.0) } else { px(12.5) })
+                .line_height(if is_header { px(17.0) } else { px(18.0) })
+                .font_weight(if is_header {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if is_header { theme.soft } else { theme.ink });
+            if c_idx > 0 {
+                cell_div = cell_div.border_l_1().border_color(theme.hairline_subtle);
+            }
+            cell_div = match align_cell(c_idx) {
+                TableColumnAlign::Left => cell_div,
+                TableColumnAlign::Center => cell_div.text_center(),
+                TableColumnAlign::Right => cell_div.text_right(),
+            };
+            cell_div.child(render_markdown_table_cell(cell, is_header, theme))
+        }))
+        .into_any_element()
+    };
+
+    let row_count = table.rows.len();
+    let table_inner = div()
+        .when(wide_table, |el| el.w(px(min_wide_px)))
+        .when(!wide_table, |el| el.w_full().min_w_0())
+        .flex()
+        .flex_col()
+        .child(build_row(&table.headers, true, row_count > 0))
+        .children(
+            table
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(r_idx, row)| build_row(row, false, r_idx + 1 < row_count)),
+        );
+
+    div()
+        .id(SharedString::from(format!("md-table-{msg_id}-{table_idx}")))
+        .w_full()
+        .min_w_0()
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(theme.hairline_subtle)
+        .bg(theme.surface_1)
+        .when(wide_table, |el| el.overflow_x_scroll())
+        .when(!wide_table, |el| el.overflow_hidden())
+        .child(table_inner)
+        .into_any_element()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageActionIcon {
@@ -3788,16 +3934,26 @@ pub fn render_chat(
             );
 
             if is_user {
-                let user_image_thumbs: Vec<AnyElement> = msg
+                let valid_image_paths: Vec<&String> = msg
                     .attached_image_paths
                     .iter()
-                    .enumerate()
-                    .filter(|(_, p)| {
+                    .filter(|p| {
                         std::path::Path::new(p)
                             .metadata()
                             .map(|m| m.len() > 0)
                             .unwrap_or(false)
                     })
+                    .collect();
+                let image_count = valid_image_paths.len();
+                let caption_chars = safe_text.trim().chars().count();
+                let bubble_max_w = user_bubble_max_width(image_count, caption_chars);
+                let single_image_card = image_count == 1;
+                let single_image_w = (bubble_max_w - 34.0).max(160.0);
+                let single_image_h = if caption_chars <= 48 { 196.0 } else { 210.0 };
+
+                let user_image_thumbs: Vec<AnyElement> = valid_image_paths
+                    .into_iter()
+                    .enumerate()
                     .map(|(img_idx, img_path)| {
                         let open_path = img_path.clone();
                         div()
@@ -3805,8 +3961,11 @@ pub fn render_chat(
                                 "user-attached-img-{}-{}",
                                 msg.id, img_idx
                             )))
-                            .size(px(140.0))
-                            .rounded(px(12.0))
+                            .when(single_image_card, |el| {
+                                el.w(px(single_image_w)).max_w_full().h(px(single_image_h))
+                            })
+                            .when(!single_image_card, |el| el.size(px(140.0)))
+                            .rounded(px(10.0))
                             .overflow_hidden()
                             .cursor_pointer()
                             .bg(theme.sunk)
@@ -3821,13 +3980,14 @@ pub fn render_chat(
                             }))
                             .child(
                                 img(std::path::PathBuf::from(img_path))
-                                    .size(px(140.0))
-                                    .flex_shrink_0()
+                                    .size_full()
                                     .object_fit(ObjectFit::Cover),
                             )
                             .into_any_element()
                     })
                     .collect();
+                let has_user_images = !user_image_thumbs.is_empty();
+                let user_text_wrap_max_w = (bubble_max_w - 34.0).max(120.0);
                 let user_reply_quote = build_reply_quote(msg, cw_name);
                 let user_has_copyable_text = !safe_text.trim().is_empty();
                 let user_copy_text = msg.content.clone();
@@ -3857,6 +4017,7 @@ pub fn render_chat(
                                 .child(
                                     div()
                                         .max_w(px(CHAT_USER_BUBBLE_MAX_WIDTH))
+                                        .when(has_user_images, |b| b.max_w(px(bubble_max_w)))
                                         .min_w_0()
                                         .px_4()
                                         .py_3()
@@ -3887,18 +4048,23 @@ pub fn render_chat(
                                                     .cursor_text()
                                                     .text_sm()
                                                     .line_height(px(21.0))
-                                                    .child(SelectableMessageText::new(
-                                                        idx,
-                                                        &safe_text,
-                                                        false,
-                                                        true,
-                                                        user_sel_chars,
-                                                        theme.ink.into(),
-                                                        theme.ink.into(),
-                                                        theme.surface_3.into(),
-                                                        selection_bg,
-                                                        shell.chat_text_layouts.clone(),
-                                                    )),
+                                                    .child(
+                                                        SelectableMessageText::new(
+                                                            idx,
+                                                            &safe_text,
+                                                            false,
+                                                            true,
+                                                            user_sel_chars,
+                                                            theme.ink.into(),
+                                                            theme.ink.into(),
+                                                            theme.surface_3.into(),
+                                                            selection_bg,
+                                                            shell.chat_text_layouts.clone(),
+                                                        )
+                                                        .with_max_wrap_width(px(
+                                                            user_text_wrap_max_w,
+                                                        )),
+                                                    ),
                                             )
                                         }),
                                 ),
@@ -4252,27 +4418,104 @@ pub fn render_chat(
                         )
                     })
                     .when(bot_shows_text, |el| {
-                        el.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .cursor_text()
-                                .text_sm()
-                                .line_height(px(22.0))
-                                .text_color(theme.ink)
-                                .child(SelectableMessageText::new(
-                                    idx,
-                                    &safe_text,
-                                    true,
-                                    false,
-                                    bot_sel_chars,
-                                    theme.ink.into(),
-                                    theme.info_ink.into(),
-                                    theme.surface_2.into(),
-                                    selection_bg,
-                                    shell.chat_text_layouts.clone(),
-                                )),
-                        )
+                        let blocks = parse_markdown_blocks(&safe_text);
+                        let is_single_text =
+                            blocks.len() == 1 && matches!(&blocks[0], MarkdownBlock::Text(_));
+                        if is_single_text {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .cursor_text()
+                                    .text_sm()
+                                    .line_height(px(22.0))
+                                    .text_color(theme.ink)
+                                    .child(SelectableMessageText::new(
+                                        idx,
+                                        &safe_text,
+                                        true,
+                                        false,
+                                        bot_sel_chars,
+                                        theme.ink.into(),
+                                        theme.info_ink.into(),
+                                        theme.surface_2.into(),
+                                        selection_bg,
+                                        shell.chat_text_layouts.clone(),
+                                    )),
+                            )
+                        } else {
+                            let mut block_elements: Vec<AnyElement> =
+                                Vec::with_capacity(blocks.len());
+                            let mut char_cursor = 0usize;
+                            let mut table_idx = 0usize;
+                            for (b_idx, block) in blocks.into_iter().enumerate() {
+                                if b_idx > 0 {
+                                    // Matches `\n\n` joiner used in `message_display_text`.
+                                    char_cursor += 2;
+                                }
+                                match block {
+                                    MarkdownBlock::Text(text) => {
+                                        let seg_len = parse_inline_markdown(&text)
+                                            .display_text
+                                            .chars()
+                                            .count();
+                                        let seg_sel = bot_sel_chars.and_then(|(lo, hi)| {
+                                            let seg_end = char_cursor + seg_len;
+                                            let ov_lo = lo.max(char_cursor);
+                                            let ov_hi = hi.min(seg_end);
+                                            (ov_hi > ov_lo).then_some((
+                                                ov_lo - char_cursor,
+                                                ov_hi - char_cursor,
+                                            ))
+                                        });
+                                        block_elements.push(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .cursor_text()
+                                                .text_sm()
+                                                .line_height(px(22.0))
+                                                .text_color(theme.ink)
+                                                .child(
+                                                    SelectableMessageText::new(
+                                                        idx,
+                                                        &text,
+                                                        true,
+                                                        false,
+                                                        seg_sel,
+                                                        theme.ink.into(),
+                                                        theme.info_ink.into(),
+                                                        theme.surface_2.into(),
+                                                        selection_bg,
+                                                        shell.chat_text_layouts.clone(),
+                                                    )
+                                                    .with_char_offset_base(char_cursor),
+                                                )
+                                                .into_any_element(),
+                                        );
+                                        char_cursor += seg_len;
+                                    }
+                                    MarkdownBlock::Table(table) => {
+                                        let table_len =
+                                            markdown_table_plain_text(&table).chars().count();
+                                        block_elements.push(render_markdown_table(
+                                            &table, &msg.id, table_idx, theme,
+                                        ));
+                                        table_idx += 1;
+                                        char_cursor += table_len;
+                                    }
+                                }
+                            }
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    .children(block_elements),
+                            )
+                        }
                     })
                     .when_some(msg.generated_media.as_ref(), |el, asset| {
                         el.child(render_generated_media_card(
@@ -4386,20 +4629,27 @@ pub fn render_chat(
                                 )
                             })
                             .when(bot_has_copyable_text, |row| {
-                                let is_speaking =
-                                    state.speaking_message_id.as_deref() == Some(msg.id.as_str());
+                                let speak_state = voice_playback_state_for(
+                                    &msg.id,
+                                    state.speaking_message_loading_id.as_deref(),
+                                    state.speaking_message_id.as_deref(),
+                                );
+                                let is_loading_voice = speak_state == VoicePlaybackState::Loading;
+                                let is_speaking = speak_state == VoicePlaybackState::Playing;
                                 let speak_msg_id = msg.id.clone();
                                 let speak_bot_id = msg
                                     .sender_bot_id
                                     .clone()
                                     .unwrap_or_else(|| cw_id.to_string());
                                 let speak_text = speak_copy_text.clone();
-                                let speak_tip = if is_speaking {
-                                    "Stop voice"
-                                } else {
-                                    "Play voice"
+                                let speak_tip = match speak_state {
+                                    VoicePlaybackState::Loading => {
+                                        "Loading voice… (click to cancel)"
+                                    }
+                                    VoicePlaybackState::Playing => "Stop voice",
+                                    VoicePlaybackState::Idle => "Play voice",
                                 };
-                                let speak_color = if is_speaking {
+                                let speak_color = if is_loading_voice || is_speaking {
                                     theme.info_ink
                                 } else {
                                     theme.muted
@@ -4407,13 +4657,14 @@ pub fn render_chat(
                                 row.child(
                                     div()
                                         .id(SharedString::from(format!("msg-speak-{}", msg.id)))
-                                        .size(px(26.0))
+                                        .when(is_loading_voice, |b| b.px_2().h(px(26.0)).gap_1())
+                                        .when(!is_loading_voice, |b| b.size(px(26.0)))
                                         .rounded(px(6.0))
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .bg(if is_speaking {
+                                        .bg(if is_loading_voice || is_speaking {
                                             theme.info_bg
                                         } else {
                                             gpui::rgba(0x00000000)
@@ -4428,27 +4679,46 @@ pub fn render_chat(
                                             .into()
                                         })
                                         .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                            if is_speaking {
-                                                this.stop_bot_voice_playback(cx);
-                                            } else {
-                                                this.trigger_speak_assistant_message(
-                                                    speak_msg_id.clone(),
-                                                    speak_bot_id.clone(),
-                                                    speak_text.clone(),
-                                                    cx,
-                                                );
+                                            match speak_state {
+                                                VoicePlaybackState::Loading
+                                                | VoicePlaybackState::Playing => {
+                                                    this.stop_bot_voice_playback(cx);
+                                                }
+                                                VoicePlaybackState::Idle => {
+                                                    this.trigger_speak_assistant_message(
+                                                        speak_msg_id.clone(),
+                                                        speak_bot_id.clone(),
+                                                        speak_text.clone(),
+                                                        cx,
+                                                    );
+                                                }
                                             }
                                         }))
                                         .child(
                                             svg()
-                                                .path(if is_speaking {
-                                                    "icons/volume-x.svg"
-                                                } else {
-                                                    "icons/volume-2.svg"
+                                                .path(match speak_state {
+                                                    VoicePlaybackState::Loading => {
+                                                        "icons/refresh-cw.svg"
+                                                    }
+                                                    VoicePlaybackState::Playing => {
+                                                        "icons/volume-x.svg"
+                                                    }
+                                                    VoicePlaybackState::Idle => {
+                                                        "icons/volume-2.svg"
+                                                    }
                                                 })
                                                 .size(px(14.0))
                                                 .text_color(speak_color),
-                                        ),
+                                        )
+                                        .when(is_loading_voice, |b| {
+                                            b.child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.info_ink)
+                                                    .child("Loading…"),
+                                            )
+                                        }),
                                 )
                             })
                             .child(
@@ -4665,18 +4935,18 @@ pub fn render_chat(
             } else {
                 None
             };
-            let icon_el: AnyElement = match plugin_icon_for("eigna") {
-                Some(icon) => img(icon)
-                    .size(px(16.0))
-                    .rounded(px(4.0))
-                    .object_fit(ObjectFit::Cover)
-                    .into_any_element(),
-                None => div()
-                    .size(px(16.0))
-                    .rounded_full()
-                    .bg(theme.sunk)
-                    .into_any_element(),
-            };
+            let icon_el: AnyElement = div()
+                .size(px(16.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    svg()
+                        .path(EIGNA_MARK_ICON_PATH)
+                        .size(px(14.0))
+                        .text_color(if is_active { theme.ok_ink } else { theme.ink }),
+                )
+                .into_any_element();
 
             let eigna_caps = state.capabilities_for_eigna_id(&model_id);
             let eigna_cap_chips = render_capability_chips(&eigna_caps, 2, theme);
@@ -6221,41 +6491,52 @@ pub fn render_chat(
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        // Never steal focus or start chat text selection while any modal is open.
+                        if this.state.has_blocking_modal_open() {
+                            return;
+                        }
                         let entries = this.chat_text_layouts.borrow().clone();
                         if let Some(pos) = hit_test_chat_text_position(&entries, ev.position, false)
                         {
                             this.chat_selection_focus.focus(window);
+                            let find_entry = || {
+                                entries
+                                    .iter()
+                                    .find(|e| {
+                                        e.msg_idx == pos.msg_idx
+                                            && pos.char_offset >= e.char_offset_base
+                                            && pos.char_offset <= e.char_offset_base + e.char_len()
+                                    })
+                                    .or_else(|| entries.iter().find(|e| e.msg_idx == pos.msg_idx))
+                            };
                             if ev.click_count >= 3 {
-                                if let Some(entry) =
-                                    entries.iter().find(|e| e.msg_idx == pos.msg_idx)
-                                {
+                                if let Some(entry) = find_entry() {
                                     this.chat_selection.select_range(
                                         &conv_for_down,
                                         ChatTextPos {
                                             msg_idx: pos.msg_idx,
-                                            char_offset: 0,
+                                            char_offset: entry.char_offset_base,
                                         },
                                         ChatTextPos {
                                             msg_idx: pos.msg_idx,
-                                            char_offset: entry.char_len(),
+                                            char_offset: entry.char_offset_base + entry.char_len(),
                                         },
                                     );
                                 }
                             } else if ev.click_count == 2 {
-                                if let Some(entry) =
-                                    entries.iter().find(|e| e.msg_idx == pos.msg_idx)
-                                {
-                                    let (lo, hi) =
-                                        word_char_bounds(&entry.display_text, pos.char_offset);
+                                if let Some(entry) = find_entry() {
+                                    let local_off =
+                                        pos.char_offset.saturating_sub(entry.char_offset_base);
+                                    let (lo, hi) = word_char_bounds(&entry.display_text, local_off);
                                     this.chat_selection.select_range(
                                         &conv_for_down,
                                         ChatTextPos {
                                             msg_idx: pos.msg_idx,
-                                            char_offset: lo,
+                                            char_offset: entry.char_offset_base + lo,
                                         },
                                         ChatTextPos {
                                             msg_idx: pos.msg_idx,
-                                            char_offset: hi,
+                                            char_offset: entry.char_offset_base + hi,
                                         },
                                     );
                                 }

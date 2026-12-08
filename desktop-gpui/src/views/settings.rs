@@ -511,7 +511,7 @@ pub fn render_settings_with_tab(
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(div().text_xs().text_color(theme.soft).child("Markets MCP"))
+                        .child(div().text_xs().text_color(theme.soft).child("Edel Markets MCP"))
                         .child(shell.settings_markets_mcp_input.clone()),
                 )
                 .child(
@@ -1400,7 +1400,90 @@ pub fn render_settings_with_tab(
                         ),
                 )
                 .child(div().flex().flex_wrap().gap_2().children(font_cards)),
-        );
+        )
+        .child(div().h(px(1.0)).w_full().bg(theme.hairline_subtle))
+        .child({
+            let show_orchestrator = !state.hide_orchestrator_bot;
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(220.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .child("Show Orchestrator Bot in sidebar"),
+                        )
+                        .child(div().text_xs().text_color(theme.muted).child(
+                            "Orchestrator Bot cannot be deleted and can be restored anytime.",
+                        )),
+                )
+                .child(
+                    div()
+                        .id("settings-toggle-orchestrator-sidebar")
+                        .flex_shrink_0()
+                        .px_3p5()
+                        .py(px(6.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(if show_orchestrator {
+                            theme.accent
+                        } else {
+                            theme.line_strong
+                        })
+                        .bg(if show_orchestrator {
+                            theme.accent
+                        } else {
+                            theme.sunk
+                        })
+                        .hover(|s| {
+                            if show_orchestrator {
+                                s.opacity(0.92)
+                            } else {
+                                s.bg(theme.surface_3)
+                            }
+                        })
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if show_orchestrator {
+                            theme.accent_ink
+                        } else {
+                            theme.ink
+                        })
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.set_hide_orchestrator_bot(show_orchestrator, cx);
+                        }))
+                        .child(
+                            svg()
+                                .path(if show_orchestrator {
+                                    "icons/eye.svg"
+                                } else {
+                                    "icons/eye-off.svg"
+                                })
+                                .size(px(12.5))
+                                .text_color(if show_orchestrator {
+                                    theme.accent_ink
+                                } else {
+                                    theme.soft
+                                }),
+                        )
+                        .child(if show_orchestrator { "Shown" } else { "Hidden" }),
+                )
+        });
 
     #[cfg(target_os = "macos")]
     let permissions_card = {
@@ -3081,6 +3164,7 @@ fn render_voices_tab(
     } else {
         state.available_voices.clone()
     };
+    let loading_voice = state.voice_loading_id.as_deref();
     let previewing = state.voice_previewing_id.as_deref();
     let sample_bytes_len = state.voice_clone_sample_bytes.as_ref().map(Vec::len);
     let can_clone = !state.voice_cloning
@@ -3091,7 +3175,9 @@ fn render_voices_tab(
         .iter()
         .map(|voice| {
             let vid = voice.id.clone();
-            let is_playing = previewing == Some(voice.id.as_str());
+            let playback_state =
+                crate::bot_voice::voice_playback_state_for(&voice.id, loading_voice, previewing);
+            let is_active = playback_state != crate::bot_voice::VoicePlaybackState::Idle;
             let is_cloned = voice.is_cloned();
             let (origin_bg, origin_ink, origin_label) = if is_cloned {
                 (theme.info_bg, theme.info_ink, "Cloned")
@@ -3103,7 +3189,7 @@ fn render_voices_tab(
                 .rounded_xl()
                 .bg(theme.surface_2)
                 .border_1()
-                .border_color(if is_playing {
+                .border_color(if is_active {
                     theme.accent
                 } else {
                     theme.hairline_subtle
@@ -3188,7 +3274,34 @@ fn render_voices_tab(
                                 )),
                         ),
                 )
-                .child(
+                .child({
+                    let (btn_bg, btn_border, btn_ink, icon_path, icon_color, btn_label) =
+                        match playback_state {
+                            crate::bot_voice::VoicePlaybackState::Loading => (
+                                theme.info_bg,
+                                theme.info_ink,
+                                theme.info_ink,
+                                "icons/refresh-cw.svg",
+                                theme.info_ink,
+                                "Loading…",
+                            ),
+                            crate::bot_voice::VoicePlaybackState::Playing => (
+                                theme.accent,
+                                theme.accent,
+                                theme.accent_ink,
+                                "icons/volume-x.svg",
+                                theme.accent_ink,
+                                "Stop",
+                            ),
+                            crate::bot_voice::VoicePlaybackState::Idle => (
+                                theme.surface_1,
+                                theme.line_strong,
+                                theme.ink,
+                                "icons/volume-2.svg",
+                                theme.soft,
+                                "Preview",
+                            ),
+                        };
                     div()
                         .id(SharedString::from(format!(
                             "settings-voice-preview-{}",
@@ -3199,51 +3312,33 @@ fn render_voices_tab(
                         .py(px(5.5))
                         .rounded_full()
                         .cursor_pointer()
-                        .bg(if is_playing {
-                            theme.accent
-                        } else {
-                            theme.surface_1
-                        })
+                        .bg(btn_bg)
                         .border_1()
-                        .border_color(if is_playing {
-                            theme.accent
-                        } else {
-                            theme.line_strong
+                        .border_color(btn_border)
+                        .hover(|s| match playback_state {
+                            crate::bot_voice::VoicePlaybackState::Idle => s.bg(theme.surface_3),
+                            _ => s.opacity(0.92),
                         })
-                        .hover(|s| if is_playing { s } else { s.bg(theme.surface_3) })
                         .flex()
                         .items_center()
                         .gap_1p5()
                         .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_playing {
-                            theme.accent_ink
-                        } else {
-                            theme.ink
-                        })
-                        .on_click(cx.listener(move |this, _ev, _window, cx| {
-                            if is_playing {
-                                this.stop_bot_voice_playback(cx);
-                            } else {
-                                this.trigger_preview_voice(vid.clone(), cx);
-                            }
-                        }))
-                        .child(
-                            svg()
-                                .path(if is_playing {
-                                    "icons/volume-x.svg"
-                                } else {
-                                    "icons/volume-2.svg"
-                                })
-                                .size(px(13.0))
-                                .text_color(if is_playing {
-                                    theme.accent_ink
-                                } else {
-                                    theme.soft
-                                }),
+                        .text_color(btn_ink)
+                        .on_click(
+                            cx.listener(move |this, _ev, _window, cx| match playback_state {
+                                crate::bot_voice::VoicePlaybackState::Idle => {
+                                    this.trigger_preview_voice(vid.clone(), cx);
+                                }
+                                crate::bot_voice::VoicePlaybackState::Loading
+                                | crate::bot_voice::VoicePlaybackState::Playing => {
+                                    this.stop_bot_voice_playback(cx);
+                                }
+                            }),
                         )
-                        .child(if is_playing { "Stop" } else { "Preview" }),
-                )
+                        .child(svg().path(icon_path).size(px(13.0)).text_color(icon_color))
+                        .child(btn_label)
+                })
                 .into_any_element()
         })
         .collect();

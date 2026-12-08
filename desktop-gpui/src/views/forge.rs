@@ -4,6 +4,7 @@ use crate::bot_spawner::{
     build_forge_recommendation_with_harnesses, build_queued_specialist_model_item, SpawnDecision,
     SpecialistModelCreationRequest, TRAINING_METHOD_OWN_WEIGHTS,
 };
+use crate::bot_voice::{voice_playback_state_for, VoicePlaybackState};
 use crate::engines::{AuthMode, EngineAccount, EngineKind};
 use crate::harness_icons::render_harness_inline_icon;
 use crate::state::{
@@ -12,12 +13,26 @@ use crate::state::{
 };
 use crate::storage::SecretStore;
 use crate::text_input::TextInput;
-use crate::theme::EignaBotsTheme;
+use crate::theme::{EignaBotsTheme, EIGNA_MARK_ICON_PATH};
 use crate::views::shell::EignaBotsShell;
 use gpui::{
-    div, img, point, prelude::*, px, svg, AnyElement, Context, Entity, FontWeight, ObjectFit,
-    ScrollHandle, SharedString,
+    div, img, prelude::*, px, svg, AnyElement, Context, Entity, FontWeight, ObjectFit, SharedString,
 };
+
+/// Number of look tiles advanced per `<` / `>` click in the Look carousel.
+pub const LOOK_CAROUSEL_STEP: usize = 2;
+
+/// Maximum leading tile index for a Look carousel containing `total_items` tiles so the final
+/// look (`Twin`) stays comfortably visible without empty dead space.
+pub fn look_carousel_max_index(total_items: usize) -> usize {
+    total_items.saturating_sub(2)
+}
+
+/// Deterministically advances or rewinds the Look carousel index, clamping cleanly to `[0..max]`.
+pub fn step_look_carousel_index(current: usize, total_items: usize, delta: isize) -> usize {
+    let max_idx = look_carousel_max_index(total_items) as isize;
+    (current as isize + delta).clamp(0, max_idx) as usize
+}
 
 /// Clamps horizontal carousel scroll offset when nudged by `<` (`+step`) or `>` (`-step`).
 pub fn nudge_carousel_scroll_x(cur_x: f32, max_x: f32, delta_x: f32) -> f32 {
@@ -69,7 +84,7 @@ pub fn render_look_carousel(
     generating: bool,
     avatar_error: Option<&str>,
     prompt_input: Entity<TextInput>,
-    scroll_handle: ScrollHandle,
+    carousel_index: usize,
     theme: &EignaBotsTheme,
     cx: &mut Context<EignaBotsShell>,
 ) -> AnyElement {
@@ -225,8 +240,12 @@ pub fn render_look_carousel(
         );
     }
 
-    let left_scroll = scroll_handle.clone();
-    let right_scroll = scroll_handle.clone();
+    let total_tiles = tiles.len();
+    let max_idx = look_carousel_max_index(total_tiles);
+    let clamped_idx = carousel_index.min(max_idx);
+    let can_prev = clamped_idx > 0;
+    let can_next = clamped_idx < max_idx;
+    let visible_tiles: Vec<AnyElement> = tiles.into_iter().skip(clamped_idx).collect();
 
     div()
         .w_full()
@@ -234,40 +253,55 @@ pub fn render_look_carousel(
         .flex()
         .flex_col()
         .gap_2()
-        // Single-row horizontal scrollable carousel with crisp < / > arrow buttons
+        // Single-row clipped horizontal carousel with deterministic < / > arrow buttons
         .child(
             div()
                 .w_full()
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap_1p5()
+                .gap_2()
                 .child(
                     div()
                         .id(SharedString::from(format!("{prefix}-carousel-prev")))
                         .size(px(28.0))
                         .flex_shrink_0()
                         .rounded_full()
-                        .cursor_pointer()
                         .bg(theme.surface_2)
                         .border_1()
                         .border_color(theme.line)
-                        .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
+                        .when(can_prev, |b| {
+                            b.cursor_pointer()
+                                .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
+                        })
+                        .when(!can_prev, |b| b.opacity(0.38))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .on_click(cx.listener(move |_this, _ev, _window, cx| {
-                            let cur = left_scroll.offset();
-                            let max_x = f32::from(left_scroll.max_offset().width);
-                            let next_x = nudge_carousel_scroll_x(f32::from(cur.x), max_x, 220.0);
-                            left_scroll.set_offset(point(px(next_x), cur.y));
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            if !can_prev {
+                                return;
+                            }
+                            let next = step_look_carousel_index(
+                                clamped_idx,
+                                total_tiles,
+                                -(LOOK_CAROUSEL_STEP as isize),
+                            );
+                            match target {
+                                LookCarouselTarget::Forge => {
+                                    this.state.forge_carousel_index = next;
+                                }
+                                LookCarouselTarget::EditBot => {
+                                    this.state.edit_bot_carousel_index = next;
+                                }
+                            }
                             cx.notify();
                         }))
                         .child(
                             svg()
                                 .path("icons/chevron-left.svg")
                                 .size(px(14.0))
-                                .text_color(theme.ink),
+                                .text_color(if can_prev { theme.ink } else { theme.muted }),
                         ),
                 )
                 .child(
@@ -275,8 +309,36 @@ pub fn render_look_carousel(
                         .id(SharedString::from(format!("{prefix}-look-carousel-scroll")))
                         .flex_1()
                         .min_w_0()
-                        .overflow_x_scroll()
-                        .track_scroll(&scroll_handle)
+                        .overflow_hidden()
+                        .on_scroll_wheel(cx.listener(
+                            move |this, ev: &gpui::ScrollWheelEvent, _window, cx| {
+                                let delta = ev.delta.pixel_delta(px(24.0));
+                                let dx = f32::from(delta.x);
+                                if dx.abs() < 4.0 {
+                                    return;
+                                }
+                                let step: isize = if dx < 0.0 { 1 } else { -1 };
+                                let cur = match target {
+                                    LookCarouselTarget::Forge => this.state.forge_carousel_index,
+                                    LookCarouselTarget::EditBot => {
+                                        this.state.edit_bot_carousel_index
+                                    }
+                                };
+                                let next = step_look_carousel_index(cur, total_tiles, step);
+                                if next != cur {
+                                    match target {
+                                        LookCarouselTarget::Forge => {
+                                            this.state.forge_carousel_index = next;
+                                        }
+                                        LookCarouselTarget::EditBot => {
+                                            this.state.edit_bot_carousel_index = next;
+                                        }
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            },
+                        ))
                         .child(
                             div()
                                 .flex()
@@ -284,7 +346,7 @@ pub fn render_look_carousel(
                                 .items_center()
                                 .gap_1p5()
                                 .py(px(2.0))
-                                .children(tiles),
+                                .children(visible_tiles),
                         ),
                 )
                 .child(
@@ -293,26 +355,41 @@ pub fn render_look_carousel(
                         .size(px(28.0))
                         .flex_shrink_0()
                         .rounded_full()
-                        .cursor_pointer()
                         .bg(theme.surface_2)
                         .border_1()
                         .border_color(theme.line)
-                        .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
+                        .when(can_next, |b| {
+                            b.cursor_pointer()
+                                .hover(|s| s.bg(theme.surface_3).border_color(theme.line_strong))
+                        })
+                        .when(!can_next, |b| b.opacity(0.38))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .on_click(cx.listener(move |_this, _ev, _window, cx| {
-                            let cur = right_scroll.offset();
-                            let max_x = f32::from(right_scroll.max_offset().width);
-                            let next_x = nudge_carousel_scroll_x(f32::from(cur.x), max_x, -220.0);
-                            right_scroll.set_offset(point(px(next_x), cur.y));
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            if !can_next {
+                                return;
+                            }
+                            let next = step_look_carousel_index(
+                                clamped_idx,
+                                total_tiles,
+                                LOOK_CAROUSEL_STEP as isize,
+                            );
+                            match target {
+                                LookCarouselTarget::Forge => {
+                                    this.state.forge_carousel_index = next;
+                                }
+                                LookCarouselTarget::EditBot => {
+                                    this.state.edit_bot_carousel_index = next;
+                                }
+                            }
                             cx.notify();
                         }))
                         .child(
                             svg()
                                 .path("icons/chevron-right.svg")
                                 .size(px(14.0))
-                                .text_color(theme.ink),
+                                .text_color(if can_next { theme.ink } else { theme.muted }),
                         ),
                 ),
         )
@@ -793,10 +870,12 @@ pub enum VoicePickerTarget {
 
 /// Reusable compact Bot voice picker (`Aria`, `Atlas`, + org cloned voices) with 1-click Preview
 /// speaker button and `+ Clone voice` shortcut (`Settings -> Voices`).
+#[allow(clippy::too_many_arguments)]
 pub fn render_voice_picker_row(
     target: VoicePickerTarget,
     selected_voice_id: &str,
     voices: &[crate::bot_voice::BotVoiceProfile],
+    loading_voice_id: Option<&str>,
     previewing_voice_id: Option<&str>,
     theme: &EignaBotsTheme,
     cx: &mut Context<EignaBotsShell>,
@@ -813,7 +892,8 @@ pub fn render_voice_picker_row(
     };
     let active_id = crate::bot_voice::resolve_bot_voice_id(Some(selected_voice_id)).to_string();
     let preview_id = active_id.clone();
-    let is_previewing_active = previewing_voice_id == Some(active_id.as_str());
+    let playback_state =
+        voice_playback_state_for(&active_id, loading_voice_id, previewing_voice_id);
 
     let pills: Vec<AnyElement> = catalog
         .iter()
@@ -882,47 +962,67 @@ pub fn render_voice_picker_row(
                         .flex()
                         .items_center()
                         .gap_1p5()
-                        .child(
+                        .child({
+                            let (btn_bg, btn_border, btn_ink, icon_path, icon_color, btn_label) =
+                                match playback_state {
+                                    VoicePlaybackState::Loading => (
+                                        theme.info_bg,
+                                        theme.info_ink,
+                                        theme.info_ink,
+                                        "icons/refresh-cw.svg",
+                                        theme.info_ink,
+                                        "Loading…",
+                                    ),
+                                    VoicePlaybackState::Playing => (
+                                        theme.accent,
+                                        theme.accent,
+                                        theme.accent_ink,
+                                        "icons/volume-x.svg",
+                                        theme.accent_ink,
+                                        "Stop",
+                                    ),
+                                    VoicePlaybackState::Idle => (
+                                        theme.surface_1,
+                                        theme.line,
+                                        theme.ink,
+                                        "icons/volume-2.svg",
+                                        theme.soft,
+                                        "Preview",
+                                    ),
+                                };
                             div()
                                 .id(SharedString::from(format!("{prefix}-preview-btn")))
                                 .px_2()
                                 .py(px(2.5))
                                 .rounded_full()
                                 .cursor_pointer()
-                                .bg(if is_previewing_active {
-                                    theme.info_bg
-                                } else {
-                                    theme.surface_1
-                                })
+                                .bg(btn_bg)
                                 .border_1()
-                                .border_color(theme.line)
-                                .hover(|s| s.bg(theme.surface_3))
+                                .border_color(btn_border)
+                                .hover(|s| match playback_state {
+                                    VoicePlaybackState::Idle => s.bg(theme.surface_3),
+                                    _ => s.opacity(0.92),
+                                })
                                 .flex()
                                 .items_center()
                                 .gap_1()
                                 .text_size(px(11.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(if is_previewing_active {
-                                    theme.info_ink
-                                } else {
-                                    theme.ink
-                                })
+                                .text_color(btn_ink)
                                 .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                    this.trigger_preview_voice(preview_id.clone(), cx);
+                                    match playback_state {
+                                        VoicePlaybackState::Idle => {
+                                            this.trigger_preview_voice(preview_id.clone(), cx);
+                                        }
+                                        VoicePlaybackState::Loading
+                                        | VoicePlaybackState::Playing => {
+                                            this.stop_bot_voice_playback(cx);
+                                        }
+                                    }
                                 }))
-                                .child(svg().path("icons/volume-2.svg").size(px(11.5)).text_color(
-                                    if is_previewing_active {
-                                        theme.info_ink
-                                    } else {
-                                        theme.soft
-                                    },
-                                ))
-                                .child(if is_previewing_active {
-                                    "Playing…"
-                                } else {
-                                    "Preview"
-                                }),
-                        )
+                                .child(svg().path(icon_path).size(px(11.5)).text_color(icon_color))
+                                .child(btn_label)
+                        })
                         .child(
                             div()
                                 .id(SharedString::from(format!("{prefix}-clone-shortcut")))
@@ -1199,7 +1299,7 @@ pub fn render_forge(
         state.forge_avatar_generating,
         state.forge_avatar_error.as_deref(),
         shell.forge_avatar_prompt_input.clone(),
-        shell.forge_carousel_scroll.clone(),
+        state.forge_carousel_index,
         theme,
         cx,
     );
@@ -1302,14 +1402,31 @@ pub fn render_forge(
             }))
             .child(
                 div()
-                    .text_size(px(13.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if eigna_default_active {
-                        theme.accent_ink
-                    } else {
-                        theme.ink
-                    })
-                    .child("Eigna"),
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        svg()
+                            .path(EIGNA_MARK_ICON_PATH)
+                            .size(px(14.0))
+                            .flex_shrink_0()
+                            .text_color(if eigna_default_active {
+                                theme.accent_ink
+                            } else {
+                                theme.ink
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if eigna_default_active {
+                                theme.accent_ink
+                            } else {
+                                theme.ink
+                            })
+                            .child("Eigna"),
+                    ),
             )
             .child(
                 div()
@@ -1354,10 +1471,23 @@ pub fn render_forge(
                 }))
                 .child(
                     div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if active { theme.accent_ink } else { theme.ink })
-                        .child(model.name.clone()),
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            svg()
+                                .path(EIGNA_MARK_ICON_PATH)
+                                .size(px(14.0))
+                                .flex_shrink_0()
+                                .text_color(if active { theme.accent_ink } else { theme.ink }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if active { theme.accent_ink } else { theme.ink })
+                                .child(model.name.clone()),
+                        ),
                 )
                 .child(
                     div()
@@ -1906,6 +2036,7 @@ pub fn render_forge(
                                 .as_deref()
                                 .unwrap_or(crate::bot_voice::DEFAULT_BOT_VOICE_ID),
                             &state.available_voices,
+                            state.voice_loading_id.as_deref(),
                             state.voice_previewing_id.as_deref(),
                             theme,
                             cx,
@@ -2740,5 +2871,41 @@ mod tests {
         assert_eq!(state.forge_custom_avatar_b64, None);
         assert!(!state.forge_prompt_yours_open);
         assert!(!state.forge_advanced_open);
+    }
+
+    #[test]
+    fn look_carousel_steps_deterministically_through_all_11_items_and_returns_to_zero() {
+        // 1 ("Prompt yours") + 10 built-in outfits ("Figure".."Twin") = 11 carousel items.
+        let total = outfits().len() + 1;
+        assert_eq!(total, 11);
+        let max_idx = look_carousel_max_index(total);
+        assert_eq!(max_idx, 9);
+
+        // Cannot step below 0.
+        assert_eq!(
+            step_look_carousel_index(0, total, -(LOOK_CAROUSEL_STEP as isize)),
+            0
+        );
+
+        // Stepping right by 2 advances cleanly across all items until clamping at max_idx (showing final items).
+        let mut idx = 0usize;
+        let mut forward_path = vec![idx];
+        for _ in 0..8 {
+            idx = step_look_carousel_index(idx, total, LOOK_CAROUSEL_STEP as isize);
+            forward_path.push(idx);
+        }
+        assert_eq!(forward_path, vec![0, 2, 4, 6, 8, 9, 9, 9, 9]);
+        // At max_idx=9, remaining slice covers items 9 & 10 (indices up to the 11th item, "Twin").
+        assert!(idx + 1 < total);
+        assert_eq!(outfits().last().unwrap().name, "Twin");
+
+        // Stepping left returns cleanly to 0 and clamps.
+        let mut back_path = vec![idx];
+        for _ in 0..7 {
+            idx = step_look_carousel_index(idx, total, -(LOOK_CAROUSEL_STEP as isize));
+            back_path.push(idx);
+        }
+        assert_eq!(back_path, vec![9, 7, 5, 3, 1, 0, 0, 0]);
+        assert_eq!(idx, 0);
     }
 }
