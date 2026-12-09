@@ -400,10 +400,7 @@ fn extract_think_blocks(raw: &str) -> (String, Vec<String>) {
     // Strip any orphaned closing tags left behind by malformed model output.
     let mut cleaned = visible;
     for stray in ["</think>", "</thinking>"] {
-        loop {
-            let Some(pos) = find_ascii_case_insensitive(&cleaned, stray, 0) else {
-                break;
-            };
+        while let Some(pos) = find_ascii_case_insensitive(&cleaned, stray, 0) {
             cleaned.replace_range(pos..pos + stray.len(), "");
         }
     }
