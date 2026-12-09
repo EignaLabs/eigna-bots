@@ -83,9 +83,13 @@ jobs:
       - name: Run native SwiftUI unit tests
         run: |
           set -euo pipefail
-          SIM_ID="$(xcrun simctl list devices available -j | python3 - <<'PY'
+          SIM_JSON="$(mktemp)"
+          trap 'rm -f "$SIM_JSON"' EXIT
+          xcrun simctl list devices available -j > "$SIM_JSON"
+          SIM_ID="$(python3 - "$SIM_JSON" <<'PY'
           import json, sys
-          data = json.load(sys.stdin)
+          with open(sys.argv[1], "r", encoding="utf-8") as f:
+              data = json.load(f)
           candidates = []
           for runtime, devices in data.get("devices", {}).items():
               if "iOS" not in runtime:
