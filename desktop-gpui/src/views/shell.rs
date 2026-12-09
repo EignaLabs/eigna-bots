@@ -567,13 +567,9 @@ impl EignaBotsShell {
                 .compact(true)
         });
         let settings_markets_mcp_input = cx.new(|cx| {
-            TextInput::new(
-                "settings-markets-mcp-input",
-                DEFAULT_MARKETS_MCP_URL,
-                cx,
-            )
-            .with_initial(initial_markets_mcp)
-            .compact(true)
+            TextInput::new("settings-markets-mcp-input", DEFAULT_MARKETS_MCP_URL, cx)
+                .with_initial(initial_markets_mcp)
+                .compact(true)
         });
         let plugin_oauth_client_id_input = cx.new(|cx| {
             TextInput::new(
@@ -1588,7 +1584,8 @@ impl EignaBotsShell {
             state.changelog_modal_open = false;
             fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
         } else if scenario == "channel-pairing-modal" || scenario == "v0190-channel-pairing" {
-            let demo_qr = "2@EignaV0190NativeQRPairingPayload9f4a8b2c7d1e6f3a0b5c8d2e,eigna-demo-device,1";
+            let demo_qr =
+                "2@EignaV0190NativeQRPairingPayload9f4a8b2c7d1e6f3a0b5c8d2e,eigna-demo-device,1";
             if let Ok(qr_img) = render_qr_to_image(demo_qr, 8) {
                 channel_qr_cache.insert(demo_qr.to_string(), qr_img);
             }
@@ -5510,6 +5507,7 @@ impl EignaBotsShell {
             .unwrap_or_else(|| self.state.selected_coworker_id.clone())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_cloud_vm_screen_response(
         &mut self,
         bot_id: &str,
@@ -5590,10 +5588,7 @@ impl EignaBotsShell {
                 .await;
             let _ = this.update(cx, |shell, cx| {
                 if let Some(entry) = shell.vm_screens.get_mut(&bot_id) {
-                    if entry
-                        .click_indicator
-                        .is_some_and(|(_, _, _, ts)| ts == now)
-                    {
+                    if entry.click_indicator.is_some_and(|(_, _, _, ts)| ts == now) {
                         entry.click_indicator = None;
                         cx.notify();
                     }
@@ -5824,8 +5819,9 @@ impl EignaBotsShell {
         };
         self.state.rebuilding_vm_bot_id = Some(bot_id.clone());
         self.vm_screens.remove(&bot_id);
-        self.state.status_banner =
-            Some(format!("Rebuilding & upgrading {bot_name}'s Cloud microVM…"));
+        self.state.status_banner = Some(format!(
+            "Rebuilding & upgrading {bot_name}'s Cloud microVM…"
+        ));
         cx.notify();
 
         let bot_id_req = bot_id.clone();

@@ -2246,8 +2246,7 @@ pub fn render_bot_right_panel(
                     .and_then(|s| s.click_indicator)
                     .filter(|(_, _, is_modal, ts)| !*is_modal && ts.elapsed().as_millis() < 460)
                     .map(|(x, y, _, _)| (x, y));
-                let rebuilding_now =
-                    state.rebuilding_vm_bot_id.as_deref() == Some(cw_id.as_str());
+                let rebuilding_now = state.rebuilding_vm_bot_id.as_deref() == Some(cw_id.as_str());
                 let bounds_slot = shell.vm_screen_bounds.clone();
                 let bounds_for_click = shell.vm_screen_bounds.clone();
                 let bounds_for_rclick = shell.vm_screen_bounds.clone();
@@ -5707,8 +5706,7 @@ pub fn render_vm_expanded_modal(
                     .and_then(|s| s.click_indicator)
                     .filter(|(_, _, is_modal, ts)| *is_modal && ts.elapsed().as_millis() < 460)
                     .map(|(x, y, _, _)| (x, y));
-                let rebuilding_now =
-                    state.rebuilding_vm_bot_id.as_deref() == Some(cw_id.as_str());
+                let rebuilding_now = state.rebuilding_vm_bot_id.as_deref() == Some(cw_id.as_str());
                 let bounds_slot = shell.vm_modal_screen_bounds.clone();
                 let bounds_click = shell.vm_modal_screen_bounds.clone();
                 let bounds_rclick = shell.vm_modal_screen_bounds.clone();

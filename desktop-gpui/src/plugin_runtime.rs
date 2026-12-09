@@ -1720,7 +1720,10 @@ pub fn parse_edel_markets_config(raw: &str) -> (String, Option<String>) {
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         return (trimmed.to_string(), None);
     }
-    (DEFAULT_MARKETS_MCP_URL.to_string(), Some(trimmed.to_string()))
+    (
+        DEFAULT_MARKETS_MCP_URL.to_string(),
+        Some(trimmed.to_string()),
+    )
 }
 
 /// Verifies an API-token or OAuth bearer credential against the real service API.

@@ -1866,7 +1866,8 @@ pub fn render_qr_to_rgba(data: &str, module_px: u32) -> Result<image::RgbaImage,
     let quiet: u32 = 4;
     let total_modules = modules + quiet * 2;
     let img_px = total_modules * scale;
-    let mut img = image::RgbaImage::from_pixel(img_px, img_px, image::Rgba([0xFF, 0xFF, 0xFF, 0xFF]));
+    let mut img =
+        image::RgbaImage::from_pixel(img_px, img_px, image::Rgba([0xFF, 0xFF, 0xFF, 0xFF]));
     let dark = image::Rgba([0x0A, 0x0A, 0x0A, 0xFF]);
     for my in 0..modules {
         for mx in 0..modules {

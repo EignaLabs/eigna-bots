@@ -1861,12 +1861,11 @@ pub fn render_channel_pairing_modal(
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(
-                            svg()
-                                .path(*icon_path)
-                                .size(px(16.0))
-                                .text_color(if active { theme.ink } else { theme.soft }),
-                        )
+                        .child(svg().path(*icon_path).size(px(16.0)).text_color(if active {
+                            theme.ink
+                        } else {
+                            theme.soft
+                        }))
                         .child(
                             div()
                                 .flex()
@@ -1941,11 +1940,7 @@ pub fn render_channel_pairing_modal(
                 .border_color(if active { theme.accent } else { theme.line })
                 .text_size(px(11.0))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(if active {
-                    theme.accent_ink
-                } else {
-                    theme.soft
-                })
+                .text_color(if active { theme.accent_ink } else { theme.soft })
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                     this.trigger_channel_action(
                         bot_id_p.clone(),
@@ -2774,10 +2769,7 @@ mod tests {
             CUSTOM_MCP_PRESETS[1].endpoint_url,
             "https://hq.eigna.ai/api/mcp"
         );
-        assert_eq!(
-            CUSTOM_MCP_PRESETS[2].label,
-            "Edel Markets"
-        );
+        assert_eq!(CUSTOM_MCP_PRESETS[2].label, "Edel Markets");
         assert_eq!(
             CUSTOM_MCP_PRESETS[2].endpoint_url,
             "https://mcp.edel-api.xyz/mcp"
@@ -2791,15 +2783,24 @@ mod tests {
             assert!(
                 !spec.description.to_ascii_lowercase().contains("testnet")
                     && !spec.token_hint.to_ascii_lowercase().contains("testnet")
-                    && !spec.token_placeholder.to_ascii_lowercase().contains("testnet"),
+                    && !spec
+                        .token_placeholder
+                        .to_ascii_lowercase()
+                        .contains("testnet"),
                 "builtin plugin must never mention TestNet: {}",
                 spec.slug
             );
         }
         for preset in &CUSTOM_MCP_PRESETS {
             assert!(
-                !preset.label.to_ascii_lowercase().contains("edel markets mcp")
-                    && !preset.name.to_ascii_lowercase().contains("edel markets mcp"),
+                !preset
+                    .label
+                    .to_ascii_lowercase()
+                    .contains("edel markets mcp")
+                    && !preset
+                        .name
+                        .to_ascii_lowercase()
+                        .contains("edel markets mcp"),
                 "preset must never say Edel Markets MCP: {}",
                 preset.label
             );
@@ -2826,7 +2827,9 @@ mod tests {
         assert_eq!(security.len(), 1); // 1Password
         let finance = filter_directory_plugins(&state.plugin_directory.apps, "finance");
         assert_eq!(finance.len(), 2); // Stripe + Edel Markets
-        assert!(finance.iter().any(|p| p.slug == "edel-markets" && p.name == "Edel Markets"));
+        assert!(finance
+            .iter()
+            .any(|p| p.slug == "edel-markets" && p.name == "Edel Markets"));
         let channels = filter_directory_plugins(&state.plugin_directory.apps, "channels");
         assert_eq!(channels.len(), 3); // WhatsApp, Telegram, Signal
         assert!(supports_qr_channel_pairing("whatsapp"));

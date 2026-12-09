@@ -333,7 +333,8 @@ pub const CUSTOM_MCP_PRESETS: [CustomMcpPreset; 5] = [
         name: "Edel Markets",
         endpoint_url: "https://mcp.edel-api.xyz/mcp",
         token_placeholder: "EDEL_MCP_KEY_MAINNET or op://vault/edel/mainnet_key",
-        description: "Spot, Perps, Swaps / RFQ, calibrated forecasts, risk checks, and gated trade actions.",
+        description:
+            "Spot, Perps, Swaps / RFQ, calibrated forecasts, risk checks, and gated trade actions.",
     },
     CustomMcpPreset {
         id: "onepassword-connect-mcp",
