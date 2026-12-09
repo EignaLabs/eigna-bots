@@ -54,6 +54,18 @@ public struct RootTabView: View {
                 .presentationDetents([.large])
             }
         }
+        .sheet(
+            isPresented: Binding(
+                get: { store.channelPairingBotId != nil },
+                set: { if !$0 { store.channelPairingBotId = nil } }
+            )
+        ) {
+            if let botId = store.channelPairingBotId {
+                ChannelPairingSheet(store: store, botId: botId)
+                    .environment(\.eignaPalette, palette)
+                    .presentationDetents([.large])
+            }
+        }
         .fullScreenCover(
             isPresented: Binding(
                 get: { store.showVMFullscreenForBotId != nil },

@@ -6,6 +6,7 @@
 
 use crate::theme::{
     WHATS_NEW_V0_16_0_HERO_PATH, WHATS_NEW_V0_17_0_HERO_PATH, WHATS_NEW_V0_18_0_HERO_PATH,
+    WHATS_NEW_V0_19_0_HERO_PATH,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +51,29 @@ pub struct ReleaseChangelogEntry {
     pub bullets: &'static [&'static str],
 }
 
+const V0_19_0_HIGHLIGHTS: &[FeatureHighlight] = &[
+    FeatureHighlight {
+        icon_path: "icons/monitor.svg",
+        title: "Instant Cloud microVM Clicks & Speed",
+        detail: "Click, right-click, or scroll any awake Cloud VM immediately with crisp ring feedback, race-free frame updates, and 1-click VM speed upgrades.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/message-square.svg",
+        title: "Native QR Channel Pairing",
+        detail: "Link WhatsApp and Signal devices by scanning a native QR code directly inside Eigna Bots alongside Telegram Bot pairing.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/lock.svg",
+        title: "Pairing Security & Sender Approvals",
+        detail: "Control DM policy (Pairing, Allowlist, or Disabled), approve or dismiss 6-character sender codes, and keep Needs you outbound approval active.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/laptop.svg",
+        title: "Lockstep Native iOS & Android Parity",
+        detail: "CoreImage QR pairing on iOS, Jetpack Compose QR pairing on Android, and instant tap-to-click Cloud VM control across every device.",
+    },
+];
+
 const V0_18_0_HIGHLIGHTS: &[FeatureHighlight] = &[
     FeatureHighlight {
         icon_path: "icons/plugin-google-workspace.svg",
@@ -86,8 +110,8 @@ const V0_17_0_HIGHLIGHTS: &[FeatureHighlight] = &[
     },
     FeatureHighlight {
         icon_path: "icons/sparkles.svg",
-        title: "Edel Markets MCP & Tail Imports",
-        detail: "Dedicated Finance & Trading MCP branding plus tail-first large transcript importing in Settings -> Imports.",
+        title: "Edel Markets & Tail Imports",
+        detail: "Finance & Trading plugin support plus tail-first large transcript importing in Settings -> Imports.",
     },
 ];
 
@@ -115,6 +139,15 @@ const V0_16_0_HIGHLIGHTS: &[FeatureHighlight] = &[
 ];
 
 pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
+    FeatureSpotlight {
+        version: "0.19.0",
+        eyebrow: "v0.19.0 · What's new",
+        headline: "Instant Cloud microVM Clicks & Native QR Channel Pairing",
+        summary: "Control Cloud microVMs on the very first click with right-click support and race-free screen updates, and pair WhatsApp, Signal, and Telegram natively with QR codes and sender approval queues.",
+        hero_asset_path: WHATS_NEW_V0_19_0_HERO_PATH,
+        primary_cta_label: "Got it",
+        highlights: V0_19_0_HIGHLIGHTS,
+    },
     FeatureSpotlight {
         version: "0.18.0",
         eyebrow: "v0.18.0 · What's new",
@@ -146,6 +179,19 @@ pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
 
 pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
     ReleaseChangelogEntry {
+        version: "0.19.0",
+        date: "2026-12-09",
+        kind: ReleaseKind::Feature,
+        title: "Instant Cloud microVM Clicks, Right-Click Support & Native QR Channel Pairing",
+        bullets: &[
+            "Clicking, right-clicking, or scrolling any awake Cloud microVM viewport now auto-enables direct control immediately with emerald click-ring feedback, sending micro-pill status, and monotonic frame sequencing so background polls never overwrite fresh clicks.",
+            "Added 1-click Rebuild & upgrade VM so existing Bots can upgrade to faster Cloud microVMs effortlessly, and auto-enabled control when entering Fullscreen.",
+            "Added native QR Channel Pairing for WhatsApp and Signal linked devices plus Telegram Bot pairing across Desktop, iOS, and Android, with DM Policy controls (Pairing, Allowlist, Disabled), 6-character sender request Approve/Dismiss queues, allowlist management, and mandatory Needs you outbound approval.",
+            "Replaced legacy browser toolbar shortcuts with the native Channels QR pairing drawer across Desktop, iOS, and Android.",
+            "Unified Edel Markets (Finance & Trading) into the standard Plugins catalog across Desktop, iOS, and Android, using MainNet https://mcp.edel-api.xyz/mcp.",
+        ],
+    },
+    ReleaseChangelogEntry {
         version: "0.18.1",
         date: "2026-12-09",
         kind: ReleaseKind::Fix,
@@ -164,7 +210,7 @@ pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
         bullets: &[
             "Added multi-account Gmail support with independent encrypted Vault credentials plus 1-click Google Calendar, Google Drive, Google Sheets, and unified Google Workspace bundle plugins.",
             "Added 24/7 Cloud Routine sync with per-routine run-when-offline toggle, cloud badges, and overnight run history inside every Bot and Group Routines tab.",
-            "Added WhatsApp Business (plus persistent Cloud VM WhatsApp Web shortcut), Telegram, Signal, Zernio, X, and Higgsfield plugins with mandatory Needs you human approval on every outbound send, publish, or video generation action.",
+            "Added WhatsApp Business (plus native QR linked-device pairing), Telegram, Signal, Zernio, X, and Higgsfield plugins with mandatory Needs you human approval on every outbound send, publish, or video generation action.",
             "Added on-demand 1Password op://vault/item/field secret resolution with strict output redaction, metadata-only 1Password plugin tools, and 1-click Custom Streamable HTTP MCP quick-presets.",
             "Added zero-card Pro Trial countdown pill, self-serve Manage billing Stripe Customer Portal button, and iOS and Android native mobile app download cards in Settings.",
         ],
@@ -188,7 +234,7 @@ pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
         bullets: &[
             "Moved Routines directly inside each Bot and each Group panel (Routines tab) with natural-language scheduling, 1-click cadence presets, Run now, Pause/Resume, and encrypted cross-device sync.",
             "Added 1-click browser OAuth connect for Gmail, GitHub, Slack, Linear, and Stripe via the Eigna OAuth broker with automatic token refresh and collapsed Advanced manual connect.",
-            "Added dedicated Edel Markets MCP (Finance & Trading) branding and tail-first large transcript importing in Settings -> Imports.",
+            "Added Edel Markets (Finance & Trading) plugin support and tail-first large transcript importing in Settings -> Imports.",
         ],
     },
     ReleaseChangelogEntry {
@@ -203,7 +249,7 @@ pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
             "Fixed Look carousel navigation arrows and viewport clipping across all 11 looks in New Bot and Edit Bot.",
             "Added the Eigna Labs mark to every Eigna model card in New Bot Routing, Models, and the chat composer picker.",
             "Added native Markdown table rendering in assistant replies, tightened user image bubble width and bottom padding on maximized screens, and compacted the right-hand Bot panel with Eigna Cloud badges.",
-            "Added 3-state Loading to Stop voice preview controls with instant local WAV preview caching, renamed Edel Markets MCP (Finance & Trading), and switched Settings -> Imports to tail-read large JSONL transcripts.",
+            "Added 3-state Loading to Stop voice preview controls with instant local WAV preview caching, unified Edel Markets (Finance & Trading), and switched Settings -> Imports to tail-read large JSONL transcripts.",
         ],
     },
     ReleaseChangelogEntry {
@@ -390,47 +436,51 @@ mod tests {
             true
         ));
         assert!(!should_show_feature_modal("0.13.2", None, true, true));
-        assert_eq!(RELEASE_CHANGELOG[0].version, "0.18.1");
-        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[1].version, "0.18.0");
-        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[2].version, "0.17.1");
-        assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[3].version, "0.17.0");
-        assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[4].version, "0.16.1");
-        assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Fix);
-        assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.18.0");
+        assert_eq!(RELEASE_CHANGELOG[0].version, "0.19.0");
+        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[1].version, "0.18.1");
+        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[2].version, "0.18.0");
+        assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[3].version, "0.17.1");
+        assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[4].version, "0.17.0");
+        assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[5].version, "0.16.1");
+        assert_eq!(RELEASE_CHANGELOG[5].kind, ReleaseKind::Fix);
+        assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.19.0");
         assert!(active_spotlight_for("0.18.1").is_none());
 
         // Already seen -> FALSE
         assert!(!should_show_feature_modal(
-            "0.18.0",
-            Some("0.18.0"),
+            "0.19.0",
+            Some("0.19.0"),
             true,
             true
         ));
         assert!(!should_show_feature_modal(
-            "0.18.0",
-            Some("v0.18.0"),
+            "0.19.0",
+            Some("v0.19.0"),
             true,
             true
         ));
 
         // Missing spotlight definition -> FALSE
-        assert!(!should_show_feature_modal("0.19.0", None, true, false));
+        assert!(!should_show_feature_modal("0.20.0", None, true, false));
     }
 
     #[test]
-    fn active_spotlight_v0_18_0_hero_asset_is_embedded_and_copy_is_compliant() {
-        let spotlight = active_spotlight_for("0.18.0").expect("v0.18.0 spotlight must exist");
+    fn active_spotlight_v0_19_0_hero_asset_is_embedded_and_copy_is_compliant() {
+        let spotlight = active_spotlight_for("0.19.0").expect("v0.19.0 spotlight must exist");
         assert_eq!(
             spotlight.headline,
-            "Google Workspace, 24/7 Cloud Routines & Messaging Suite"
+            "Instant Cloud microVM Clicks & Native QR Channel Pairing"
         );
         assert_eq!(spotlight.highlights.len(), 4);
+        assert!(active_spotlight_for("0.18.0").is_some());
         assert!(active_spotlight_for("0.17.0").is_some());
         assert!(active_spotlight_for("0.16.0").is_some());
+        assert!(active_spotlight_for("0.18.1").is_none());
         assert!(active_spotlight_for("0.17.1").is_none());
 
         let assets = EmbeddedAssets;
@@ -455,7 +505,7 @@ mod tests {
             }
         }
 
-        // Copy compliance: zero forbidden product terms, zero double dashes.
+        // Copy compliance: zero forbidden product terms, zero double dashes, zero WhatsApp Web shortcuts.
         let mut all_copy: Vec<&str> = vec![
             spotlight.eyebrow,
             spotlight.headline,
@@ -482,6 +532,15 @@ mod tests {
                 !lc.contains("integration"),
                 "forbidden 'integration' in: {line}"
             );
+            assert!(
+                !lc.contains("whatsapp web"),
+                "forbidden 'whatsapp web' in: {line}"
+            );
+            assert!(
+                !lc.contains("edel markets mcp"),
+                "forbidden 'edel markets mcp' in: {line}"
+            );
+            assert!(!lc.contains("testnet"), "forbidden 'testnet' in: {line}");
             assert!(!line.contains("--"), "forbidden '--' in: {line}");
         }
     }

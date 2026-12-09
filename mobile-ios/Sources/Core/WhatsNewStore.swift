@@ -61,10 +61,38 @@ public struct ReleaseChangelogEntry: Identifiable, Equatable, Sendable {
 /// Minor (`x.Y.0`) and Major (`X.0.0`) releases display a compact modal once after login.
 /// Patch hotfixes (`x.y.Z` where `Z > 0`) never show a modal and live strictly in the Changelog.
 public enum WhatsNewStore {
-    public static let currentAppVersion: String = "0.18.1"
+    public static let currentAppVersion: String = "0.19.0"
     public static let lastSeenStorageKey: String = "eigna.last_seen_feature_modal_version"
 
     public static let featureSpotlights: [FeatureSpotlight] = [
+        FeatureSpotlight(
+            version: "0.19.0",
+            eyebrow: "v0.19.0 · What's new",
+            headline: "Instant Cloud microVM Clicks & Native QR Channel Pairing",
+            summary: "Tap any awake Cloud microVM to click immediately with crisp ring feedback, and link WhatsApp, Signal, and Telegram natively with CoreImage QR codes and sender approval queues.",
+            heroAssetName: "WhatsNewV0190Hero",
+            primaryCtaLabel: "Continue",
+            highlights: [
+                FeatureHighlight(
+                    id: "instant-vm-taps",
+                    icon: "hand.tap.fill",
+                    title: "Instant Cloud microVM Taps",
+                    detail: "Tapping any awake Cloud VM screen auto-enables control immediately with exact aspect-fit coordinates and tactile emerald ring feedback."
+                ),
+                FeatureHighlight(
+                    id: "native-qr-channels",
+                    icon: "qrcode",
+                    title: "Native QR Channel Pairing",
+                    detail: "Link WhatsApp and Signal devices by scanning a razor-sharp CoreImage QR code directly inside Eigna Bots, plus Telegram Bot pairing."
+                ),
+                FeatureHighlight(
+                    id: "pairing-security",
+                    icon: "lock.shield.fill",
+                    title: "DM Policy & Sender Approval Queue",
+                    detail: "Switch between Pairing, Allowlist, and Disabled modes, approve or dismiss 6-character sender codes in 1 tap, and enforce Needs You on outbound sends."
+                ),
+            ]
+        ),
         FeatureSpotlight(
             version: "0.18.0",
             eyebrow: "v0.18.0 · What's new",
@@ -141,6 +169,19 @@ public enum WhatsNewStore {
 
     public static let releaseChangelog: [ReleaseChangelogEntry] = [
         ReleaseChangelogEntry(
+            version: "0.19.0",
+            date: "2026-12-09",
+            kind: .feature,
+            title: "Instant Cloud microVM Taps & Native QR Channel Pairing",
+            bullets: [
+                "Tapping any awake Cloud microVM screen (inline or fullscreen) now auto-enables control immediately with aspect-fit coordinate mapping and emerald tap-ring feedback.",
+                "Added native CoreImage QR Channel Pairing for WhatsApp and Signal linked devices plus Telegram Bot pairing in Plugins and Cloud VM views.",
+                "Added DM Policy controls (Pairing, Allowlist, Disabled), 6-character sender request Approve/Dismiss queues, allowlist management, and mandatory Needs You outbound approval.",
+                "Removed legacy browser shortcuts in favor of the native Channel Pairing sheet across iOS, Android, and Desktop.",
+                "Unified Edel Markets (Finance & Trading) into the standard Plugins catalog using MainNet https://mcp.edel-api.xyz/mcp.",
+            ]
+        ),
+        ReleaseChangelogEntry(
             version: "0.18.1",
             date: "2026-12-09",
             kind: .fix,
@@ -182,7 +223,7 @@ public enum WhatsNewStore {
             bullets: [
                 "Moved Routines directly inside each Bot and Group panel with natural-language scheduling, cadence presets, Run now, Pause/Resume, and encrypted sync.",
                 "Added 1-click browser OAuth connect for Gmail, GitHub, Slack, Linear, and Stripe via the Eigna OAuth broker.",
-                "Added dedicated Edel Markets MCP branding and tail-first large transcript importing.",
+                "Added Edel Markets (Finance & Trading) plugin support and tail-first large transcript importing.",
             ]
         ),
         ReleaseChangelogEntry(

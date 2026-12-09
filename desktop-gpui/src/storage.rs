@@ -80,6 +80,8 @@ pub struct PersistedAppState {
     #[serde(default = "default_markets_mcp_url")]
     pub markets_mcp_url: String,
     #[serde(default)]
+    pub markets_mcp_url_customized: bool,
+    #[serde(default)]
     pub eigna_account: Option<EignaAccount>,
     #[serde(default)]
     pub onboarding_completed: bool,
@@ -1086,6 +1088,7 @@ mod tests {
             auto_router_enabled: true,
             learn_from_external_harnesses: false,
             markets_mcp_url: DEFAULT_MARKETS_MCP_URL.into(),
+            markets_mcp_url_customized: false,
             eigna_account: Some(EignaAccount {
                 user_id: "usr-1".into(),
                 email: "alex@acme.example".into(),
@@ -1537,6 +1540,7 @@ mod tests {
             auto_router_enabled: true,
             learn_from_external_harnesses: false,
             markets_mcp_url: DEFAULT_MARKETS_MCP_URL.into(),
+            markets_mcp_url_customized: false,
             eigna_account: None,
             onboarding_completed: true,
             shared_vm_config: SharedVmConfig::default(),

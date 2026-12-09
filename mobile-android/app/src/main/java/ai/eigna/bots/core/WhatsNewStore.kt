@@ -43,10 +43,39 @@ data class SemverTriple(
 )
 
 object WhatsNewStore {
-    const val CURRENT_APP_VERSION: String = "0.18.1"
+    const val CURRENT_APP_VERSION: String = "0.19.0"
     const val PREF_KEY_LAST_SEEN: String = "last_seen_feature_modal_version"
 
     val FEATURE_SPOTLIGHTS: List<FeatureSpotlight> = listOf(
+        FeatureSpotlight(
+            version = "0.19.0",
+            eyebrow = "v0.19.0 · What's new",
+            headline = "Instant Cloud microVM Clicks & Native QR Channel Pairing",
+            summary = "Tap any awake Cloud microVM screen to click immediately with crisp emerald ring feedback, and link WhatsApp, Signal, and Telegram natively with Compose QR pairing and sender approval queues.",
+            primaryCtaLabel = "Explore v0.19.0",
+            highlights = listOf(
+                FeatureHighlight(
+                    id = "instant-vm-taps",
+                    title = "Instant Cloud microVM Taps",
+                    detail = "Tapping any awake Cloud VM screen auto-enables control immediately with aspect-fit coordinates, tactile emerald ring feedback, and race-free screen updates.",
+                ),
+                FeatureHighlight(
+                    id = "native-qr-channels",
+                    title = "Native QR Channel Pairing",
+                    detail = "Link WhatsApp and Signal devices by scanning a crisp native QR code directly inside Eigna Bots alongside Telegram Bot pairing.",
+                ),
+                FeatureHighlight(
+                    id = "pairing-security-queue",
+                    title = "DM Policy & Sender Approvals",
+                    detail = "Choose Pairing, Allowlist, or Disabled mode, approve or dismiss 6-character sender codes in 1 tap, and keep Needs you outbound approval active.",
+                ),
+                FeatureHighlight(
+                    id = "lockstep-parity",
+                    title = "Lockstep Desktop, iOS & Android Parity",
+                    detail = "Unified v0.19.0 experience across Rust GPUI Desktop, pure SwiftUI iOS, and pure Kotlin Jetpack Compose Android.",
+                ),
+            ),
+        ),
         FeatureSpotlight(
             version = "0.18.0",
             eyebrow = "v0.18.0 · What's new",
@@ -95,8 +124,8 @@ object WhatsNewStore {
                 ),
                 FeatureHighlight(
                     id = "edel-markets-tail-imports",
-                    title = "Edel Markets MCP & Tail Imports",
-                    detail = "Dedicated Finance & Trading MCP branding plus tail-first large transcript importing.",
+                    title = "Edel Markets & Tail Imports",
+                    detail = "Finance & Trading plugin support plus tail-first large transcript importing.",
                 ),
             ),
         ),
@@ -132,6 +161,19 @@ object WhatsNewStore {
     )
 
     val RELEASE_CHANGELOG: List<ReleaseChangelogEntry> = listOf(
+        ReleaseChangelogEntry(
+            version = "0.19.0",
+            date = "2026-12-09",
+            kind = ReleaseKind.FEATURE,
+            title = "Instant Cloud microVM Taps & Native QR Channel Pairing",
+            bullets = listOf(
+                "Tapping any awake Cloud microVM screen (inline or fullscreen) now auto-enables control immediately with aspect-fit coordinate mapping and crisp emerald tap-ring feedback.",
+                "Added native Jetpack Compose QR Channel Pairing for WhatsApp and Signal linked devices plus Telegram Bot pairing in Plugins and Cloud VM views.",
+                "Added DM Policy controls (Pairing, Allowlist, Disabled), 6-character sender request Approve/Dismiss queues, allowlist management, and mandatory Needs you outbound approval.",
+                "Removed legacy browser shortcuts in favor of the native Channel Pairing sheet across Android, iOS, and Desktop.",
+                "Unified Edel Markets (Finance & Trading) into the standard Plugins catalog using MainNet https://mcp.edel-api.xyz/mcp.",
+            ),
+        ),
         ReleaseChangelogEntry(
             version = "0.18.1",
             date = "2026-12-09",
@@ -174,7 +216,7 @@ object WhatsNewStore {
             bullets = listOf(
                 "Moved Routines directly inside each Bot and each Group panel with natural-language scheduling, 1-click cadence presets, Run now, Pause/Resume, and encrypted cross-device sync.",
                 "Added 1-click browser OAuth connect for Gmail, GitHub, Slack, Linear, and Stripe via the Eigna OAuth broker with automatic token refresh.",
-                "Added dedicated Edel Markets MCP (Finance & Trading) branding and tail-first large transcript importing.",
+                "Added Edel Markets (Finance & Trading) plugin support and tail-first large transcript importing.",
             ),
         ),
         ReleaseChangelogEntry(

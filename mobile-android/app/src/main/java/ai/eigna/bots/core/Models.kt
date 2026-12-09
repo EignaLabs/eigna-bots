@@ -358,6 +358,52 @@ data class CloudVmVaultPutResult(
 )
 
 // ============================================================================
+// Native QR Channel Pairing (/v1/cloud-vms/{bot_id}/channels/*)
+// ============================================================================
+
+@Serializable
+data class ChannelPairingRequest(
+    val code: String,
+    @SerialName("sender_id") val senderId: String,
+    @SerialName("sender_label") val senderLabel: String = "",
+    @SerialName("requested_at") val requestedAt: String = "",
+)
+
+@Serializable
+data class ChannelState(
+    val channel: String,
+    val status: String = "disconnected",
+    val qr: String? = null,
+    @SerialName("qr_version") val qrVersion: Int = 0,
+    @SerialName("linked_identity") val linkedIdentity: String? = null,
+    @SerialName("dm_policy") val dmPolicy: String = "pairing",
+    @SerialName("allow_from") val allowFrom: List<String> = emptyList(),
+    @SerialName("pairing_requests") val pairingRequests: List<ChannelPairingRequest> = emptyList(),
+    @SerialName("last_error") val lastError: String? = null,
+    @SerialName("updated_at") val updatedAt: String = "",
+)
+
+@Serializable
+data class CloudVmChannelsResponse(
+    @SerialName("bot_id") val botId: String = "",
+    val channels: List<ChannelState> = emptyList(),
+)
+
+@Serializable
+data class StartChannelPairRequest(
+    @SerialName("force_refresh") val forceRefresh: Boolean = true,
+    @SerialName("device_name") val deviceName: String = "Eigna Bots Android",
+)
+
+@Serializable
+data class ChannelActionRequest(
+    val action: String,
+    val code: String? = null,
+    @SerialName("dm_policy") val dmPolicy: String? = null,
+    @SerialName("allow_from") val allowFrom: List<String>? = null,
+)
+
+// ============================================================================
 // Plugins, 1-Click OAuth (B17/B19), 1Password & Streamable HTTP MCP
 // ============================================================================
 
@@ -406,6 +452,7 @@ enum class PluginSection {
     OAUTH_WORKSPACE,
     MESSAGING,
     SOCIAL_CREATIVE,
+    FINANCE_TRADING,
     SECRETS,
 }
 
@@ -422,7 +469,7 @@ data class PluginEntry(
     val accounts: List<String> = emptyList(),
     val needsYouBadge: Boolean = false,
     val needsYouHint: String? = null,
-    val supportsVmWebShortcut: Boolean = false,
+    val pairingChannel: String? = null,
     val badge: String? = null,
 )
 

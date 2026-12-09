@@ -11,7 +11,7 @@ use crate::api::ApprovalItem;
 use crate::cloud_vms::CloudGatewayAuth;
 use crate::mcp_client::{
     requires_human_approval, GuardedToolOutcome, McpServerInfo, McpToolDescriptor,
-    StreamableHttpMcpClient,
+    StreamableHttpMcpClient, DEFAULT_MARKETS_MCP_URL,
 };
 use crate::permissions::{configure_background_command, open_target};
 use crate::plugin_oauth_client::refresh_broker_oauth_token_with_account;
@@ -1687,6 +1687,42 @@ pub fn gmail_create_draft(
     }))
 }
 
+/// Parses an Edel Markets plugin token / endpoint string into `(endpoint_url, optional_bearer)`.
+///
+/// Supported formats:
+/// - `<EDEL_MCP_KEY_MAINNET>` or `op://vault/edel/key` -> default MainNet `https://mcp.edel-api.xyz/mcp`
+/// - `https://mcp.edel-api.xyz/mcp|<key>`
+/// - `http://127.0.0.1:8765/mcp` (or `http://127.0.0.1:8765/mcp|<key>`) for explicit custom endpoints
+/// - `mainnet|<key>`
+pub fn parse_edel_markets_config(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (DEFAULT_MARKETS_MCP_URL.to_string(), None);
+    }
+    if let Some((left, right)) = trimmed.split_once('|') {
+        let l = left.trim();
+        let r = right.trim();
+        let endpoint = if l.eq_ignore_ascii_case("mainnet") || l.is_empty() {
+            DEFAULT_MARKETS_MCP_URL.to_string()
+        } else {
+            l.to_string()
+        };
+        let bearer = if r.is_empty() {
+            None
+        } else {
+            Some(r.to_string())
+        };
+        return (endpoint, bearer);
+    }
+    if trimmed.eq_ignore_ascii_case("mainnet") {
+        return (DEFAULT_MARKETS_MCP_URL.to_string(), None);
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return (trimmed.to_string(), None);
+    }
+    (DEFAULT_MARKETS_MCP_URL.to_string(), Some(trimmed.to_string()))
+}
+
 /// Verifies an API-token or OAuth bearer credential against the real service API.
 fn verify_plugin_credential_live(
     endpoints: &PluginApiEndpoints,
@@ -1997,6 +2033,30 @@ fn verify_plugin_credential_live(
             )?;
             let count = vaults.get("count").and_then(Value::as_u64).unwrap_or(0);
             format!("1Password ({count} vaults)")
+        }
+        "edel-markets" => {
+            let (endpoint, raw_bearer) = parse_edel_markets_config(clean_token);
+            let resolved_bearer = match raw_bearer {
+                Some(ref b) => Some(resolve_secret_value(
+                    b,
+                    endpoints.onepassword_connect_base.as_deref(),
+                    None,
+                )?),
+                None => None,
+            };
+            let tools = StreamableHttpMcpClient::new(&endpoint)
+                .with_bearer_token(resolved_bearer.clone())
+                .list_tools()
+                .map_err(|err| match resolved_bearer.as_deref() {
+                    Some(secret) => redact_secrets(&err, &[secret]),
+                    None => err,
+                })?;
+            let network = if endpoint.eq_ignore_ascii_case(DEFAULT_MARKETS_MCP_URL) {
+                "MainNet"
+            } else {
+                "Custom"
+            };
+            format!("Edel Markets {network} ({} tools)", tools.len())
         }
         other => {
             return Err(format!("Plugin `{other}` does not accept an API token."));
@@ -6150,5 +6210,41 @@ mod tests {
         }
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn parse_edel_markets_config_defaults_to_mainnet_and_supports_custom_urls() {
+        assert_eq!(
+            parse_edel_markets_config("edel_live_key_123"),
+            (
+                DEFAULT_MARKETS_MCP_URL.to_string(),
+                Some("edel_live_key_123".to_string())
+            )
+        );
+        assert_eq!(
+            parse_edel_markets_config("op://vault/edel/mainnet_key"),
+            (
+                DEFAULT_MARKETS_MCP_URL.to_string(),
+                Some("op://vault/edel/mainnet_key".to_string())
+            )
+        );
+        assert_eq!(
+            parse_edel_markets_config("https://mcp.edel-api.xyz/mcp|edel_live_456"),
+            (
+                DEFAULT_MARKETS_MCP_URL.to_string(),
+                Some("edel_live_456".to_string())
+            )
+        );
+        assert_eq!(
+            parse_edel_markets_config("mainnet|edel_live_789"),
+            (
+                DEFAULT_MARKETS_MCP_URL.to_string(),
+                Some("edel_live_789".to_string())
+            )
+        );
+        assert_eq!(
+            parse_edel_markets_config("http://127.0.0.1:8765/mcp"),
+            ("http://127.0.0.1:8765/mcp".to_string(), None)
+        );
     }
 }

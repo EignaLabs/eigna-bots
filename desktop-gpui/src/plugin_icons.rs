@@ -205,7 +205,7 @@ mod tests {
         );
         assert_eq!(canonical_plugin_icon_key("postgresql"), Some("postgres"));
         assert_eq!(canonical_plugin_icon_key("Markets MCP"), Some("eigna"));
-        assert_eq!(canonical_plugin_icon_key("Edel Markets MCP"), Some("eigna"));
+        assert_eq!(canonical_plugin_icon_key("Edel Markets"), Some("eigna"));
         assert_eq!(canonical_plugin_icon_key("unknown-custom-tool"), None);
         assert!(plugin_icon_for("unknown-custom-tool").is_none());
 

@@ -695,6 +695,98 @@ class EignaApiClient(
         return result.stdout.ifBlank { result.stderr.ifBlank { "(empty file)" } }
     }
 
+    // ========================================================================
+    // Native QR Channel Pairing (/v1/cloud-vms/{bot_id}/channels/*)
+    // ========================================================================
+
+    private fun normalizePairingChannel(channel: String): String {
+        val norm = channel.trim().lowercase()
+        require(norm == "whatsapp" || norm == "signal" || norm == "telegram") {
+            "Unsupported channel: $channel"
+        }
+        return norm
+    }
+
+    suspend fun fetchCloudVmChannels(
+        sessionCookie: String?,
+        apiKey: String? = null,
+        botId: String,
+    ): CloudVmChannelsResponse = withContext(Dispatchers.IO) {
+        assertValidBotId(botId)
+        val req = baseRequestBuilder("$rootUrl/v1/cloud-vms/$botId/channels", sessionCookie, apiKey)
+            .get()
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw parseApiError(resp.code, raw, "Could not load channel pairing states.")
+            }
+            val parsed = EignaJson.decodeFromString<CloudVmChannelsResponse>(raw)
+            parsed.copy(
+                channels = parsed.channels.map { ch ->
+                    ch.copy(lastError = ch.lastError?.let(::sanitizeProviderOutput))
+                },
+            )
+        }
+    }
+
+    suspend fun startCloudVmChannelPair(
+        sessionCookie: String?,
+        apiKey: String? = null,
+        botId: String,
+        channel: String,
+        forceRefresh: Boolean = true,
+        deviceName: String = "Eigna Bots Android",
+    ): ChannelState = withContext(Dispatchers.IO) {
+        assertValidBotId(botId)
+        val normChannel = normalizePairingChannel(channel)
+        val body = EignaJson.encodeToString(
+            StartChannelPairRequest(forceRefresh = forceRefresh, deviceName = deviceName),
+        )
+        val req = baseRequestBuilder(
+            "$rootUrl/v1/cloud-vms/$botId/channels/$normChannel/pair",
+            sessionCookie,
+            apiKey,
+        )
+            .post(body.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw parseApiError(resp.code, raw, "Could not start channel pairing.")
+            }
+            val parsed = EignaJson.decodeFromString<ChannelState>(raw)
+            parsed.copy(lastError = parsed.lastError?.let(::sanitizeProviderOutput))
+        }
+    }
+
+    suspend fun sendCloudVmChannelAction(
+        sessionCookie: String?,
+        apiKey: String? = null,
+        botId: String,
+        channel: String,
+        request: ChannelActionRequest,
+    ): ChannelState = withContext(Dispatchers.IO) {
+        assertValidBotId(botId)
+        val normChannel = normalizePairingChannel(channel)
+        val body = EignaJson.encodeToString(request)
+        val req = baseRequestBuilder(
+            "$rootUrl/v1/cloud-vms/$botId/channels/$normChannel/action",
+            sessionCookie,
+            apiKey,
+        )
+            .post(body.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw parseApiError(resp.code, raw, "Could not update channel pairing.")
+            }
+            val parsed = EignaJson.decodeFromString<ChannelState>(raw)
+            parsed.copy(lastError = parsed.lastError?.let(::sanitizeProviderOutput))
+        }
+    }
+
     suspend fun wipeCloudVmFiles(
         sessionCookie: String?,
         apiKey: String? = null,

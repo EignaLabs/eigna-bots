@@ -49,6 +49,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import ai.eigna.bots.core.EignaUiState
 import ai.eigna.bots.core.EignaViewModel
+import ai.eigna.bots.ui.components.ChannelPairingSheet
 import ai.eigna.bots.ui.components.WhatsNewDialog
 import ai.eigna.bots.ui.theme.LocalEignaColors
 
@@ -211,6 +212,20 @@ fun MainScaffold(
                 },
             )
         }
+    }
+
+    // Native QR Channel Pairing Sheet (WhatsApp, Signal, Telegram + OpenClaw Pairing Security)
+    if (state.channelPairing.open) {
+        val pairBotName = state.bots.firstOrNull { it.id == state.channelPairing.botId }?.name ?: "Cloud Bot"
+        ChannelPairingSheet(
+            pairing = state.channelPairing,
+            botName = pairBotName,
+            onDismiss = { viewModel.closeChannelPairing() },
+            onSelectChannel = { viewModel.selectPairingChannel(it) },
+            onRefreshChannels = { viewModel.refreshChannels() },
+            onStartPair = { ch, force -> viewModel.startChannelPair(ch, force) },
+            onAction = { ch, req -> viewModel.sendChannelAction(ch, req) },
+        )
     }
 
     // Strict SemVer #185 What's New Spotlight Modal (ONLY after sign-in, ONLY for Minor/Major)

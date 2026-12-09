@@ -33,7 +33,21 @@ function mockJsonResponse(status, body) {
 }
 
 describe("Mobile TestFlight & Google Play release notes script", () => {
-  it("extracts exact 0.18.1, 0.18.0, and 0.17.1 entries from desktop-gpui/src/whats_new.rs", () => {
+  it("extracts exact 0.19.0, 0.18.1, 0.18.0, and 0.17.1 entries from desktop-gpui/src/whats_new.rs", () => {
+    const notes0190 = extractChangelogForVersion(WHATS_NEW_SOURCE, "v0.19.0");
+    assert.equal(notes0190, extractChangelogForVersion(WHATS_NEW_SOURCE, "0.19.0"));
+    assert.match(
+      notes0190,
+      /Eigna Bots v0\.19\.0 - Instant Cloud microVM Clicks, Right-Click Support & Native QR Channel Pairing/
+    );
+    assert.ok(notes0190.includes("• Added native QR Channel Pairing"));
+    assert.ok(notes0190.includes("• Unified Edel Markets (Finance & Trading)"));
+    assert.ok(!notes0190.toLowerCase().includes("testnet"));
+    assert.ok(!notes0190.toLowerCase().includes("whatsapp web"));
+    assert.ok(notes0190.length <= 4000);
+    assert.ok(!notes0190.includes("--"));
+    assert.ok(!notes0190.includes("\u2014"));
+
     const notes0181 = extractChangelogForVersion(WHATS_NEW_SOURCE, "v0.18.1");
     assert.equal(notes0181, extractChangelogForVersion(WHATS_NEW_SOURCE, "0.18.1"));
     assert.match(

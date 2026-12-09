@@ -30,7 +30,7 @@ use crate::engines::{
 };
 use crate::executor::{BotAcpDelegationDecision, BotAcpDelegationPolicy};
 use crate::imports::{ImportResult, ImportStatus, LocalSessionSummary, LocalSessionsResponse};
-use crate::mcp_client::DEFAULT_MARKETS_MCP_URL;
+use crate::mcp_client::{DEFAULT_MARKETS_MCP_URL, LEGACY_LOCAL_MARKETS_MCP_URL};
 use crate::permissions::PermissionsSnapshot;
 use crate::plugins::{
     builtin_plugin_catalog, CustomMcpPlugin, PagedPluginsResponse, PluginDirectoryState,
@@ -747,6 +747,7 @@ pub struct AppState {
     pub eigna_only_mode: bool,
     pub auto_router_enabled: bool,
     pub markets_mcp_url: String,
+    pub markets_mcp_url_customized: bool,
     pub markets_mcp_status: Option<String>,
     pub pq_vault_status: PqVaultStatus,
     // v0.3.2 real Eigna account sign-in & web onboarding handoff
@@ -900,6 +901,14 @@ pub struct AppState {
     pub cloud_billing_status: Option<CloudBillingStatus>,
     pub opening_billing_portal: bool,
     pub add_mcp_selected_preset_id: Option<String>,
+    // v0.19.0 Native QR Channel Pairing modal & 1-click Cloud microVM rebuild/speed upgrade
+    pub channel_pairing_modal_bot_id: Option<String>,
+    pub channel_pairing_selected_channel: String,
+    pub channel_pairing_loading: bool,
+    pub channel_pairing_busy: bool,
+    pub channel_pairing_error: Option<String>,
+    pub channel_pairing_states: HashMap<String, Vec<crate::cloud_vms::ChannelState>>,
+    pub rebuilding_vm_bot_id: Option<String>,
 }
 
 impl AppState {
@@ -1085,6 +1094,7 @@ impl AppState {
             eigna_only_mode: false,
             auto_router_enabled: true,
             markets_mcp_url: DEFAULT_MARKETS_MCP_URL.into(),
+            markets_mcp_url_customized: false,
             markets_mcp_status: None,
             pq_vault_status: PqVaultStatus::default_pending(),
             eigna_account: None,
@@ -1216,6 +1226,13 @@ impl AppState {
             cloud_billing_status: None,
             opening_billing_portal: false,
             add_mcp_selected_preset_id: None,
+            channel_pairing_modal_bot_id: None,
+            channel_pairing_selected_channel: "whatsapp".into(),
+            channel_pairing_loading: false,
+            channel_pairing_busy: false,
+            channel_pairing_error: None,
+            channel_pairing_states: HashMap::new(),
+            rebuilding_vm_bot_id: None,
         }
     }
 
@@ -1278,6 +1295,7 @@ impl AppState {
             || self.create_group_modal_open
             || self.cloud_subscribe_modal_open
             || self.plugin_connect_modal_slug.is_some()
+            || self.channel_pairing_modal_bot_id.is_some()
             || self.add_mcp_modal_open
             || self.update_modal_open
             || self.inspected_coworker_id.is_some()
@@ -1294,6 +1312,7 @@ impl AppState {
             || self.create_group_modal_open
             || self.cloud_subscribe_modal_open
             || self.plugin_connect_modal_slug.is_some()
+            || self.channel_pairing_modal_bot_id.is_some()
             || self.add_mcp_modal_open
             || self.inspected_coworker_id.is_some()
             || self.confirm_delete_bot_id.is_some()
@@ -1312,6 +1331,8 @@ impl AppState {
         self.cloud_subscribe_modal_open = false;
         self.cloud_subscribe_status = None;
         self.plugin_connect_modal_slug = None;
+        self.channel_pairing_modal_bot_id = None;
+        self.channel_pairing_error = None;
         self.plugin_connect_busy = false;
         self.plugin_connect_status = None;
         self.plugin_connect_error = None;
@@ -1747,8 +1768,18 @@ impl AppState {
         self.eigna_only_mode = false;
         self.auto_router_enabled = saved.auto_router_enabled;
         self.learn_from_external_harnesses = saved.learn_from_external_harnesses;
-        if !saved.markets_mcp_url.trim().is_empty() {
-            self.markets_mcp_url = saved.markets_mcp_url;
+        let saved_markets_url = saved.markets_mcp_url.trim().to_string();
+        if !saved_markets_url.is_empty() {
+            if !saved.markets_mcp_url_customized
+                && saved_markets_url == LEGACY_LOCAL_MARKETS_MCP_URL
+            {
+                self.markets_mcp_url = DEFAULT_MARKETS_MCP_URL.into();
+                self.markets_mcp_url_customized = false;
+            } else {
+                self.markets_mcp_url = saved_markets_url;
+                self.markets_mcp_url_customized = saved.markets_mcp_url_customized
+                    || self.markets_mcp_url != DEFAULT_MARKETS_MCP_URL;
+            }
         }
         self.eigna_account = saved.eigna_account;
         self.onboarding_completed = saved.onboarding_completed;
@@ -1838,6 +1869,7 @@ impl AppState {
             auto_router_enabled: self.auto_router_enabled,
             learn_from_external_harnesses: self.learn_from_external_harnesses,
             markets_mcp_url: self.markets_mcp_url.clone(),
+            markets_mcp_url_customized: self.markets_mcp_url_customized,
             eigna_account: self.eigna_account.clone(),
             onboarding_completed: self.onboarding_completed,
             shared_vm_config: self.shared_vm_config.clone(),
@@ -2705,7 +2737,7 @@ impl AppState {
             .map(|c| c.coworker_id.as_str())
             .unwrap_or(&self.selected_coworker_id);
         if agent_id == "cw-markets" {
-            return "Edel Markets MCP".into();
+            return "Edel Markets".into();
         }
         if let Some(mid) = &self.selected_model_id {
             if let Some(m) = self.models.iter().find(|m| &m.id == mid) {
@@ -2767,7 +2799,7 @@ impl AppState {
             .map(|c| c.coworker_id.as_str())
             .unwrap_or(&self.selected_coworker_id);
         if agent_id == "cw-markets" {
-            return "Edel Markets MCP".into();
+            return "Edel Markets".into();
         }
         if self.auto_router_enabled {
             return if self.eigna_only_mode {
@@ -3197,7 +3229,7 @@ impl AppState {
             return mid.to_string();
         }
         if agent_id == "cw-markets" {
-            return "Edel Markets MCP".into();
+            return "Edel Markets".into();
         }
         if let Some(mid) = &self.selected_model_id {
             if let Some(m) = self.models.iter().find(|m| &m.id == mid) {
@@ -3860,7 +3892,7 @@ impl AppState {
     /// Resolves the concise display badge for a Bot's bound subscription or router mode.
     pub fn display_coworker_binding_label(&self, agent_id: &str, has_eigna_auth: bool) -> String {
         if agent_id == "cw-markets" {
-            return "Edel Markets MCP".into();
+            return "Edel Markets".into();
         }
         if let Some(acc) = self.resolved_engine_account_for(agent_id) {
             let chosen_model = self
@@ -6502,6 +6534,43 @@ mod tests {
         assert!(state.auto_router_enabled);
         assert!(!state.eigna_only_mode);
         assert_eq!(state.markets_mcp_url, DEFAULT_MARKETS_MCP_URL);
+        assert!(!state.markets_mcp_url_customized);
+    }
+
+    #[test]
+    fn migrates_untouched_legacy_localhost_markets_url_and_preserves_custom_override() {
+        let mut legacy_state = AppState::bootstrap();
+        let mut persisted = legacy_state.to_persisted();
+        persisted.markets_mcp_url = crate::mcp_client::LEGACY_LOCAL_MARKETS_MCP_URL.into();
+        persisted.markets_mcp_url_customized = false;
+        legacy_state.apply_persisted(persisted);
+        assert_eq!(
+            legacy_state.markets_mcp_url,
+            crate::mcp_client::DEFAULT_MARKETS_MCP_URL
+        );
+        assert!(!legacy_state.markets_mcp_url_customized);
+
+        let mut custom_state = AppState::bootstrap();
+        let mut custom_persisted = custom_state.to_persisted();
+        custom_persisted.markets_mcp_url = crate::mcp_client::LEGACY_LOCAL_MARKETS_MCP_URL.into();
+        custom_persisted.markets_mcp_url_customized = true;
+        custom_state.apply_persisted(custom_persisted);
+        assert_eq!(
+            custom_state.markets_mcp_url,
+            crate::mcp_client::LEGACY_LOCAL_MARKETS_MCP_URL
+        );
+        assert!(custom_state.markets_mcp_url_customized);
+
+        let mut custom_remote_state = AppState::bootstrap();
+        let mut custom_remote_persisted = custom_remote_state.to_persisted();
+        custom_remote_persisted.markets_mcp_url = "https://custom.markets.example/mcp".into();
+        custom_remote_persisted.markets_mcp_url_customized = false;
+        custom_remote_state.apply_persisted(custom_remote_persisted);
+        assert_eq!(
+            custom_remote_state.markets_mcp_url,
+            "https://custom.markets.example/mcp"
+        );
+        assert!(custom_remote_state.markets_mcp_url_customized);
     }
 
     #[test]

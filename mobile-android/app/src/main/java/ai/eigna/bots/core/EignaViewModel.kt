@@ -31,6 +31,8 @@ data class CloudVmInspectorState(
     val snapshot: CloudVmScreenSnapshot? = null,
     val takenOver: Boolean = false,
     val isLoading: Boolean = false,
+    val sendingInput: Boolean = false,
+    val screenSeq: Long = 0,
     val terminalOutput: String = "",
     val cwd: String = "/workspace",
     val files: List<CloudVmFileEntry> = emptyList(),
@@ -38,6 +40,16 @@ data class CloudVmInspectorState(
     val previewFileName: String? = null,
     val previewFileContent: String? = null,
     val statusBanner: String? = null,
+)
+
+data class ChannelPairingUiState(
+    val open: Boolean = false,
+    val botId: String = "",
+    val selectedChannel: String = "whatsapp",
+    val loading: Boolean = false,
+    val busy: Boolean = false,
+    val error: String? = null,
+    val channels: List<ChannelState> = emptyList(),
 )
 
 data class EignaUiState(
@@ -69,6 +81,7 @@ data class EignaUiState(
     val selectedBotId: String? = null,
     val streamingBotId: String? = null,
     val vmInspector: CloudVmInspectorState = CloudVmInspectorState(),
+    val channelPairing: ChannelPairingUiState = ChannelPairingUiState(),
     val routines: List<CloudRoutine> = EignaViewModel.defaultRoutinesCatalog(),
     val routineRuns: List<RoutineRunRecord> = emptyList(),
     val routinesBusy: Boolean = false,
@@ -805,21 +818,27 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshCloudVmScreen(botId: String) {
+        val reqSeq = _state.value.vmInspector.screenSeq
+        if (_state.value.vmInspector.sendingInput) return
         viewModelScope.launch {
             _state.update { it.copy(vmInspector = it.vmInspector.copy(botId = botId, isLoading = true)) }
             runCatching { api.fetchCloudVmScreen(secureStore.sessionCookie, secureStore.apiKey, botId) }
                 .onSuccess { snap ->
-                    _state.update {
-                        it.copy(
-                            vmInspector = it.vmInspector.copy(
-                                botId = botId,
-                                powerState = snap.vm.powerState,
-                                snapshot = snap,
-                                cwd = snap.cwd,
-                                isLoading = false,
-                                statusBanner = null,
-                            ),
-                        )
+                    _state.update { st ->
+                        if (st.vmInspector.sendingInput || st.vmInspector.screenSeq != reqSeq) {
+                            st.copy(vmInspector = st.vmInspector.copy(isLoading = false))
+                        } else {
+                            st.copy(
+                                vmInspector = st.vmInspector.copy(
+                                    botId = botId,
+                                    powerState = snap.vm.powerState,
+                                    snapshot = snap,
+                                    cwd = snap.cwd,
+                                    isLoading = false,
+                                    statusBanner = null,
+                                ),
+                            )
+                        }
                     }
                 }
                 .onFailure { err ->
@@ -832,6 +851,10 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(vmInspector = it.vmInspector.copy(takenOver = !it.vmInspector.takenOver)) }
     }
 
+    fun enableVmTakeOver() {
+        _state.update { it.copy(vmInspector = it.vmInspector.copy(takenOver = true)) }
+    }
+
     fun tapCloudVmScreen(
         botId: String,
         localX: Float,
@@ -839,10 +862,6 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
         viewportWidth: Float,
         viewportHeight: Float,
     ) {
-        if (!_state.value.vmInspector.takenOver) {
-            showToast("Tap Take over to interact directly with the Cloud VM screen.")
-            return
-        }
         val snap = _state.value.vmInspector.snapshot
         val vmW = snap?.width ?: CloudVmPointerMath.DEFAULT_SCREEN_WIDTH
         val vmH = snap?.height ?: CloudVmPointerMath.DEFAULT_SCREEN_HEIGHT
@@ -855,6 +874,18 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
             vmHeight = vmH,
         ) ?: return
 
+        val nextSeq = _state.value.vmInspector.screenSeq + 1L
+        _state.update {
+            it.copy(
+                vmInspector = it.vmInspector.copy(
+                    takenOver = true,
+                    sendingInput = true,
+                    screenSeq = nextSeq,
+                    statusBanner = "Sending click (${mapped.x}, ${mapped.y})...",
+                ),
+            )
+        }
+
         viewModelScope.launch {
             runCatching {
                 api.sendCloudVmInput(
@@ -864,16 +895,19 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                     input = CloudVmInputRequest(action = "click", x = mapped.x, y = mapped.y, button = 1),
                 )
             }.onSuccess { updated ->
-                _state.update {
-                    it.copy(
-                        vmInspector = it.vmInspector.copy(
-                            snapshot = updated,
-                            powerState = updated.vm.powerState,
+                _state.update { st ->
+                    val shouldApply = nextSeq >= st.vmInspector.screenSeq
+                    st.copy(
+                        vmInspector = st.vmInspector.copy(
+                            snapshot = if (shouldApply) updated else st.vmInspector.snapshot,
+                            powerState = if (shouldApply) updated.vm.powerState else st.vmInspector.powerState,
+                            sendingInput = false,
                             statusBanner = "Clicked (${mapped.x}, ${mapped.y})",
                         ),
                     )
                 }
             }.onFailure { err ->
+                _state.update { it.copy(vmInspector = it.vmInspector.copy(sendingInput = false)) }
                 showToast(err.message ?: "Click failed.")
             }
         }
@@ -1306,10 +1340,119 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun openWhatsAppWebInVm(botId: String = "cw-general") {
-        selectBot(botId)
-        sendCloudVmTextOrKey(botId = botId, url = "https://web.whatsapp.com")
-        showToast("Navigating Cloud VM browser to WhatsApp Web for QR pairing.")
+    fun defaultChannelPairingBotId(): String {
+        val selected = _state.value.selectedBotId
+        if (!selected.isNullOrBlank()) {
+            val bot = _state.value.bots.firstOrNull { it.id == selected }
+            if (bot?.cloudEnabled == true) return bot.id
+        }
+        return _state.value.bots.firstOrNull { it.cloudEnabled && !it.isOrchestrator }?.id
+            ?: _state.value.bots.firstOrNull { it.cloudEnabled }?.id
+            ?: selected
+            ?: "cw-general"
+    }
+
+    fun openChannelPairing(botId: String? = null, channel: String = "whatsapp") {
+        val targetBot = botId?.takeIf { it.isNotBlank() } ?: defaultChannelPairingBotId()
+        val norm = channel.trim().lowercase().let { if (it == "signal" || it == "telegram") it else "whatsapp" }
+        _state.update {
+            it.copy(
+                channelPairing = it.channelPairing.copy(
+                    open = true,
+                    botId = targetBot,
+                    selectedChannel = norm,
+                    error = null,
+                ),
+            )
+        }
+        refreshChannels(targetBot)
+    }
+
+    fun closeChannelPairing() {
+        _state.update { it.copy(channelPairing = it.channelPairing.copy(open = false, error = null)) }
+    }
+
+    fun selectPairingChannel(channel: String) {
+        val norm = channel.trim().lowercase().let { if (it == "signal" || it == "telegram") it else "whatsapp" }
+        _state.update {
+            it.copy(channelPairing = it.channelPairing.copy(selectedChannel = norm, error = null))
+        }
+    }
+
+    fun refreshChannels(botId: String = _state.value.channelPairing.botId) {
+        if (botId.isBlank()) return
+        viewModelScope.launch {
+            _state.update { it.copy(channelPairing = it.channelPairing.copy(loading = true)) }
+            runCatching { api.fetchCloudVmChannels(secureStore.sessionCookie, secureStore.apiKey, botId) }
+                .onSuccess { resp ->
+                    _state.update {
+                        it.copy(
+                            channelPairing = it.channelPairing.copy(
+                                loading = false,
+                                error = null,
+                                channels = resp.channels,
+                            ),
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _state.update {
+                        it.copy(channelPairing = it.channelPairing.copy(loading = false, error = err.message))
+                    }
+                }
+        }
+    }
+
+    fun startChannelPair(channel: String, forceRefresh: Boolean = true) {
+        val botId = _state.value.channelPairing.botId.ifBlank { defaultChannelPairingBotId() }
+        viewModelScope.launch {
+            _state.update { it.copy(channelPairing = it.channelPairing.copy(busy = true, error = null)) }
+            runCatching {
+                api.startCloudVmChannelPair(
+                    sessionCookie = secureStore.sessionCookie,
+                    apiKey = secureStore.apiKey,
+                    botId = botId,
+                    channel = channel,
+                    forceRefresh = forceRefresh,
+                )
+            }.onSuccess { updated ->
+                upsertChannelState(updated)
+            }.onFailure { err ->
+                _state.update { it.copy(channelPairing = it.channelPairing.copy(busy = false, error = err.message)) }
+            }
+        }
+    }
+
+    fun sendChannelAction(channel: String, request: ChannelActionRequest) {
+        val botId = _state.value.channelPairing.botId.ifBlank { defaultChannelPairingBotId() }
+        viewModelScope.launch {
+            _state.update { it.copy(channelPairing = it.channelPairing.copy(busy = true, error = null)) }
+            runCatching {
+                api.sendCloudVmChannelAction(
+                    sessionCookie = secureStore.sessionCookie,
+                    apiKey = secureStore.apiKey,
+                    botId = botId,
+                    channel = channel,
+                    request = request,
+                )
+            }.onSuccess { updated ->
+                upsertChannelState(updated)
+            }.onFailure { err ->
+                _state.update { it.copy(channelPairing = it.channelPairing.copy(busy = false, error = err.message)) }
+            }
+        }
+    }
+
+    private fun upsertChannelState(updated: ChannelState) {
+        _state.update { st ->
+            val current = st.channelPairing.channels
+            val next = if (current.any { it.channel.equals(updated.channel, ignoreCase = true) }) {
+                current.map { if (it.channel.equals(updated.channel, ignoreCase = true)) updated else it }
+            } else {
+                current + updated
+            }
+            st.copy(channelPairing = st.channelPairing.copy(busy = false, error = null, channels = next))
+        }
     }
 
     fun addOnePasswordRef(rawUri: String, silent: Boolean = false) {
@@ -1508,10 +1651,10 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
             ),
             McpPreset(
                 slug = "mcp-edel-markets",
-                name = "Edel Markets MCP",
-                description = "Finance and trading forecasts, risk checks, and approval-gated trade drafts.",
-                defaultUrl = "http://127.0.0.1:8765/mcp",
-                badge = "Finance",
+                name = "Edel Markets",
+                description = "Spot, Perps, Swaps / RFQ, calibrated forecasts, risk checks, and gated trade actions.",
+                defaultUrl = "https://mcp.edel-api.xyz/mcp",
+                badge = "Finance & Trading",
             ),
             McpPreset(
                 slug = "mcp-onepassword-connect",
@@ -1616,7 +1759,7 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                     id = "m-welcome-orch",
                     botId = "cw-general",
                     role = "assistant",
-                    content = "Welcome to **Eigna Bots v0.18.0** for Android.\n\n- Inspect **Cloud VM Screen** (with Fullscreen & Open Zed), **24/7 Routines**, **Duplex Voice**, and **Skills** via the top-right inspector button.\n- Connect Google Workspace, Messaging Suite, 1Password `op://`, and MCP presets in **Plugins**.",
+                    content = "Welcome to **Eigna Bots v0.19.0** for Android.\n\n- Tap any awake **Cloud VM Screen** directly for instant clicks (with Fullscreen & Open Zed), **24/7 Routines**, **Duplex Voice**, and **Skills** via the top-right inspector button.\n- Pair WhatsApp, Signal, and Telegram natively with QR codes and sender approval queues in **Plugins**.",
                     timestampLabel = "Now",
                 ),
             ),
@@ -1740,28 +1883,29 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
             PluginEntry(
                 slug = "whatsapp",
                 name = "WhatsApp Business",
-                description = "WhatsApp Business Cloud API plugin plus 1-tap WhatsApp Web pairing inside your Bot's Cloud VM.",
+                description = "WhatsApp Business Cloud API plugin plus native QR linked-device pairing.",
                 section = PluginSection.MESSAGING.name,
                 supportsOneClickOAuth = false,
-                supportsVmWebShortcut = true,
-                badge = "Cloud API + VM Web",
+                pairingChannel = "whatsapp",
+                badge = "Cloud API + QR",
             ),
             PluginEntry(
                 slug = "telegram",
                 name = "Telegram",
-                description = "Connect a Telegram Bot token for instant mobile channel notifications and commands.",
+                description = "Connect a Telegram Bot token with DM pairing controls and sender approvals.",
                 section = PluginSection.MESSAGING.name,
                 supportsOneClickOAuth = false,
+                pairingChannel = "telegram",
             ),
             PluginEntry(
                 slug = "signal",
                 name = "Signal",
-                description = "Link a Signal bridge device inside an isolated Bot VM with end-to-end encrypted relay.",
+                description = "Link a Signal device via native QR code inside your Bot's isolated microVM.",
                 section = PluginSection.MESSAGING.name,
                 supportsOneClickOAuth = false,
                 needsYouBadge = true,
-                needsYouHint = "Link QR device confirmation needed",
-                supportsVmWebShortcut = true,
+                needsYouHint = "Outbound messages ask in Needs you",
+                pairingChannel = "signal",
             ),
 
             // Social & Creative
@@ -1787,6 +1931,18 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                 supportsOneClickOAuth = false,
             ),
 
+            // Finance & Trading
+            PluginEntry(
+                slug = "edel-markets",
+                name = "Edel Markets",
+                description = "Spot, Perps, Swaps / RFQ, calibrated forecasts, risk checks, and gated trade actions.",
+                section = PluginSection.FINANCE_TRADING.name,
+                supportsOneClickOAuth = false,
+                needsYouBadge = true,
+                needsYouHint = "Trade actions ask in Needs you",
+                badge = "Finance & Trading",
+            ),
+
             // Secrets
             PluginEntry(
                 slug = "1password",
@@ -1801,9 +1957,9 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
         fun defaultMcpServers(): List<CustomMcpServer> = listOf(
             CustomMcpServer(
                 slug = "mcp-edel-markets",
-                name = "Edel Markets MCP",
-                endpointUrl = "http://127.0.0.1:8765/mcp",
-                description = "Finance & Trading MCP for forecasts, risk checks, and gated trade drafts.",
+                name = "Edel Markets",
+                endpointUrl = "https://mcp.edel-api.xyz/mcp",
+                description = "Spot, Perps, Swaps / RFQ, calibrated forecasts, risk checks, and gated trade actions.",
                 lastStatus = "Ready to probe",
             ),
         )

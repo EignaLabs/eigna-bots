@@ -2,11 +2,17 @@ package ai.eigna.bots
 
 import ai.eigna.bots.core.AuthDeepLinkCallback
 import ai.eigna.bots.core.BillingPortalResponse
+import ai.eigna.bots.core.ChannelActionRequest
+import ai.eigna.bots.core.CloudVmChannelsResponse
 import ai.eigna.bots.core.EignaApiClient
+import ai.eigna.bots.core.EignaViewModel
+import ai.eigna.bots.core.StartChannelPairRequest
+import ai.eigna.bots.ui.components.encodeQrMatrix
 import ai.eigna.bots.core.GetBotSyncResponse
 import ai.eigna.bots.core.PluginOAuthCallback
 import ai.eigna.bots.core.PluginOAuthExchangeResponse
 import ai.eigna.bots.core.PluginOAuthProvidersResponse
+import ai.eigna.bots.core.PluginSection
 import ai.eigna.bots.core.PutBotSyncRequest
 import ai.eigna.bots.core.UpsertRoutineRequest
 import ai.eigna.bots.core.VoiceAudioController
@@ -234,5 +240,82 @@ class EignaApiSerializationTest {
         assertEquals("RIFF", String(wav.copyOfRange(0, 4)))
         assertEquals("WAVE", String(wav.copyOfRange(8, 12)))
         assertNotNull(EignaApiClient.extractSessionCookie(listOf("__Host-eigna=abc123; Path=/; HttpOnly")))
+    }
+
+    @Test
+    fun channelPairingContractAndZxingQrMatrix_matchLockedSpec() {
+        val raw = """
+            {
+              "bot_id": "cw-cloud-1",
+              "channels": [
+                {
+                  "channel": "whatsapp",
+                  "status": "awaiting_scan",
+                  "qr": "2@EignaV0190AndroidQRPayload,key,1",
+                  "qr_version": 2,
+                  "linked_identity": null,
+                  "dm_policy": "pairing",
+                  "allow_from": ["+34600112233"],
+                  "pairing_requests": [
+                    {
+                      "code": "K7M4P2",
+                      "sender_id": "+34612001442",
+                      "sender_label": "Elena Navarro",
+                      "requested_at": "2026-12-09T02:30:00Z"
+                    }
+                  ],
+                  "last_error": null,
+                  "updated_at": "2026-12-09T02:30:00Z"
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = EignaApiClient.EignaJson.decodeFromString<CloudVmChannelsResponse>(raw)
+        assertEquals("cw-cloud-1", parsed.botId)
+        assertEquals(1, parsed.channels.size)
+        assertEquals("whatsapp", parsed.channels[0].channel)
+        assertEquals("awaiting_scan", parsed.channels[0].status)
+        assertEquals(2, parsed.channels[0].qrVersion)
+        assertEquals("K7M4P2", parsed.channels[0].pairingRequests.first().code)
+
+        val pairReq = EignaApiClient.EignaJson.encodeToString(
+            StartChannelPairRequest.serializer(),
+            StartChannelPairRequest(forceRefresh = true, deviceName = "Eigna Bots Android"),
+        )
+        assertTrue(pairReq.contains("\"force_refresh\":true"))
+        assertTrue(pairReq.contains("\"device_name\":\"Eigna Bots Android\""))
+
+        val actionReq = EignaApiClient.EignaJson.encodeToString(
+            ChannelActionRequest.serializer(),
+            ChannelActionRequest(action = "approve", code = "K7M4P2"),
+        )
+        assertTrue(actionReq.contains("\"action\":\"approve\""))
+        assertTrue(actionReq.contains("\"code\":\"K7M4P2\""))
+
+        val matrix = encodeQrMatrix("2@EignaV0190AndroidQRPayload,key,1")
+        assertNotNull(matrix)
+        assertTrue(matrix!!.size >= 21)
+        assertEquals(matrix.size, matrix.first().size)
+        // Top-left finder pattern module must be dark
+        assertTrue(matrix[0][0])
+        assertEquals(null, encodeQrMatrix("   "))
+
+        // Zero WhatsApp Web, TestNet, or legacy Edel Markets MCP labels anywhere in Android plugin catalog or presets
+        val catalog = EignaViewModel.defaultPluginsCatalog()
+        for (p in catalog) {
+            assertFalse(p.name.lowercase().contains("whatsapp web"))
+            assertFalse(p.description.lowercase().contains("whatsapp web"))
+            assertFalse(p.name.lowercase().contains("edel markets mcp"))
+            assertFalse(p.name.lowercase().contains("testnet"))
+            assertFalse(p.description.lowercase().contains("testnet"))
+        }
+        assertTrue(catalog.any { it.slug == "edel-markets" && it.name == "Edel Markets" && it.section == PluginSection.FINANCE_TRADING.name })
+        assertTrue(EignaViewModel.MCP_PRESETS.any { it.name == "Edel Markets" && it.defaultUrl == "https://mcp.edel-api.xyz/mcp" })
+        for (preset in EignaViewModel.MCP_PRESETS) {
+            assertFalse(preset.name.lowercase().contains("edel markets mcp"))
+            assertFalse(preset.name.lowercase().contains("testnet"))
+            assertFalse(preset.description.lowercase().contains("testnet"))
+            assertFalse(preset.defaultUrl.lowercase().contains("testnet"))
+        }
     }
 }

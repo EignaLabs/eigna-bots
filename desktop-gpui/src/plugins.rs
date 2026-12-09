@@ -24,7 +24,7 @@ pub struct BuiltinPluginSpec {
     pub token_hint: &'static str,
 }
 
-pub const BUILTIN_PLUGINS: [BuiltinPluginSpec; 16] = [
+pub const BUILTIN_PLUGINS: [BuiltinPluginSpec; 17] = [
     BuiltinPluginSpec {
         slug: "google-workspace",
         name: "Google Workspace",
@@ -208,6 +208,16 @@ pub const BUILTIN_PLUGINS: [BuiltinPluginSpec; 16] = [
         token_hint: "Use a read-only Stripe restricted key (rk_live_... or rk_test_...) or op:// reference.",
     },
     BuiltinPluginSpec {
+        slug: "edel-markets",
+        name: "Edel Markets",
+        description: "Spot, Perps, Swaps / RFQ, calibrated forecasts, risk checks, and gated trade actions.",
+        category: "finance",
+        auth_kind: PluginAuthKind::ApiToken,
+        tool_names: &["edel_forecast", "edel_risk_check", "edel_draft_order"],
+        token_placeholder: "EDEL_MCP_KEY_MAINNET  OR  op://vault/edel/key",
+        token_hint: "MainNet endpoint: https://mcp.edel-api.xyz/mcp (Bearer EDEL_MCP_KEY_MAINNET). Supports Vault keys and op:// references. Trade actions always ask in Needs you.",
+    },
+    BuiltinPluginSpec {
         slug: "slack",
         name: "Slack",
         description: "Read channels and recent messages via Slack Web API.",
@@ -318,12 +328,12 @@ pub const CUSTOM_MCP_PRESETS: [CustomMcpPreset; 5] = [
         description: "Internal Eigna HQ operations Streamable HTTP MCP endpoint.",
     },
     CustomMcpPreset {
-        id: "edel-markets-mcp",
-        label: "Edel Markets MCP",
-        name: "Edel Markets MCP",
-        endpoint_url: "http://127.0.0.1:8765/mcp",
-        token_placeholder: "Optional bearer token or op:// reference",
-        description: "Finance & Trading MCP for forecasts, risk checks, and gated drafts.",
+        id: "edel-markets",
+        label: "Edel Markets",
+        name: "Edel Markets",
+        endpoint_url: "https://mcp.edel-api.xyz/mcp",
+        token_placeholder: "EDEL_MCP_KEY_MAINNET or op://vault/edel/mainnet_key",
+        description: "Spot, Perps, Swaps / RFQ, calibrated forecasts, risk checks, and gated trade actions.",
     },
     CustomMcpPreset {
         id: "onepassword-connect-mcp",

@@ -1,4 +1,5 @@
 use crate::api::PluginItem;
+use crate::cloud_vms::{render_qr_to_image, ChannelActionPayload, ChannelState};
 use crate::plugin_icons::{plugin_fallback_monogram, plugin_icon_for, plugin_vector_icon_for};
 use crate::plugin_runtime::{
     connected_plugins_count, plugin_connection_status, PluginConnectionStatus,
@@ -10,15 +11,16 @@ use crate::plugins::{
 };
 use crate::state::AppState;
 use crate::storage::SecretStore;
-use crate::theme::EignaBotsTheme;
+use crate::theme::{ui_mono_font_family, EignaBotsTheme};
 use crate::views::shell::EignaBotsShell;
 use gpui::{
     div, img, prelude::*, px, rgb, svg, AnyElement, Context, FontWeight, MouseButton, ObjectFit,
     SharedString,
 };
 
-const FILTER_CHIPS: [(&str, &str); 8] = [
+const FILTER_CHIPS: [(&str, &str); 9] = [
     ("All", ""),
+    ("Channels", "channels"),
     ("Workspace", "workspace"),
     ("Communication", "communication"),
     ("Social", "social"),
@@ -27,6 +29,13 @@ const FILTER_CHIPS: [(&str, &str); 8] = [
     ("Developer", "developer"),
     ("Finance", "finance"),
 ];
+
+pub fn supports_qr_channel_pairing(slug: &str) -> bool {
+    matches!(
+        slug.trim().to_ascii_lowercase().as_str(),
+        "whatsapp" | "signal" | "telegram"
+    )
+}
 
 pub fn enabled_plugins_count(plugins: &[PluginItem]) -> usize {
     plugins.iter().filter(|p| p.enabled).count()
@@ -65,6 +74,12 @@ pub fn filter_directory_plugins<'a>(
     let needle = query.trim().to_ascii_lowercase();
     if needle.is_empty() {
         return apps.iter().collect();
+    }
+    if needle == "channels" {
+        return apps
+            .iter()
+            .filter(|app| supports_qr_channel_pairing(&app.slug))
+            .collect();
     }
     apps.iter()
         .filter(|app| {
@@ -247,39 +262,94 @@ pub fn render_plugins(
                 .plugin_testing_slug
                 .as_deref()
                 .is_some_and(|s| s.eq_ignore_ascii_case(&app.slug));
-            let category_label = app
-                .categories
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "plugin".into());
+            let category_label = if app.slug.eq_ignore_ascii_case("edel-markets") {
+                "Finance & Trading".into()
+            } else {
+                app.categories
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "plugin".into())
+            };
             let is_multi_acc = supports_multi_account(&app.slug);
 
             let slug_connect = app.slug.clone();
+            let slug_pair = app.slug.clone();
             let slug_add_account = app.slug.clone();
             let slug_test = app.slug.clone();
             let slug_toggle = app.slug.clone();
             let slug_disconnect = app.slug.clone();
+            let has_qr_pairing = supports_qr_channel_pairing(&app.slug);
+            let pair_cta_label = if app.slug.eq_ignore_ascii_case("telegram") {
+                "Configure Pairing"
+            } else {
+                "Link via QR"
+            };
 
             let actions_el: AnyElement = match &status {
                 PluginConnectionStatus::NotConnected => div()
-                    .id(SharedString::from(format!("plugin-connect-{}", app.slug)))
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1p5()
                     .flex_shrink_0()
-                    .px_3()
-                    .py(px(5.0))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(theme.accent)
-                    .text_color(theme.accent_ink)
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .on_click(cx.listener(move |this, _ev, _window, cx| {
-                        this.open_plugin_connect_modal(slug_connect.clone(), cx);
-                    }))
-                    .child(if supports_broker_oauth(&app.slug) {
-                        "1-Click Connect"
-                    } else {
-                        "Connect"
+                    .when(has_qr_pairing, |row| {
+                        let pair_ch = slug_pair.clone();
+                        row.child(
+                            div()
+                                .id(SharedString::from(format!("plugin-qr-pair-{}", app.slug)))
+                                .flex_shrink_0()
+                                .px_3()
+                                .py(px(5.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.accent)
+                                .text_color(theme.accent_ink)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    let bot_id = this.default_channel_pairing_bot_id();
+                                    this.open_channel_pairing_modal(bot_id, pair_ch.clone(), cx);
+                                }))
+                                .child(pair_cta_label),
+                        )
                     })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("plugin-connect-{}", app.slug)))
+                            .flex_shrink_0()
+                            .px_3()
+                            .py(px(5.0))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(if has_qr_pairing {
+                                theme.sunk
+                            } else {
+                                theme.accent
+                            })
+                            .border_1()
+                            .border_color(if has_qr_pairing {
+                                theme.line_strong
+                            } else {
+                                theme.accent
+                            })
+                            .text_color(if has_qr_pairing {
+                                theme.ink
+                            } else {
+                                theme.accent_ink
+                            })
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                this.open_plugin_connect_modal(slug_connect.clone(), cx);
+                            }))
+                            .child(if supports_broker_oauth(&app.slug) {
+                                "1-Click Connect"
+                            } else if has_qr_pairing {
+                                "API Token"
+                            } else {
+                                "Connect"
+                            }),
+                    )
                     .into_any_element(),
                 PluginConnectionStatus::NeedsReconnect { .. } => div()
                     .flex()
@@ -330,6 +400,35 @@ pub fn render_plugins(
                         .flex_wrap()
                         .gap_1()
                         .flex_shrink_0()
+                        .when(has_qr_pairing, |row| {
+                            let pair_ch = slug_pair.clone();
+                            row.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "plugin-qr-manage-{}",
+                                        app.slug
+                                    )))
+                                    .px_2()
+                                    .py(px(4.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.sunk)
+                                    .border_1()
+                                    .border_color(theme.line_strong)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.ink)
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        let bot_id = this.default_channel_pairing_bot_id();
+                                        this.open_channel_pairing_modal(
+                                            bot_id,
+                                            pair_ch.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(pair_cta_label),
+                            )
+                        })
                         .when(is_multi_acc, |row| {
                             row.child(
                                 div()
@@ -717,12 +816,6 @@ pub fn render_plugins(
         })
         .collect();
 
-    let markets_badge = state
-        .markets_mcp_status
-        .clone()
-        .unwrap_or_else(|| "Not tested".into());
-    let markets_online = markets_badge.eq_ignore_ascii_case("online");
-
     div()
         .w_full()
         .flex()
@@ -762,19 +855,58 @@ pub fn render_plugins(
                 )
                 .child(
                     div()
-                        .id("plugins-add-mcp-btn")
-                        .px_3p5()
-                        .py(px(7.0))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .bg(theme.accent)
-                        .text_color(theme.accent_ink)
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.open_add_mcp_modal(cx);
-                        }))
-                        .child("+ Add MCP Plugin"),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("plugins-open-channel-pairing-btn")
+                                .px_3()
+                                .py(px(7.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .hover(|s| s.bg(theme.surface_3).border_color(theme.accent))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    let bot_id = this.default_channel_pairing_bot_id();
+                                    this.open_channel_pairing_modal(
+                                        bot_id,
+                                        "whatsapp".into(),
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    svg()
+                                        .path("icons/message-square.svg")
+                                        .size(px(12.5))
+                                        .text_color(theme.ok_ink),
+                                )
+                                .child("Channels (QR)"),
+                        )
+                        .child(
+                            div()
+                                .id("plugins-add-mcp-btn")
+                                .px_3p5()
+                                .py(px(7.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.accent)
+                                .text_color(theme.accent_ink)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.open_add_mcp_modal(cx);
+                                }))
+                                .child("+ Add MCP Plugin"),
+                        ),
                 ),
         )
         // Category filter bar
@@ -900,117 +1032,6 @@ pub fn render_plugins(
                         .children(custom_mcp_cards)
                         .into_any_element()
                 }),
-        )
-        // Edel Markets MCP (Finance & Trading) sidecar card
-        .child(
-            div()
-                .p_4()
-                .rounded_xl()
-                .bg(theme.surface)
-                .border_1()
-                .border_color(theme.line)
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_3()
-                                .child(render_plugin_brand_tile(
-                                    "eigna",
-                                    "Edel Markets MCP",
-                                    theme,
-                                ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .flex_wrap()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(14.0))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(theme.ink)
-                                                        .child("Edel Markets MCP"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .px_2()
-                                                        .py(px(1.5))
-                                                        .rounded_full()
-                                                        .bg(theme.sunk)
-                                                        .border_1()
-                                                        .border_color(theme.hairline_subtle)
-                                                        .text_size(px(10.5))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(theme.soft)
-                                                        .child("Finance & Trading"),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .text_color(theme.soft)
-                                                .child("Finance & Trading MCP for forecasts, risk checks, and gated trade drafts."),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px_2p5()
-                                .py(px(2.0))
-                                .rounded_full()
-                                .bg(if markets_online {
-                                    theme.ok_bg
-                                } else {
-                                    theme.sunk
-                                })
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if markets_online {
-                                    theme.ok_ink
-                                } else {
-                                    theme.muted
-                                })
-                                .child(markets_badge),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().flex_1().child(shell.settings_markets_mcp_input.clone()))
-                        .child(
-                            div()
-                                .id("plugins-test-markets-mcp")
-                                .px_3p5()
-                                .py(px(7.0))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .bg(theme.accent)
-                                .text_color(theme.accent_ink)
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.trigger_test_markets_mcp(cx);
-                                }))
-                                .child("Test"),
-                        ),
-                ),
         )
         .into_any_element()
 }
@@ -1361,18 +1382,66 @@ pub fn render_plugin_connect_modal(
                                             )
                                     })
                                     .when(auth_kind == PluginAuthKind::ApiToken, |box_el| {
+                                        let is_edel_markets =
+                                            slug.eq_ignore_ascii_case("edel-markets");
                                         box_el.child(
                                             div()
                                                 .flex()
                                                 .flex_col()
-                                                .gap_1()
+                                                .gap_1p5()
                                                 .child(
                                                     div()
                                                         .text_xs()
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(theme.ink)
-                                                        .child(format!("{display_name} API Token")),
+                                                        .child(if is_edel_markets {
+                                                            "Edel Markets Bearer Key or Endpoint|Key".into()
+                                                        } else {
+                                                            format!("{display_name} API Token")
+                                                        }),
                                                 )
+                                                .when(is_edel_markets, |col| {
+                                                    col.child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .flex_wrap()
+                                                            .gap_1()
+                                                            .child(
+                                                                div()
+                                                                    .id("edel-markets-preset-mainnet")
+                                                                    .px_2()
+                                                                    .py(px(3.0))
+                                                                    .rounded_full()
+                                                                    .cursor_pointer()
+                                                                    .bg(theme.sunk)
+                                                                    .border_1()
+                                                                    .border_color(theme.line_strong)
+                                                                    .hover(|s| {
+                                                                        s.bg(theme.surface_3)
+                                                                            .border_color(
+                                                                                theme.accent,
+                                                                            )
+                                                                    })
+                                                                    .text_size(px(10.5))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(theme.ink)
+                                                                    .on_click(cx.listener(
+                                                                        |this, _ev, _window, cx| {
+                                                                            this.plugin_api_token_input
+                                                                                .update(cx, |i, cx| {
+                                                                                    i.set_text(
+                                                                                        "https://mcp.edel-api.xyz/mcp|",
+                                                                                        cx,
+                                                                                    );
+                                                                                });
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child("MainNet (mcp.edel-api.xyz)"),
+                                                            ),
+                                                    )
+                                                })
                                                 .child(shell.plugin_api_token_input.clone()),
                                         )
                                     })
@@ -1662,6 +1731,985 @@ pub fn render_add_mcp_modal(
         .into_any_element()
 }
 
+/// Renders the OpenClaw-style Native QR Channel Pairing modal for WhatsApp (Linked Device QR),
+/// Signal (Linked Device QR), and Telegram (Bot Pairing), including DM Policy selector, pending
+/// 6-character sender pairing requests (Approve/Dismiss), approved allowlist chips, and mandatory
+/// `Needs you` outbound approval guard.
+pub fn render_channel_pairing_modal(
+    shell: &EignaBotsShell,
+    theme: &EignaBotsTheme,
+    bot_id: &str,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let selected = shell.state.channel_pairing_selected_channel.clone();
+    let bot_name = shell
+        .state
+        .coworker_by_id(bot_id)
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| "Cloud Bot".to_string());
+    let channels = shell
+        .state
+        .channel_pairing_states
+        .get(bot_id)
+        .cloned()
+        .unwrap_or_default();
+    let current = channels
+        .iter()
+        .find(|c| c.channel.eq_ignore_ascii_case(&selected))
+        .cloned()
+        .unwrap_or_else(|| ChannelState {
+            channel: selected.clone(),
+            status: "disconnected".into(),
+            qr: None,
+            qr_version: 0,
+            linked_identity: None,
+            dm_policy: "pairing".into(),
+            allow_from: Vec::new(),
+            pairing_requests: Vec::new(),
+            last_error: None,
+            updated_at: String::new(),
+        });
+
+    let loading = shell.state.channel_pairing_loading;
+    let busy = shell.state.channel_pairing_busy;
+    let modal_err = shell
+        .state
+        .channel_pairing_error
+        .clone()
+        .or_else(|| current.last_error.clone());
+
+    let (status_label, status_bg, status_ink) = match current.status.as_str() {
+        "connected" => (
+            match current.linked_identity.as_deref() {
+                Some(id) if !id.trim().is_empty() => format!("Linked · {id}"),
+                _ => "Linked".to_string(),
+            },
+            theme.ok_bg,
+            theme.ok_ink,
+        ),
+        "awaiting_scan" => (
+            if current.qr_version > 0 {
+                format!("Awaiting scan · QR v{}", current.qr_version)
+            } else {
+                "Awaiting scan".to_string()
+            },
+            theme.warn_bg,
+            theme.warn_ink,
+        ),
+        "error" => ("Error".to_string(), theme.danger_bg, theme.danger_ink),
+        _ => ("Disconnected".to_string(), theme.sunk, theme.muted),
+    };
+
+    let channel_tabs: [(&str, &str, &str, &str); 3] = [
+        (
+            "whatsapp",
+            "WhatsApp",
+            "Linked Device QR",
+            "icons/plugin-whatsapp.svg",
+        ),
+        (
+            "signal",
+            "Signal",
+            "Linked Device QR",
+            "icons/plugin-signal.svg",
+        ),
+        (
+            "telegram",
+            "Telegram",
+            "Bot Pairing",
+            "icons/plugin-telegram.svg",
+        ),
+    ];
+
+    let tab_pills: Vec<AnyElement> = channel_tabs
+        .iter()
+        .map(|(slug, title, subtitle, icon_path)| {
+            let active = selected.eq_ignore_ascii_case(slug);
+            let ch_status = channels
+                .iter()
+                .find(|c| c.channel.eq_ignore_ascii_case(slug))
+                .map(|c| c.status.as_str())
+                .unwrap_or("disconnected");
+            let dot_color = match ch_status {
+                "connected" => theme.ok_ink,
+                "awaiting_scan" => theme.warn_ink,
+                "error" => theme.danger_ink,
+                _ => theme.muted,
+            };
+            let slug_owned = (*slug).to_string();
+            div()
+                .id(SharedString::from(format!("channel-pair-tab-{slug}")))
+                .flex_1()
+                .min_w(px(150.0))
+                .px_3()
+                .py_2()
+                .rounded(px(12.0))
+                .cursor_pointer()
+                .bg(if active { theme.surface_1 } else { theme.sunk })
+                .border_1()
+                .border_color(if active { theme.accent } else { theme.line })
+                .hover(|s| s.border_color(theme.line_strong))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.select_channel_pairing_tab(slug_owned.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            svg()
+                                .path(*icon_path)
+                                .size(px(16.0))
+                                .text_color(if active { theme.ink } else { theme.soft }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink)
+                                        .child(*title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(theme.muted)
+                                        .child(*subtitle),
+                                ),
+                        ),
+                )
+                .child(div().size(px(7.0)).rounded_full().bg(dot_color))
+                .into_any_element()
+        })
+        .collect();
+
+    let qr_img = current
+        .qr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|qr_raw| {
+            shell
+                .channel_qr_cache
+                .get(qr_raw)
+                .cloned()
+                .or_else(|| render_qr_to_image(qr_raw, 8).ok())
+        });
+
+    let is_qr_channel = selected == "whatsapp" || selected == "signal";
+    let bot_id_refresh = bot_id.to_string();
+    let bot_id_pair = bot_id.to_string();
+    let bot_id_logout = bot_id.to_string();
+    let selected_pair = selected.clone();
+    let selected_logout = selected.clone();
+
+    let instructions_text = match selected.as_str() {
+        "signal" => "1. Open Signal on your phone -> 2. Settings -> Linked Devices -> 3. Tap Link New Device and scan.",
+        "telegram" => "Connect your BotFather token in Plugins, then manage sender pairing requests and allowlists here.",
+        _ => "1. Open WhatsApp on your phone -> 2. Settings -> Linked Devices -> 3. Tap Link a Device and scan.",
+    };
+
+    let policy_options: [(&str, &str); 3] = [
+        ("pairing", "Pairing (Recommended)"),
+        ("allowlist", "Allowlist only"),
+        ("disabled", "Disabled"),
+    ];
+    let policy_pills: Vec<AnyElement> = policy_options
+        .iter()
+        .map(|(val, label)| {
+            let active = current.dm_policy.eq_ignore_ascii_case(val);
+            let bot_id_p = bot_id.to_string();
+            let ch_p = selected.clone();
+            let val_s = (*val).to_string();
+            let allow_cur = current.allow_from.clone();
+            div()
+                .id(SharedString::from(format!("channel-policy-{val}")))
+                .px_2p5()
+                .py(px(5.0))
+                .rounded_full()
+                .cursor_pointer()
+                .bg(if active { theme.accent } else { theme.sunk })
+                .border_1()
+                .border_color(if active { theme.accent } else { theme.line })
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if active {
+                    theme.accent_ink
+                } else {
+                    theme.soft
+                })
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.trigger_channel_action(
+                        bot_id_p.clone(),
+                        ch_p.clone(),
+                        ChannelActionPayload::set_policy(val_s.clone(), Some(allow_cur.clone())),
+                        cx,
+                    );
+                }))
+                .child(*label)
+                .into_any_element()
+        })
+        .collect();
+
+    let pending_rows: Vec<AnyElement> = current
+        .pairing_requests
+        .iter()
+        .enumerate()
+        .map(|(idx, req)| {
+            let bot_id_ok = bot_id.to_string();
+            let bot_id_no = bot_id.to_string();
+            let ch_ok = selected.clone();
+            let ch_no = selected.clone();
+            let code_ok = req.code.clone();
+            let code_no = req.code.clone();
+            let display_sender = if req.sender_label.trim().is_empty() {
+                req.sender_id.clone()
+            } else {
+                req.sender_label.clone()
+            };
+            div()
+                .w_full()
+                .px_2p5()
+                .py_2()
+                .rounded(px(10.0))
+                .bg(theme.canvas)
+                .border_1()
+                .border_color(theme.line)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded(px(6.0))
+                                .bg(theme.info_bg)
+                                .font_family(ui_mono_font_family())
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.info_ink)
+                                .child(req.code.clone()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink)
+                                        .child(display_sender),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(ui_mono_font_family())
+                                        .text_size(px(10.0))
+                                        .text_color(theme.muted)
+                                        .child(req.sender_id.clone()),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("channel-req-approve-{idx}")))
+                                .px_2p5()
+                                .py(px(4.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.ok_bg)
+                                .border_1()
+                                .border_color(theme.ok_ink)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ok_ink)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.trigger_channel_action(
+                                        bot_id_ok.clone(),
+                                        ch_ok.clone(),
+                                        ChannelActionPayload::approve(code_ok.clone()),
+                                        cx,
+                                    );
+                                }))
+                                .child("Approve"),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("channel-req-dismiss-{idx}")))
+                                .px_2()
+                                .py(px(4.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.danger_bg)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.danger_ink)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.trigger_channel_action(
+                                        bot_id_no.clone(),
+                                        ch_no.clone(),
+                                        ChannelActionPayload::dismiss(code_no.clone()),
+                                        cx,
+                                    );
+                                }))
+                                .child("Dismiss"),
+                        ),
+                )
+                .into_any_element()
+        })
+        .collect();
+
+    let allowlist_chips: Vec<AnyElement> = current
+        .allow_from
+        .iter()
+        .enumerate()
+        .map(|(idx, sender)| {
+            let bot_id_rm = bot_id.to_string();
+            let ch_rm = selected.clone();
+            let policy_rm = current.dm_policy.clone();
+            let next_allow: Vec<String> = current
+                .allow_from
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != idx)
+                .map(|(_, s)| s.clone())
+                .collect();
+            div()
+                .id(SharedString::from(format!("channel-allow-rm-{idx}")))
+                .px_2()
+                .py(px(2.5))
+                .rounded_full()
+                .cursor_pointer()
+                .bg(theme.canvas)
+                .border_1()
+                .border_color(theme.line)
+                .hover(|s| {
+                    s.border_color(theme.danger_ink)
+                        .text_color(theme.danger_ink)
+                })
+                .font_family(ui_mono_font_family())
+                .text_size(px(10.5))
+                .text_color(theme.soft)
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.trigger_channel_action(
+                        bot_id_rm.clone(),
+                        ch_rm.clone(),
+                        ChannelActionPayload::set_policy(
+                            policy_rm.clone(),
+                            Some(next_allow.clone()),
+                        ),
+                        cx,
+                    );
+                }))
+                .child(format!("{sender} ×"))
+                .into_any_element()
+        })
+        .collect();
+
+    let pending_count = current.pairing_requests.len();
+
+    div()
+        .id("channel-pairing-modal-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .bg(gpui::rgba(0x0b0c0eb0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_5()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _ev, _window, cx| {
+                this.close_channel_pairing_modal(cx);
+            }),
+        )
+        .child(
+            div()
+                .id("channel-pairing-modal-card")
+                .w(px(760.0))
+                .max_w_full()
+                .max_h(gpui::relative(0.92))
+                .p_5()
+                .rounded(px(18.0))
+                .bg(theme.surface_2)
+                .border_1()
+                .border_color(theme.line_strong)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // Header
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2p5()
+                                .child(
+                                    div()
+                                        .size(px(34.0))
+                                        .rounded(px(10.0))
+                                        .bg(theme.surface_1)
+                                        .border_1()
+                                        .border_color(theme.line_strong)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            svg()
+                                                .path("icons/message-square.svg")
+                                                .size(px(16.0))
+                                                .text_color(theme.ok_ink),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.5))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(16.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.ink)
+                                                        .child("Channel Pairing"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px_2()
+                                                        .py(px(1.5))
+                                                        .rounded_full()
+                                                        .bg(theme.sunk)
+                                                        .border_1()
+                                                        .border_color(theme.line)
+                                                        .text_size(px(10.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.soft)
+                                                        .child(format!("{bot_name} · Isolated microVM")),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.muted)
+                                                .child("Native QR linked-device pairing & sender approval"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id("channel-pairing-refresh-state")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.sunk)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .hover(|s| s.bg(theme.surface_3))
+                                        .text_xs()
+                                        .text_color(theme.ink)
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            this.trigger_fetch_vm_channels(
+                                                bot_id_refresh.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(if loading { "Syncing…" } else { "Sync" }),
+                                )
+                                .child(
+                                    div()
+                                        .id("channel-pairing-close")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.sunk)
+                                        .text_xs()
+                                        .text_color(theme.soft)
+                                        .hover(|s| s.bg(theme.surface_3).text_color(theme.ink))
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.close_channel_pairing_modal(cx);
+                                        }))
+                                        .child("Close"),
+                                ),
+                        ),
+                )
+                // Channel selector pills (WhatsApp | Signal | Telegram)
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(tab_pills),
+                )
+                // Optional error banner
+                .when_some(modal_err, |el, err| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(10.0))
+                            .bg(theme.danger_bg)
+                            .border_1()
+                            .border_color(theme.danger_ink)
+                            .text_xs()
+                            .text_color(theme.danger_ink)
+                            .child(err),
+                    )
+                })
+                // Main 2-column responsive body: Left = QR / Connection | Right = Security & Pairing Requests
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_start()
+                        .flex_wrap()
+                        .gap_4()
+                        // Left column: Live QR & connection status
+                        .child(
+                            div()
+                                .w(px(300.0))
+                                .flex_grow()
+                                .p_3p5()
+                                .rounded(px(14.0))
+                                .bg(theme.surface_1)
+                                .border_1()
+                                .border_color(theme.line)
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .px_2p5()
+                                                .py(px(2.5))
+                                                .rounded_full()
+                                                .bg(status_bg)
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(status_ink)
+                                                .child(status_label),
+                                        )
+                                        .when(current.status == "connected", |row| {
+                                            row.child(
+                                                div()
+                                                    .id("channel-pairing-unlink-btn")
+                                                    .px_2p5()
+                                                    .py(px(3.0))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(theme.danger_bg)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.danger_ink)
+                                                    .on_click(cx.listener(
+                                                        move |this, _ev, _window, cx| {
+                                                            this.trigger_channel_action(
+                                                                bot_id_logout.clone(),
+                                                                selected_logout.clone(),
+                                                                ChannelActionPayload::logout(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child("Unlink device"),
+                                            )
+                                        }),
+                                )
+                                // Native QR Code Card (WhatsApp & Signal) or Telegram Bot Pairing Card
+                                .child(if is_qr_channel {
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(if let Some(qr_render) = qr_img {
+                                            div()
+                                                .size(px(212.0))
+                                                .p_2p5()
+                                                .rounded(px(14.0))
+                                                .bg(rgb(0xFFFFFF))
+                                                .border_1()
+                                                .border_color(theme.line_strong)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    img(qr_render)
+                                                        .size_full()
+                                                        .object_fit(ObjectFit::Contain),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .size(px(212.0))
+                                                .p_4()
+                                                .rounded(px(14.0))
+                                                .bg(theme.canvas)
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .flex()
+                                                .flex_col()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap_2()
+                                                .child(
+                                                    svg()
+                                                        .path(if selected == "signal" {
+                                                            "icons/plugin-signal.svg"
+                                                        } else {
+                                                            "icons/plugin-whatsapp.svg"
+                                                        })
+                                                        .size(px(28.0))
+                                                        .text_color(theme.soft),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_center()
+                                                        .text_color(theme.soft)
+                                                        .child(if current.status == "connected" {
+                                                            "Device linked and active inside your Bot's microVM."
+                                                        } else {
+                                                            "Generate a fresh QR code to pair your device directly."
+                                                        }),
+                                                )
+                                                .into_any_element()
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .id("channel-pairing-refresh-qr-btn")
+                                                        .px_3p5()
+                                                        .py(px(6.0))
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .bg(theme.accent)
+                                                        .text_color(theme.accent_ink)
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .on_click(cx.listener(
+                                                            move |this, _ev, _window, cx| {
+                                                                if !this.state.channel_pairing_busy
+                                                                {
+                                                                    this.trigger_start_channel_pair(
+                                                                        bot_id_pair.clone(),
+                                                                        selected_pair.clone(),
+                                                                        true,
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child(if busy {
+                                                            "Generating…"
+                                                        } else if current.status == "awaiting_scan"
+                                                        {
+                                                            "Refresh QR"
+                                                        } else {
+                                                            "Generate QR Code"
+                                                        }),
+                                                )
+                                                .when(current.status == "awaiting_scan", |row| {
+                                                    row.child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(theme.muted)
+                                                            .child("Auto-syncs every 3s"),
+                                                    )
+                                                }),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .w_full()
+                                        .p_3p5()
+                                        .rounded(px(12.0))
+                                        .bg(theme.canvas)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink)
+                                                .child("Telegram Bot Pairing"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .line_height(px(16.0))
+                                                .text_color(theme.soft)
+                                                .child("Telegram uses a BotFather token stored in your encrypted PQ Vault. Incoming DMs follow the pairing policy on the right."),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .child(
+                                                    div()
+                                                        .id("channel-pairing-telegram-token-btn")
+                                                        .px_3()
+                                                        .py(px(5.5))
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .bg(theme.accent)
+                                                        .text_color(theme.accent_ink)
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                            this.close_channel_pairing_modal(cx);
+                                                            this.open_plugin_connect_modal(
+                                                                "telegram".into(),
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child("Configure Bot Token"),
+                                                ),
+                                        )
+                                        .into_any_element()
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .line_height(px(15.5))
+                                        .text_color(theme.soft)
+                                        .child(instructions_text),
+                                )
+                                .when(selected == "whatsapp", |col| {
+                                    col.child(
+                                        div()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded(px(8.0))
+                                            .bg(theme.sunk)
+                                            .border_1()
+                                            .border_color(theme.hairline_subtle)
+                                            .text_size(px(10.5))
+                                            .line_height(px(14.5))
+                                            .text_color(theme.muted)
+                                            .child("Enterprise WhatsApp accounts can also use WhatsApp Business Tools MCP & Cloud API in Plugins."),
+                                    )
+                                }),
+                        )
+                        // Right column: OpenClaw-style Pairing Security Panel
+                        .child(
+                            div()
+                                .w(px(360.0))
+                                .flex_grow()
+                                .p_3p5()
+                                .rounded(px(14.0))
+                                .bg(theme.surface_1)
+                                .border_1()
+                                .border_color(theme.line)
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                // Mandatory Needs you badge
+                                .child(
+                                    div()
+                                        .px_2p5()
+                                        .py_2()
+                                        .rounded(px(10.0))
+                                        .bg(theme.ok_bg)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            svg()
+                                                .path("icons/lock.svg")
+                                                .size(px(13.0))
+                                                .text_color(theme.ok_ink),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ok_ink)
+                                                .child("Needs you enforced · Outbound sends always ask you first"),
+                                        ),
+                                )
+                                // DM Policy selector
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink)
+                                                .child("DM Policy"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .gap_1p5()
+                                                .children(policy_pills),
+                                        ),
+                                )
+                                // Pending Pairing Requests Queue
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.ink)
+                                                        .child("Pending Pairing Requests"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px_2()
+                                                        .py(px(1.5))
+                                                        .rounded_full()
+                                                        .bg(if pending_count > 0 {
+                                                            theme.warn_bg
+                                                        } else {
+                                                            theme.sunk
+                                                        })
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(if pending_count > 0 {
+                                                            theme.warn_ink
+                                                        } else {
+                                                            theme.muted
+                                                        })
+                                                        .child(format!("{pending_count} pending")),
+                                                ),
+                                        )
+                                        .child(if pending_rows.is_empty() {
+                                            div()
+                                                .px_3()
+                                                .py_2p5()
+                                                .rounded(px(10.0))
+                                                .bg(theme.canvas)
+                                                .border_1()
+                                                .border_color(theme.hairline_subtle)
+                                                .text_size(px(11.0))
+                                                .text_color(theme.muted)
+                                                .child("No pending requests. New senders receive a 6-character code to approve here.")
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_1p5()
+                                                .children(pending_rows)
+                                                .into_any_element()
+                                        }),
+                                )
+                                // Approved Allowlist chips
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink)
+                                                .child(format!(
+                                                    "Approved Allowlist ({})",
+                                                    allowlist_chips.len()
+                                                )),
+                                        )
+                                        .child(if allowlist_chips.is_empty() {
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.muted)
+                                                .child("No approved senders yet.")
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .flex_wrap()
+                                                .gap_1()
+                                                .children(allowlist_chips)
+                                                .into_any_element()
+                                        }),
+                                ),
+                        ),
+                ),
+        )
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1709,13 +2757,13 @@ mod tests {
         let mut state = AppState::bootstrap();
         let mut secrets = SecretStore::default();
 
-        // Sixteen real built-in plugins, zero fake page 2, zero connected initially.
+        // Seventeen real built-in plugins (including unified Edel Markets), zero fake page 2, zero connected initially.
         assert_eq!(state.plugin_directory.apps.len(), BUILTIN_PLUGINS.len());
-        assert_eq!(state.plugin_directory.apps.len(), 16);
+        assert_eq!(state.plugin_directory.apps.len(), 17);
         assert!(!state.plugin_directory.has_more());
         assert_eq!(
-            format_plugin_directory_count(16, 0, 0),
-            "16 built-in · 0 custom MCP · 0 connected"
+            format_plugin_directory_count(17, 0, 0),
+            "17 built-in · 0 custom MCP · 0 connected"
         );
         assert_eq!(CUSTOM_MCP_PRESETS.len(), 5);
         assert_eq!(
@@ -1727,9 +2775,42 @@ mod tests {
             "https://hq.eigna.ai/api/mcp"
         );
         assert_eq!(
-            CUSTOM_MCP_PRESETS[2].endpoint_url,
-            "http://127.0.0.1:8765/mcp"
+            CUSTOM_MCP_PRESETS[2].label,
+            "Edel Markets"
         );
+        assert_eq!(
+            CUSTOM_MCP_PRESETS[2].endpoint_url,
+            "https://mcp.edel-api.xyz/mcp"
+        );
+        for spec in &BUILTIN_PLUGINS {
+            assert!(
+                !spec.name.to_ascii_lowercase().contains("edel markets mcp"),
+                "builtin plugin name must never say Edel Markets MCP: {}",
+                spec.name
+            );
+            assert!(
+                !spec.description.to_ascii_lowercase().contains("testnet")
+                    && !spec.token_hint.to_ascii_lowercase().contains("testnet")
+                    && !spec.token_placeholder.to_ascii_lowercase().contains("testnet"),
+                "builtin plugin must never mention TestNet: {}",
+                spec.slug
+            );
+        }
+        for preset in &CUSTOM_MCP_PRESETS {
+            assert!(
+                !preset.label.to_ascii_lowercase().contains("edel markets mcp")
+                    && !preset.name.to_ascii_lowercase().contains("edel markets mcp"),
+                "preset must never say Edel Markets MCP: {}",
+                preset.label
+            );
+            assert!(
+                !preset.label.to_ascii_lowercase().contains("testnet")
+                    && !preset.endpoint_url.to_ascii_lowercase().contains("testnet")
+                    && !preset.description.to_ascii_lowercase().contains("testnet"),
+                "preset must never mention TestNet: {}",
+                preset.label
+            );
+        }
 
         let dev_only = filter_directory_plugins(&state.plugin_directory.apps, "developer");
         assert_eq!(dev_only.len(), 2); // GitHub + Linear
@@ -1743,6 +2824,15 @@ mod tests {
         assert_eq!(creative.len(), 1); // Higgsfield
         let security = filter_directory_plugins(&state.plugin_directory.apps, "security");
         assert_eq!(security.len(), 1); // 1Password
+        let finance = filter_directory_plugins(&state.plugin_directory.apps, "finance");
+        assert_eq!(finance.len(), 2); // Stripe + Edel Markets
+        assert!(finance.iter().any(|p| p.slug == "edel-markets" && p.name == "Edel Markets"));
+        let channels = filter_directory_plugins(&state.plugin_directory.apps, "channels");
+        assert_eq!(channels.len(), 3); // WhatsApp, Telegram, Signal
+        assert!(supports_qr_channel_pairing("whatsapp"));
+        assert!(supports_qr_channel_pairing("signal"));
+        assert!(supports_qr_channel_pairing("telegram"));
+        assert!(!supports_qr_channel_pairing("github"));
 
         // Cannot toggle Gmail on without credentials in PQ Vault.
         let refused = toggle_directory_plugin_by_slug(&mut state, &secrets, "gmail").unwrap();

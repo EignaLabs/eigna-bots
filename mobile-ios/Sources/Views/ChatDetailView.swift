@@ -320,6 +320,8 @@ public struct BotInspectorSheet: View {
     @State private var routine247 = true
     @State private var cloneVoiceName = ""
     @State private var duplexPrompt = ""
+    @State private var inlineTapRingPoint: CGPoint?
+    @State private var inlineTapRingTask: Task<Void, Never>?
 
     public init(store: AppStore, bot: BotProfile) {
         self.store = store
@@ -397,30 +399,70 @@ public struct BotInspectorSheet: View {
                     }
                 }
 
-                ZStack {
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(Color.black)
-                        .aspectRatio(16.0 / 10.0, contentMode: .fit)
+                GeometryReader { geo in
+                    let vmW = Double(screen?.width ?? CloudVMPointerMath.defaultScreenWidth)
+                    let vmH = Double(screen?.height ?? CloudVMPointerMath.defaultScreenHeight)
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12)
+                            .fill(Color.black)
 
-                    if let b64 = screen?.imageB64, let data = Data(base64Encoded: b64), let uiImg = UIImage(data: data) {
-                        Image(uiImage: uiImg)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .clipShape(RoundedRectangle(cornerRadius: 12))
-                    } else {
-                        VStack(spacing: 6) {
-                            Image(systemName: "display")
-                                .font(.title2)
-                                .foregroundStyle(palette.muted.swiftUIColor)
-                            Text("Tap Wake or Fullscreen to view Cloud microVM")
-                                .font(.caption)
-                                .foregroundStyle(palette.muted.swiftUIColor)
+                        if let b64 = screen?.imageB64, let data = Data(base64Encoded: b64), let uiImg = UIImage(data: data) {
+                            Image(uiImage: uiImg)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                        } else {
+                            VStack(spacing: 6) {
+                                Image(systemName: "display")
+                                    .font(.title2)
+                                    .foregroundStyle(palette.muted.swiftUIColor)
+                                Text("Tap Wake or Fullscreen to view Cloud microVM")
+                                    .font(.caption)
+                                    .foregroundStyle(palette.muted.swiftUIColor)
+                            }
+                        }
+
+                        if let ring = inlineTapRingPoint {
+                            Circle()
+                                .stroke(Color(red: 0.063, green: 0.725, blue: 0.506), lineWidth: 2.5)
+                                .background(Circle().fill(Color(red: 0.063, green: 0.725, blue: 0.506).opacity(0.22)))
+                                .frame(width: 22, height: 22)
+                                .position(ring)
+                                .allowsHitTesting(false)
                         }
                     }
+                    .contentShape(Rectangle())
+                    .gesture(
+                        SpatialTapGesture()
+                            .onEnded { value in
+                                let loc = value.location
+                                guard vm?.isAwake == true,
+                                      let mapped = CloudVMPointerMath.scaleCloudVMPointerContain(
+                                        localX: Double(loc.x),
+                                        localY: Double(loc.y),
+                                        renderedWidth: Double(geo.size.width),
+                                        renderedHeight: Double(geo.size.height),
+                                        vmWidth: vmW,
+                                        vmHeight: vmH
+                                      ) else {
+                                    return
+                                }
+                                store.vmTakeoverActive[bot.id] = true
+                                inlineTapRingPoint = loc
+                                inlineTapRingTask?.cancel()
+                                inlineTapRingTask = Task {
+                                    try? await Task.sleep(for: .milliseconds(450))
+                                    if !Task.isCancelled { inlineTapRingPoint = nil }
+                                }
+                                Task { await store.sendVMTap(botId: bot.id, point: mapped) }
+                            }
+                    )
                 }
+                .aspectRatio(16.0 / 10.0, contentMode: .fit)
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.border.swiftUIColor, lineWidth: 1))
 
-                // Action toolbar: Take over, Open Zed, Wake/Pause
+                // Action toolbar: Take over, Channels (QR), Open Zed, Wake/Pause
                 HStack(spacing: 8) {
                     Button {
                         store.vmTakeoverActive[bot.id] = !takingOver
@@ -431,6 +473,18 @@ public struct BotInspectorSheet: View {
                             .padding(.vertical, 9)
                             .background(takingOver ? palette.warnBg.swiftUIColor : palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
                             .foregroundStyle(takingOver ? palette.warnInk.swiftUIColor : palette.ink.swiftUIColor)
+                    }
+
+                    Button {
+                        dismiss()
+                        store.openChannelPairing(botId: bot.id, channel: "whatsapp")
+                    } label: {
+                        Label("Channels", systemImage: "qrcode")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 9)
+                            .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                            .foregroundStyle(palette.ink.swiftUIColor)
                     }
 
                     Button {

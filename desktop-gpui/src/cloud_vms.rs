@@ -879,6 +879,16 @@ impl CloudVmInputPayload {
         }
     }
 
+    pub fn right_click(x: i32, y: i32) -> Self {
+        Self {
+            action: "click".into(),
+            x: Some(x),
+            y: Some(y),
+            button: Some(3),
+            ..Default::default()
+        }
+    }
+
     pub fn scroll(x: i32, y: i32, delta_y: i32) -> Self {
         let clamped = delta_y.clamp(-100, 100);
         let non_zero = if clamped == 0 {
@@ -1528,6 +1538,361 @@ pub fn scale_screen_pointer_contain(
         vm_width,
         vm_height,
     )
+}
+
+/// Pure sequencing guard preventing stale background screen polls from overwriting a newer
+/// framebuffer returned by an interactive click, keystroke, scroll, or navigation input.
+pub fn should_apply_screen_frame(
+    current_seq: u64,
+    last_applied_seq: u64,
+    input_in_flight: u32,
+    req_seq: u64,
+    is_input_response: bool,
+) -> bool {
+    if is_input_response {
+        req_seq >= last_applied_seq
+    } else {
+        input_in_flight == 0 && req_seq == current_seq && req_seq >= last_applied_seq
+    }
+}
+
+// ── Native QR Channel Pairing (`/v1/cloud-vms/{bot_id}/channels/*`) ─────────────────────────────
+
+pub const SUPPORTED_PAIRING_CHANNELS: [&str; 3] = ["whatsapp", "signal", "telegram"];
+
+pub fn valid_pairing_channel(channel: &str) -> bool {
+    SUPPORTED_PAIRING_CHANNELS
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(channel.trim()))
+}
+
+fn default_dm_policy() -> String {
+    "pairing".to_string()
+}
+
+/// Pending OpenClaw-style 6-character sender pairing request queued for human approval.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelPairingRequest {
+    pub code: String,
+    pub sender_id: String,
+    #[serde(default)]
+    pub sender_label: String,
+    #[serde(default)]
+    pub requested_at: String,
+}
+
+/// Live state for one native linked-device or Bot messaging channel inside a Bot's Cloud microVM.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelState {
+    pub channel: String,
+    pub status: String,
+    #[serde(default)]
+    pub qr: Option<String>,
+    #[serde(default)]
+    pub qr_version: u64,
+    #[serde(default)]
+    pub linked_identity: Option<String>,
+    #[serde(default = "default_dm_policy")]
+    pub dm_policy: String,
+    #[serde(default)]
+    pub allow_from: Vec<String>,
+    #[serde(default)]
+    pub pairing_requests: Vec<ChannelPairingRequest>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// Response returned by `GET /v1/cloud-vms/{bot_id}/channels`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct CloudVmChannelsResponse {
+    pub bot_id: String,
+    #[serde(default)]
+    pub channels: Vec<ChannelState>,
+}
+
+/// Request body sent to `POST /v1/cloud-vms/{bot_id}/channels/{channel}/pair`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StartChannelPairPayload {
+    pub force_refresh: bool,
+    pub device_name: String,
+}
+
+/// Request body sent to `POST /v1/cloud-vms/{bot_id}/channels/{channel}/action`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ChannelActionPayload {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dm_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_from: Option<Vec<String>>,
+}
+
+impl ChannelActionPayload {
+    pub fn approve(code: impl Into<String>) -> Self {
+        Self {
+            action: "approve".into(),
+            code: Some(code.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn dismiss(code: impl Into<String>) -> Self {
+        Self {
+            action: "dismiss".into(),
+            code: Some(code.into()),
+            ..Default::default()
+        }
+    }
+
+    pub fn set_policy(dm_policy: impl Into<String>, allow_from: Option<Vec<String>>) -> Self {
+        Self {
+            action: "set_policy".into(),
+            dm_policy: Some(dm_policy.into()),
+            allow_from,
+            ..Default::default()
+        }
+    }
+
+    pub fn logout() -> Self {
+        Self {
+            action: "logout".into(),
+            ..Default::default()
+        }
+    }
+}
+
+pub fn parse_cloud_vm_channels_response(
+    raw: &str,
+) -> Result<CloudVmChannelsResponse, CloudVmError> {
+    let mut parsed: CloudVmChannelsResponse = serde_json::from_str(raw)
+        .map_err(|e| CloudVmError::Other(format!("Invalid Cloud VM channels response: {e}")))?;
+    for ch in &mut parsed.channels {
+        if let Some(err) = ch.last_error.as_mut() {
+            *err = sanitize_cloud_vm_output(err);
+        }
+    }
+    Ok(parsed)
+}
+
+pub fn parse_channel_state(raw: &str) -> Result<ChannelState, CloudVmError> {
+    let mut parsed: ChannelState = serde_json::from_str(raw)
+        .map_err(|e| CloudVmError::Other(format!("Invalid channel state JSON response: {e}")))?;
+    if let Some(err) = parsed.last_error.as_mut() {
+        *err = sanitize_cloud_vm_output(err);
+    }
+    Ok(parsed)
+}
+
+pub fn fetch_cloud_vm_channels_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+    transport: &dyn CloudHttpTransport,
+) -> Result<CloudVmChannelsResponse, CloudVmError> {
+    if !valid_cloud_bot_id(bot_id) {
+        return Err(CloudVmError::InvalidRequest(format!(
+            "Invalid Bot ID for Cloud VM channels: {bot_id}"
+        )));
+    }
+    let url = format!(
+        "{}{CLOUD_VMS_PATH}/{bot_id}/channels",
+        gateway_base(gateway_url)
+    );
+    let headers =
+        build_cloud_gateway_headers("GET", &url, &[], auth, false).map_err(CloudVmError::Other)?;
+    let resp = transport
+        .send(&CloudHttpRequest {
+            method: "GET",
+            url,
+            headers,
+            body: None,
+            timeout_secs: 20,
+        })
+        .map_err(CloudVmError::Other)?;
+    if (200..300).contains(&resp.status) {
+        parse_cloud_vm_channels_response(&resp.body)
+    } else {
+        Err(parse_cloud_vm_error(resp.status, &resp.body))
+    }
+}
+
+pub fn fetch_cloud_vm_channels(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+) -> Result<CloudVmChannelsResponse, CloudVmError> {
+    let transport = ReqwestCloudTransport::new().map_err(CloudVmError::Other)?;
+    fetch_cloud_vm_channels_with_transport(gateway_url, auth, bot_id, &transport)
+}
+
+pub fn start_cloud_vm_channel_pair_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+    channel: &str,
+    payload: &StartChannelPairPayload,
+    transport: &dyn CloudHttpTransport,
+) -> Result<ChannelState, CloudVmError> {
+    if !valid_cloud_bot_id(bot_id) {
+        return Err(CloudVmError::InvalidRequest(format!(
+            "Invalid Bot ID for channel pairing: {bot_id}"
+        )));
+    }
+    let norm_channel = channel.trim().to_ascii_lowercase();
+    if !valid_pairing_channel(&norm_channel) {
+        return Err(CloudVmError::InvalidRequest(format!(
+            "Unsupported pairing channel: {channel}"
+        )));
+    }
+    let url = format!(
+        "{}{CLOUD_VMS_PATH}/{bot_id}/channels/{norm_channel}/pair",
+        gateway_base(gateway_url)
+    );
+    let body = serde_json::to_vec(payload).map_err(|e| {
+        CloudVmError::Other(format!("Failed serializing channel pair request: {e}"))
+    })?;
+    let headers = build_cloud_gateway_headers("POST", &url, &body, auth, true)
+        .map_err(CloudVmError::Other)?;
+    let resp = transport
+        .send(&CloudHttpRequest {
+            method: "POST",
+            url,
+            headers,
+            body: Some(body),
+            timeout_secs: 25,
+        })
+        .map_err(CloudVmError::Other)?;
+    if (200..300).contains(&resp.status) {
+        parse_channel_state(&resp.body)
+    } else {
+        Err(parse_cloud_vm_error(resp.status, &resp.body))
+    }
+}
+
+pub fn start_cloud_vm_channel_pair(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+    channel: &str,
+    payload: &StartChannelPairPayload,
+) -> Result<ChannelState, CloudVmError> {
+    let transport = ReqwestCloudTransport::new().map_err(CloudVmError::Other)?;
+    start_cloud_vm_channel_pair_with_transport(
+        gateway_url,
+        auth,
+        bot_id,
+        channel,
+        payload,
+        &transport,
+    )
+}
+
+pub fn send_cloud_vm_channel_action_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+    channel: &str,
+    payload: &ChannelActionPayload,
+    transport: &dyn CloudHttpTransport,
+) -> Result<ChannelState, CloudVmError> {
+    if !valid_cloud_bot_id(bot_id) {
+        return Err(CloudVmError::InvalidRequest(format!(
+            "Invalid Bot ID for channel action: {bot_id}"
+        )));
+    }
+    let norm_channel = channel.trim().to_ascii_lowercase();
+    if !valid_pairing_channel(&norm_channel) {
+        return Err(CloudVmError::InvalidRequest(format!(
+            "Unsupported pairing channel: {channel}"
+        )));
+    }
+    let url = format!(
+        "{}{CLOUD_VMS_PATH}/{bot_id}/channels/{norm_channel}/action",
+        gateway_base(gateway_url)
+    );
+    let body = serde_json::to_vec(payload).map_err(|e| {
+        CloudVmError::Other(format!("Failed serializing channel action request: {e}"))
+    })?;
+    let headers = build_cloud_gateway_headers("POST", &url, &body, auth, true)
+        .map_err(CloudVmError::Other)?;
+    let resp = transport
+        .send(&CloudHttpRequest {
+            method: "POST",
+            url,
+            headers,
+            body: Some(body),
+            timeout_secs: 20,
+        })
+        .map_err(CloudVmError::Other)?;
+    if (200..300).contains(&resp.status) {
+        parse_channel_state(&resp.body)
+    } else {
+        Err(parse_cloud_vm_error(resp.status, &resp.body))
+    }
+}
+
+pub fn send_cloud_vm_channel_action(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    bot_id: &str,
+    channel: &str,
+    payload: &ChannelActionPayload,
+) -> Result<ChannelState, CloudVmError> {
+    let transport = ReqwestCloudTransport::new().map_err(CloudVmError::Other)?;
+    send_cloud_vm_channel_action_with_transport(
+        gateway_url,
+        auth,
+        bot_id,
+        channel,
+        payload,
+        &transport,
+    )
+}
+
+/// Encodes `data` into a sharp black-on-white RGBA QR bitmap with a standard 4-module quiet zone.
+pub fn render_qr_to_rgba(data: &str, module_px: u32) -> Result<image::RgbaImage, String> {
+    let trimmed = data.trim();
+    if trimmed.is_empty() {
+        return Err("QR payload must not be empty.".to_string());
+    }
+    let scale = module_px.clamp(2, 16);
+    let code = qrcode::QrCode::new(trimmed.as_bytes())
+        .map_err(|e| format!("Failed encoding QR code: {e}"))?;
+    let modules = code.width() as u32;
+    let quiet: u32 = 4;
+    let total_modules = modules + quiet * 2;
+    let img_px = total_modules * scale;
+    let mut img = image::RgbaImage::from_pixel(img_px, img_px, image::Rgba([0xFF, 0xFF, 0xFF, 0xFF]));
+    let dark = image::Rgba([0x0A, 0x0A, 0x0A, 0xFF]);
+    for my in 0..modules {
+        for mx in 0..modules {
+            if code[(mx as usize, my as usize)] == qrcode::Color::Dark {
+                let x0 = (mx + quiet) * scale;
+                let y0 = (my + quiet) * scale;
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        img.put_pixel(x0 + dx, y0 + dy, dark);
+                    }
+                }
+            }
+        }
+    }
+    Ok(img)
+}
+
+/// Renders a scannable QR code directly into a GPU-ready BGRA [`gpui::RenderImage`].
+pub fn render_qr_to_image(data: &str, module_px: u32) -> Result<Arc<gpui::RenderImage>, String> {
+    let mut rgba = render_qr_to_rgba(data, module_px)?;
+    for px in rgba.pixels_mut() {
+        px.0.swap(0, 2);
+    }
+    Ok(Arc::new(gpui::RenderImage::new(vec![image::Frame::new(
+        rgba,
+    )])))
 }
 
 /// Decodes a base64 JPEG/PNG screenshot from `/v1/cloud-vms/{bot_id}/screen` into a GPU-ready
@@ -2542,5 +2907,196 @@ mod tests {
             serde_json::from_slice(reqs[2].body.as_deref().unwrap()).unwrap();
         assert_eq!(vault_body["secrets"]["STRIPE_API_KEY"], "sk_live_mock_123");
         assert_eq!(vault_body["secrets"]["GITHUB_TOKEN"], "ghp_mock_456");
+    }
+
+    #[test]
+    fn right_click_payload_and_screen_frame_sequence_guard_prevent_poll_races() {
+        let rc = CloudVmInputPayload::right_click(420, 180);
+        let serialized: serde_json::Value = serde_json::to_value(&rc).unwrap();
+        assert_eq!(serialized["action"], "click");
+        assert_eq!(serialized["x"], 420);
+        assert_eq!(serialized["y"], 180);
+        assert_eq!(serialized["button"], 3);
+
+        // Background poll at seq 0 applies cleanly when idle
+        assert!(should_apply_screen_frame(0, 0, 0, 0, false));
+        // Background poll started before a click (req_seq=0, current_seq=1) is dropped!
+        assert!(!should_apply_screen_frame(1, 0, 1, 0, false));
+        assert!(!should_apply_screen_frame(1, 1, 0, 0, false));
+        // Input response at seq 1 applies cleanly even while another input is queued
+        assert!(should_apply_screen_frame(2, 0, 1, 1, true));
+        // Older input response (seq 1) arriving after seq 2 already applied is dropped
+        assert!(!should_apply_screen_frame(2, 2, 0, 1, true));
+    }
+
+    #[test]
+    fn channel_pairing_endpoints_decode_and_serialize_locked_contract() {
+        let channels_json = r#"{
+            "bot_id": "cw-cloud-1",
+            "channels": [
+                {
+                    "channel": "whatsapp",
+                    "status": "awaiting_scan",
+                    "qr": "2@EignaTestQRPayload1234567890,pubkey,1",
+                    "qr_version": 3,
+                    "linked_identity": null,
+                    "dm_policy": "pairing",
+                    "allow_from": ["+34600112233"],
+                    "pairing_requests": [
+                        {
+                            "code": "ABC123",
+                            "sender_id": "+34612000999",
+                            "sender_label": "Elena Navarro",
+                            "requested_at": "2026-12-09T02:30:00Z"
+                        }
+                    ],
+                    "last_error": null,
+                    "updated_at": "2026-12-09T02:30:00Z"
+                }
+            ]
+        }"#;
+        let pair_json = r#"{
+            "channel": "signal",
+            "status": "awaiting_scan",
+            "qr": "sgnl://linkdevice?uuid=test-123&pub_key=abc",
+            "qr_version": 1,
+            "linked_identity": null,
+            "dm_policy": "pairing",
+            "allow_from": [],
+            "pairing_requests": [],
+            "last_error": null,
+            "updated_at": "2026-12-09T02:31:00Z"
+        }"#;
+        let action_json = r#"{
+            "channel": "whatsapp",
+            "status": "connected",
+            "qr": null,
+            "qr_version": 3,
+            "linked_identity": "+34 600 112 233",
+            "dm_policy": "allowlist",
+            "allow_from": ["+34600112233", "+34612000999"],
+            "pairing_requests": [],
+            "last_error": null,
+            "updated_at": "2026-12-09T02:32:00Z"
+        }"#;
+
+        let transport = RecordedMockTransport::new(vec![
+            CloudHttpResponse {
+                status: 200,
+                body: channels_json.to_string(),
+            },
+            CloudHttpResponse {
+                status: 200,
+                body: pair_json.to_string(),
+            },
+            CloudHttpResponse {
+                status: 200,
+                body: action_json.to_string(),
+            },
+        ]);
+        let auth = CloudGatewayAuth {
+            session_cookie: Some("__Host-eigna=test".into()),
+            ..Default::default()
+        };
+
+        let fetched = fetch_cloud_vm_channels_with_transport(
+            "https://api.eigna.ai",
+            &auth,
+            "cw-cloud-1",
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(fetched.bot_id, "cw-cloud-1");
+        assert_eq!(fetched.channels.len(), 1);
+        assert_eq!(fetched.channels[0].channel, "whatsapp");
+        assert_eq!(fetched.channels[0].status, "awaiting_scan");
+        assert_eq!(fetched.channels[0].qr_version, 3);
+        assert_eq!(fetched.channels[0].pairing_requests.len(), 1);
+        assert_eq!(fetched.channels[0].pairing_requests[0].code, "ABC123");
+
+        let paired = start_cloud_vm_channel_pair_with_transport(
+            "https://api.eigna.ai",
+            &auth,
+            "cw-cloud-1",
+            "signal",
+            &StartChannelPairPayload {
+                force_refresh: true,
+                device_name: "Eigna Bots Desktop".into(),
+            },
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(paired.channel, "signal");
+        assert!(paired.qr.as_deref().unwrap().starts_with("sgnl://"));
+
+        let approved = send_cloud_vm_channel_action_with_transport(
+            "https://api.eigna.ai",
+            &auth,
+            "cw-cloud-1",
+            "whatsapp",
+            &ChannelActionPayload::approve("ABC123"),
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(approved.status, "connected");
+        assert_eq!(approved.linked_identity.as_deref(), Some("+34 600 112 233"));
+        assert_eq!(approved.allow_from.len(), 2);
+
+        // Reject unsupported channel before network
+        assert!(start_cloud_vm_channel_pair_with_transport(
+            "https://api.eigna.ai",
+            &auth,
+            "cw-cloud-1",
+            "unknown-chat",
+            &StartChannelPairPayload {
+                force_refresh: false,
+                device_name: "Desktop".into(),
+            },
+            &transport,
+        )
+        .is_err());
+
+        let reqs = transport.recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].method, "GET");
+        assert_eq!(
+            reqs[0].url,
+            "https://api.eigna.ai/v1/cloud-vms/cw-cloud-1/channels"
+        );
+        assert_eq!(reqs[1].method, "POST");
+        assert_eq!(
+            reqs[1].url,
+            "https://api.eigna.ai/v1/cloud-vms/cw-cloud-1/channels/signal/pair"
+        );
+        let pair_body: serde_json::Value =
+            serde_json::from_slice(reqs[1].body.as_deref().unwrap()).unwrap();
+        assert_eq!(pair_body["force_refresh"], true);
+        assert_eq!(pair_body["device_name"], "Eigna Bots Desktop");
+
+        assert_eq!(reqs[2].method, "POST");
+        assert_eq!(
+            reqs[2].url,
+            "https://api.eigna.ai/v1/cloud-vms/cw-cloud-1/channels/whatsapp/action"
+        );
+        let action_body: serde_json::Value =
+            serde_json::from_slice(reqs[2].body.as_deref().unwrap()).unwrap();
+        assert_eq!(action_body["action"], "approve");
+        assert_eq!(action_body["code"], "ABC123");
+    }
+
+    #[test]
+    fn render_qr_to_rgba_and_image_produce_crisp_quiet_zone_and_modules() {
+        assert!(render_qr_to_rgba("   ", 8).is_err());
+
+        let rgba = render_qr_to_rgba("2@EignaV0190DemoQR,key,1", 6).unwrap();
+        assert_eq!(rgba.width(), rgba.height());
+        assert!(rgba.width() >= 29 * 6);
+        // Top-left corner lies inside the 4-module white quiet zone
+        assert_eq!(rgba.get_pixel(0, 0).0, [0xFF, 0xFF, 0xFF, 0xFF]);
+        // Finder pattern top-left module at (4 * 6, 4 * 6) must be dark
+        assert_eq!(rgba.get_pixel(4 * 6, 4 * 6).0, [0x0A, 0x0A, 0x0A, 0xFF]);
+
+        let img = render_qr_to_image("sgnl://linkdevice?uuid=abc&pub_key=def", 6).unwrap();
+        assert!(Arc::strong_count(&img) == 1);
     }
 }

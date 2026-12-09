@@ -503,9 +503,8 @@ fn render_vm_fullscreen_pill(
         .on_click(cx.listener(|this, _ev, window, cx| {
             this.state.right_panel_tab = BotPanelTab::Screen;
             this.state.vm_modal_expanded = true;
-            if this.state.right_panel_takeover {
-                this.vm_screen_focus.focus(window);
-            }
+            this.state.right_panel_takeover = true;
+            this.vm_screen_focus.focus(window);
             cx.notify();
         }))
         .child(
@@ -562,9 +561,8 @@ fn render_floating_viewport_fullscreen_btn(
             cx.stop_propagation();
             this.state.right_panel_tab = BotPanelTab::Screen;
             this.state.vm_modal_expanded = true;
-            if this.state.right_panel_takeover {
-                this.vm_screen_focus.focus(window);
-            }
+            this.state.right_panel_takeover = true;
+            this.vm_screen_focus.focus(window);
             cx.notify();
         }))
         .child(
@@ -1832,9 +1830,12 @@ pub fn render_bot_right_panel(
                     )
                     .child({
                 let cw_id_clear_files = cw_id.clone();
+                let cw_id_rebuild = cw_id.clone();
                 let cw_id_prompt = cw_id.clone();
                 let clearing_now =
                     state.clearing_vm_files_bot_id.as_deref() == Some(cw_id.as_str());
+                let rebuilding_now =
+                    state.rebuilding_vm_bot_id.as_deref() == Some(cw_id.as_str());
                 div()
                     .pt_2()
                     .border_t_1()
@@ -1842,6 +1843,62 @@ pub fn render_bot_right_panel(
                     .flex()
                     .flex_col()
                     .gap_2()
+                    // Rebuild & upgrade Cloud microVM row (upgrades older 2GB VMs to fast 4GB performance VM in 1 click)
+                    .when(is_cloud, |col| {
+                        col.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.muted)
+                                        .child("Upgrade older VMs to high-speed performance"),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "bot-panel-rebuild-vm-{cw_id}"
+                                        )))
+                                        .flex_shrink_0()
+                                        .px_2p5()
+                                        .py(px(3.5))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.canvas)
+                                        .border_1()
+                                        .border_color(theme.line_strong)
+                                        .hover(|s| s.bg(theme.surface_3).border_color(theme.accent))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            if !rebuilding_now {
+                                                this.trigger_rebuild_cloud_vm(
+                                                    cw_id_rebuild.clone(),
+                                                    cx,
+                                                );
+                                            }
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path("icons/zap.svg")
+                                                .size(px(11.0))
+                                                .text_color(theme.accent),
+                                        )
+                                        .child(if rebuilding_now {
+                                            "Upgrading…"
+                                        } else {
+                                            "Rebuild & upgrade VM"
+                                        }),
+                                ),
+                        )
+                    })
                     // Clear VM files row (available for all Bots)
                     .child(
                         div()
@@ -2163,9 +2220,11 @@ pub fn render_bot_right_panel(
                 let cw_id_term_open = cw_id.clone();
                 let cw_id_refresh = cw_id.clone();
                 let cw_id_click = cw_id.clone();
+                let cw_id_rclick = cw_id.clone();
                 let cw_id_scroll = cw_id.clone();
                 let cw_id_key = cw_id.clone();
                 let cw_id_load_btn = cw_id.clone();
+                let cw_id_upgrade = cw_id.clone();
 
                 let vm_w = live_screen
                     .map(|s| s.width)
@@ -2182,8 +2241,16 @@ pub fn render_bot_right_panel(
                     .map(|s| s.title.trim())
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
+                let in_flight_label = live_screen.and_then(|s| s.in_flight_label.clone());
+                let click_ring = live_screen
+                    .and_then(|s| s.click_indicator)
+                    .filter(|(_, _, is_modal, ts)| !*is_modal && ts.elapsed().as_millis() < 460)
+                    .map(|(x, y, _, _)| (x, y));
+                let rebuilding_now =
+                    state.rebuilding_vm_bot_id.as_deref() == Some(cw_id.as_str());
                 let bounds_slot = shell.vm_screen_bounds.clone();
                 let bounds_for_click = shell.vm_screen_bounds.clone();
+                let bounds_for_rclick = shell.vm_screen_bounds.clone();
                 let bounds_for_scroll = shell.vm_screen_bounds.clone();
 
                 let quick_pill = |id: &'static str, label: &'static str| {
@@ -2283,9 +2350,9 @@ pub fn render_bot_right_panel(
                                             .child("Open Zed")
                                     })
                                     .child({
-                                        let cw_id_wa = cw_id.clone();
+                                        let cw_id_ch = cw_id.clone();
                                         div()
-                                            .id("bot-panel-vm-whatsapp-web")
+                                            .id("bot-panel-vm-channels")
                                             .px_2()
                                             .py(px(2.5))
                                             .rounded_full()
@@ -2304,21 +2371,19 @@ pub fn render_bot_right_panel(
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.ink)
                                             .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                                this.trigger_send_cloud_vm_input(
-                                                    cw_id_wa.clone(),
-                                                    CloudVmInputPayload::navigate(
-                                                        "https://web.whatsapp.com",
-                                                    ),
+                                                this.open_channel_pairing_modal(
+                                                    cw_id_ch.clone(),
+                                                    "whatsapp".into(),
                                                     cx,
                                                 );
                                             }))
                                             .child(
                                                 svg()
-                                                    .path("icons/plugin-whatsapp.svg")
+                                                    .path("icons/message-square.svg")
                                                     .size(px(11.0))
-                                                    .text_color(rgb(0x25d366)),
+                                                    .text_color(theme.ok_ink),
                                             )
-                                            .child("WhatsApp Web")
+                                            .child("Channels")
                                     })
                                     .child(quick_pill("bot-panel-vm-refresh", "Refresh").on_click(
                                         cx.listener(move |this, _ev, _window, cx| {
@@ -2329,6 +2394,45 @@ pub fn render_bot_right_panel(
                                             );
                                         }),
                                     ))
+                                    .child(
+                                        div()
+                                            .id("bot-panel-vm-upgrade")
+                                            .px_2()
+                                            .py(px(2.5))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(theme.canvas)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .hover(|s| {
+                                                s.bg(theme.surface_3).border_color(theme.accent)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.ink)
+                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                if !rebuilding_now {
+                                                    this.trigger_rebuild_cloud_vm(
+                                                        cw_id_upgrade.clone(),
+                                                        cx,
+                                                    );
+                                                }
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path("icons/zap.svg")
+                                                    .size(px(10.5))
+                                                    .text_color(theme.accent),
+                                            )
+                                            .child(if rebuilding_now {
+                                                "Upgrading…"
+                                            } else {
+                                                "Upgrade speed"
+                                            }),
+                                    )
                                     .child(render_vm_fullscreen_pill(
                                         "bot-panel-vm-toolbar-fullscreen",
                                         true,
@@ -2354,13 +2458,11 @@ pub fn render_bot_right_panel(
                             .overflow_hidden()
                             .bg(rgb(0x0b0e14))
                             .track_focus(&shell.vm_screen_focus)
-                            .when(takeover, |el| el.cursor_pointer())
+                            .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                                    if !this.state.right_panel_takeover {
-                                        return;
-                                    }
+                                    this.state.right_panel_takeover = true;
                                     this.vm_screen_focus.focus(window);
                                     if let Some(bounds) = *bounds_for_click.borrow() {
                                         let local_x = f32::from(ev.position.x - bounds.left());
@@ -2373,6 +2475,13 @@ pub fn render_bot_right_panel(
                                             vm_w,
                                             vm_h,
                                         ) {
+                                            this.record_vm_click_indicator(
+                                                cw_id_click.clone(),
+                                                local_x,
+                                                local_y,
+                                                false,
+                                                cx,
+                                            );
                                             this.trigger_send_cloud_vm_input(
                                                 cw_id_click.clone(),
                                                 CloudVmInputPayload::click(
@@ -2384,13 +2493,45 @@ pub fn render_bot_right_panel(
                                             );
                                         }
                                     }
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    this.state.right_panel_takeover = true;
+                                    this.vm_screen_focus.focus(window);
+                                    if let Some(bounds) = *bounds_for_rclick.borrow() {
+                                        let local_x = f32::from(ev.position.x - bounds.left());
+                                        let local_y = f32::from(ev.position.y - bounds.top());
+                                        if let Some((vx, vy)) = scale_screen_pointer_contain(
+                                            local_x,
+                                            local_y,
+                                            f32::from(bounds.size.width),
+                                            f32::from(bounds.size.height),
+                                            vm_w,
+                                            vm_h,
+                                        ) {
+                                            this.record_vm_click_indicator(
+                                                cw_id_rclick.clone(),
+                                                local_x,
+                                                local_y,
+                                                false,
+                                                cx,
+                                            );
+                                            this.trigger_send_cloud_vm_input(
+                                                cw_id_rclick.clone(),
+                                                CloudVmInputPayload::right_click(vx, vy),
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    cx.notify();
                                 }),
                             )
                             .on_scroll_wheel(cx.listener(
                                 move |this, ev: &ScrollWheelEvent, _window, cx| {
-                                    if !this.state.right_panel_takeover {
-                                        return;
-                                    }
+                                    this.state.right_panel_takeover = true;
                                     if let Some(bounds) = *bounds_for_scroll.borrow() {
                                         let local_x = f32::from(ev.position.x - bounds.left());
                                         let local_y = f32::from(ev.position.y - bounds.top());
@@ -2510,6 +2651,37 @@ pub fn render_bot_right_panel(
                                 .absolute()
                                 .inset_0(),
                             )
+                            .when_some(click_ring, |el, (cx_px, cy_px)| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .left(px((cx_px - 10.0).max(0.0)))
+                                        .top(px((cy_px - 10.0).max(0.0)))
+                                        .size(px(20.0))
+                                        .rounded_full()
+                                        .border_2()
+                                        .border_color(rgb(0x10B981))
+                                        .bg(rgba(0x10B98133)),
+                                )
+                            })
+                            .when_some(in_flight_label, |el, label| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .bottom_1p5()
+                                        .right_2()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(rgba(0x10141ee0))
+                                        .border_1()
+                                        .border_color(rgb(0x10B981))
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0xA7F3D0))
+                                        .child(label),
+                                )
+                            })
                             .when(takeover, |el| {
                                 el.child(
                                     div()
@@ -2675,9 +2847,8 @@ pub fn render_bot_right_panel(
                                             .on_click(cx.listener(|this, _ev, window, cx| {
                                                 this.state.right_panel_tab = BotPanelTab::Screen;
                                                 this.state.vm_modal_expanded = true;
-                                                if this.state.right_panel_takeover {
-                                                    this.vm_screen_focus.focus(window);
-                                                }
+                                                this.state.right_panel_takeover = true;
+                                                this.vm_screen_focus.focus(window);
                                                 cx.notify();
                                             }))
                                             .child(
@@ -5308,9 +5479,8 @@ pub fn render_bot_right_panel(
                                             this.sync_vault_row_inputs(cx);
                                         }
                                         this.state.vm_modal_expanded = true;
-                                        if this.state.right_panel_takeover {
-                                            this.vm_screen_focus.focus(window);
-                                        }
+                                        this.state.right_panel_takeover = true;
+                                        this.vm_screen_focus.focus(window);
                                         cx.notify();
                                     }))
                                     .child(
@@ -5516,9 +5686,11 @@ pub fn render_vm_expanded_modal(
                 let cw_id_term_open = cw_id.clone();
                 let cw_id_refresh = cw_id.clone();
                 let cw_id_click = cw_id.clone();
+                let cw_id_rclick = cw_id.clone();
                 let cw_id_scroll = cw_id.clone();
                 let cw_id_key = cw_id.clone();
                 let cw_id_load = cw_id.clone();
+                let cw_id_upgrade = cw_id.clone();
                 let vm_w = live_screen
                     .map(|s| s.width)
                     .filter(|&w| w > 0)
@@ -5530,8 +5702,16 @@ pub fn render_vm_expanded_modal(
                 let frame_opt = live_screen.and_then(|s| s.frame.clone());
                 let screen_loading = live_screen.is_some_and(|s| s.loading);
                 let screen_err = live_screen.and_then(|s| s.last_error.clone());
+                let in_flight_label = live_screen.and_then(|s| s.in_flight_label.clone());
+                let click_ring = live_screen
+                    .and_then(|s| s.click_indicator)
+                    .filter(|(_, _, is_modal, ts)| *is_modal && ts.elapsed().as_millis() < 460)
+                    .map(|(x, y, _, _)| (x, y));
+                let rebuilding_now =
+                    state.rebuilding_vm_bot_id.as_deref() == Some(cw_id.as_str());
                 let bounds_slot = shell.vm_modal_screen_bounds.clone();
                 let bounds_click = shell.vm_modal_screen_bounds.clone();
+                let bounds_rclick = shell.vm_modal_screen_bounds.clone();
                 let bounds_scroll = shell.vm_modal_screen_bounds.clone();
 
                 let quick_pill = |id: &'static str, label: &'static str| {
@@ -5678,9 +5858,9 @@ pub fn render_vm_expanded_modal(
                                             .child("Open Zed")
                                     })
                                     .child({
-                                        let cw_id_wa = cw_id.clone();
+                                        let cw_id_ch = cw_id.clone();
                                         div()
-                                            .id("vm-modal-whatsapp-web")
+                                            .id("vm-modal-channels")
                                             .px_2()
                                             .py(px(2.5))
                                             .rounded_full()
@@ -5699,21 +5879,19 @@ pub fn render_vm_expanded_modal(
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(theme.ink)
                                             .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                                this.trigger_send_cloud_vm_input(
-                                                    cw_id_wa.clone(),
-                                                    CloudVmInputPayload::navigate(
-                                                        "https://web.whatsapp.com",
-                                                    ),
+                                                this.open_channel_pairing_modal(
+                                                    cw_id_ch.clone(),
+                                                    "whatsapp".into(),
                                                     cx,
                                                 );
                                             }))
                                             .child(
                                                 svg()
-                                                    .path("icons/plugin-whatsapp.svg")
+                                                    .path("icons/message-square.svg")
                                                     .size(px(11.5))
-                                                    .text_color(rgb(0x25d366)),
+                                                    .text_color(theme.ok_ink),
                                             )
-                                            .child("WhatsApp Web")
+                                            .child("Channels")
                                     })
                                     .child(quick_pill("vm-modal-refresh", "Refresh").on_click(
                                         cx.listener(move |this, _ev, _window, cx| {
@@ -5724,6 +5902,45 @@ pub fn render_vm_expanded_modal(
                                             );
                                         }),
                                     ))
+                                    .child(
+                                        div()
+                                            .id("vm-modal-upgrade")
+                                            .px_2()
+                                            .py(px(2.5))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(theme.canvas)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .hover(|s| {
+                                                s.bg(theme.surface_3).border_color(theme.accent)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.ink)
+                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                if !rebuilding_now {
+                                                    this.trigger_rebuild_cloud_vm(
+                                                        cw_id_upgrade.clone(),
+                                                        cx,
+                                                    );
+                                                }
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path("icons/zap.svg")
+                                                    .size(px(11.0))
+                                                    .text_color(theme.accent),
+                                            )
+                                            .child(if rebuilding_now {
+                                                "Upgrading…"
+                                            } else {
+                                                "Upgrade speed"
+                                            }),
+                                    )
                                     .child(render_pause_cloud_vm_button(
                                         "vm-modal-pause-btn",
                                         false,
@@ -5744,13 +5961,11 @@ pub fn render_vm_expanded_modal(
                             .overflow_hidden()
                             .bg(rgb(0x0b0e14))
                             .track_focus(&shell.vm_screen_focus)
-                            .when(takeover, |el| el.cursor_pointer())
+                            .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                                    if !this.state.right_panel_takeover {
-                                        return;
-                                    }
+                                    this.state.right_panel_takeover = true;
                                     this.vm_screen_focus.focus(window);
                                     if let Some(bounds) = *bounds_click.borrow() {
                                         let local_x = f32::from(ev.position.x - bounds.left());
@@ -5763,6 +5978,13 @@ pub fn render_vm_expanded_modal(
                                             vm_w,
                                             vm_h,
                                         ) {
+                                            this.record_vm_click_indicator(
+                                                cw_id_click.clone(),
+                                                local_x,
+                                                local_y,
+                                                true,
+                                                cx,
+                                            );
                                             this.trigger_send_cloud_vm_input(
                                                 cw_id_click.clone(),
                                                 CloudVmInputPayload::click(
@@ -5774,13 +5996,45 @@ pub fn render_vm_expanded_modal(
                                             );
                                         }
                                     }
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                    this.state.right_panel_takeover = true;
+                                    this.vm_screen_focus.focus(window);
+                                    if let Some(bounds) = *bounds_rclick.borrow() {
+                                        let local_x = f32::from(ev.position.x - bounds.left());
+                                        let local_y = f32::from(ev.position.y - bounds.top());
+                                        if let Some((vx, vy)) = scale_screen_pointer_contain(
+                                            local_x,
+                                            local_y,
+                                            f32::from(bounds.size.width),
+                                            f32::from(bounds.size.height),
+                                            vm_w,
+                                            vm_h,
+                                        ) {
+                                            this.record_vm_click_indicator(
+                                                cw_id_rclick.clone(),
+                                                local_x,
+                                                local_y,
+                                                true,
+                                                cx,
+                                            );
+                                            this.trigger_send_cloud_vm_input(
+                                                cw_id_rclick.clone(),
+                                                CloudVmInputPayload::right_click(vx, vy),
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    cx.notify();
                                 }),
                             )
                             .on_scroll_wheel(cx.listener(
                                 move |this, ev: &ScrollWheelEvent, _window, cx| {
-                                    if !this.state.right_panel_takeover {
-                                        return;
-                                    }
+                                    this.state.right_panel_takeover = true;
                                     if let Some(bounds) = *bounds_scroll.borrow() {
                                         let local_x = f32::from(ev.position.x - bounds.left());
                                         let local_y = f32::from(ev.position.y - bounds.top());
@@ -5896,7 +6150,38 @@ pub fn render_vm_expanded_modal(
                                 )
                                 .absolute()
                                 .inset_0(),
-                            ),
+                            )
+                            .when_some(click_ring, |el, (cx_px, cy_px)| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .left(px((cx_px - 10.0).max(0.0)))
+                                        .top(px((cy_px - 10.0).max(0.0)))
+                                        .size(px(20.0))
+                                        .rounded_full()
+                                        .border_2()
+                                        .border_color(rgb(0x10B981))
+                                        .bg(rgba(0x10B98133)),
+                                )
+                            })
+                            .when_some(in_flight_label, |el, label| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top_3()
+                                        .right_3()
+                                        .px_2p5()
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .bg(rgba(0x10141ee0))
+                                        .border_1()
+                                        .border_color(rgb(0x10B981))
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0xA7F3D0))
+                                        .child(label),
+                                )
+                            }),
                     )
                     // Compact bottom control strip (keeps 100% of the VM framebuffer unobstructed)
                     .child(

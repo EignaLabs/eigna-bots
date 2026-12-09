@@ -6,6 +6,7 @@ import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -77,8 +78,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -98,6 +102,7 @@ import ai.eigna.bots.ui.components.BotAvatarBadge
 import ai.eigna.bots.ui.components.MarkdownView
 import ai.eigna.bots.ui.components.StatusPill
 import ai.eigna.bots.ui.theme.LocalEignaColors
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -559,6 +564,12 @@ private fun CloudVmInspectorTab(
             Text(if (vm.powerState == "awake") "Pause" else "Wake", style = MaterialTheme.typography.labelSmall)
         }
         OutlinedButton(
+            onClick = { viewModel.openChannelPairing(botId = bot.id, channel = "whatsapp") },
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+        ) {
+            Text("Channels", style = MaterialTheme.typography.labelSmall)
+        }
+        OutlinedButton(
             onClick = { viewModel.openZedInCloudVm(bot.id) },
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
         ) {
@@ -603,9 +614,16 @@ private fun CloudVmInspectorTab(
 
     when (subMode) {
         0 -> {
-            // Live Cloud VM Screen + aspect-fit touch mapping + Fullscreen button
+            // Live Cloud VM Screen + aspect-fit touch mapping + crisp emerald tap ring + Fullscreen button
             val bitmap = remember(vm.snapshot?.imageB64) {
                 vm.snapshot?.imageB64?.takeIf { it.isNotBlank() }?.let(::decodeBase64Bitmap)
+            }
+            var tapRingOffset by remember { mutableStateOf<Offset?>(null) }
+            LaunchedEffect(tapRingOffset) {
+                if (tapRingOffset != null) {
+                    delay(450)
+                    tapRingOffset = null
+                }
             }
             Box(
                 modifier = Modifier
@@ -619,8 +637,9 @@ private fun CloudVmInspectorTab(
                         shape = RoundedCornerShape(12.dp),
                     )
                     .onSizeChanged { viewportSize = it }
-                    .pointerInput(bot.id, vm.takenOver, viewportSize) {
+                    .pointerInput(bot.id, viewportSize) {
                         detectTapGestures { offset ->
+                            tapRingOffset = offset
                             viewModel.tapCloudVmScreen(
                                 botId = bot.id,
                                 localX = offset.x,
@@ -646,6 +665,36 @@ private fun CloudVmInspectorTab(
                         color = colors.muted,
                         modifier = Modifier.padding(16.dp),
                     )
+                }
+
+                tapRingOffset?.let { ring ->
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        drawCircle(
+                            color = Color(0x3810B981),
+                            radius = 12.dp.toPx(),
+                            center = ring,
+                        )
+                        drawCircle(
+                            color = Color(0xFF10B981),
+                            radius = 12.dp.toPx(),
+                            center = ring,
+                            style = Stroke(width = 2.dp.toPx()),
+                        )
+                    }
+                }
+
+                if (vm.sendingInput) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(8.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(colors.canvas.copy(alpha = 0.85f))
+                            .border(1.dp, Color(0xFF10B981), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                    ) {
+                        Text("Sending click...", style = MaterialTheme.typography.labelSmall, color = Color(0xFFA7F3D0))
+                    }
                 }
 
                 // Floating ⤢ Fullscreen button
@@ -875,8 +924,19 @@ private fun FullscreenCloudVmDialog(
     val colors = LocalEignaColors.current
     val vm = state.vmInspector
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+    var tapRingOffset by remember { mutableStateOf<Offset?>(null) }
     val bitmap = remember(vm.snapshot?.imageB64) {
         vm.snapshot?.imageB64?.takeIf { it.isNotBlank() }?.let(::decodeBase64Bitmap)
+    }
+
+    LaunchedEffect(bot.id) {
+        viewModel.enableVmTakeOver()
+    }
+    LaunchedEffect(tapRingOffset) {
+        if (tapRingOffset != null) {
+            delay(450)
+            tapRingOffset = null
+        }
     }
 
     Dialog(
@@ -922,8 +982,9 @@ private fun FullscreenCloudVmDialog(
                         shape = RoundedCornerShape(12.dp),
                     )
                     .onSizeChanged { viewportSize = it }
-                    .pointerInput(bot.id, vm.takenOver, viewportSize) {
+                    .pointerInput(bot.id, viewportSize) {
                         detectTapGestures { offset ->
+                            tapRingOffset = offset
                             viewModel.tapCloudVmScreen(
                                 botId = bot.id,
                                 localX = offset.x,
@@ -944,6 +1005,36 @@ private fun FullscreenCloudVmDialog(
                     )
                 } else {
                     Text("Cloud VM framebuffer loading...", color = colors.muted)
+                }
+
+                tapRingOffset?.let { ring ->
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        drawCircle(
+                            color = Color(0x3810B981),
+                            radius = 12.dp.toPx(),
+                            center = ring,
+                        )
+                        drawCircle(
+                            color = Color(0xFF10B981),
+                            radius = 12.dp.toPx(),
+                            center = ring,
+                            style = Stroke(width = 2.dp.toPx()),
+                        )
+                    }
+                }
+
+                if (vm.sendingInput) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(10.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(colors.canvas.copy(alpha = 0.85f))
+                            .border(1.dp, Color(0xFF10B981), RoundedCornerShape(999.dp))
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text("Sending click...", style = MaterialTheme.typography.labelSmall, color = Color(0xFFA7F3D0))
+                    }
                 }
             }
 

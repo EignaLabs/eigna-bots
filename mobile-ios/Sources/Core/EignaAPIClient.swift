@@ -798,6 +798,76 @@ public final class EignaAPIClient: Sendable {
         }
     }
 
+    // MARK: - Native QR Channel Pairing (`/v1/cloud-vms/{bot_id}/channels/*`)
+
+    private func normalizedPairingChannel(_ channel: String) throws -> String {
+        let norm = channel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard norm == "whatsapp" || norm == "signal" || norm == "telegram" else {
+            throw EignaAPIError.invalidResponse("Unsupported channel: \(channel)")
+        }
+        return norm
+    }
+
+    public func fetchCloudVMChannels(
+        auth: EignaAuthCredentials,
+        botId: String
+    ) async throws -> CloudVMChannelsResponse {
+        try assertPermittedCloudVM(botId: botId)
+        let req = try makeRequest(path: "/v1/cloud-vms/\(botId)/channels", method: "GET", auth: auth)
+        let (data, http) = try await execute(req)
+        guard (200...299).contains(http.statusCode) else {
+            throw parseHTTPError(status: http.statusCode, data: data)
+        }
+        return try JSONDecoder().decode(CloudVMChannelsResponse.self, from: data)
+    }
+
+    public func startCloudVMChannelPair(
+        auth: EignaAuthCredentials,
+        botId: String,
+        channel: String,
+        forceRefresh: Bool,
+        deviceName: String = "Eigna Bots iOS"
+    ) async throws -> ChannelState {
+        try assertPermittedCloudVM(botId: botId)
+        let normChannel = try normalizedPairingChannel(channel)
+        let body = try JSONEncoder().encode(
+            StartChannelPairRequest(forceRefresh: forceRefresh, deviceName: deviceName)
+        )
+        let req = try makeRequest(
+            path: "/v1/cloud-vms/\(botId)/channels/\(normChannel)/pair",
+            method: "POST",
+            auth: auth,
+            body: body
+        )
+        let (data, http) = try await execute(req)
+        guard (200...299).contains(http.statusCode) else {
+            throw parseHTTPError(status: http.statusCode, data: data)
+        }
+        return try JSONDecoder().decode(ChannelState.self, from: data)
+    }
+
+    public func sendCloudVMChannelAction(
+        auth: EignaAuthCredentials,
+        botId: String,
+        channel: String,
+        request: ChannelActionRequest
+    ) async throws -> ChannelState {
+        try assertPermittedCloudVM(botId: botId)
+        let normChannel = try normalizedPairingChannel(channel)
+        let body = try JSONEncoder().encode(request)
+        let req = try makeRequest(
+            path: "/v1/cloud-vms/\(botId)/channels/\(normChannel)/action",
+            method: "POST",
+            auth: auth,
+            body: body
+        )
+        let (data, http) = try await execute(req)
+        guard (200...299).contains(http.statusCode) else {
+            throw parseHTTPError(status: http.statusCode, data: data)
+        }
+        return try JSONDecoder().decode(ChannelState.self, from: data)
+    }
+
     // MARK: - Plugins 1-Click OAuth (B17/B19) & Streamable HTTP MCP
 
     public static func parsePluginOAuthCallbackURL(_ url: URL) -> ParsedPluginOAuthCallback? {

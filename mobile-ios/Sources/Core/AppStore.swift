@@ -15,6 +15,7 @@ public enum FixtureLaunchScreen: String, Sendable {
     case chat
     case vmFullscreen = "vm-fullscreen"
     case plugins
+    case channelPairing = "channel-pairing"
     case settings
     case whatsNew = "whats-new"
 }
@@ -45,7 +46,7 @@ public final class AppStore {
             supportsOAuth: true,
             supportsMultiAccount: true,
             requiresHumanApproval: false,
-            vmWebShortcut: nil
+            pairingChannel: nil
         ),
         PluginDescriptor(
             slug: "gmail",
@@ -56,7 +57,7 @@ public final class AppStore {
             supportsOAuth: true,
             supportsMultiAccount: true,
             requiresHumanApproval: false,
-            vmWebShortcut: nil
+            pairingChannel: nil
         ),
         PluginDescriptor(
             slug: "google-calendar",
@@ -67,7 +68,7 @@ public final class AppStore {
             supportsOAuth: true,
             supportsMultiAccount: true,
             requiresHumanApproval: true,
-            vmWebShortcut: nil
+            pairingChannel: nil
         ),
         PluginDescriptor(
             slug: "google-drive",
@@ -78,7 +79,7 @@ public final class AppStore {
             supportsOAuth: true,
             supportsMultiAccount: true,
             requiresHumanApproval: false,
-            vmWebShortcut: nil
+            pairingChannel: nil
         ),
         PluginDescriptor(
             slug: "google-sheets",
@@ -89,7 +90,7 @@ public final class AppStore {
             supportsOAuth: true,
             supportsMultiAccount: true,
             requiresHumanApproval: false,
-            vmWebShortcut: nil
+            pairingChannel: nil
         ),
         PluginDescriptor(
             slug: "github",
@@ -100,7 +101,7 @@ public final class AppStore {
             supportsOAuth: true,
             supportsMultiAccount: false,
             requiresHumanApproval: false,
-            vmWebShortcut: nil
+            pairingChannel: nil
         ),
         PluginDescriptor(
             slug: "slack",
@@ -111,7 +112,7 @@ public final class AppStore {
             supportsOAuth: true,
             supportsMultiAccount: false,
             requiresHumanApproval: false,
-            vmWebShortcut: nil
+            pairingChannel: nil
         ),
         PluginDescriptor(
             slug: "linear",
@@ -122,7 +123,7 @@ public final class AppStore {
             supportsOAuth: true,
             supportsMultiAccount: false,
             requiresHumanApproval: false,
-            vmWebShortcut: nil
+            pairingChannel: nil
         ),
         PluginDescriptor(
             slug: "stripe",
@@ -133,18 +134,18 @@ public final class AppStore {
             supportsOAuth: true,
             supportsMultiAccount: false,
             requiresHumanApproval: false,
-            vmWebShortcut: nil
+            pairingChannel: nil
         ),
         PluginDescriptor(
             slug: "whatsapp-business",
             name: "WhatsApp Business",
-            subtitle: "Cloud API templates and WhatsApp Web in Cloud VM",
+            subtitle: "Cloud API templates and native QR linked-device pairing",
             category: .messaging,
             icon: "message.fill",
             supportsOAuth: false,
             supportsMultiAccount: false,
             requiresHumanApproval: true,
-            vmWebShortcut: "https://web.whatsapp.com"
+            pairingChannel: "whatsapp"
         ),
         PluginDescriptor(
             slug: "telegram",
@@ -155,18 +156,18 @@ public final class AppStore {
             supportsOAuth: false,
             supportsMultiAccount: false,
             requiresHumanApproval: true,
-            vmWebShortcut: nil
+            pairingChannel: "telegram"
         ),
         PluginDescriptor(
             slug: "signal",
             name: "Signal",
-            subtitle: "Encrypted threads with mandatory approval before send",
+            subtitle: "Encrypted threads with native QR linked-device pairing",
             category: .messaging,
             icon: "lock.bubble.fill",
             supportsOAuth: false,
             supportsMultiAccount: false,
             requiresHumanApproval: true,
-            vmWebShortcut: nil
+            pairingChannel: "signal"
         ),
         PluginDescriptor(
             slug: "zernio",
@@ -177,7 +178,7 @@ public final class AppStore {
             supportsOAuth: false,
             supportsMultiAccount: false,
             requiresHumanApproval: true,
-            vmWebShortcut: nil
+            pairingChannel: nil
         ),
         PluginDescriptor(
             slug: "x",
@@ -188,7 +189,7 @@ public final class AppStore {
             supportsOAuth: false,
             supportsMultiAccount: false,
             requiresHumanApproval: true,
-            vmWebShortcut: nil
+            pairingChannel: nil
         ),
         PluginDescriptor(
             slug: "higgsfield",
@@ -199,7 +200,18 @@ public final class AppStore {
             supportsOAuth: false,
             supportsMultiAccount: false,
             requiresHumanApproval: false,
-            vmWebShortcut: nil
+            pairingChannel: nil
+        ),
+        PluginDescriptor(
+            slug: "edel-markets",
+            name: "Edel Markets",
+            subtitle: "Spot, Perps, Swaps / RFQ, calibrated forecasts, risk checks, and gated trade actions.",
+            category: .finance,
+            icon: "chart.xyaxis.line",
+            supportsOAuth: false,
+            supportsMultiAccount: false,
+            requiresHumanApproval: true,
+            pairingChannel: nil
         ),
         PluginDescriptor(
             slug: "1password",
@@ -210,7 +222,7 @@ public final class AppStore {
             supportsOAuth: false,
             supportsMultiAccount: false,
             requiresHumanApproval: false,
-            vmWebShortcut: nil
+            pairingChannel: nil
         ),
     ]
 
@@ -226,6 +238,8 @@ public final class AppStore {
     public var forgePreselectedModelId: String?
     public var showWhatsNewModal = false
     public var showVMFullscreenForBotId: String?
+    public var channelPairingBotId: String?
+    public var channelPairingSelectedChannel: String = "whatsapp"
     public var safariURL: URL?
     public var toastMessage: String?
     public var isLoading = false
@@ -256,8 +270,15 @@ public final class AppStore {
     public var cloudVMs: [String: CloudVMView] = [:]
     public var vmScreens: [String: CloudVMScreenSnapshot] = [:]
     public var vmTakeoverActive: [String: Bool] = [:]
+    public var vmInputInFlight: [String: Bool] = [:]
     public var vmTerminalLog: [String: String] = [:]
     public var vmFiles: [String: [CloudVMFileEntry]] = [:]
+
+    // Native QR Channel Pairing (`/v1/cloud-vms/{bot_id}/channels/*`)
+    public var vmChannelsByBot: [String: [ChannelState]] = [:]
+    public var channelPairingLoading = false
+    public var channelPairingBusy = false
+    public var channelPairingError: String?
 
     // 24/7 Cloud Routines (B19)
     public var routines: [BotRoutine] = []
@@ -699,14 +720,14 @@ public final class AppStore {
     }
 
     public func sendVMTap(botId: String, point: CloudVMPoint) async {
-        guard vmTakeoverActive[botId] == true else {
-            showToast("Tap Take over first to interact with the Cloud VM screen.")
-            return
-        }
+        // Auto-enable interactive takeover on the very first tap for zero-friction control.
+        vmTakeoverActive[botId] = true
         guard activeFixtureScreen == nil else {
             showToast("Sent click at (\(point.x), \(point.y))")
             return
         }
+        vmInputInFlight[botId] = true
+        defer { vmInputInFlight[botId] = false }
         do {
             let snap = try await api.sendCloudVMInput(
                 auth: authCredentials,
@@ -717,6 +738,150 @@ public final class AppStore {
         } catch {
             showToast(error.localizedDescription)
         }
+    }
+
+    // MARK: - Native QR Channel Pairing (`/v1/cloud-vms/{bot_id}/channels/*`)
+
+    public func defaultChannelPairingBotId() -> String {
+        if let selected = selectedBotId,
+           bots.first(where: { $0.id == selected })?.runtimeMode == .cloud {
+            return selected
+        }
+        return bots.first(where: { $0.runtimeMode == .cloud && !$0.isOrchestrator })?.id
+            ?? bots.first(where: { $0.runtimeMode == .cloud })?.id
+            ?? selectedBotId
+            ?? "cw-general"
+    }
+
+    public func openChannelPairing(botId: String? = nil, channel: String = "whatsapp") {
+        let target = botId ?? defaultChannelPairingBotId()
+        let norm = channel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        channelPairingSelectedChannel = (norm == "signal" || norm == "telegram") ? norm : "whatsapp"
+        channelPairingError = nil
+        channelPairingBotId = target
+        Task { await refreshChannels(botId: target) }
+    }
+
+    public func refreshChannels(botId: String) async {
+        guard activeFixtureScreen == nil else { return }
+        channelPairingLoading = true
+        defer { channelPairingLoading = false }
+        do {
+            let resp = try await api.fetchCloudVMChannels(auth: authCredentials, botId: botId)
+            vmChannelsByBot[botId] = resp.channels
+            channelPairingError = nil
+        } catch {
+            channelPairingError = error.localizedDescription
+        }
+    }
+
+    public func startChannelPair(botId: String, channel: String, forceRefresh: Bool = true) async {
+        let norm = channel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if activeFixtureScreen != nil {
+            let demoQR = norm == "signal"
+                ? "sgnl://linkdevice?uuid=eigna-ios-demo-0190&pub_key=demoKey9f4a8b"
+                : "2@EignaV0190iOSQRLinkToken9f4a8b2c7d1e6f3a0b5c8d2e,ios-demo,2"
+            let cur = vmChannelsByBot[botId]?.first(where: { $0.channel == norm })
+            let updated = ChannelState(
+                channel: norm,
+                status: "awaiting_scan",
+                qr: demoQR,
+                qrVersion: (cur?.qrVersion ?? 0) + 1,
+                linkedIdentity: nil,
+                dmPolicy: cur?.dmPolicy ?? "pairing",
+                allowFrom: cur?.allowFrom ?? [],
+                pairingRequests: cur?.pairingRequests ?? [],
+                lastError: nil,
+                updatedAt: "2026-12-09T02:32:00Z"
+            )
+            upsertChannelState(botId: botId, state: updated)
+            showToast("Generated fresh QR code")
+            return
+        }
+        channelPairingBusy = true
+        channelPairingError = nil
+        defer { channelPairingBusy = false }
+        do {
+            let updated = try await api.startCloudVMChannelPair(
+                auth: authCredentials,
+                botId: botId,
+                channel: norm,
+                forceRefresh: forceRefresh,
+                deviceName: "Eigna Bots iOS"
+            )
+            upsertChannelState(botId: botId, state: updated)
+        } catch {
+            channelPairingError = error.localizedDescription
+        }
+    }
+
+    public func sendChannelAction(botId: String, channel: String, request: ChannelActionRequest) async {
+        let norm = channel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if activeFixtureScreen != nil {
+            if let cur = vmChannelsByBot[botId]?.first(where: { $0.channel == norm }) {
+                var nextAllow = request.allowFrom ?? cur.allowFrom
+                var nextReqs = cur.pairingRequests
+                var nextStatus = cur.status
+                var nextIdentity = cur.linkedIdentity
+                var nextQR = cur.qr
+                let nextPolicy = request.dmPolicy ?? cur.dmPolicy
+                switch request.action {
+                case "approve":
+                    if let code = request.code, let req = nextReqs.first(where: { $0.code == code }) {
+                        if !nextAllow.contains(req.senderId) { nextAllow.append(req.senderId) }
+                        nextReqs.removeAll { $0.code == code }
+                    }
+                case "dismiss":
+                    if let code = request.code { nextReqs.removeAll { $0.code == code } }
+                case "logout":
+                    nextStatus = "disconnected"
+                    nextIdentity = nil
+                    nextQR = nil
+                default:
+                    break
+                }
+                upsertChannelState(
+                    botId: botId,
+                    state: ChannelState(
+                        channel: norm,
+                        status: nextStatus,
+                        qr: nextQR,
+                        qrVersion: cur.qrVersion,
+                        linkedIdentity: nextIdentity,
+                        dmPolicy: nextPolicy,
+                        allowFrom: nextAllow,
+                        pairingRequests: nextReqs,
+                        lastError: nil,
+                        updatedAt: "2026-12-09T02:33:00Z"
+                    )
+                )
+            }
+            return
+        }
+        channelPairingBusy = true
+        channelPairingError = nil
+        defer { channelPairingBusy = false }
+        do {
+            let updated = try await api.sendCloudVMChannelAction(
+                auth: authCredentials,
+                botId: botId,
+                channel: norm,
+                request: request
+            )
+            upsertChannelState(botId: botId, state: updated)
+        } catch {
+            channelPairingError = error.localizedDescription
+        }
+    }
+
+    private func upsertChannelState(botId: String, state: ChannelState) {
+        var list = vmChannelsByBot[botId] ?? []
+        if let idx = list.firstIndex(where: { $0.channel.lowercased() == state.channel.lowercased() }) {
+            list[idx] = state
+        } else {
+            list.append(state)
+        }
+        vmChannelsByBot[botId] = list
     }
 
     public func sendVMKey(botId: String, key: String) async {
@@ -1382,6 +1547,7 @@ I also prepared a WhatsApp launch update for the partner channel and placed it i
             ConnectedPluginAccount(providerSlug: "gmail", label: "Founder", email: "founder@eigna.ai", connectedAt: "Connected"),
             ConnectedPluginAccount(providerSlug: "github", label: "EignaLabs", email: "alexrivera", connectedAt: "Connected"),
             ConnectedPluginAccount(providerSlug: "stripe", label: "Eigna Billing", email: "billing@eigna.ai", connectedAt: "Connected"),
+            ConnectedPluginAccount(providerSlug: "edel-markets", label: "MainNet", email: "mcp.edel-api.xyz", connectedAt: "Connected"),
         ]
 
         self.mcpServers = [
@@ -1396,8 +1562,8 @@ I also prepared a WhatsApp launch update for the partner channel and placed it i
                 status: "2 tools ready"
             ),
             CustomMCPServer(
-                name: "Edel Markets MCP",
-                endpointUrl: "http://127.0.0.1:8765/mcp",
+                name: "Edel Markets",
+                endpointUrl: "https://mcp.edel-api.xyz/mcp",
                 enabled: true,
                 tools: [
                     MCPToolDescriptor(name: "markets_forecast", description: "Run regime forecast"),
@@ -1442,6 +1608,58 @@ I also prepared a WhatsApp launch update for the partner channel and placed it i
             ),
         ]
 
+        self.vmChannelsByBot["bot-ops-lead"] = [
+            ChannelState(
+                channel: "whatsapp",
+                status: "awaiting_scan",
+                qr: "2@EignaV0190NativeQRPairingPayload9f4a8b2c7d1e6f3a0b5c8d2e,ios-fixture,2",
+                qrVersion: 2,
+                linkedIdentity: nil,
+                dmPolicy: "pairing",
+                allowFrom: ["+34 600 112 233", "+41 78 555 0190"],
+                pairingRequests: [
+                    ChannelPairingRequest(
+                        code: "K7M4P2",
+                        senderId: "+34 612 001 442",
+                        senderLabel: "Elena Navarro",
+                        requestedAt: "2026-12-09T02:30:00Z"
+                    ),
+                    ChannelPairingRequest(
+                        code: "R9T2W8",
+                        senderId: "+41 79 310 8821",
+                        senderLabel: "Marco Silva",
+                        requestedAt: "2026-12-09T02:31:15Z"
+                    ),
+                ],
+                lastError: nil,
+                updatedAt: "2026-12-09T02:31:30Z"
+            ),
+            ChannelState(
+                channel: "signal",
+                status: "connected",
+                qr: nil,
+                qrVersion: 1,
+                linkedIdentity: "+41 79 555 0142",
+                dmPolicy: "pairing",
+                allowFrom: ["+41 79 555 0142"],
+                pairingRequests: [],
+                lastError: nil,
+                updatedAt: "2026-12-09T02:28:00Z"
+            ),
+            ChannelState(
+                channel: "telegram",
+                status: "connected",
+                qr: nil,
+                qrVersion: 0,
+                linkedIdentity: "@eigna_ops_bot",
+                dmPolicy: "allowlist",
+                allowFrom: ["@alex_ops"],
+                pairingRequests: [],
+                lastError: nil,
+                updatedAt: "2026-12-09T02:25:00Z"
+            ),
+        ]
+
         switch screen {
         case .login:
             break
@@ -1451,9 +1669,14 @@ I also prepared a WhatsApp launch update for the partner channel and placed it i
         case .vmFullscreen:
             self.selectedTab = .chats
             self.selectedBotId = "bot-ops-lead"
+            self.vmTakeoverActive["bot-ops-lead"] = true
             self.showVMFullscreenForBotId = "bot-ops-lead"
         case .plugins:
             self.selectedTab = .plugins
+        case .channelPairing:
+            self.selectedTab = .plugins
+            self.channelPairingSelectedChannel = "whatsapp"
+            self.channelPairingBotId = "bot-ops-lead"
         case .settings:
             self.selectedTab = .settings
         case .whatsNew:

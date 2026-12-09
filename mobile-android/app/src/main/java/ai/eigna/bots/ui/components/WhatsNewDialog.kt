@@ -40,7 +40,7 @@ import ai.eigna.bots.ui.theme.LocalEignaColors
 
 /**
  * Compact Minor/Major Feature Update Spotlight modal.
- * Displays the crisp 16:9 v0.18.0 hero visual, headline, highlights, and dismiss CTA.
+ * Displays the crisp 16:9 hero visual, headline, highlights, and dismiss CTA.
  * Never shown on patch hotfixes and never rendered behind the mandatory sign-in gate.
  */
 @Composable
@@ -50,6 +50,11 @@ fun WhatsNewDialog(
     onOpenChangelog: () -> Unit,
 ) {
     val colors = LocalEignaColors.current
+    val heroRes = if (spotlight.version == "0.19.0") {
+        R.drawable.whats_new_v0190_hero
+    } else {
+        R.drawable.whats_new_v0180_hero
+    }
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -69,7 +74,7 @@ fun WhatsNewDialog(
             ) {
                 Box(modifier = Modifier.fillMaxWidth()) {
                     Image(
-                        painter = painterResource(id = R.drawable.whats_new_v0180_hero),
+                        painter = painterResource(id = heroRes),
                         contentDescription = spotlight.headline,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier

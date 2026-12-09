@@ -108,7 +108,7 @@ public struct SettingsView: View {
                                 store.showWhatsNewModal = true
                             } label: {
                                 HStack {
-                                    Label("What's New in v0.18.0", systemImage: "sparkles")
+                                    Label("What's New in v\(WhatsNewStore.currentAppVersion)", systemImage: "sparkles")
                                         .font(.subheadline.weight(.medium))
                                         .foregroundStyle(palette.ink.swiftUIColor)
                                     Spacer()

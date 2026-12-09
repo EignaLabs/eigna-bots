@@ -695,6 +695,132 @@ public struct CloudVMFilesResult: Codable, Equatable, Sendable {
     public let entries: [CloudVMFileEntry]
 }
 
+// MARK: - Native QR Channel Pairing (`/v1/cloud-vms/{bot_id}/channels/*`)
+
+public struct ChannelPairingRequest: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { "\(code)-\(senderId)" }
+    public let code: String
+    public let senderId: String
+    public let senderLabel: String
+    public let requestedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case code
+        case senderId = "sender_id"
+        case senderLabel = "sender_label"
+        case requestedAt = "requested_at"
+    }
+
+    public init(code: String, senderId: String, senderLabel: String, requestedAt: String = "") {
+        self.code = code
+        self.senderId = senderId
+        self.senderLabel = senderLabel
+        self.requestedAt = requestedAt
+    }
+}
+
+public struct ChannelState: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { channel }
+    public let channel: String
+    public let status: String
+    public let qr: String?
+    public let qrVersion: Int
+    public let linkedIdentity: String?
+    public let dmPolicy: String
+    public let allowFrom: [String]
+    public let pairingRequests: [ChannelPairingRequest]
+    public let lastError: String?
+    public let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case channel
+        case status
+        case qr
+        case qrVersion = "qr_version"
+        case linkedIdentity = "linked_identity"
+        case dmPolicy = "dm_policy"
+        case allowFrom = "allow_from"
+        case pairingRequests = "pairing_requests"
+        case lastError = "last_error"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        channel: String,
+        status: String = "disconnected",
+        qr: String? = nil,
+        qrVersion: Int = 0,
+        linkedIdentity: String? = nil,
+        dmPolicy: String = "pairing",
+        allowFrom: [String] = [],
+        pairingRequests: [ChannelPairingRequest] = [],
+        lastError: String? = nil,
+        updatedAt: String = ""
+    ) {
+        self.channel = channel
+        self.status = status
+        self.qr = qr
+        self.qrVersion = qrVersion
+        self.linkedIdentity = linkedIdentity
+        self.dmPolicy = dmPolicy
+        self.allowFrom = allowFrom
+        self.pairingRequests = pairingRequests
+        self.lastError = lastError
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct CloudVMChannelsResponse: Codable, Equatable, Sendable {
+    public let botId: String
+    public let channels: [ChannelState]
+
+    enum CodingKeys: String, CodingKey {
+        case botId = "bot_id"
+        case channels
+    }
+}
+
+public struct StartChannelPairRequest: Codable, Equatable, Sendable {
+    public let forceRefresh: Bool
+    public let deviceName: String
+
+    enum CodingKeys: String, CodingKey {
+        case forceRefresh = "force_refresh"
+        case deviceName = "device_name"
+    }
+
+    public init(forceRefresh: Bool, deviceName: String) {
+        self.forceRefresh = forceRefresh
+        self.deviceName = deviceName
+    }
+}
+
+public struct ChannelActionRequest: Codable, Equatable, Sendable {
+    public let action: String
+    public let code: String?
+    public let dmPolicy: String?
+    public let allowFrom: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case action
+        case code
+        case dmPolicy = "dm_policy"
+        case allowFrom = "allow_from"
+    }
+
+    public init(
+        action: String,
+        code: String? = nil,
+        dmPolicy: String? = nil,
+        allowFrom: [String]? = nil
+    ) {
+        self.action = action
+        self.code = code
+        self.dmPolicy = dmPolicy
+        self.allowFrom = allowFrom
+    }
+}
+
 // MARK: - Plugins, OAuth (B17/B19) & MCP
 
 public struct PluginOAuthProviderInfo: Codable, Equatable, Identifiable, Sendable {
@@ -773,6 +899,7 @@ public enum PluginCategory: String, Codable, CaseIterable, Sendable, Identifiabl
     case oauth = "1-Click OAuth"
     case messaging = "Messaging"
     case social = "Social & Creative"
+    case finance = "Finance & Trading"
     case secrets = "Secrets"
 
     public var id: String { rawValue }
@@ -810,7 +937,7 @@ public struct PluginDescriptor: Identifiable, Equatable, Sendable {
     public let supportsOAuth: Bool
     public let supportsMultiAccount: Bool
     public let requiresHumanApproval: Bool
-    public let vmWebShortcut: String?
+    public let pairingChannel: String?
 }
 
 public struct MCPToolDescriptor: Codable, Equatable, Identifiable, Sendable {
@@ -874,10 +1001,10 @@ public struct MCPPreset: Identifiable, Equatable, Sendable {
             icon: "building.2"
         ),
         MCPPreset(
-            id: "edel-markets-mcp",
-            name: "Edel Markets MCP",
-            subtitle: "Finance forecasts, risk regimes, and gated orders",
-            endpointUrl: "http://127.0.0.1:8765/mcp",
+            id: "edel-markets",
+            name: "Edel Markets",
+            subtitle: "Spot, Perps, Swaps / RFQ, calibrated forecasts, risk checks, and gated trade actions.",
+            endpointUrl: "https://mcp.edel-api.xyz/mcp",
             icon: "chart.xyaxis.line"
         ),
         MCPPreset(

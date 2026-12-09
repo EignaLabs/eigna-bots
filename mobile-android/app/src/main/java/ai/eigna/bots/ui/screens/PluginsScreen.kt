@@ -66,6 +66,7 @@ fun PluginsScreen(
     val oauthPlugins = state.plugins.filter { it.section == PluginSection.OAUTH_WORKSPACE.name }
     val messagingPlugins = state.plugins.filter { it.section == PluginSection.MESSAGING.name }
     val socialPlugins = state.plugins.filter { it.section == PluginSection.SOCIAL_CREATIVE.name }
+    val financePlugins = state.plugins.filter { it.section == PluginSection.FINANCE_TRADING.name }
     val secretPlugins = state.plugins.filter { it.section == PluginSection.SECRETS.name }
     val connectedCount = state.plugins.count { it.connected } + state.customMcps.count { it.connected }
 
@@ -77,13 +78,29 @@ fun PluginsScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Plugins", style = MaterialTheme.typography.headlineMedium, color = colors.ink)
-                Text(
-                    text = "${state.plugins.size} built-in · $connectedCount connected · 1-click OAuth & Streamable HTTP MCP",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.muted,
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text("Plugins", style = MaterialTheme.typography.headlineMedium, color = colors.ink)
+                    Text(
+                        text = "${state.plugins.size} built-in · $connectedCount connected · 1-click OAuth & QR Channels",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.muted,
+                    )
+                }
+                OutlinedButton(
+                    onClick = { viewModel.openChannelPairing(channel = "whatsapp") },
+                    shape = RoundedCornerShape(999.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text("Channels (QR)", style = MaterialTheme.typography.labelSmall)
+                }
             }
         }
 
@@ -97,11 +114,11 @@ fun PluginsScreen(
                 onOneClickOAuth = { viewModel.startPluginOneClickOAuth(context, plugin.slug) },
                 onManualConnect = { manualPlugin = plugin },
                 onDisconnect = { viewModel.disconnectPlugin(plugin.slug) },
-                onOpenVmShortcut = null,
+                onOpenChannelPairing = null,
             )
         }
 
-        // Section 2: Messaging Suite (WhatsApp, Telegram, Signal with Needs you badge)
+        // Section 2: Messaging Suite (WhatsApp, Telegram, Signal with native QR pairing + Needs you)
         item {
             Text(
                 text = "MESSAGING SUITE",
@@ -116,13 +133,8 @@ fun PluginsScreen(
                 onOneClickOAuth = { manualPlugin = plugin },
                 onManualConnect = { manualPlugin = plugin },
                 onDisconnect = { viewModel.disconnectPlugin(plugin.slug) },
-                onOpenVmShortcut = if (plugin.supportsVmWebShortcut) {
-                    {
-                        viewModel.openWhatsAppWebInVm()
-                        onNavigateToVmChat()
-                    }
-                } else {
-                    null
+                onOpenChannelPairing = plugin.pairingChannel?.let { ch ->
+                    { viewModel.openChannelPairing(channel = ch) }
                 },
             )
         }
@@ -145,11 +157,32 @@ fun PluginsScreen(
                 },
                 onManualConnect = { manualPlugin = plugin },
                 onDisconnect = { viewModel.disconnectPlugin(plugin.slug) },
-                onOpenVmShortcut = null,
+                onOpenChannelPairing = null,
             )
         }
 
-        // Section 4: 1Password (op:// metadata-only discovery)
+        // Section 4: Finance & Trading (Edel Markets)
+        if (financePlugins.isNotEmpty()) {
+            item {
+                Text(
+                    text = "FINANCE & TRADING",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.muted,
+                    modifier = Modifier.padding(top = 6.dp),
+                )
+            }
+            items(financePlugins, key = { it.slug }) { plugin ->
+                PluginCard(
+                    plugin = plugin,
+                    onOneClickOAuth = { manualPlugin = plugin },
+                    onManualConnect = { manualPlugin = plugin },
+                    onDisconnect = { viewModel.disconnectPlugin(plugin.slug) },
+                    onOpenChannelPairing = null,
+                )
+            }
+        }
+
+        // Section 5: 1Password (op:// metadata-only discovery)
         item {
             Text(
                 text = "1PASSWORD (OP:// METADATA-ONLY)",
@@ -343,7 +376,7 @@ private fun PluginCard(
     onOneClickOAuth: () -> Unit,
     onManualConnect: () -> Unit,
     onDisconnect: () -> Unit,
-    onOpenVmShortcut: (() -> Unit)?,
+    onOpenChannelPairing: (() -> Unit)?,
 ) {
     val colors = LocalEignaColors.current
     Column(
@@ -393,6 +426,19 @@ private fun PluginCard(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (onOpenChannelPairing != null) {
+                Button(
+                    onClick = onOpenChannelPairing,
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.accentInk),
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        if (plugin.pairingChannel == "telegram") "Configure Pairing" else "Link via QR",
+                        style = MaterialTheme.typography.labelMedium,
+                    )
+                }
+            }
             if (plugin.supportsOneClickOAuth) {
                 Button(
                     onClick = onOneClickOAuth,
@@ -411,16 +457,14 @@ private fun PluginCard(
                 shape = RoundedCornerShape(10.dp),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
             ) {
-                Text(if (plugin.supportsOneClickOAuth) "Manual" else "Configure", style = MaterialTheme.typography.labelSmall)
-            }
-            if (onOpenVmShortcut != null) {
-                OutlinedButton(
-                    onClick = onOpenVmShortcut,
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                ) {
-                    Text("Open VM Web", style = MaterialTheme.typography.labelSmall)
-                }
+                Text(
+                    when {
+                        plugin.supportsOneClickOAuth -> "Manual"
+                        plugin.pairingChannel != null -> "API Token"
+                        else -> "Configure"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                )
             }
             if (plugin.connected) {
                 TextButton(onClick = onDisconnect) {

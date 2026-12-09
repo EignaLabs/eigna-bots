@@ -24,13 +24,15 @@ use crate::chat_selection::{
 };
 use crate::cloud_vms::{
     clear_cloud_vm_files, decode_screen_base64_to_render_image, delete_cloud_vm_if_exists,
-    exec_cloud_vm, fetch_cloud_vm_screen, format_cloud_vm_exec_output, generate_bot_avatar,
-    is_forbidden_cloud_vm_model, list_cloud_vm_files, list_cloud_vms, normalize_browser_url,
-    pause_cloud_vm, provision_cloud_vm, run_cloud_vm_terminal, send_cloud_vm_input,
-    sync_cloud_vm_vault, valid_cloud_bot_id, wake_cloud_vm, CloudGatewayAuth, CloudVmError,
-    CloudVmFileEntry, CloudVmInputPayload, CloudVmRemotePowerState, CloudVmScreenResponse,
-    CreateCloudVmPayload, CYBERSECURITY_CLOUD_BLOCKED_MSG, DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS,
-    DEFAULT_CLOUD_VM_TEST_CMD,
+    exec_cloud_vm, fetch_cloud_vm_channels, fetch_cloud_vm_screen, format_cloud_vm_exec_output,
+    generate_bot_avatar, is_forbidden_cloud_vm_model, list_cloud_vm_files, list_cloud_vms,
+    normalize_browser_url, pause_cloud_vm, provision_cloud_vm, render_qr_to_image,
+    run_cloud_vm_terminal, send_cloud_vm_channel_action, send_cloud_vm_input,
+    should_apply_screen_frame, start_cloud_vm_channel_pair, sync_cloud_vm_vault,
+    valid_cloud_bot_id, wake_cloud_vm, ChannelActionPayload, ChannelPairingRequest, ChannelState,
+    CloudGatewayAuth, CloudVmError, CloudVmFileEntry, CloudVmInputPayload, CloudVmRemotePowerState,
+    CloudVmScreenResponse, CreateCloudVmPayload, StartChannelPairPayload,
+    CYBERSECURITY_CLOUD_BLOCKED_MSG, DEFAULT_CLOUD_VM_EXEC_TIMEOUT_SECS, DEFAULT_CLOUD_VM_TEST_CMD,
 };
 use crate::cross_harness_learning::{
     append_observation_jsonl, capture_external_harness_turn, clear_observations_jsonl,
@@ -60,14 +62,15 @@ use crate::handoff_callback::{
 use crate::harness_icons::{render_harness_avatar_badge, render_harness_logo_tile};
 use crate::local_detect::detect_all_local_engines;
 use crate::local_sessions::scan_local_sessions;
+use crate::mcp_client::DEFAULT_MARKETS_MCP_URL;
 use crate::permissions::open_target;
 #[cfg(target_os = "macos")]
 use crate::permissions::{prompt_accessibility_access, PermissionKind, PermissionStatus};
 use crate::plugin_oauth_client::{run_one_click_plugin_oauth_flow_with_account, PluginOAuthError};
 use crate::plugin_runtime::{
-    discover_custom_mcp_plugin, now_epoch_secs, run_gmail_oauth_pkce_flow,
-    test_connected_plugin_with_gateway, verify_api_token_plugin, PluginApiEndpoints,
-    PluginToolRuntimeSnapshot,
+    discover_custom_mcp_plugin, now_epoch_secs, parse_edel_markets_config,
+    run_gmail_oauth_pkce_flow, test_connected_plugin_with_gateway, verify_api_token_plugin,
+    PluginApiEndpoints, PluginToolRuntimeSnapshot,
 };
 use crate::plugins::{
     builtin_plugin_auth_kind, builtin_plugin_spec, custom_mcp_preset_by_id, oauth_provider_display,
@@ -192,6 +195,11 @@ pub struct CloudVmLiveScreenState {
     pub has_terminal: bool,
     pub loading: bool,
     pub last_error: Option<String>,
+    pub screen_seq: u64,
+    pub last_applied_seq: u64,
+    pub input_in_flight: u32,
+    pub in_flight_label: Option<String>,
+    pub click_indicator: Option<(f32, f32, bool, std::time::Instant)>,
 }
 
 /// Ephemeral remote directory listing for a Bot's isolated Cloud microVM `Files` tab.
@@ -245,6 +253,7 @@ pub struct EignaBotsShell {
     pub vm_modal_screen_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     pub vm_screens: HashMap<String, CloudVmLiveScreenState>,
     pub vm_files: HashMap<String, CloudVmLiveFilesState>,
+    pub channel_qr_cache: HashMap<String, Arc<RenderImage>>,
     // Per-user Vault secret inputs (always masked by default)
     pub vault_new_key_input: Entity<TextInput>,
     pub vault_new_value_input: Entity<TextInput>,
@@ -281,6 +290,7 @@ pub struct EignaBotsShell {
     update_download_run_id: u64,
     revealed_secret_run_id: u64,
     vm_screen_poll_run_id: u64,
+    channel_pairing_poll_run_id: u64,
     warming_poll_run_id: u64,
     live_bot_sync_loop_started: bool,
     plugin_connect_cancel: Option<Arc<AtomicBool>>,
@@ -559,7 +569,7 @@ impl EignaBotsShell {
         let settings_markets_mcp_input = cx.new(|cx| {
             TextInput::new(
                 "settings-markets-mcp-input",
-                "http://127.0.0.1:8765/mcp",
+                DEFAULT_MARKETS_MCP_URL,
                 cx,
             )
             .with_initial(initial_markets_mcp)
@@ -996,6 +1006,7 @@ impl EignaBotsShell {
             vm_modal_screen_bounds: Rc::new(RefCell::new(None)),
             vm_screens: HashMap::new(),
             vm_files: HashMap::new(),
+            channel_qr_cache: HashMap::new(),
             vault_new_key_input,
             vault_new_value_input,
             vault_row_inputs,
@@ -1024,6 +1035,7 @@ impl EignaBotsShell {
             update_download_run_id: 0,
             revealed_secret_run_id: 0,
             vm_screen_poll_run_id: 0,
+            channel_pairing_poll_run_id: 0,
             warming_poll_run_id: 0,
             live_bot_sync_loop_started: false,
             plugin_connect_cancel: None,
@@ -1161,6 +1173,7 @@ impl EignaBotsShell {
 
         let mut vm_screens: HashMap<String, CloudVmLiveScreenState> = HashMap::new();
         let mut vm_files: HashMap<String, CloudVmLiveFilesState> = HashMap::new();
+        let mut channel_qr_cache: HashMap<String, Arc<RenderImage>> = HashMap::new();
         let mut plan_badge_hovers: HashMap<String, PlanBadgeHoverState> = HashMap::new();
         let mut chat_selection = ChatSelectionState::default();
 
@@ -1220,6 +1233,7 @@ impl EignaBotsShell {
                 has_terminal: true,
                 loading: false,
                 last_error: None,
+                ..Default::default()
             },
         );
         vm_files.insert(
@@ -1542,8 +1556,8 @@ impl EignaBotsShell {
                 .set_user_vault_secret("GITHUB_TOKEN", "ghp_fixture_masked_87654321".into())
                 .ok();
             state.vault_sync_status = Some("Encrypted in PQ Vault · Synced to Cloud VMs".into());
-        } else if scenario == "theming-brand" {
-            let edel = BrandThemePalette {
+        } else if scenario == "theming-brand" || scenario == "theming-helvetia" {
+            let brand = BrandThemePalette {
                 primary: "#041914".into(),
                 accent: "#a8fad1".into(),
                 bg: "#ffffff".into(),
@@ -1553,8 +1567,8 @@ impl EignaBotsShell {
                 acc.org_name = "Helvetia Lab".into();
                 acc.org_slug = "helvetia".into();
             }
-            state.org_brand_theme = Some(edel.clone());
-            state.theming_draft = edel;
+            state.org_brand_theme = Some(brand.clone());
+            state.theming_draft = brand;
             state.use_org_brand_theme = true;
             state.route = Route::Settings;
             state.settings_tab = SettingsTab::Theming;
@@ -1564,6 +1578,7 @@ impl EignaBotsShell {
         } else if scenario == "whats-new-modal"
             || scenario == "v0170-whats-new"
             || scenario == "v0180-spotlight-modal"
+            || scenario == "v0190-spotlight-modal"
         {
             state.route = Route::Chat;
             state.right_panel_open = false;
@@ -1571,6 +1586,97 @@ impl EignaBotsShell {
             state.last_seen_feature_modal_version = None;
             state.whats_new_modal_open = true;
             state.changelog_modal_open = false;
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+        } else if scenario == "channel-pairing-modal" || scenario == "v0190-channel-pairing" {
+            let demo_qr = "2@EignaV0190NativeQRPairingPayload9f4a8b2c7d1e6f3a0b5c8d2e,eigna-demo-device,1";
+            if let Ok(qr_img) = render_qr_to_image(demo_qr, 8) {
+                channel_qr_cache.insert(demo_qr.to_string(), qr_img);
+            }
+            state.route = Route::Settings;
+            state.settings_tab = SettingsTab::Plugins;
+            state.right_panel_open = false;
+            state.status_banner = None;
+            state.last_seen_feature_modal_version = Some(env!("CARGO_PKG_VERSION").into());
+            state.whats_new_modal_open = false;
+            state.channel_pairing_modal_bot_id = Some("cw-cloud-fixture".into());
+            state.channel_pairing_selected_channel = "whatsapp".into();
+            state.channel_pairing_states.insert(
+                "cw-cloud-fixture".into(),
+                vec![
+                    ChannelState {
+                        channel: "whatsapp".into(),
+                        status: "awaiting_scan".into(),
+                        qr: Some(demo_qr.into()),
+                        qr_version: 2,
+                        linked_identity: None,
+                        dm_policy: "pairing".into(),
+                        allow_from: vec!["+34 600 112 233".into(), "+41 78 555 0190".into()],
+                        pairing_requests: vec![
+                            ChannelPairingRequest {
+                                code: "K7M4P2".into(),
+                                sender_id: "+34 612 001 442".into(),
+                                sender_label: "Elena Navarro".into(),
+                                requested_at: "2026-12-09T02:30:00Z".into(),
+                            },
+                            ChannelPairingRequest {
+                                code: "R9T2W8".into(),
+                                sender_id: "+41 79 310 8821".into(),
+                                sender_label: "Marco Silva".into(),
+                                requested_at: "2026-12-09T02:31:15Z".into(),
+                            },
+                        ],
+                        last_error: None,
+                        updated_at: "2026-12-09T02:31:30Z".into(),
+                    },
+                    ChannelState {
+                        channel: "signal".into(),
+                        status: "connected".into(),
+                        qr: None,
+                        qr_version: 1,
+                        linked_identity: Some("+41 79 555 0142".into()),
+                        dm_policy: "pairing".into(),
+                        allow_from: vec!["+41 79 555 0142".into()],
+                        pairing_requests: Vec::new(),
+                        last_error: None,
+                        updated_at: "2026-12-09T02:28:00Z".into(),
+                    },
+                    ChannelState {
+                        channel: "telegram".into(),
+                        status: "connected".into(),
+                        qr: None,
+                        qr_version: 0,
+                        linked_identity: Some("@eigna_ops_bot".into()),
+                        dm_policy: "allowlist".into(),
+                        allow_from: vec!["@alex_ops".into()],
+                        pairing_requests: Vec::new(),
+                        last_error: None,
+                        updated_at: "2026-12-09T02:25:00Z".into(),
+                    },
+                ],
+            );
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+        } else if scenario == "v0190-plugins-catalog" || scenario == "v0190-plugins-finance" {
+            state.route = Route::Settings;
+            state.settings_tab = SettingsTab::Plugins;
+            state.right_panel_open = false;
+            state.status_banner = None;
+            state.last_seen_feature_modal_version = Some(env!("CARGO_PKG_VERSION").into());
+            state.whats_new_modal_open = false;
+            if scenario == "v0190-plugins-finance" {
+                state.plugin_directory.query = "finance".into();
+            } else {
+                state.plugin_directory.query.clear();
+            }
+            fixture_secrets.set_plugin_secret(
+                "edel-markets",
+                PluginSecretRecord {
+                    api_token: Some("op://vault/edel/mainnet_key".into()),
+                    account_label: Some("Edel Markets MainNet (8 tools)".into()),
+                    auth_source: Some("onepassword_ref".into()),
+                    ..Default::default()
+                },
+            );
+            state.set_directory_plugin_enabled("edel-markets", true);
             fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
         } else if scenario == "v0180-plugins-workspace-comms-mcp" {
             state.route = Route::Settings;
@@ -2648,6 +2754,7 @@ impl EignaBotsShell {
             vm_modal_screen_bounds: Rc::new(RefCell::new(None)),
             vm_screens,
             vm_files,
+            channel_qr_cache,
             vault_new_key_input: cx.new(|cx| {
                 TextInput::new("fx-vault-new-key", "STRIPE_API_KEY", cx)
                     .compact(true)
@@ -2729,6 +2836,7 @@ impl EignaBotsShell {
             update_download_run_id: 0,
             revealed_secret_run_id: 0,
             vm_screen_poll_run_id: 0,
+            channel_pairing_poll_run_id: 0,
             warming_poll_run_id: 0,
             live_bot_sync_loop_started: false,
             plugin_connect_cancel: None,
@@ -2901,6 +3009,7 @@ impl EignaBotsShell {
             .trim()
             .to_string();
         if !raw.is_empty() {
+            self.state.markets_mcp_url_customized = raw != DEFAULT_MARKETS_MCP_URL;
             self.state.markets_mcp_url = raw;
             self.persist_state();
         }
@@ -2925,7 +3034,7 @@ impl EignaBotsShell {
                     Err(err) => {
                         shell.state.markets_mcp_status = Some("Offline".into());
                         shell.state.status_banner =
-                            Some(format!("Edel Markets MCP offline at {endpoint}: {err}"));
+                            Some(format!("Edel Markets offline at {endpoint}: {err}"));
                     }
                 }
                 cx.notify();
@@ -5407,6 +5516,8 @@ impl EignaBotsShell {
         resp: CloudVmScreenResponse,
         decoded: Option<Arc<RenderImage>>,
         sync_url_input: bool,
+        req_seq: u64,
+        is_input_response: bool,
         cx: &mut Context<Self>,
     ) {
         if let Some(vm) = resp.vm {
@@ -5414,6 +5525,18 @@ impl EignaBotsShell {
         }
         let next_url = resp.url.clone();
         let entry = self.vm_screens.entry(bot_id.to_string()).or_default();
+        if !should_apply_screen_frame(
+            entry.screen_seq,
+            entry.last_applied_seq,
+            entry.input_in_flight,
+            req_seq,
+            is_input_response,
+        ) {
+            entry.loading = false;
+            cx.notify();
+            return;
+        }
+        entry.last_applied_seq = req_seq.max(entry.last_applied_seq);
         if let Some(frame) = decoded {
             entry.frame = Some(frame);
         }
@@ -5448,6 +5571,38 @@ impl EignaBotsShell {
         cx.notify();
     }
 
+    pub fn record_vm_click_indicator(
+        &mut self,
+        bot_id: String,
+        local_x: f32,
+        local_y: f32,
+        is_modal: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let now = std::time::Instant::now();
+        let entry = self.vm_screens.entry(bot_id.clone()).or_default();
+        entry.click_indicator = Some((local_x, local_y, is_modal, now));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(450))
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Some(entry) = shell.vm_screens.get_mut(&bot_id) {
+                    if entry
+                        .click_indicator
+                        .is_some_and(|(_, _, _, ts)| ts == now)
+                    {
+                        entry.click_indicator = None;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn trigger_fetch_cloud_vm_screen(
         &mut self,
         bot_id: String,
@@ -5460,9 +5615,10 @@ impl EignaBotsShell {
         }
         let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
         let entry = self.vm_screens.entry(bot_id.clone()).or_default();
-        if entry.loading {
+        if entry.loading || entry.input_in_flight > 0 {
             return;
         }
+        let req_seq = entry.screen_seq;
         entry.loading = true;
         cx.notify();
 
@@ -5485,7 +5641,15 @@ impl EignaBotsShell {
                 Ok((screen, decoded)) => {
                     let should_sync =
                         sync_url_input || shell.vm_url_input.read(cx).text().trim().is_empty();
-                    shell.apply_cloud_vm_screen_response(&bot_id, screen, decoded, should_sync, cx);
+                    shell.apply_cloud_vm_screen_response(
+                        &bot_id,
+                        screen,
+                        decoded,
+                        should_sync,
+                        req_seq,
+                        false,
+                        cx,
+                    );
                 }
                 Err(err) => {
                     let entry = shell.vm_screens.entry(bot_id.clone()).or_default();
@@ -5518,9 +5682,11 @@ impl EignaBotsShell {
                     if shell.vm_screen_poll_run_id != run_id {
                         return false;
                     }
-                    let visible = shell.state.route == Route::Chat
+                    let visible = (shell.state.route == Route::Chat
                         && shell.state.right_panel_open
-                        && shell.state.right_panel_tab == BotPanelTab::Screen;
+                        && shell.state.right_panel_tab == BotPanelTab::Screen)
+                        || (shell.state.vm_modal_expanded
+                            && shell.state.right_panel_tab == BotPanelTab::Screen);
                     if !visible || shell.active_bot_id_for_panel() != bot_id {
                         return false;
                     }
@@ -5531,7 +5697,13 @@ impl EignaBotsShell {
                     if !is_cloud || !is_awake {
                         return false;
                     }
-                    shell.trigger_fetch_cloud_vm_screen(bot_id.clone(), false, cx);
+                    let busy = shell
+                        .vm_screens
+                        .get(&bot_id)
+                        .is_some_and(|s| s.input_in_flight > 0);
+                    if !busy {
+                        shell.trigger_fetch_cloud_vm_screen(bot_id.clone(), false, cx);
+                    }
                     true
                 })
                 .unwrap_or(false);
@@ -5558,8 +5730,20 @@ impl EignaBotsShell {
         }
         let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
         let is_nav = payload.action == "navigate" || payload.action == "open_browser";
-        let bot_id_req = bot_id.clone();
+        let action_label = match payload.action.as_str() {
+            "click" | "double_click" => "Sending click…",
+            "scroll" => "Scrolling…",
+            "type" | "key" => "Sending input…",
+            _ => "Updating…",
+        };
+        let entry = self.vm_screens.entry(bot_id.clone()).or_default();
+        entry.screen_seq = entry.screen_seq.saturating_add(1);
+        let req_seq = entry.screen_seq;
+        entry.input_in_flight = entry.input_in_flight.saturating_add(1);
+        entry.in_flight_label = Some(action_label.to_string());
+        cx.notify();
 
+        let bot_id_req = bot_id.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -5574,18 +5758,392 @@ impl EignaBotsShell {
                 })
                 .await;
 
-            let _ = this.update(cx, |shell, cx| match res {
-                Ok((screen, decoded)) => {
-                    shell.apply_cloud_vm_screen_response(&bot_id, screen, decoded, is_nav, cx);
-                }
-                Err(err) => {
-                    if matches!(err, CloudVmError::Unauthorized) {
-                        shell.expire_eigna_session(cx);
-                        return;
+            let _ = this.update(cx, |shell, cx| {
+                if let Some(entry) = shell.vm_screens.get_mut(&bot_id) {
+                    entry.input_in_flight = entry.input_in_flight.saturating_sub(1);
+                    if entry.input_in_flight == 0 {
+                        entry.in_flight_label = None;
                     }
-                    shell.state.status_banner = Some(err.to_string());
-                    cx.notify();
                 }
+                match res {
+                    Ok((screen, decoded)) => {
+                        shell.apply_cloud_vm_screen_response(
+                            &bot_id, screen, decoded, is_nav, req_seq, true, cx,
+                        );
+                    }
+                    Err(err) => {
+                        if matches!(err, CloudVmError::Unauthorized) {
+                            shell.expire_eigna_session(cx);
+                            return;
+                        }
+                        shell.state.status_banner = Some(err.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Destroys and freshly re-provisions a Bot's isolated Cloud microVM so older VMs can
+    /// upgrade to the fast 4GB performance profile in one click.
+    pub fn trigger_rebuild_cloud_vm(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        if self.state.rebuilding_vm_bot_id.is_some() {
+            return;
+        }
+        if coworker_uses_cybersecurity_model(&self.state, &bot_id) {
+            self.state.status_banner = Some(CYBERSECURITY_CLOUD_BLOCKED_MSG.into());
+            cx.notify();
+            return;
+        }
+        if !self.state.cloud_quota.plan.allows_cloud() {
+            self.state.open_cloud_subscribe_modal();
+            cx.notify();
+            return;
+        }
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            self.state.status_banner =
+                Some("Sign in with your Eigna account to upgrade this Cloud microVM.".into());
+            cx.notify();
+            return;
+        }
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let bot_name = self
+            .state
+            .coworker_by_id(&bot_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| bot_id.clone());
+        let (model_kind, model_id) = self.state.coworker_model_kind_and_id(&bot_id);
+        let payload = CreateCloudVmPayload {
+            bot_id: bot_id.clone(),
+            bot_name: Some(bot_name.clone()),
+            idle_auto_pause_secs: None,
+            model_kind,
+            model_id,
+        };
+        self.state.rebuilding_vm_bot_id = Some(bot_id.clone());
+        self.vm_screens.remove(&bot_id);
+        self.state.status_banner =
+            Some(format!("Rebuilding & upgrading {bot_name}'s Cloud microVM…"));
+        cx.notify();
+
+        let bot_id_req = bot_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _ = delete_cloud_vm_if_exists(&gateway_url, &auth, &bot_id_req)?;
+                    let vm = provision_cloud_vm(&gateway_url, &auth, &payload)?;
+                    if vm.power_state != CloudVmRemotePowerState::Awake {
+                        wake_cloud_vm(&gateway_url, &auth, &bot_id_req)
+                    } else {
+                        Ok(vm)
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.rebuilding_vm_bot_id = None;
+                match res {
+                    Ok(vm) => {
+                        shell.state.apply_single_cloud_vm(vm);
+                        shell.state.status_banner = Some(format!(
+                            "Upgraded {bot_name}'s isolated Cloud microVM to high-speed performance."
+                        ));
+                        shell.trigger_fetch_cloud_vm_screen(bot_id.clone(), true, cx);
+                        shell.ensure_cloud_vm_screen_poll(bot_id, cx);
+                    }
+                    Err(err) => {
+                        if matches!(err, CloudVmError::Unauthorized) {
+                            shell.expire_eigna_session(cx);
+                            return;
+                        }
+                        shell.state.status_banner = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ── Native QR Channel Pairing (`/v1/cloud-vms/{bot_id}/channels/*`) ──────────────────────
+
+    pub fn default_channel_pairing_bot_id(&self) -> String {
+        let active = self.active_bot_id_for_panel();
+        if self.state.coworker_runtime_mode(&active) == SandboxRuntimeMode::EignaCloud {
+            return active;
+        }
+        self.state
+            .coworkers
+            .iter()
+            .find(|cw| cw.runtime_mode == SandboxRuntimeMode::EignaCloud)
+            .map(|cw| cw.id.clone())
+            .unwrap_or(active)
+    }
+
+    fn cache_channel_qr_images(&mut self, channels: &[ChannelState]) {
+        for ch in channels {
+            if let Some(qr) = ch.qr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !self.channel_qr_cache.contains_key(qr) {
+                    if let Ok(img) = render_qr_to_image(qr, 8) {
+                        self.channel_qr_cache.insert(qr.to_string(), img);
+                    }
+                }
+            }
+        }
+    }
+
+    fn upsert_channel_state_for_bot(&mut self, bot_id: &str, updated: ChannelState) {
+        self.cache_channel_qr_images(std::slice::from_ref(&updated));
+        let list = self
+            .state
+            .channel_pairing_states
+            .entry(bot_id.to_string())
+            .or_default();
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|c| c.channel.eq_ignore_ascii_case(&updated.channel))
+        {
+            *existing = updated;
+        } else {
+            list.push(updated);
+        }
+    }
+
+    pub fn open_channel_pairing_modal(
+        &mut self,
+        bot_id: String,
+        initial_channel: String,
+        cx: &mut Context<Self>,
+    ) {
+        let norm_channel = match initial_channel.trim().to_ascii_lowercase().as_str() {
+            "signal" => "signal",
+            "telegram" => "telegram",
+            _ => "whatsapp",
+        };
+        self.state.channel_pairing_modal_bot_id = Some(bot_id.clone());
+        self.state.channel_pairing_selected_channel = norm_channel.to_string();
+        self.state.channel_pairing_error = None;
+        cx.notify();
+        self.trigger_fetch_vm_channels(bot_id.clone(), cx);
+        self.ensure_channel_pairing_poll(bot_id, cx);
+    }
+
+    pub fn close_channel_pairing_modal(&mut self, cx: &mut Context<Self>) {
+        self.state.channel_pairing_modal_bot_id = None;
+        self.state.channel_pairing_error = None;
+        self.channel_pairing_poll_run_id = self.channel_pairing_poll_run_id.wrapping_add(1);
+        cx.notify();
+    }
+
+    pub fn select_channel_pairing_tab(&mut self, channel: String, cx: &mut Context<Self>) {
+        let norm = match channel.trim().to_ascii_lowercase().as_str() {
+            "signal" => "signal",
+            "telegram" => "telegram",
+            _ => "whatsapp",
+        };
+        self.state.channel_pairing_selected_channel = norm.to_string();
+        self.state.channel_pairing_error = None;
+        if let Some(bot_id) = self.state.channel_pairing_modal_bot_id.clone() {
+            self.ensure_channel_pairing_poll(bot_id, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_fetch_vm_channels(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            return;
+        }
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        self.state.channel_pairing_loading = true;
+        cx.notify();
+
+        let bot_id_req = bot_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { fetch_cloud_vm_channels(&gateway_url, &auth, &bot_id_req) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.channel_pairing_loading = false;
+                match res {
+                    Ok(resp) => {
+                        shell.cache_channel_qr_images(&resp.channels);
+                        shell
+                            .state
+                            .channel_pairing_states
+                            .insert(bot_id.clone(), resp.channels);
+                        shell.state.channel_pairing_error = None;
+                    }
+                    Err(err) => {
+                        if matches!(err, CloudVmError::Unauthorized) {
+                            shell.expire_eigna_session(cx);
+                            return;
+                        }
+                        shell.state.channel_pairing_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn ensure_channel_pairing_poll(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        self.channel_pairing_poll_run_id = self.channel_pairing_poll_run_id.wrapping_add(1);
+        let run_id = self.channel_pairing_poll_run_id;
+
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+
+            let should_continue = this
+                .update(cx, |shell, cx| {
+                    if shell.channel_pairing_poll_run_id != run_id {
+                        return false;
+                    }
+                    if shell.state.channel_pairing_modal_bot_id.as_deref() != Some(bot_id.as_str())
+                    {
+                        return false;
+                    }
+                    let selected = shell.state.channel_pairing_selected_channel.clone();
+                    let awaiting_scan = shell
+                        .state
+                        .channel_pairing_states
+                        .get(&bot_id)
+                        .and_then(|chs| {
+                            chs.iter()
+                                .find(|c| c.channel.eq_ignore_ascii_case(&selected))
+                        })
+                        .is_some_and(|c| c.status == "awaiting_scan");
+                    if awaiting_scan && !shell.state.channel_pairing_loading {
+                        shell.trigger_fetch_vm_channels(bot_id.clone(), cx);
+                    }
+                    true
+                })
+                .unwrap_or(false);
+
+            if !should_continue {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    pub fn trigger_start_channel_pair(
+        &mut self,
+        bot_id: String,
+        channel: String,
+        force_refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            self.state.channel_pairing_error =
+                Some("Sign in with your Eigna account to pair channels.".into());
+            cx.notify();
+            return;
+        }
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        self.state.channel_pairing_busy = true;
+        self.state.channel_pairing_error = None;
+        cx.notify();
+
+        let bot_id_req = bot_id.clone();
+        let channel_req = channel.clone();
+        let payload = StartChannelPairPayload {
+            force_refresh,
+            device_name: "Eigna Bots Desktop".to_string(),
+        };
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    start_cloud_vm_channel_pair(
+                        &gateway_url,
+                        &auth,
+                        &bot_id_req,
+                        &channel_req,
+                        &payload,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.channel_pairing_busy = false;
+                match res {
+                    Ok(state) => {
+                        shell.upsert_channel_state_for_bot(&bot_id, state);
+                        shell.state.channel_pairing_error = None;
+                        shell.ensure_channel_pairing_poll(bot_id.clone(), cx);
+                    }
+                    Err(err) => {
+                        if matches!(err, CloudVmError::Unauthorized) {
+                            shell.expire_eigna_session(cx);
+                            return;
+                        }
+                        shell.state.channel_pairing_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_channel_action(
+        &mut self,
+        bot_id: String,
+        channel: String,
+        payload: ChannelActionPayload,
+        cx: &mut Context<Self>,
+    ) {
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            self.state.channel_pairing_error =
+                Some("Sign in with your Eigna account to update channel settings.".into());
+            cx.notify();
+            return;
+        }
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        self.state.channel_pairing_busy = true;
+        self.state.channel_pairing_error = None;
+        cx.notify();
+
+        let bot_id_req = bot_id.clone();
+        let channel_req = channel.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    send_cloud_vm_channel_action(
+                        &gateway_url,
+                        &auth,
+                        &bot_id_req,
+                        &channel_req,
+                        &payload,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.channel_pairing_busy = false;
+                match res {
+                    Ok(state) => {
+                        shell.upsert_channel_state_for_bot(&bot_id, state);
+                        shell.state.channel_pairing_error = None;
+                    }
+                    Err(err) => {
+                        if matches!(err, CloudVmError::Unauthorized) {
+                            shell.expire_eigna_session(cx);
+                            return;
+                        }
+                        shell.state.channel_pairing_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -10393,12 +10951,6 @@ impl EignaBotsShell {
             .text()
             .trim()
             .to_string();
-        let markets_mcp_url = self
-            .settings_markets_mcp_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
 
         if !user_name.is_empty() {
             self.state.user_name = user_name;
@@ -10408,9 +10960,6 @@ impl EignaBotsShell {
         }
         if !base_url.is_empty() {
             self.state.eigna_api_base = base_url;
-        }
-        if !markets_mcp_url.is_empty() {
-            self.state.markets_mcp_url = markets_mcp_url;
         }
         self.secrets.set_eigna_key(if api_key.is_empty() {
             None
@@ -10842,6 +11391,7 @@ impl EignaBotsShell {
         cx.notify();
 
         let slug_bg = slug.clone();
+        let token_for_sync = token.clone();
         let display_name = builtin_plugin_spec(&slug)
             .map(|s| s.name.to_string())
             .unwrap_or_else(|| slug.clone());
@@ -10864,6 +11414,13 @@ impl EignaBotsShell {
                             .account_display()
                             .unwrap_or(&display_name)
                             .to_string();
+                        if slug.eq_ignore_ascii_case("edel-markets") {
+                            let (endpoint, _) = parse_edel_markets_config(&token_for_sync);
+                            shell.state.markets_mcp_url = endpoint.clone();
+                            shell.state.markets_mcp_url_customized =
+                                endpoint != DEFAULT_MARKETS_MCP_URL;
+                            shell.state.markets_mcp_status = Some("Online".into());
+                        }
                         shell.secrets.set_plugin_secret(&slug, record);
                         shell.persist_secrets();
                         shell.state.set_directory_plugin_enabled(&slug, true);
@@ -15844,6 +16401,15 @@ impl Render for EignaBotsShell {
                     cx,
                 ))
             })
+            // Native QR Channel Pairing Modal (WhatsApp, Signal, Telegram + OpenClaw Pairing Security)
+            .when_some(
+                self.state.channel_pairing_modal_bot_id.clone(),
+                |el, bot_id| {
+                    el.child(plugins::render_channel_pairing_modal(
+                        self, &theme, &bot_id, cx,
+                    ))
+                },
+            )
             // Edit Bot Modal (Name, Role, Horizontal Look Carousel with Prompt yours, bottom-left Delete Bot)
             .when_some(self.state.edit_bot_modal_id.clone(), |el, edit_bot_id| {
                 let target_cw = self.state.coworker_by_id(&edit_bot_id);

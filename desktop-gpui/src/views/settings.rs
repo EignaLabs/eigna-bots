@@ -503,39 +503,13 @@ pub fn render_settings_with_tab(
                     )
                 }),
         )
-        // Markets MCP Endpoint + Export Backup
+        // Export PQ Backup
         .child(
             div()
                 .flex()
-                .items_end()
+                .items_center()
+                .justify_end()
                 .gap_2p5()
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(div().text_xs().text_color(theme.soft).child("Edel Markets MCP"))
-                        .child(shell.settings_markets_mcp_input.clone()),
-                )
-                .child(
-                    div()
-                        .id("settings-test-markets-mcp")
-                        .px_3p5()
-                        .py(px(7.0))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .bg(theme.sunk)
-                        .border_1()
-                        .border_color(theme.line_strong)
-                        .text_color(theme.ink)
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.trigger_test_markets_mcp(cx);
-                        }))
-                        .child("Test"),
-                )
                 .child(
                     div()
                         .id("settings-export-pq-backup")

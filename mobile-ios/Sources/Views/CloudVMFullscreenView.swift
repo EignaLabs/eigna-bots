@@ -10,6 +10,8 @@ public struct CloudVMFullscreenView: View {
 
     @State private var inputDraft = ""
     @State private var lastTapBadge: String?
+    @State private var tapRingPoint: CGPoint?
+    @State private var tapRingTask: Task<Void, Never>?
 
     public init(store: AppStore, botId: String) {
         self.store = store
@@ -59,6 +61,25 @@ public struct CloudVMFullscreenView: View {
                     .layoutPriority(1)
 
                     Spacer(minLength: 4)
+
+                    Button {
+                        store.showVMFullscreenForBotId = nil
+                        dismiss()
+                        store.openChannelPairing(botId: botId, channel: "whatsapp")
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "qrcode")
+                                .font(.caption.weight(.semibold))
+                            Text("Channels")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(Color.white.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.white)
+                    }
 
                     Button {
                         Task { await store.openZedInVM(botId: botId) }
@@ -133,6 +154,33 @@ public struct CloudVMFullscreenView: View {
                             }
                         }
 
+                        if let ring = tapRingPoint {
+                            Circle()
+                                .stroke(Color(red: 0.063, green: 0.725, blue: 0.506), lineWidth: 2.5)
+                                .background(Circle().fill(Color(red: 0.063, green: 0.725, blue: 0.506).opacity(0.22)))
+                                .frame(width: 24, height: 24)
+                                .position(ring)
+                                .allowsHitTesting(false)
+                        }
+
+                        if store.vmInputInFlight[botId] == true {
+                            VStack {
+                                HStack {
+                                    Spacer()
+                                    Text("Sending click...")
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Color.black.opacity(0.78), in: Capsule())
+                                        .overlay(Capsule().stroke(Color(red: 0.063, green: 0.725, blue: 0.506), lineWidth: 1))
+                                        .foregroundStyle(Color(red: 0.65, green: 0.95, blue: 0.82))
+                                        .padding(12)
+                                }
+                                Spacer()
+                            }
+                            .allowsHitTesting(false)
+                        }
+
                         if let badge = lastTapBadge {
                             VStack {
                                 Spacer()
@@ -163,7 +211,14 @@ public struct CloudVMFullscreenView: View {
                                     lastTapBadge = "Ignored letterbox tap"
                                     return
                                 }
-                                lastTapBadge = "Pointer -> (\(mapped.x), \(mapped.y))"
+                                store.vmTakeoverActive[botId] = true
+                                tapRingPoint = loc
+                                tapRingTask?.cancel()
+                                tapRingTask = Task {
+                                    try? await Task.sleep(for: .milliseconds(450))
+                                    if !Task.isCancelled { tapRingPoint = nil }
+                                }
+                                lastTapBadge = "Click -> (\(mapped.x), \(mapped.y))"
                                 Task { await store.sendVMTap(botId: botId, point: mapped) }
                             }
                     )
@@ -247,6 +302,7 @@ public struct CloudVMFullscreenView: View {
             }
         }
         .task {
+            store.vmTakeoverActive[botId] = true
             await store.refreshVMScreen(botId: botId)
         }
     }

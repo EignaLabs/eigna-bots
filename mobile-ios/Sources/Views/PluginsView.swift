@@ -67,6 +67,13 @@ public struct PluginsView: View {
                             plugins: filteredPlugins(in: .social)
                         )
 
+                        // Finance & Trading
+                        pluginSection(
+                            title: "Finance & Trading",
+                            subtitle: "Calibrated forecasts, risk regimes, and approval-gated trade drafts.",
+                            plugins: filteredPlugins(in: .finance)
+                        )
+
                         // 1Password op:// References
                         onePasswordSection
 
@@ -171,6 +178,22 @@ public struct PluginsView: View {
             }
 
             HStack(spacing: 8) {
+                if let pairingChannel = plugin.pairingChannel {
+                    Button {
+                        store.openChannelPairing(channel: pairingChannel)
+                    } label: {
+                        Label(
+                            pairingChannel == "telegram" ? "Configure Pairing" : "Link via QR",
+                            systemImage: pairingChannel == "telegram" ? "slider.horizontal.3" : "qrcode"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(palette.accent.swiftUIColor, in: Capsule())
+                        .foregroundStyle(palette.accentInk.swiftUIColor)
+                    }
+                }
+
                 if plugin.supportsOAuth {
                     Button {
                         if plugin.supportsMultiAccount && !linked.isEmpty {
@@ -193,26 +216,9 @@ public struct PluginsView: View {
                     Button {
                         store.showToast("Configure \(plugin.name) in Keychain Vault or MCP presets")
                     } label: {
-                        Text("Configure")
+                        Text(plugin.pairingChannel != nil ? "API Token" : "Configure")
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
-                            .background(palette.elevated.swiftUIColor, in: Capsule())
-                            .foregroundStyle(palette.ink.swiftUIColor)
-                    }
-                }
-
-                if let vmURL = plugin.vmWebShortcut {
-                    Button {
-                        let targetBot = store.bots.first(where: { !$0.isOrchestrator })?.id ?? "cw-general"
-                        Task {
-                            await store.sendVMTypeOrNavigate(botId: targetBot, text: vmURL)
-                            store.showVMFullscreenForBotId = targetBot
-                        }
-                    } label: {
-                        Label("WhatsApp Web VM", systemImage: "display")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
                             .padding(.vertical, 7)
                             .background(palette.elevated.swiftUIColor, in: Capsule())
                             .foregroundStyle(palette.ink.swiftUIColor)

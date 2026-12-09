@@ -1,5 +1,5 @@
-//! Streamable HTTP JSON-RPC 2.0 MCP client for Eigna local specialist sidecars
-//! (starting with `Markets Specialist` at `http://127.0.0.1:8765/mcp`).
+//! Streamable HTTP JSON-RPC 2.0 MCP client for Eigna Plugins (including the public
+//! `Edel Markets` Finance & Trading endpoint at `https://mcp.edel-api.xyz/mcp`).
 //!
 //! Enforces Eigna's capital safety gate: any MCP tool advertising
 //! `annotations.destructiveHint == true` (such as `markets_propose_trade`) NEVER
@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 
-pub const DEFAULT_MARKETS_MCP_URL: &str = "http://127.0.0.1:8765/mcp";
+pub const DEFAULT_MARKETS_MCP_URL: &str = "https://mcp.edel-api.xyz/mcp";
+pub const LEGACY_LOCAL_MARKETS_MCP_URL: &str = "http://127.0.0.1:8765/mcp";
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -856,7 +857,7 @@ pub fn execute_markets_turn(prompt: &str, endpoint: &str) -> MarketsTurnOutput {
         Err(err) => {
             return MarketsTurnOutput {
                 reply: format!(
-                    "Edel Markets MCP sidecar is not running at {}.\n\nDetails: {err}\n\nTo run real calibrated forecasts and risk bounds locally (with zero external LLM calls and zero synthetic numbers):\n1. Start the local Edel Markets MCP sidecar on port 8765 (uv run eigna-sidecar on 127.0.0.1:8765).\n2. Or update the MCP endpoint in Plugins or Settings.\n3. Attach closed OHLCV bars with + and re-send your prompt.",
+                    "Edel Markets is not reachable at {}.\n\nDetails: {err}\n\nTo run real calibrated forecasts and risk bounds (with zero external LLM calls and zero synthetic numbers):\n1. Connect Edel Markets in Plugins (MainNet: https://mcp.edel-api.xyz/mcp).\n2. Configure your Bearer key or op:// reference in Plugins.\n3. Attach closed OHLCV bars with + and re-send your prompt.",
                     client.endpoint
                 ),
                 engine_label: "Markets Specialist · Local MCP offline".into(),
@@ -937,7 +938,7 @@ pub fn execute_markets_turn(prompt: &str, endpoint: &str) -> MarketsTurnOutput {
                     pending_approval: Some(pending.to_approval_item()),
                 },
                 Err(err) => MarketsTurnOutput {
-                    reply: format!("Edel Markets MCP call failed: {err}"),
+                    reply: format!("Edel Markets call failed: {err}"),
                     engine_label: "Markets Specialist · Local MCP error".into(),
                     pending_approval: None,
                 },
@@ -990,7 +991,7 @@ pub fn execute_markets_turn(prompt: &str, endpoint: &str) -> MarketsTurnOutput {
                     pending_approval: Some(pending.to_approval_item()),
                 },
                 Err(err) => MarketsTurnOutput {
-                    reply: format!("Edel Markets MCP call failed: {err}"),
+                    reply: format!("Edel Markets call failed: {err}"),
                     engine_label: "Markets Specialist · Local MCP error".into(),
                     pending_approval: None,
                 },
@@ -1027,7 +1028,7 @@ pub fn execute_markets_turn(prompt: &str, endpoint: &str) -> MarketsTurnOutput {
                     pending_approval: Some(pending.to_approval_item()),
                 },
                 Err(err) => MarketsTurnOutput {
-                    reply: format!("Edel Markets MCP call failed: {err}"),
+                    reply: format!("Edel Markets call failed: {err}"),
                     engine_label: "Markets Specialist · Local MCP error".into(),
                     pending_approval: None,
                 },

@@ -283,4 +283,71 @@ final class APIContractDecodingTests: XCTestCase {
         store.delete(forKey: KeychainKey.sessionCookie.rawValue)
         XCTAssertNil(store.string(forKey: KeychainKey.sessionCookie.rawValue))
     }
+
+    @MainActor
+    func testChannelPairingContractDecodingAndCoreImageQRRenderer() throws {
+        let raw = """
+        {
+          "bot_id": "bot-ops-lead",
+          "channels": [
+            {
+              "channel": "whatsapp",
+              "status": "awaiting_scan",
+              "qr": "2@EignaV0190TestToken,pubkey,1",
+              "qr_version": 2,
+              "linked_identity": null,
+              "dm_policy": "pairing",
+              "allow_from": ["+34600112233"],
+              "pairing_requests": [
+                {
+                  "code": "K7M4P2",
+                  "sender_id": "+34612001442",
+                  "sender_label": "Elena Navarro",
+                  "requested_at": "2026-12-09T02:30:00Z"
+                }
+              ],
+              "last_error": null,
+              "updated_at": "2026-12-09T02:30:00Z"
+            }
+          ]
+        }
+        """
+        let decoded = try JSONDecoder().decode(CloudVMChannelsResponse.self, from: Data(raw.utf8))
+        XCTAssertEqual(decoded.botId, "bot-ops-lead")
+        XCTAssertEqual(decoded.channels.count, 1)
+        XCTAssertEqual(decoded.channels[0].channel, "whatsapp")
+        XCTAssertEqual(decoded.channels[0].status, "awaiting_scan")
+        XCTAssertEqual(decoded.channels[0].qrVersion, 2)
+        XCTAssertEqual(decoded.channels[0].dmPolicy, "pairing")
+        XCTAssertEqual(decoded.channels[0].pairingRequests.first?.code, "K7M4P2")
+
+        let actionJSON = try JSONEncoder().encode(
+            ChannelActionRequest(action: "approve", code: "K7M4P2")
+        )
+        let actionObj = try JSONSerialization.jsonObject(with: actionJSON) as? [String: Any]
+        XCTAssertEqual(actionObj?["action"] as? String, "approve")
+        XCTAssertEqual(actionObj?["code"] as? String, "K7M4P2")
+
+        let qrImage = NativeQRCodeRenderer.renderUIImage(from: "2@EignaV0190TestToken,pubkey,1", scale: 8.0)
+        XCTAssertNotNil(qrImage)
+        XCTAssertGreaterThan(qrImage?.size.width ?? 0, 100)
+        XCTAssertNil(NativeQRCodeRenderer.renderUIImage(from: "   "))
+
+        // Zero WhatsApp Web, TestNet, or legacy Edel Markets MCP labels anywhere in builtinPlugins or presets
+        for plugin in AppStore.builtinPlugins {
+            XCTAssertFalse(plugin.subtitle.lowercased().contains("whatsapp web"))
+            XCTAssertFalse(plugin.name.lowercased().contains("whatsapp web"))
+            XCTAssertFalse(plugin.name.lowercased().contains("edel markets mcp"))
+            XCTAssertFalse(plugin.subtitle.lowercased().contains("testnet"))
+            XCTAssertFalse(plugin.name.lowercased().contains("testnet"))
+        }
+        XCTAssertTrue(AppStore.builtinPlugins.contains { $0.slug == "edel-markets" && $0.name == "Edel Markets" && $0.category == .finance })
+        XCTAssertTrue(MCPPreset.builtIn.contains { $0.name == "Edel Markets" && $0.endpointUrl == "https://mcp.edel-api.xyz/mcp" })
+        for preset in MCPPreset.builtIn {
+            XCTAssertFalse(preset.name.lowercased().contains("edel markets mcp"))
+            XCTAssertFalse(preset.name.lowercased().contains("testnet"))
+            XCTAssertFalse(preset.subtitle.lowercased().contains("testnet"))
+            XCTAssertFalse(preset.endpointUrl.lowercased().contains("testnet"))
+        }
+    }
 }
