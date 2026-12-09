@@ -24,7 +24,7 @@ pub struct BuiltinPluginSpec {
     pub token_hint: &'static str,
 }
 
-pub const BUILTIN_PLUGINS: [BuiltinPluginSpec; 17] = [
+pub const BUILTIN_PLUGINS: [BuiltinPluginSpec; 19] = [
     BuiltinPluginSpec {
         slug: "google-workspace",
         name: "Google Workspace",
@@ -178,6 +178,38 @@ pub const BUILTIN_PLUGINS: [BuiltinPluginSpec; 17] = [
         token_hint: "Paste your Higgsfield API key or op:// 1Password reference. Video generation always requires Needs you approval.",
     },
     BuiltinPluginSpec {
+        slug: "figma",
+        name: "Figma",
+        description: "Inspect files, components, design tokens, frame exports, and review comments (posting comments asks in Needs you).",
+        category: "creative",
+        auth_kind: PluginAuthKind::ApiToken,
+        tool_names: &[
+            "figma_get_me",
+            "figma_get_file",
+            "figma_get_file_components",
+            "figma_export_images",
+            "figma_list_comments",
+            "figma_post_comment",
+        ],
+        token_placeholder: "figd_...  OR  op://vault/figma/token  OR  desktop",
+        token_hint: "Paste a Figma Personal Access Token (figd_...), an op:// reference, `desktop` for local Figma Desktop MCP (127.0.0.1:3845/mcp), or `https://mcp.figma.com/mcp|<token>`. Posting comments always asks in Needs you.",
+    },
+    BuiltinPluginSpec {
+        slug: "blender",
+        name: "Blender",
+        description: "Inspect 3D scenes, objects, materials, and viewport previews, or run bpy scripts in Blender (scripts ask in Needs you).",
+        category: "creative",
+        auth_kind: PluginAuthKind::ApiToken,
+        tool_names: &[
+            "blender_get_scene_info",
+            "blender_get_object_info",
+            "blender_get_viewport_screenshot",
+            "blender_execute_code",
+        ],
+        token_placeholder: "local  OR  127.0.0.1:9876  OR  http://127.0.0.1:8766/mcp",
+        token_hint: "Enter `local` (default 127.0.0.1:9876 Blender MCP socket addon), `host:port`, or a Streamable HTTP Blender MCP URL. Running Blender Python scripts always asks in Needs you.",
+    },
+    BuiltinPluginSpec {
         slug: "onepassword",
         name: "1Password",
         description: "Browse vault and item metadata as op:// references with zero raw secret values ever returned to Bots.",
@@ -310,7 +342,7 @@ pub struct CustomMcpPreset {
     pub description: &'static str,
 }
 
-pub const CUSTOM_MCP_PRESETS: [CustomMcpPreset; 5] = [
+pub const CUSTOM_MCP_PRESETS: [CustomMcpPreset; 6] = [
     CustomMcpPreset {
         id: "whatsapp-business-mcp",
         label: "WhatsApp Business MCP",
@@ -343,6 +375,15 @@ pub const CUSTOM_MCP_PRESETS: [CustomMcpPreset; 5] = [
         endpoint_url: "http://127.0.0.1:8080/mcp",
         token_placeholder: "op://vault/1password-connect/token",
         description: "Local or self-hosted 1Password Connect / MCP server template.",
+    },
+    CustomMcpPreset {
+        id: "figma-mcp",
+        label: "Figma MCP",
+        name: "Figma MCP",
+        endpoint_url: "https://mcp.figma.com/mcp",
+        token_placeholder: "figd_... or op://vault/figma/token",
+        description:
+            "Official Figma Streamable HTTP MCP for design context, components, and variables.",
     },
     CustomMcpPreset {
         id: "custom-http-mcp",
@@ -603,5 +644,35 @@ mod tests {
         assert!(dir.apps.is_empty());
         assert_eq!(dir.query, "git");
         assert!(!dir.has_more());
+    }
+
+    #[test]
+    fn builtin_catalog_includes_figma_and_blender_creative_plugins_and_figma_mcp_preset() {
+        let figma = builtin_plugin_spec("figma").expect("figma builtin spec must exist");
+        assert_eq!(figma.name, "Figma");
+        assert_eq!(figma.category, "creative");
+        assert_eq!(figma.auth_kind, PluginAuthKind::ApiToken);
+        assert_eq!(figma.tool_names.len(), 6);
+        assert!(figma.tool_names.contains(&"figma_get_me"));
+        assert!(figma.tool_names.contains(&"figma_get_file"));
+        assert!(figma.tool_names.contains(&"figma_get_file_components"));
+        assert!(figma.tool_names.contains(&"figma_export_images"));
+        assert!(figma.tool_names.contains(&"figma_list_comments"));
+        assert!(figma.tool_names.contains(&"figma_post_comment"));
+
+        let blender = builtin_plugin_spec("blender").expect("blender builtin spec must exist");
+        assert_eq!(blender.name, "Blender");
+        assert_eq!(blender.category, "creative");
+        assert_eq!(blender.auth_kind, PluginAuthKind::ApiToken);
+        assert_eq!(blender.tool_names.len(), 4);
+        assert!(blender.tool_names.contains(&"blender_get_scene_info"));
+        assert!(blender.tool_names.contains(&"blender_get_object_info"));
+        assert!(blender
+            .tool_names
+            .contains(&"blender_get_viewport_screenshot"));
+        assert!(blender.tool_names.contains(&"blender_execute_code"));
+
+        let preset = custom_mcp_preset_by_id("figma-mcp").expect("figma-mcp preset must exist");
+        assert_eq!(preset.endpoint_url, "https://mcp.figma.com/mcp");
     }
 }

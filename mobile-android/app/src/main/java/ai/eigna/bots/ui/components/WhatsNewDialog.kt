@@ -35,7 +35,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import ai.eigna.bots.R
+import ai.eigna.bots.core.AppLanguage
 import ai.eigna.bots.core.FeatureSpotlight
+import ai.eigna.bots.core.I18n
 import ai.eigna.bots.ui.theme.LocalEignaColors
 
 /**
@@ -46,14 +48,20 @@ import ai.eigna.bots.ui.theme.LocalEignaColors
 @Composable
 fun WhatsNewDialog(
     spotlight: FeatureSpotlight,
+    language: AppLanguage = AppLanguage.EN,
     onDismiss: () -> Unit,
     onOpenChangelog: () -> Unit,
 ) {
     val colors = LocalEignaColors.current
-    val heroRes = if (spotlight.version == "0.19.0") {
-        R.drawable.whats_new_v0190_hero
-    } else {
-        R.drawable.whats_new_v0180_hero
+    val isV020 = spotlight.version == "0.20.0"
+    val eyebrow = if (isV020) I18n.t(language, "spotlight.eyebrow") else spotlight.eyebrow
+    val headline = if (isV020) I18n.t(language, "spotlight.headline") else spotlight.headline
+    val summary = if (isV020) I18n.t(language, "spotlight.summary") else spotlight.summary
+    val ctaLabel = if (isV020) I18n.t(language, "spotlight.gotIt") else spotlight.primaryCtaLabel
+    val heroRes = when (spotlight.version) {
+        "0.20.0" -> R.drawable.whats_new_v0200_hero
+        "0.19.0" -> R.drawable.whats_new_v0190_hero
+        else -> R.drawable.whats_new_v0180_hero
     }
     Dialog(
         onDismissRequest = onDismiss,
@@ -75,7 +83,7 @@ fun WhatsNewDialog(
                 Box(modifier = Modifier.fillMaxWidth()) {
                     Image(
                         painter = painterResource(id = heroRes),
-                        contentDescription = spotlight.headline,
+                        contentDescription = headline,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -93,7 +101,7 @@ fun WhatsNewDialog(
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
-                            contentDescription = "Close",
+                            contentDescription = I18n.t(language, "common.close"),
                             tint = colors.ink,
                             modifier = Modifier.size(18.dp),
                         )
@@ -105,23 +113,45 @@ fun WhatsNewDialog(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     StatusPill(
-                        text = spotlight.eyebrow,
+                        text = eyebrow,
                         background = colors.infoBg,
                         foreground = colors.infoInk,
                     )
                     Text(
-                        text = spotlight.headline,
+                        text = headline,
                         style = MaterialTheme.typography.titleLarge,
                         color = colors.ink,
                     )
                     Text(
-                        text = spotlight.summary,
+                        text = summary,
                         style = MaterialTheme.typography.bodyMedium,
                         color = colors.soft,
                     )
 
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        spotlight.highlights.forEach { item ->
+                        spotlight.highlights.forEachIndexed { idx, item ->
+                            val itemTitle = if (isV020) {
+                                when (idx) {
+                                    0 -> I18n.t(language, "spotlight.h1Title")
+                                    1 -> I18n.t(language, "spotlight.h2Title")
+                                    2 -> I18n.t(language, "spotlight.h3Title")
+                                    3 -> I18n.t(language, "spotlight.h4Title")
+                                    else -> item.title
+                                }
+                            } else {
+                                item.title
+                            }
+                            val itemDetail = if (isV020) {
+                                when (idx) {
+                                    0 -> I18n.t(language, "spotlight.h1Detail")
+                                    1 -> I18n.t(language, "spotlight.h2Detail")
+                                    2 -> I18n.t(language, "spotlight.h3Detail")
+                                    3 -> I18n.t(language, "spotlight.h4Detail")
+                                    else -> item.detail
+                                }
+                            } else {
+                                item.detail
+                            }
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -132,12 +162,12 @@ fun WhatsNewDialog(
                                 verticalArrangement = Arrangement.spacedBy(3.dp),
                             ) {
                                 Text(
-                                    text = item.title,
+                                    text = itemTitle,
                                     style = MaterialTheme.typography.titleMedium,
                                     color = colors.ink,
                                 )
                                 Text(
-                                    text = item.detail,
+                                    text = itemDetail,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.muted,
                                 )
@@ -156,7 +186,7 @@ fun WhatsNewDialog(
                             onDismiss()
                             onOpenChangelog()
                         }) {
-                            Text("Full changelog", color = colors.muted)
+                            Text(I18n.t(language, "spotlight.viewChangelog"), color = colors.muted)
                         }
                         Button(
                             onClick = onDismiss,
@@ -166,7 +196,7 @@ fun WhatsNewDialog(
                             ),
                             shape = RoundedCornerShape(12.dp),
                         ) {
-                            Text(spotlight.primaryCtaLabel)
+                            Text(ctaLabel)
                         }
                     }
                 }

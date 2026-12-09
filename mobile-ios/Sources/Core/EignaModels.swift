@@ -1014,6 +1014,13 @@ public struct MCPPreset: Identifiable, Equatable, Sendable {
             endpointUrl: "http://127.0.0.1:8080/mcp",
             icon: "key.viewfinder"
         ),
+        MCPPreset(
+            id: "figma-mcp",
+            name: "Figma MCP",
+            subtitle: "Design context, components, tokens, and frame screenshots",
+            endpointUrl: "https://mcp.figma.com/mcp",
+            icon: "paintbrush.pointed.fill"
+        ),
     ]
 }
 

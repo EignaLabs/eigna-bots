@@ -11,60 +11,61 @@ final class WhatsNewStoreTests: XCTestCase {
     }
 
     func testStrictSemverModalGateMinorAndMajorOnly() {
-        // Minor release 0.19.0 shows once when logged in and unseen
+        // Minor release 0.20.0 shows once when logged in and unseen
         XCTAssertTrue(WhatsNewStore.shouldShowFeatureModal(
-            currentVersion: "0.19.0",
+            currentVersion: "0.20.0",
             lastSeenVersion: nil,
             isLoggedIn: true
         ))
         XCTAssertTrue(WhatsNewStore.shouldShowFeatureModal(
-            currentVersion: "0.19.0",
-            lastSeenVersion: "0.18.1",
+            currentVersion: "0.20.0",
+            lastSeenVersion: "0.19.0",
             isLoggedIn: true
         ))
 
         // Major release shows when spotlight is available
         XCTAssertTrue(WhatsNewStore.shouldShowFeatureModal(
             currentVersion: "1.0.0",
-            lastSeenVersion: "0.19.0",
+            lastSeenVersion: "0.20.0",
             isLoggedIn: true,
             hasSpotlight: true
         ))
 
         // Patch releases MUST NEVER trigger the modal
         XCTAssertFalse(WhatsNewStore.shouldShowFeatureModal(
+            currentVersion: "0.20.1",
+            lastSeenVersion: "0.20.0",
+            isLoggedIn: true,
+            hasSpotlight: true
+        ))
+        XCTAssertFalse(WhatsNewStore.shouldShowFeatureModal(
             currentVersion: "0.19.1",
             lastSeenVersion: "0.19.0",
             isLoggedIn: true,
             hasSpotlight: true
         ))
-        XCTAssertFalse(WhatsNewStore.shouldShowFeatureModal(
-            currentVersion: "0.18.1",
-            lastSeenVersion: "0.18.0",
-            isLoggedIn: true,
-            hasSpotlight: true
-        ))
+        XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.20.1"))
         XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.19.1"))
-        XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.18.1"))
 
         // Never shown behind mandatory login gate
         XCTAssertFalse(WhatsNewStore.shouldShowFeatureModal(
-            currentVersion: "0.19.0",
+            currentVersion: "0.20.0",
             lastSeenVersion: nil,
             isLoggedIn: false
         ))
 
         // Never shown twice after dismissal
         XCTAssertFalse(WhatsNewStore.shouldShowFeatureModal(
-            currentVersion: "0.19.0",
-            lastSeenVersion: "0.19.0",
+            currentVersion: "0.20.0",
+            lastSeenVersion: "0.20.0",
             isLoggedIn: true
         ))
     }
 
     func testChangelogIncludesCurrentAndRecentVersions() {
         let versions = WhatsNewStore.releaseChangelog.map(\.version)
-        XCTAssertEqual(versions.first, "0.19.0")
+        XCTAssertEqual(versions.first, "0.20.0")
+        XCTAssertTrue(versions.contains("0.19.0"))
         XCTAssertTrue(versions.contains("0.18.1"))
         XCTAssertTrue(versions.contains("0.18.0"))
         XCTAssertTrue(versions.contains("0.17.1"))
@@ -72,11 +73,12 @@ final class WhatsNewStoreTests: XCTestCase {
         XCTAssertTrue(versions.contains("0.16.1"))
         XCTAssertTrue(versions.contains("0.16.0"))
 
-        XCTAssertEqual(WhatsNewStore.currentAppVersion, "0.19.0")
-        XCTAssertEqual(WhatsNewStore.featureSpotlights.first?.version, "0.19.0")
+        XCTAssertEqual(WhatsNewStore.currentAppVersion, "0.20.0")
+        XCTAssertEqual(WhatsNewStore.featureSpotlights.first?.version, "0.20.0")
+        XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.19.1"))
         XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.18.1"))
 
-        let spotlight = WhatsNewStore.activeSpotlight(for: "0.19.0")
-        XCTAssertEqual(spotlight?.heroAssetName, "WhatsNewV0190Hero")
+        let spotlight = WhatsNewStore.activeSpotlight(for: "0.20.0")
+        XCTAssertEqual(spotlight?.heroAssetName, "WhatsNewV0200Hero")
     }
 }

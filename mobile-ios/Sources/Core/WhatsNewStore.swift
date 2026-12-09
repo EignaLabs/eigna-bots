@@ -61,10 +61,44 @@ public struct ReleaseChangelogEntry: Identifiable, Equatable, Sendable {
 /// Minor (`x.Y.0`) and Major (`X.0.0`) releases display a compact modal once after login.
 /// Patch hotfixes (`x.y.Z` where `Z > 0`) never show a modal and live strictly in the Changelog.
 public enum WhatsNewStore {
-    public static let currentAppVersion: String = "0.19.0"
+    public static let currentAppVersion: String = "0.20.0"
     public static let lastSeenStorageKey: String = "eigna.last_seen_feature_modal_version"
 
     public static let featureSpotlights: [FeatureSpotlight] = [
+        FeatureSpotlight(
+            version: "0.20.0",
+            eyebrow: "v0.20.0 · What's new",
+            headline: "Creative Plugins, Language-First Onboarding & Calm Workspace",
+            summary: "Connect native Figma and Blender plugins with Needs you approval, onboard in English, Spanish, or German with 1-click harness setup, and start in a calm workspace.",
+            heroAssetName: "WhatsNewV0200Hero",
+            primaryCtaLabel: "Got it",
+            highlights: [
+                FeatureHighlight(
+                    id: "native-figma-blender-plugins",
+                    icon: "paintbrush.pointed.fill",
+                    title: "Native Figma & Blender Plugins",
+                    detail: "Inspect Figma files, design tokens, and live Blender 3D scenes while keeping comments and bpy scripts gated in Needs you."
+                ),
+                FeatureHighlight(
+                    id: "language-first-onboarding-harnesses",
+                    icon: "sparkles",
+                    title: "Language-First Onboarding & Harness Setup",
+                    detail: "Start in your language and connect Claude Code, Codex, AGY, Cursor, Gemini CLI, or Ollama / LM Studio in one click."
+                ),
+                FeatureHighlight(
+                    id: "calm-default-workspace",
+                    icon: "sidebar.left",
+                    title: "Calm Default Workspace",
+                    detail: "The Bots sidebar starts hidden on first visit on Desktop to reduce visual noise and opens anytime from the top-left button or Cmd/Ctrl+B."
+                ),
+                FeatureHighlight(
+                    id: "multi-language-i18n",
+                    icon: "globe",
+                    title: "Multi-Language i18n (EN · ES · DE)",
+                    detail: "Switch instantly between English, Español, and Deutsch in Settings using clean 1-JSON-per-language packs across Desktop, iOS, and Android."
+                ),
+            ]
+        ),
         FeatureSpotlight(
             version: "0.19.0",
             eyebrow: "v0.19.0 · What's new",
@@ -168,6 +202,18 @@ public enum WhatsNewStore {
     ]
 
     public static let releaseChangelog: [ReleaseChangelogEntry] = [
+        ReleaseChangelogEntry(
+            version: "0.20.0",
+            date: "2026-12-09",
+            kind: .feature,
+            title: "Native Figma & Blender Plugins, Language-First Onboarding, Calm Sidebar & i18n (EN · ES · DE)",
+            bullets: [
+                "Added the native Figma plugin (Personal Access Tokens, op:// references, Figma Desktop MCP, Figma Remote MCP) and native Blender 3D Studio plugin (127.0.0.1:9876 socket and Streamable HTTP MCP) with posting comments and bpy scripts gated in Needs you.",
+                "Added 5-step Language-First Onboarding across Desktop, iOS, and Android with instant language selection, Needs you control preview, external harness setup (Claude Code, Codex, AGY, Cursor, Gemini CLI, Ollama / LM Studio), quick-jump plugins, and Settings replay.",
+                "Collapsed the Desktop Bots sidebar by default on fresh installs with a top-left Show Bots toggle and Cmd/Ctrl+B shortcut.",
+                "Added 1-JSON-per-language i18n packs (en.json, es.json, de.json) with an instant English, Español, and Deutsch picker in Settings across Desktop, iOS, and Android.",
+            ]
+        ),
         ReleaseChangelogEntry(
             version: "0.19.0",
             date: "2026-12-09",

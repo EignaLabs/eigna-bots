@@ -6,7 +6,7 @@
 
 use crate::theme::{
     WHATS_NEW_V0_16_0_HERO_PATH, WHATS_NEW_V0_17_0_HERO_PATH, WHATS_NEW_V0_18_0_HERO_PATH,
-    WHATS_NEW_V0_19_0_HERO_PATH,
+    WHATS_NEW_V0_19_0_HERO_PATH, WHATS_NEW_V0_20_0_HERO_PATH,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +50,29 @@ pub struct ReleaseChangelogEntry {
     pub title: &'static str,
     pub bullets: &'static [&'static str],
 }
+
+const V0_20_0_HIGHLIGHTS: &[FeatureHighlight] = &[
+    FeatureHighlight {
+        icon_path: "icons/pencil.svg",
+        title: "Native Figma & Blender Plugins",
+        detail: "Inspect Figma files, design tokens, and live Blender 3D scenes while keeping comments and bpy scripts gated in Needs you.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/sparkles.svg",
+        title: "Language-First Onboarding & Harness Setup",
+        detail: "Start in your language and connect Claude Code, Codex, AGY, Cursor, Gemini CLI, or Ollama / LM Studio in one click.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/panel-left.svg",
+        title: "Calm Default Workspace",
+        detail: "The Bots sidebar starts hidden on first visit to reduce visual noise and opens anytime from the top-left button or Cmd/Ctrl+B.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/globe.svg",
+        title: "Multi-Language i18n (EN · ES · DE)",
+        detail: "Switch instantly between English, Español, and Deutsch in Settings using clean 1-JSON-per-language packs across Desktop, iOS, and Android.",
+    },
+];
 
 const V0_19_0_HIGHLIGHTS: &[FeatureHighlight] = &[
     FeatureHighlight {
@@ -140,6 +163,15 @@ const V0_16_0_HIGHLIGHTS: &[FeatureHighlight] = &[
 
 pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
     FeatureSpotlight {
+        version: "0.20.0",
+        eyebrow: "v0.20.0 · What's new",
+        headline: "Creative Plugins, Language-First Onboarding & Calm Workspace",
+        summary: "Connect native Figma and Blender plugins with Needs you approval, onboard in English, Spanish, or German with 1-click harness setup, and start in a calm workspace.",
+        hero_asset_path: WHATS_NEW_V0_20_0_HERO_PATH,
+        primary_cta_label: "Got it",
+        highlights: V0_20_0_HIGHLIGHTS,
+    },
+    FeatureSpotlight {
         version: "0.19.0",
         eyebrow: "v0.19.0 · What's new",
         headline: "Instant Cloud microVM Clicks & Native QR Channel Pairing",
@@ -178,6 +210,18 @@ pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
 ];
 
 pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
+    ReleaseChangelogEntry {
+        version: "0.20.0",
+        date: "2026-12-09",
+        kind: ReleaseKind::Feature,
+        title: "Native Figma & Blender Plugins, Language-First Onboarding, Calm Sidebar & i18n (EN · ES · DE)",
+        bullets: &[
+            "Added the native Figma plugin (Personal Access Tokens, op:// references, Figma Desktop MCP, Figma Remote MCP) and native Blender 3D Studio plugin (127.0.0.1:9876 socket and Streamable HTTP MCP), with posting comments and bpy scripts strictly gated in Needs you.",
+            "Added a 5-step Language-First Onboarding walkthrough across Desktop, iOS, and Android with live language switching, Needs you control preview, 1-click external harness detection and setup (Claude Code, Codex, AGY, Cursor, Gemini CLI, Ollama / LM Studio), quick-jump plugin pills, and Settings replay.",
+            "Collapsed the Desktop Bots sidebar by default on fresh installs for a calm workspace, adding a top-left Show Bots toggle button with Cmd/Ctrl+B shortcut and persisted open/closed preference.",
+            "Added 1-JSON-per-language i18n packs (en.json, es.json, de.json) with an instant English, Español, and Deutsch language switcher in Settings across Desktop GPUI, iOS SwiftUI, and Android Kotlin.",
+        ],
+    },
     ReleaseChangelogEntry {
         version: "0.19.0",
         date: "2026-12-09",
@@ -436,50 +480,56 @@ mod tests {
             true
         ));
         assert!(!should_show_feature_modal("0.13.2", None, true, true));
-        assert_eq!(RELEASE_CHANGELOG[0].version, "0.19.0");
+        assert_eq!(RELEASE_CHANGELOG[0].version, "0.20.0");
         assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[1].version, "0.18.1");
-        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[2].version, "0.18.0");
-        assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[3].version, "0.17.1");
-        assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[4].version, "0.17.0");
-        assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[5].version, "0.16.1");
-        assert_eq!(RELEASE_CHANGELOG[5].kind, ReleaseKind::Fix);
-        assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.19.0");
+        assert_eq!(RELEASE_CHANGELOG[1].version, "0.19.0");
+        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[2].version, "0.18.1");
+        assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[3].version, "0.18.0");
+        assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[4].version, "0.17.1");
+        assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[5].version, "0.17.0");
+        assert_eq!(RELEASE_CHANGELOG[5].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[6].version, "0.16.1");
+        assert_eq!(RELEASE_CHANGELOG[6].kind, ReleaseKind::Fix);
+        assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.20.0");
+        assert!(active_spotlight_for("0.19.1").is_none());
         assert!(active_spotlight_for("0.18.1").is_none());
 
         // Already seen -> FALSE
         assert!(!should_show_feature_modal(
-            "0.19.0",
-            Some("0.19.0"),
+            "0.20.0",
+            Some("0.20.0"),
             true,
             true
         ));
         assert!(!should_show_feature_modal(
-            "0.19.0",
-            Some("v0.19.0"),
+            "0.20.0",
+            Some("v0.20.0"),
             true,
             true
         ));
 
         // Missing spotlight definition -> FALSE
-        assert!(!should_show_feature_modal("0.20.0", None, true, false));
+        assert!(!should_show_feature_modal("0.21.0", None, true, false));
     }
 
     #[test]
-    fn active_spotlight_v0_19_0_hero_asset_is_embedded_and_copy_is_compliant() {
-        let spotlight = active_spotlight_for("0.19.0").expect("v0.19.0 spotlight must exist");
+    fn active_spotlight_v0_20_0_hero_asset_is_embedded_and_copy_is_compliant() {
+        let spotlight = active_spotlight_for("0.20.0").expect("v0.20.0 spotlight must exist");
         assert_eq!(
             spotlight.headline,
-            "Instant Cloud microVM Clicks & Native QR Channel Pairing"
+            "Creative Plugins, Language-First Onboarding & Calm Workspace"
         );
         assert_eq!(spotlight.highlights.len(), 4);
+        assert!(active_spotlight_for("0.19.0").is_some());
         assert!(active_spotlight_for("0.18.0").is_some());
         assert!(active_spotlight_for("0.17.0").is_some());
         assert!(active_spotlight_for("0.16.0").is_some());
+        assert!(active_spotlight_for("0.20.1").is_none());
+        assert!(active_spotlight_for("0.19.1").is_none());
         assert!(active_spotlight_for("0.18.1").is_none());
         assert!(active_spotlight_for("0.17.1").is_none());
 

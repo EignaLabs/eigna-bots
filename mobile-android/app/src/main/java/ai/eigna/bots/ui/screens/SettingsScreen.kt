@@ -20,11 +20,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -47,8 +51,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import ai.eigna.bots.core.AppLanguage
 import ai.eigna.bots.core.EignaUiState
 import ai.eigna.bots.core.EignaViewModel
+import ai.eigna.bots.core.I18n
 import ai.eigna.bots.core.ReleaseKind
 import ai.eigna.bots.core.WhatsNewStore
 import ai.eigna.bots.ui.components.StatusPill
@@ -62,6 +68,8 @@ fun SettingsScreen(
 ) {
     val colors = LocalEignaColors.current
     val context = LocalContext.current
+    val lang = state.language
+    var languageMenuOpen by remember { mutableStateOf(false) }
     var secretKeyInput by remember { mutableStateOf("") }
     var secretValInput by remember { mutableStateOf("") }
     var accentHexInput by remember(state.orgBrandTheme?.accent) {
@@ -78,7 +86,7 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item {
-            Text("Settings", style = MaterialTheme.typography.headlineMedium, color = colors.ink)
+            Text(I18n.t(lang, "settings.title"), style = MaterialTheme.typography.headlineMedium, color = colors.ink)
         }
 
         // Profile & Organization Switcher
@@ -174,9 +182,9 @@ fun SettingsScreen(
             }
         }
 
-        // Appearance & Organization Brand Theme
+        // Appearance, Language & Organization Brand Theme
         item {
-            SettingsCard(title = "Appearance & Org Brand Theme") {
+            SettingsCard(title = I18n.t(lang, "settings.appearance.orgThemeTitle")) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -187,6 +195,67 @@ fun SettingsScreen(
                         Text("#0B0C0E dark / #F7F8FA daylight", style = MaterialTheme.typography.bodySmall, color = colors.muted)
                     }
                     Switch(checked = state.darkTheme, onCheckedChange = { viewModel.setDarkTheme(it) })
+                }
+
+                HorizontalDivider(color = colors.hairline)
+
+                // Language dropdown (1-JSON-per-language: EN / ES / DE)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Language,
+                            contentDescription = null,
+                            tint = colors.soft,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Column {
+                            Text(
+                                I18n.t(lang, "settings.language.title"),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colors.ink,
+                            )
+                            Text(
+                                I18n.t(lang, "settings.language.subtitle"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.muted,
+                            )
+                        }
+                    }
+                    Box {
+                        OutlinedButton(
+                            onClick = { languageMenuOpen = true },
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text(lang.nativeName, color = colors.ink)
+                            Icon(
+                                imageVector = Icons.Rounded.ArrowDropDown,
+                                contentDescription = null,
+                                tint = colors.soft,
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = languageMenuOpen,
+                            onDismissRequest = { languageMenuOpen = false },
+                        ) {
+                            AppLanguage.entries.forEach { option ->
+                                DropdownMenuItem(
+                                    text = { Text("${option.shortBadge} · ${option.nativeName}") },
+                                    onClick = {
+                                        viewModel.setLanguage(option)
+                                        languageMenuOpen = false
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
 
                 HorizontalDivider(color = colors.hairline)
@@ -299,14 +368,21 @@ fun SettingsScreen(
             }
         }
 
-        // Release Info, What's New & Changelog
+        // Release Info, Replay Onboarding, What's New & Changelog
         item {
-            SettingsCard(title = "About & Releases") {
+            SettingsCard(title = I18n.t(lang, "settings.updates.title")) {
                 Text(
                     text = "Eigna Bots v${WhatsNewStore.CURRENT_APP_VERSION} · Pure Native Kotlin & Jetpack Compose",
                     style = MaterialTheme.typography.bodySmall,
                     color = colors.soft,
                 )
+                OutlinedButton(
+                    onClick = { viewModel.openOnboardingReplay() },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    Text(I18n.t(lang, "settings.walkthrough.replayButton"), color = colors.ink)
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -316,14 +392,14 @@ fun SettingsScreen(
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(10.dp),
                     ) {
-                        Text("What's New")
+                        Text(I18n.t(lang, "settings.updates.whatsNew"))
                     }
                     OutlinedButton(
                         onClick = { viewModel.setShowChangelogDialog(true) },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(10.dp),
                     ) {
-                        Text("Changelog")
+                        Text(I18n.t(lang, "settings.updates.releaseNotes"))
                     }
                 }
                 OutlinedButton(
@@ -331,7 +407,7 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp),
                 ) {
-                    Text("Sign out", color = colors.dangerInk)
+                    Text(I18n.t(lang, "common.signOut"), color = colors.dangerInk)
                 }
             }
         }

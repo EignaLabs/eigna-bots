@@ -2,15 +2,31 @@ import SwiftUI
 
 public struct WhatsNewModalView: View {
     public let spotlight: FeatureSpotlight
+    public let language: AppLanguage
     public let onContinue: () -> Void
     @Environment(\.eignaPalette) private var palette
 
-    public init(spotlight: FeatureSpotlight, onContinue: @escaping () -> Void) {
+    public init(
+        spotlight: FeatureSpotlight,
+        language: AppLanguage = .en,
+        onContinue: @escaping () -> Void
+    ) {
         self.spotlight = spotlight
+        self.language = language
         self.onContinue = onContinue
     }
 
+    private func t(_ key: String) -> String {
+        I18nStore.shared.t(key, lang: language)
+    }
+
     public var body: some View {
+        let isV020 = spotlight.version == "0.20.0"
+        let eyebrow = isV020 ? t("spotlight.eyebrow") : spotlight.eyebrow
+        let headline = isV020 ? t("spotlight.headline") : spotlight.headline
+        let summary = isV020 ? t("spotlight.summary") : spotlight.summary
+        let ctaLabel = isV020 ? t("spotlight.gotIt") : spotlight.primaryCtaLabel
+
         ZStack {
             palette.bg.swiftUIColor.ignoresSafeArea()
             ScrollView {
@@ -25,21 +41,41 @@ public struct WhatsNewModalView: View {
 
                     VStack(alignment: .leading, spacing: 8) {
                         StatusPill(
-                            spotlight.eyebrow,
+                            eyebrow,
                             bg: palette.elevated.swiftUIColor,
                             fg: palette.ink.swiftUIColor,
                             icon: "sparkles"
                         )
-                        Text(spotlight.headline)
+                        Text(headline)
                             .font(.title3.weight(.bold))
                             .foregroundStyle(palette.ink.swiftUIColor)
-                        Text(spotlight.summary)
+                        Text(summary)
                             .font(.subheadline)
                             .foregroundStyle(palette.muted.swiftUIColor)
                     }
 
                     VStack(spacing: 12) {
-                        ForEach(spotlight.highlights) { item in
+                        ForEach(Array(spotlight.highlights.enumerated()), id: \.element.id) { idx, item in
+                            let itemTitle: String = {
+                                guard isV020 else { return item.title }
+                                switch idx {
+                                case 0: return t("spotlight.h1Title")
+                                case 1: return t("spotlight.h2Title")
+                                case 2: return t("spotlight.h3Title")
+                                case 3: return t("spotlight.h4Title")
+                                default: return item.title
+                                }
+                            }()
+                            let itemDetail: String = {
+                                guard isV020 else { return item.detail }
+                                switch idx {
+                                case 0: return t("spotlight.h1Detail")
+                                case 1: return t("spotlight.h2Detail")
+                                case 2: return t("spotlight.h3Detail")
+                                case 3: return t("spotlight.h4Detail")
+                                default: return item.detail
+                                }
+                            }()
                             HStack(alignment: .top, spacing: 12) {
                                 Image(systemName: item.icon)
                                     .font(.system(size: 16, weight: .semibold))
@@ -49,10 +85,10 @@ public struct WhatsNewModalView: View {
                                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border.swiftUIColor, lineWidth: 1))
 
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(item.title)
+                                    Text(itemTitle)
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(palette.ink.swiftUIColor)
-                                    Text(item.detail)
+                                    Text(itemDetail)
                                         .font(.caption)
                                         .foregroundStyle(palette.muted.swiftUIColor)
                                         .fixedSize(horizontal: false, vertical: true)
@@ -66,7 +102,7 @@ public struct WhatsNewModalView: View {
                     }
 
                     Button(action: onContinue) {
-                        Text(spotlight.primaryCtaLabel)
+                        Text(ctaLabel)
                             .font(.subheadline.weight(.semibold))
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 14)

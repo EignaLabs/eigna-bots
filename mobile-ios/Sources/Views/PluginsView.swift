@@ -63,7 +63,7 @@ public struct PluginsView: View {
                         // Social & Creative
                         pluginSection(
                             title: "Social & Creative",
-                            subtitle: "Draft and publish across Zernio, X, and Higgsfield.",
+                            subtitle: "Inspect Figma designs, Blender 3D scenes, Higgsfield studio assets, Zernio, and X.",
                             plugins: filteredPlugins(in: .social)
                         )
 
@@ -132,6 +132,28 @@ public struct PluginsView: View {
         }
     }
 
+    private func pluginIconTint(_ slug: String) -> Color {
+        switch slug {
+        case "figma":
+            return Color(red: 0.635, green: 0.349, blue: 1.0)
+        case "blender":
+            return Color(red: 0.918, green: 0.463, blue: 0.0)
+        default:
+            return palette.ink.swiftUIColor
+        }
+    }
+
+    private func pluginSetupHint(_ plugin: PluginDescriptor) -> String {
+        switch plugin.slug {
+        case "figma":
+            return "Figma: Use a Personal Access Token (figd_...), op:// reference, desktop MCP, or the Figma MCP preset below."
+        case "blender":
+            return "Blender: Connect local Blender MCP socket (127.0.0.1:9876) on Desktop or a Streamable HTTP Blender MCP URL below."
+        default:
+            return "Configure \(plugin.name) in Keychain Vault or MCP presets"
+        }
+    }
+
     private func pluginCard(_ plugin: PluginDescriptor) -> some View {
         let linked = store.connectedAccounts.filter { $0.providerSlug == plugin.slug }
 
@@ -139,7 +161,7 @@ public struct PluginsView: View {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: plugin.icon)
                     .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(palette.ink.swiftUIColor)
+                    .foregroundStyle(pluginIconTint(plugin.slug))
                     .frame(width: 38, height: 38)
                     .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border.swiftUIColor, lineWidth: 1))
@@ -214,7 +236,7 @@ public struct PluginsView: View {
                     }
                 } else {
                     Button {
-                        store.showToast("Configure \(plugin.name) in Keychain Vault or MCP presets")
+                        store.showToast(pluginSetupHint(plugin))
                     } label: {
                         Text(plugin.pairingChannel != nil ? "API Token" : "Configure")
                             .font(.caption.weight(.semibold))

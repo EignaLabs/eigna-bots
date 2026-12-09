@@ -14,6 +14,7 @@ pub mod engines;
 pub mod executor;
 pub mod handoff_callback;
 pub mod harness_icons;
+pub mod i18n;
 pub mod imports;
 pub mod local_detect;
 pub mod local_sessions;
@@ -44,7 +45,7 @@ pub mod zk_data;
 #[cfg(test)]
 mod tests {
     #[test]
-    fn crate_version_matches_release_v0_19_0() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.19.0");
+    fn crate_version_matches_release_v0_20_0() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.20.0");
     }
 }

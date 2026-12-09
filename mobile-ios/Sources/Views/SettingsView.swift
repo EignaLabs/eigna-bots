@@ -82,13 +82,30 @@ public struct SettingsView: View {
                         // Zero-Knowledge Keychain Vault
                         vaultCard
 
-                        // Release Notes & Sign Out
+                        // Release Notes, Replay Onboarding & Sign Out
                         VStack(spacing: 10) {
+                            Button {
+                                store.openOnboardingReplay()
+                            } label: {
+                                HStack {
+                                    Label(store.t("settings.walkthrough.replayButton"), systemImage: "globe")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(palette.ink.swiftUIColor)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(palette.muted.swiftUIColor)
+                                }
+                                .padding(14)
+                                .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 14))
+                                .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border.swiftUIColor, lineWidth: 1))
+                            }
+
                             Button {
                                 showChangelogSheet = true
                             } label: {
                                 HStack {
-                                    Label("Release Changelog", systemImage: "doc.text.magnifyingglass")
+                                    Label(store.t("settings.updates.releaseChangelog"), systemImage: "doc.text.magnifyingglass")
                                         .font(.subheadline.weight(.medium))
                                         .foregroundStyle(palette.ink.swiftUIColor)
                                     Spacer()
@@ -108,7 +125,7 @@ public struct SettingsView: View {
                                 store.showWhatsNewModal = true
                             } label: {
                                 HStack {
-                                    Label("What's New in v\(WhatsNewStore.currentAppVersion)", systemImage: "sparkles")
+                                    Label("\(store.t("settings.updates.whatsNew")) · v\(WhatsNewStore.currentAppVersion)", systemImage: "sparkles")
                                         .font(.subheadline.weight(.medium))
                                         .foregroundStyle(palette.ink.swiftUIColor)
                                     Spacer()
@@ -124,7 +141,7 @@ public struct SettingsView: View {
                             Button(role: .destructive) {
                                 Task { await store.signOut() }
                             } label: {
-                                Text("Sign out")
+                                Text(store.t("common.signOut"))
                                     .font(.subheadline.weight(.semibold))
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 13)
@@ -136,7 +153,7 @@ public struct SettingsView: View {
                     .padding(16)
                 }
             }
-            .navigationTitle("Settings")
+            .navigationTitle(store.t("settings.title"))
             .navigationBarTitleDisplayMode(.large)
             .sheet(isPresented: $showChangelogSheet) {
                 ChangelogSheetView()
@@ -230,7 +247,7 @@ public struct SettingsView: View {
 
     private var appearanceCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Appearance & Organization Theme")
+            Text(store.t("settings.appearance.orgThemeTitle"))
                 .font(.caption.weight(.semibold))
                 .textCase(.uppercase)
                 .tracking(0.6)
@@ -245,6 +262,26 @@ public struct SettingsView: View {
                 }
             }
             .pickerStyle(.segmented)
+
+            Divider().overlay(palette.border.swiftUIColor)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Label(store.t("settings.language.title"), systemImage: "globe")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.muted.swiftUIColor)
+
+                Picker(store.t("settings.language.title"), selection: Binding(
+                    get: { store.language },
+                    set: { store.setLanguage($0) }
+                )) {
+                    ForEach(AppLanguage.allCases) { option in
+                        Text(option.nativeName).tag(option)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            Divider().overlay(palette.border.swiftUIColor)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {

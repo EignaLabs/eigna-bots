@@ -203,6 +203,28 @@ public final class AppStore {
             pairingChannel: nil
         ),
         PluginDescriptor(
+            slug: "figma",
+            name: "Figma",
+            subtitle: "Inspect files, components, design tokens, frame exports, and review comments (posting comments asks in Needs you).",
+            category: .social,
+            icon: "paintbrush.pointed.fill",
+            supportsOAuth: false,
+            supportsMultiAccount: false,
+            requiresHumanApproval: true,
+            pairingChannel: nil
+        ),
+        PluginDescriptor(
+            slug: "blender",
+            name: "Blender",
+            subtitle: "Inspect 3D scenes, objects, materials, and viewport previews (bpy scripts ask in Needs you).",
+            category: .social,
+            icon: "cube.transparent.fill",
+            supportsOAuth: false,
+            supportsMultiAccount: false,
+            requiresHumanApproval: true,
+            pairingChannel: nil
+        ),
+        PluginDescriptor(
             slug: "edel-markets",
             name: "Edel Markets",
             subtitle: "Spot, Perps, Swaps / RFQ, calibrated forecasts, risk checks, and gated trade actions.",
@@ -237,6 +259,10 @@ public final class AppStore {
     public var showBotForgeSheet = false
     public var forgePreselectedModelId: String?
     public var showWhatsNewModal = false
+    public var showOnboardingSheet = false
+    public var onboardingCompleted = false
+    public var onboardingState = OnboardingState()
+    public var language: AppLanguage = .en
     public var showVMFullscreenForBotId: String?
     public var channelPairingBotId: String?
     public var channelPairingSelectedChannel: String = "whatsapp"
@@ -327,6 +353,17 @@ public final class AppStore {
            let pref = ThemePreference(rawValue: savedTheme) {
             self.themePreference = pref
         }
+        if let savedLang = UserDefaults.standard.string(forKey: I18nStore.languageStorageKey) {
+            self.language = AppLanguage.fromCode(savedLang)
+        }
+        self.onboardingCompleted = UserDefaults.standard.bool(forKey: I18nStore.onboardingCompletedStorageKey)
+        if let savedFocus = UserDefaults.standard.string(forKey: I18nStore.onboardingFocusStorageKey),
+           !savedFocus.isEmpty {
+            self.onboardingState.selectedFocus = savedFocus
+        }
+        if let savedHarnesses = UserDefaults.standard.stringArray(forKey: I18nStore.onboardingHarnessesStorageKey) {
+            self.onboardingState.enabledHarnesses = Set(savedHarnesses)
+        }
 
         // Check explicit Simulator visual verification launch arguments ONLY.
         if let fixtureArg = launchArguments.first(where: { $0.hasPrefix("--eigna-fixture-screen=") }) {
@@ -413,9 +450,51 @@ public final class AppStore {
         )
     }
 
-    // MARK: - What's New SemVer Gate (#185)
+    // MARK: - i18n, Onboarding & What's New SemVer Gate (#185)
+
+    public func t(_ key: String, args: [String: String] = [:]) -> String {
+        I18nStore.shared.t(key, lang: language, args: args)
+    }
+
+    public func setLanguage(_ newLanguage: AppLanguage) {
+        language = newLanguage
+        UserDefaults.standard.set(newLanguage.code, forKey: I18nStore.languageStorageKey)
+    }
+
+    public func openOnboardingReplay() {
+        showWhatsNewModal = false
+        onboardingState.step = 0
+        showOnboardingSheet = true
+    }
+
+    public func completeOnboarding() {
+        onboardingCompleted = true
+        showOnboardingSheet = false
+        showWhatsNewModal = false
+        UserDefaults.standard.set(true, forKey: I18nStore.onboardingCompletedStorageKey)
+        UserDefaults.standard.set(onboardingState.selectedFocus ?? "", forKey: I18nStore.onboardingFocusStorageKey)
+        UserDefaults.standard.set(Array(onboardingState.enabledHarnesses).sorted(), forKey: I18nStore.onboardingHarnessesStorageKey)
+        // Mark Spotlight seen so a brand-new user never sees both Onboarding and Spotlight collide.
+        UserDefaults.standard.set(WhatsNewStore.currentAppVersion, forKey: WhatsNewStore.lastSeenStorageKey)
+        if onboardingState.pendingPluginSlug != nil {
+            selectedTab = .plugins
+            onboardingState.pendingPluginSlug = nil
+        }
+        onboardingState.step = 0
+    }
 
     public func checkWhatsNewGate() {
+        guard isSignedIn else {
+            showOnboardingSheet = false
+            showWhatsNewModal = false
+            return
+        }
+        if !onboardingCompleted {
+            onboardingState.step = 0
+            showOnboardingSheet = true
+            showWhatsNewModal = false
+            return
+        }
         let seen = UserDefaults.standard.string(forKey: WhatsNewStore.lastSeenStorageKey)
         showWhatsNewModal = WhatsNewStore.shouldShowFeatureModal(
             currentVersion: WhatsNewStore.currentAppVersion,
@@ -556,6 +635,7 @@ public final class AppStore {
         cloudVMs = [:]
         vmScreens = [:]
         showWhatsNewModal = false
+        showOnboardingSheet = false
     }
 
     // MARK: - Live Workspace Sync
@@ -1347,6 +1427,8 @@ public final class AppStore {
 
     private func applyFixtureState(screen: FixtureLaunchScreen, themeOverride: String?) {
         self.activeFixtureScreen = screen
+        self.onboardingCompleted = true
+        self.showOnboardingSheet = false
         if themeOverride == "light" {
             self.themePreference = .light
         } else if themeOverride == "dark" {

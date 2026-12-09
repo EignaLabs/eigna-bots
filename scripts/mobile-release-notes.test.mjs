@@ -33,7 +33,21 @@ function mockJsonResponse(status, body) {
 }
 
 describe("Mobile TestFlight & Google Play release notes script", () => {
-  it("extracts exact 0.19.0, 0.18.1, 0.18.0, and 0.17.1 entries from desktop-gpui/src/whats_new.rs", () => {
+  it("extracts exact 0.20.0, 0.19.0, 0.18.1, 0.18.0, and 0.17.1 entries from desktop-gpui/src/whats_new.rs", () => {
+    const notes0200 = extractChangelogForVersion(WHATS_NEW_SOURCE, "v0.20.0");
+    assert.equal(notes0200, extractChangelogForVersion(WHATS_NEW_SOURCE, "0.20.0"));
+    assert.match(
+      notes0200,
+      /Eigna Bots v0\.20\.0 - Native Figma & Blender Plugins, Language-First Onboarding, Calm Sidebar & i18n/
+    );
+    assert.ok(notes0200.includes("• Added the native Figma plugin"));
+    assert.ok(notes0200.includes("• Added a 5-step Language-First Onboarding walkthrough"));
+    assert.ok(notes0200.includes("• Collapsed the Desktop Bots sidebar by default"));
+    assert.ok(notes0200.includes("• Added 1-JSON-per-language i18n packs"));
+    assert.ok(notes0200.length <= 4000);
+    assert.ok(!notes0200.includes("--"));
+    assert.ok(!notes0200.includes("\u2014"));
+
     const notes0190 = extractChangelogForVersion(WHATS_NEW_SOURCE, "v0.19.0");
     assert.equal(notes0190, extractChangelogForVersion(WHATS_NEW_SOURCE, "0.19.0"));
     assert.match(

@@ -111,10 +111,20 @@ pub struct PersistedAppState {
     pub last_seen_feature_modal_version: Option<String>,
     #[serde(default)]
     pub hide_orchestrator_bot: bool,
+    #[serde(default = "default_language")]
+    pub language: String,
+    #[serde(default)]
+    pub sidebar_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onboarding_focus: Option<String>,
 }
 
 fn default_schema_version() -> u32 {
     2
+}
+
+fn default_language() -> String {
+    "en".to_string()
 }
 
 fn default_eigna_api_base() -> String {
@@ -1115,6 +1125,9 @@ mod tests {
             use_org_brand_theme: true,
             last_seen_feature_modal_version: None,
             hide_orchestrator_bot: false,
+            language: "en".into(),
+            sidebar_open: false,
+            onboarding_focus: None,
         };
 
         save_state_to_dir(&dir, &persisted).unwrap();
@@ -1556,6 +1569,9 @@ mod tests {
             use_org_brand_theme: true,
             last_seen_feature_modal_version: None,
             hide_orchestrator_bot: false,
+            language: "en".into(),
+            sidebar_open: false,
+            onboarding_focus: None,
         })
         .unwrap();
         assert!(!state_json.contains("userVaultSecrets"));

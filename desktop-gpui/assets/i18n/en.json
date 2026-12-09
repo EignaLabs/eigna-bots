@@ -1,0 +1,178 @@
+{
+  "meta": {
+    "code": "en",
+    "name": "English",
+    "nativeName": "English"
+  },
+  "common": {
+    "back": "Back",
+    "continue": "Continue",
+    "skip": "Skip",
+    "skipForNow": "Skip for now",
+    "done": "Done",
+    "close": "Close",
+    "cancel": "Cancel",
+    "save": "Save",
+    "enable": "Enable",
+    "enabled": "Enabled",
+    "connected": "Connected",
+    "detected": "Detected",
+    "notDetected": "Not installed",
+    "scanning": "Scanning…",
+    "scanAgain": "Scan again",
+    "remove": "Remove",
+    "approve": "Approve",
+    "hold": "Hold",
+    "open": "Open",
+    "settings": "Settings",
+    "signOut": "Sign out"
+  },
+  "nav": {
+    "home": "Home",
+    "chats": "Chats",
+    "bots": "Bots",
+    "models": "Models",
+    "plugins": "Plugins",
+    "needsYou": "Needs you",
+    "settings": "Settings",
+    "harnesses": "Harnesses",
+    "routines": "Routines",
+    "newBot": "New Bot",
+    "newGroup": "New Group",
+    "search": "Search"
+  },
+  "sidebar": {
+    "showBots": "Show Bots",
+    "hideBots": "Hide Bots",
+    "toggleHint": "Toggle Bots sidebar",
+    "noMatches": "No matching Bots or Groups",
+    "other": "Other",
+    "restoreOrchestrator": "Restore to sidebar"
+  },
+  "home": {
+    "greeting": "What should we work on?",
+    "emptyHint": "Start typing to work with your private Eigna model, or open Bots anytime.",
+    "manageHarnesses": "+ Manage harnesses"
+  },
+  "settings": {
+    "title": "Settings",
+    "tabs": {
+      "general": "General",
+      "devices": "Devices",
+      "plugins": "Plugins",
+      "vault": "Vault",
+      "theming": "Theming",
+      "voices": "Voices",
+      "sharedVm": "Shared VM",
+      "imports": "Imports"
+    },
+    "appearance": {
+      "title": "Appearance",
+      "light": "Light",
+      "dark": "Dark",
+      "system": "System",
+      "font": "Font",
+      "orgThemeTitle": "Appearance & Organization Theme",
+      "showOrchestratorTitle": "Show Orchestrator Bot in sidebar",
+      "showOrchestratorDesc": "Orchestrator Bot cannot be deleted and can be restored anytime."
+    },
+    "language": {
+      "title": "Language",
+      "subtitle": "Choose the interface language for Eigna Bots.",
+      "english": "English",
+      "spanish": "Español",
+      "german": "Deutsch"
+    },
+    "walkthrough": {
+      "title": "Walkthrough",
+      "subtitle": "Review how Eigna Bots works, switch languages, or connect external harnesses.",
+      "replayButton": "Replay onboarding"
+    },
+    "updates": {
+      "title": "Updates",
+      "releaseNotes": "Release notes",
+      "releaseChangelog": "Release Changelog",
+      "whatsNew": "What's New",
+      "checkForUpdates": "Check for updates"
+    },
+    "billing": {
+      "title": "Cloud Subscription",
+      "manageBilling": "Manage billing"
+    },
+    "vault": {
+      "title": "Zero-Knowledge Vault"
+    }
+  },
+  "onboarding": {
+    "stepProgress": "Step {step} of {total}",
+    "step1": {
+      "badge": "Welcome to Eigna Bots",
+      "title": "Choose your language",
+      "subtitle": "Everything updates right away. You can switch languages anytime in Settings.",
+      "enDesc": "Use Eigna Bots in English",
+      "esDesc": "Usa Eigna Bots en español",
+      "deDesc": "Nutze Eigna Bots auf Deutsch"
+    },
+    "step2": {
+      "badge": "Meet Eigna Bots",
+      "title": "Always-on teammates, not just a chat box",
+      "subtitle": "Not just a chat box. An always-on teammate with its own computer that does real work while you focus, and learns your style privately.",
+      "point1Title": "Its own workspace",
+      "point1Body": "Each Bot can read files, run tools, and work on its own screen on your device or in Eigna Cloud.",
+      "point2Title": "Works while you focus",
+      "point2Body": "Hand off drafts, design reviews, 3D checks, and scheduled routines while you stay in flow.",
+      "point3Title": "Learns your style privately",
+      "point3Body": "Private work stays inside your own Eigna model and encrypted vault, never shared across companies."
+    },
+    "step3": {
+      "badge": "Needs you",
+      "title": "You stay in control",
+      "subtitle": "Bots draft emails, prepare Figma comments, write Blender scripts, or schedule posts, and always pause in Needs you until you click Approve.",
+      "exampleHeader": "Waiting for your approval",
+      "exampleTitle": "Post review comment in Figma",
+      "exampleDetail": "Suggest updated spacing tokens on the Onboarding frame. Nothing is sent until you approve.",
+      "guardNote": "Read-only research runs smoothly. External sends, posts, and scripts always wait for you."
+    },
+    "step4": {
+      "badge": "Harnesses & tools",
+      "title": "Connect your harnesses & tools",
+      "subtitle": "Private work stays inside your own Eigna model. Connect external harnesses to run public coding or web tasks from one workspace behind Eigna's Privacy Firewall.",
+      "harnessesHeading": "External harnesses",
+      "pluginsHeading": "Quick-jump plugins",
+      "pluginsHint": "Select a plugin to open it right after setup:",
+      "mobileSyncHint": "Choose which desktop harnesses you use to coordinate public coding tasks behind Eigna's Privacy Firewall.",
+      "skipped": "Skipped"
+    },
+    "step5": {
+      "badge": "Ready to go",
+      "title": "Pick a starting focus",
+      "subtitle": "Optional. Choose what you do most so Eigna Bots starts clean and focused for you.",
+      "focusDesignerTitle": "Designer",
+      "focusDesignerBody": "Figma design reviews, Blender 3D scenes, and creative assets",
+      "focusFounderTitle": "Founder / Ops",
+      "focusFounderBody": "Inbox drafts, calendar prep, Stripe updates, and daily briefs",
+      "focusDeveloperTitle": "Developer",
+      "focusDeveloperBody": "Code tasks, terminal workflows, and connected coding harnesses",
+      "focusPersonalTitle": "Personal Assistant",
+      "focusPersonalBody": "Messages, reminders, research, and calm everyday help",
+      "startCta": "Start using Eigna Bots",
+      "calmWorkspaceNote": "Your workspace opens clean with the Bots sidebar hidden until you need it."
+    }
+  },
+  "spotlight": {
+    "eyebrow": "v0.20.0 · What's new",
+    "headline": "Creative Plugins, Language-First Onboarding & Calm Workspace",
+    "summary": "Connect native Figma and Blender plugins with Needs you approval, onboard in English, Spanish, or German with 1-click harness setup, and start in a calm workspace.",
+    "gotIt": "Got it",
+    "viewChangelog": "View changelog",
+    "connectPlugins": "Connect Plugins",
+    "h1Title": "Native Figma & Blender Plugins",
+    "h1Detail": "Inspect Figma files, tokens, and live Blender 3D scenes while keeping comments and bpy scripts gated in Needs you.",
+    "h2Title": "Language-First Onboarding & Harness Setup",
+    "h2Detail": "Start in your language and connect Claude Code, Codex, AGY, Cursor, Gemini CLI, or Ollama / LM Studio in one click.",
+    "h3Title": "Calm Default Workspace",
+    "h3Detail": "The Bots sidebar starts hidden on first visit to reduce visual noise and opens anytime from the top-left button or Cmd/Ctrl+B.",
+    "h4Title": "Multi-Language i18n (EN · ES · DE)",
+    "h4Detail": "Switch instantly between English, Español, and Deutsch in Settings using clean 1-JSON-per-language packs across Desktop, iOS, and Android."
+  }
+}

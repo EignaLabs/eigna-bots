@@ -61,6 +61,10 @@ data class EignaUiState(
     val emailChallengeId: String? = null,
     val pendingEmail: String = "",
     val darkTheme: Boolean = true,
+    val language: AppLanguage = AppLanguage.EN,
+    val onboardingCompleted: Boolean = false,
+    val showOnboardingDialog: Boolean = false,
+    val onboardingFlow: OnboardingFlowState = OnboardingFlowState(),
     val orgBrandTheme: BrandThemePalette? = null,
     val applyOrgBrandTheme: Boolean = true,
     val hideOrchestratorBot: Boolean = false,
@@ -114,11 +118,21 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
     private var pendingOAuthPluginSlug: String? = null
 
     init {
+        I18n.init(application.applicationContext)
         bootstrap()
     }
 
     private fun bootstrap() {
         val isDark = secureStore.themeMode != "light"
+        val savedLanguage = AppLanguage.fromCode(secureStore.language)
+        val onboardingDone = secureStore.onboardingCompleted
+        val savedFocus = secureStore.onboardingFocus?.takeIf { it.isNotBlank() }
+        val savedHarnesses = secureStore.onboardingHarnessesCsv
+            ?.split(',')
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.toSet()
+            .orEmpty()
         val hideOrch = secureStore.hideOrchestratorBot
         val cachedAccount = secureStore.cachedAccountJson?.let { raw ->
             runCatching { EignaApiClient.EignaJson.decodeFromString<EignaAccount>(raw) }.getOrNull()
@@ -137,19 +151,30 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val hasCreds = !secureStore.sessionCookie.isNullOrBlank() || !secureStore.apiKey.isNullOrBlank()
+        val signedIn = hasCreds && cachedAccount != null
 
         _state.update {
             it.copy(
                 isBootstrapping = false,
-                isLoggedIn = hasCreds && cachedAccount != null,
+                isLoggedIn = signedIn,
                 account = cachedAccount,
                 darkTheme = isDark,
+                language = savedLanguage,
+                onboardingCompleted = onboardingDone,
+                showOnboardingDialog = signedIn && !onboardingDone,
+                onboardingFlow = OnboardingFlowState(
+                    enabledHarnesses = savedHarnesses,
+                    selectedFocus = savedFocus,
+                ),
                 hideOrchestratorBot = hideOrch,
                 vaultSecrets = savedVault,
                 customMcps = savedMcps,
                 onePasswordRefs = savedOpUris,
                 orgBrandTheme = savedBrand,
-                activeWhatsNewSpotlight = computeWhatsNewSpotlight(isLoggedIn = hasCreds && cachedAccount != null),
+                activeWhatsNewSpotlight = computeWhatsNewSpotlight(
+                    isLoggedIn = signedIn,
+                    onboardingCompleted = onboardingDone,
+                ),
             )
         }
 
@@ -158,7 +183,11 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun computeWhatsNewSpotlight(isLoggedIn: Boolean): FeatureSpotlight? {
+    private fun computeWhatsNewSpotlight(
+        isLoggedIn: Boolean,
+        onboardingCompleted: Boolean = _state.value.onboardingCompleted,
+    ): FeatureSpotlight? {
+        if (!onboardingCompleted) return null
         val version = WhatsNewStore.CURRENT_APP_VERSION
         val spotlight = WhatsNewStore.activeSpotlightFor(version)
         val shouldShow = WhatsNewStore.shouldShowFeatureModal(
@@ -168,6 +197,67 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
             hasSpotlight = spotlight != null,
         )
         return if (shouldShow) spotlight else null
+    }
+
+    fun setLanguage(language: AppLanguage) {
+        secureStore.language = language.code
+        _state.update { it.copy(language = language) }
+    }
+
+    fun openOnboardingReplay() {
+        _state.update {
+            it.copy(
+                activeWhatsNewSpotlight = null,
+                showOnboardingDialog = true,
+                onboardingFlow = it.onboardingFlow.copy(step = 0),
+            )
+        }
+    }
+
+    fun onboardingNextStep() {
+        _state.update { it.copy(onboardingFlow = it.onboardingFlow.nextStep()) }
+    }
+
+    fun onboardingPrevStep() {
+        _state.update { it.copy(onboardingFlow = it.onboardingFlow.prevStep()) }
+    }
+
+    fun onboardingToggleEnableHarness(id: String) {
+        _state.update { it.copy(onboardingFlow = it.onboardingFlow.toggleEnableHarness(id)) }
+    }
+
+    fun onboardingToggleSkipHarness(id: String) {
+        _state.update { it.copy(onboardingFlow = it.onboardingFlow.toggleSkipHarness(id)) }
+    }
+
+    fun onboardingToggleQuickPlugin(slug: String) {
+        _state.update { it.copy(onboardingFlow = it.onboardingFlow.toggleQuickPlugin(slug)) }
+    }
+
+    fun onboardingSelectFocus(focusId: String) {
+        _state.update { it.copy(onboardingFlow = it.onboardingFlow.selectFocus(focusId)) }
+    }
+
+    /**
+     * Completes onboarding, marks Spotlight seen so modals never collide on a fresh install,
+     * and returns any selected quick-jump plugin slug so the scaffold can navigate directly to Plugins.
+     */
+    fun completeOnboarding(): String? {
+        val flow = _state.value.onboardingFlow
+        secureStore.onboardingCompleted = true
+        secureStore.onboardingFocus = flow.selectedFocus
+        secureStore.onboardingHarnessesCsv = flow.enabledHarnesses.sorted().joinToString(",")
+        secureStore.lastSeenFeatureModalVersion = WhatsNewStore.CURRENT_APP_VERSION
+        val jumpSlug = flow.pendingPluginSlug
+        _state.update {
+            it.copy(
+                onboardingCompleted = true,
+                showOnboardingDialog = false,
+                activeWhatsNewSpotlight = null,
+                onboardingFlow = flow.copy(step = 0, pendingPluginSlug = null),
+            )
+        }
+        return jumpSlug
     }
 
     fun dismissWhatsNewModal() {
@@ -345,6 +435,7 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
         }
         secureStore.activeOrgSlug = account.orgSlug
         secureStore.cachedAccountJson = EignaApiClient.EignaJson.encodeToString(account)
+        val onboardingDone = secureStore.onboardingCompleted
         _state.update {
             it.copy(
                 isLoggedIn = true,
@@ -352,7 +443,12 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                 authBusy = false,
                 authError = null,
                 emailChallengeId = null,
-                activeWhatsNewSpotlight = computeWhatsNewSpotlight(isLoggedIn = true),
+                onboardingCompleted = onboardingDone,
+                showOnboardingDialog = !onboardingDone,
+                activeWhatsNewSpotlight = computeWhatsNewSpotlight(
+                    isLoggedIn = true,
+                    onboardingCompleted = onboardingDone,
+                ),
             )
         }
         refreshWorkspaceData()
@@ -391,6 +487,7 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                     account = null,
                     selectedBotId = null,
                     emailChallengeId = null,
+                    showOnboardingDialog = false,
                     activeWhatsNewSpotlight = null,
                     toastMessage = "Signed out of Eigna Bots.",
                 )
@@ -1663,6 +1760,13 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                 defaultUrl = "http://127.0.0.1:8080/mcp",
                 badge = "Secrets",
             ),
+            McpPreset(
+                slug = "mcp-figma",
+                name = "Figma MCP",
+                description = "Design context, components, tokens, and frame screenshots via Figma Streamable HTTP MCP.",
+                defaultUrl = "https://mcp.figma.com/mcp",
+                badge = "Design",
+            ),
         )
 
         private fun nowTimeLabel(): String =
@@ -1759,7 +1863,7 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                     id = "m-welcome-orch",
                     botId = "cw-general",
                     role = "assistant",
-                    content = "Welcome to **Eigna Bots v0.19.0** for Android.\n\n- Tap any awake **Cloud VM Screen** directly for instant clicks (with Fullscreen & Open Zed), **24/7 Routines**, **Duplex Voice**, and **Skills** via the top-right inspector button.\n- Pair WhatsApp, Signal, and Telegram natively with QR codes and sender approval queues in **Plugins**.",
+                    content = "Welcome to **Eigna Bots v0.20.0** for Android.\n\n- Tap any awake **Cloud VM Screen** directly for instant clicks (with Fullscreen & Open Zed), **24/7 Routines**, **Duplex Voice**, and **Skills** via the top-right inspector button.\n- Connect **Figma** and **Blender** creative plugins, or pair WhatsApp, Signal, and Telegram natively with QR codes in **Plugins**.",
                     timestampLabel = "Now",
                 ),
             ),
@@ -1929,6 +2033,26 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                 description = "Generate studio motion visuals and creative video cuts from Bot briefs.",
                 section = PluginSection.SOCIAL_CREATIVE.name,
                 supportsOneClickOAuth = false,
+            ),
+            PluginEntry(
+                slug = "figma",
+                name = "Figma",
+                description = "Inspect files, components, design tokens, frame exports, and review comments.",
+                section = PluginSection.SOCIAL_CREATIVE.name,
+                supportsOneClickOAuth = false,
+                needsYouBadge = true,
+                needsYouHint = "Posting comments asks in Needs you",
+                badge = "Design",
+            ),
+            PluginEntry(
+                slug = "blender",
+                name = "Blender",
+                description = "Inspect 3D scenes, objects, materials, and viewport previews over Blender MCP.",
+                section = PluginSection.SOCIAL_CREATIVE.name,
+                supportsOneClickOAuth = false,
+                needsYouBadge = true,
+                needsYouHint = "Running bpy scripts asks in Needs you",
+                badge = "3D Studio",
             ),
 
             // Finance & Trading

@@ -94,6 +94,26 @@ class SecureStore(context: Context) : KeyValueStorage {
         get() = getString(KEY_HIDE_ORCHESTRATOR) == "true"
         set(value) = putString(KEY_HIDE_ORCHESTRATOR, value.toString())
 
+    var language: String
+        get() = getString(KEY_LANGUAGE) ?: "en"
+        set(value) = putString(KEY_LANGUAGE, value)
+
+    var onboardingCompleted: Boolean
+        get() = getString(KEY_ONBOARDING_COMPLETED) == "true"
+        set(value) = putString(KEY_ONBOARDING_COMPLETED, value.toString())
+
+    var onboardingFocus: String?
+        get() = getString(KEY_ONBOARDING_FOCUS)
+        set(value) {
+            if (value.isNullOrBlank()) remove(KEY_ONBOARDING_FOCUS) else putString(KEY_ONBOARDING_FOCUS, value)
+        }
+
+    var onboardingHarnessesCsv: String?
+        get() = getString(KEY_ONBOARDING_HARNESSES)
+        set(value) {
+            if (value.isNullOrBlank()) remove(KEY_ONBOARDING_HARNESSES) else putString(KEY_ONBOARDING_HARNESSES, value)
+        }
+
     var vaultSecretsJson: String?
         get() = getString(KEY_VAULT_SECRETS)
         set(value) {
@@ -139,6 +159,10 @@ class SecureStore(context: Context) : KeyValueStorage {
         private const val KEY_CACHED_ACCOUNT = "cached_account_json"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_HIDE_ORCHESTRATOR = "hide_orchestrator_bot"
+        private const val KEY_LANGUAGE = "app_language"
+        private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
+        private const val KEY_ONBOARDING_FOCUS = "onboarding_focus"
+        private const val KEY_ONBOARDING_HARNESSES = "onboarding_harnesses"
         private const val KEY_VAULT_SECRETS = "vault_secrets_json"
         private const val KEY_CUSTOM_MCPS = "custom_mcps_json"
         private const val KEY_ONEPASSWORD_REFS = "onepassword_refs_json"

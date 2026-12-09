@@ -49,7 +49,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import ai.eigna.bots.core.EignaUiState
 import ai.eigna.bots.core.EignaViewModel
+import ai.eigna.bots.core.I18n
 import ai.eigna.bots.ui.components.ChannelPairingSheet
+import ai.eigna.bots.ui.components.OnboardingDialog
 import ai.eigna.bots.ui.components.WhatsNewDialog
 import ai.eigna.bots.ui.theme.LocalEignaColors
 
@@ -98,25 +100,26 @@ fun MainScaffold(
                         unselectedIconColor = colors.muted,
                         unselectedTextColor = colors.muted,
                     )
+                    val lang = state.language
                     NavigationBarItem(
                         selected = selectedTab == 0,
                         onClick = { selectedTab = 0 },
-                        icon = { Icon(Icons.Rounded.ChatBubbleOutline, contentDescription = "Chats") },
-                        label = { Text("Chats", style = MaterialTheme.typography.labelSmall) },
+                        icon = { Icon(Icons.Rounded.ChatBubbleOutline, contentDescription = I18n.t(lang, "nav.chats")) },
+                        label = { Text(I18n.t(lang, "nav.chats"), style = MaterialTheme.typography.labelSmall) },
                         colors = navItemColors,
                     )
                     NavigationBarItem(
                         selected = selectedTab == 1,
                         onClick = { selectedTab = 1 },
-                        icon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = "Models") },
-                        label = { Text("Models", style = MaterialTheme.typography.labelSmall) },
+                        icon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = I18n.t(lang, "nav.models")) },
+                        label = { Text(I18n.t(lang, "nav.models"), style = MaterialTheme.typography.labelSmall) },
                         colors = navItemColors,
                     )
                     NavigationBarItem(
                         selected = selectedTab == 2,
                         onClick = { selectedTab = 2 },
-                        icon = { Icon(Icons.Rounded.Extension, contentDescription = "Plugins") },
-                        label = { Text("Plugins", style = MaterialTheme.typography.labelSmall) },
+                        icon = { Icon(Icons.Rounded.Extension, contentDescription = I18n.t(lang, "nav.plugins")) },
+                        label = { Text(I18n.t(lang, "nav.plugins"), style = MaterialTheme.typography.labelSmall) },
                         colors = navItemColors,
                     )
                     NavigationBarItem(
@@ -130,17 +133,17 @@ fun MainScaffold(
                                     }
                                 },
                             ) {
-                                Icon(Icons.Rounded.NotificationsActive, contentDescription = "Needs You")
+                                Icon(Icons.Rounded.NotificationsActive, contentDescription = I18n.t(lang, "nav.needsYou"))
                             }
                         },
-                        label = { Text("Needs You", style = MaterialTheme.typography.labelSmall) },
+                        label = { Text(I18n.t(lang, "nav.needsYou"), style = MaterialTheme.typography.labelSmall) },
                         colors = navItemColors,
                     )
                     NavigationBarItem(
                         selected = selectedTab == 4,
                         onClick = { selectedTab = 4 },
-                        icon = { Icon(Icons.Rounded.Settings, contentDescription = "Settings") },
-                        label = { Text("Settings", style = MaterialTheme.typography.labelSmall) },
+                        icon = { Icon(Icons.Rounded.Settings, contentDescription = I18n.t(lang, "nav.settings")) },
+                        label = { Text(I18n.t(lang, "nav.settings"), style = MaterialTheme.typography.labelSmall) },
                         colors = navItemColors,
                     )
                 }
@@ -228,16 +231,40 @@ fun MainScaffold(
         )
     }
 
-    // Strict SemVer #185 What's New Spotlight Modal (ONLY after sign-in, ONLY for Minor/Major)
-    state.activeWhatsNewSpotlight?.let { spotlight ->
-        WhatsNewDialog(
-            spotlight = spotlight,
-            onDismiss = { viewModel.dismissWhatsNewModal() },
-            onOpenChangelog = {
-                selectedTab = 4
-                viewModel.setShowChangelogDialog(true)
+    // 5-step Language-First Interactive Onboarding (shown after sign-in, never collides with Spotlight)
+    if (state.showOnboardingDialog) {
+        OnboardingDialog(
+            language = state.language,
+            flow = state.onboardingFlow,
+            onSelectLanguage = { viewModel.setLanguage(it) },
+            onNext = { viewModel.onboardingNextStep() },
+            onPrev = { viewModel.onboardingPrevStep() },
+            onToggleEnableHarness = { viewModel.onboardingToggleEnableHarness(it) },
+            onToggleSkipHarness = { viewModel.onboardingToggleSkipHarness(it) },
+            onToggleQuickPlugin = { viewModel.onboardingToggleQuickPlugin(it) },
+            onSelectFocus = { viewModel.onboardingSelectFocus(it) },
+            onComplete = {
+                val jumpPlugin = viewModel.completeOnboarding()
+                if (jumpPlugin != null) {
+                    selectedTab = 2
+                }
             },
         )
+    }
+
+    // Strict SemVer #185 What's New Spotlight Modal (ONLY after sign-in and onboarding, ONLY for Minor/Major)
+    if (!state.showOnboardingDialog) {
+        state.activeWhatsNewSpotlight?.let { spotlight ->
+            WhatsNewDialog(
+                spotlight = spotlight,
+                language = state.language,
+                onDismiss = { viewModel.dismissWhatsNewModal() },
+                onOpenChangelog = {
+                    selectedTab = 4
+                    viewModel.setShowChangelogDialog(true)
+                },
+            )
+        }
     }
 }
 

@@ -540,11 +540,16 @@ private fun ManualPluginConnectDialog(
                     singleLine = true,
                     placeholder = { Text("Account label (e.g. ops@company.com)") },
                 )
+                val tokenPlaceholder = when (plugin.slug) {
+                    "figma" -> "figd_..., op://vault/figma/token, or desktop"
+                    "blender" -> "local, 127.0.0.1:9876, or http://.../mcp"
+                    else -> "API token or bot secret"
+                }
                 OutlinedTextField(
                     value = token,
                     onValueChange = { token = it },
                     singleLine = true,
-                    placeholder = { Text("API token or bot secret") },
+                    placeholder = { Text(tokenPlaceholder) },
                 )
             }
         },

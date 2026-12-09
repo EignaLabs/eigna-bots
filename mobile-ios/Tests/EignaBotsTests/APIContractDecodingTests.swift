@@ -342,7 +342,10 @@ final class APIContractDecodingTests: XCTestCase {
             XCTAssertFalse(plugin.name.lowercased().contains("testnet"))
         }
         XCTAssertTrue(AppStore.builtinPlugins.contains { $0.slug == "edel-markets" && $0.name == "Edel Markets" && $0.category == .finance })
+        XCTAssertTrue(AppStore.builtinPlugins.contains { $0.slug == "figma" && $0.name == "Figma" && $0.category == .social && $0.requiresHumanApproval })
+        XCTAssertTrue(AppStore.builtinPlugins.contains { $0.slug == "blender" && $0.name == "Blender" && $0.category == .social && $0.requiresHumanApproval })
         XCTAssertTrue(MCPPreset.builtIn.contains { $0.name == "Edel Markets" && $0.endpointUrl == "https://mcp.edel-api.xyz/mcp" })
+        XCTAssertTrue(MCPPreset.builtIn.contains { $0.id == "figma-mcp" && $0.endpointUrl == "https://mcp.figma.com/mcp" })
         for preset in MCPPreset.builtIn {
             XCTAssertFalse(preset.name.lowercased().contains("edel markets mcp"))
             XCTAssertFalse(preset.name.lowercased().contains("testnet"))

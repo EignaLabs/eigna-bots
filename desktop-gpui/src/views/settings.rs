@@ -1,5 +1,6 @@
 use crate::api::BrandThemePalette;
 use crate::cross_harness_learning::{accepted_observation_count, queued_for_next_version_count};
+use crate::i18n::{t, AppLanguage};
 #[cfg(not(target_os = "macos"))]
 use crate::permissions::open_config_directory;
 use crate::permissions::open_target;
@@ -60,6 +61,7 @@ pub fn render_settings_with_tab(
     cx: &mut Context<EignaBotsShell>,
 ) -> AnyElement {
     let state = &shell.state;
+    let lang = state.language;
     let is_light = state.theme_mode == ThemeMode::Light;
     let is_dark = state.theme_mode == ThemeMode::Dark;
     let eigna_key_set = shell.secrets.eigna_key().is_some();
@@ -1299,7 +1301,7 @@ pub fn render_settings_with_tab(
                         .text_size(px(15.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.ink)
-                        .child("Appearance"),
+                        .child(t(lang, "settings.appearance.title")),
                 )
                 .child(
                     div()
@@ -1330,7 +1332,7 @@ pub fn render_settings_with_tab(
                                 .on_click(cx.listener(|this, _ev, _window, cx| {
                                     this.set_theme_mode(ThemeMode::Light, cx);
                                 }))
-                                .child("Light"),
+                                .child(t(lang, "settings.appearance.light")),
                         )
                         .child(
                             div()
@@ -1356,10 +1358,100 @@ pub fn render_settings_with_tab(
                                 .on_click(cx.listener(|this, _ev, _window, cx| {
                                     this.set_theme_mode(ThemeMode::Dark, cx);
                                 }))
-                                .child("Dark"),
+                                .child(t(lang, "settings.appearance.dark")),
                         ),
                 ),
         )
+        .child(div().h(px(1.0)).w_full().bg(theme.hairline_subtle))
+        // Language selector (1-JSON-per-language: EN / ES / DE)
+        .child({
+            let lang_buttons: Vec<AnyElement> = AppLanguage::ALL
+                .into_iter()
+                .map(|option| {
+                    let active = lang == option;
+                    div()
+                        .id(SharedString::from(format!(
+                            "settings-language-{}",
+                            option.code()
+                        )))
+                        .px_3p5()
+                        .py(px(6.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .border_1()
+                        .border_color(if active {
+                            theme.accent
+                        } else {
+                            theme.line_strong
+                        })
+                        .bg(if active { theme.accent } else { theme.sunk })
+                        .text_color(if active { theme.accent_ink } else { theme.soft })
+                        .hover(|s| {
+                            if active {
+                                s
+                            } else {
+                                s.bg(theme.surface_3).text_color(theme.ink)
+                            }
+                        })
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.set_language(option, cx);
+                        }))
+                        .child(option.native_name())
+                        .into_any_element()
+                })
+                .collect();
+
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(200.0))
+                        .flex()
+                        .items_start()
+                        .gap_2p5()
+                        .child(
+                            svg()
+                                .path("icons/globe.svg")
+                                .mt(px(2.0))
+                                .size(px(15.0))
+                                .text_color(theme.soft),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .child(t(lang, "settings.language.title")),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted)
+                                        .child(t(lang, "settings.language.subtitle")),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .children(lang_buttons),
+                )
+        })
         .child(div().h(px(1.0)).w_full().bg(theme.hairline_subtle))
         .child(
             div()
@@ -1377,7 +1469,7 @@ pub fn render_settings_with_tab(
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.ink)
-                                .child("Font"),
+                                .child(t(lang, "settings.appearance.font")),
                         )
                         .child(
                             div()
@@ -1409,11 +1501,14 @@ pub fn render_settings_with_tab(
                                 .text_size(px(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.ink)
-                                .child("Show Orchestrator Bot in sidebar"),
+                                .child(t(lang, "settings.appearance.showOrchestratorTitle")),
                         )
-                        .child(div().text_xs().text_color(theme.muted).child(
-                            "Orchestrator Bot cannot be deleted and can be restored anytime.",
-                        )),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted)
+                                .child(t(lang, "settings.appearance.showOrchestratorDesc")),
+                        ),
                 )
                 .child(
                     div()
@@ -1470,7 +1565,67 @@ pub fn render_settings_with_tab(
                         )
                         .child(if show_orchestrator { "Shown" } else { "Hidden" }),
                 )
-        });
+        })
+        .child(div().h(px(1.0)).w_full().bg(theme.hairline_subtle))
+        // Walkthrough / Replay onboarding button
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(220.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .child(t(lang, "settings.walkthrough.title")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted)
+                                .child(t(lang, "settings.walkthrough.subtitle")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-replay-onboarding")
+                        .flex_shrink_0()
+                        .px_3p5()
+                        .py(px(6.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(theme.surface_2)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .hover(|s| s.bg(theme.surface_3))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.ink)
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.open_onboarding_walkthrough(cx);
+                        }))
+                        .child(
+                            svg()
+                                .path("icons/sparkles.svg")
+                                .size(px(12.5))
+                                .text_color(theme.soft),
+                        )
+                        .child(t(lang, "settings.walkthrough.replayButton")),
+                ),
+        );
 
     #[cfg(target_os = "macos")]
     let permissions_card = {
@@ -1781,10 +1936,11 @@ pub fn render_settings_with_tab(
     };
 
     let imports_count = state.local_sessions.len();
+    let imports_label = SettingsTab::Imports.localized_label(lang);
     let imports_tab_label = if imports_count > 0 {
-        format!("Imports · {imports_count}")
+        format!("{imports_label} · {imports_count}")
     } else {
-        "Imports".to_string()
+        imports_label.to_string()
     };
 
     let tab_button =
@@ -1834,43 +1990,43 @@ pub fn render_settings_with_tab(
         .gap_1p5()
         .child(tab_button(
             "settings-tab-general",
-            "General".into(),
+            SettingsTab::General.localized_label(lang).into(),
             SettingsTab::General,
             cx,
         ))
         .child(tab_button(
             "settings-tab-devices",
-            "Devices".into(),
+            SettingsTab::Devices.localized_label(lang).into(),
             SettingsTab::Devices,
             cx,
         ))
         .child(tab_button(
             "settings-tab-plugins",
-            "Plugins".into(),
+            SettingsTab::Plugins.localized_label(lang).into(),
             SettingsTab::Plugins,
             cx,
         ))
         .child(tab_button(
             "settings-tab-vault",
-            "Vault".into(),
+            SettingsTab::Vault.localized_label(lang).into(),
             SettingsTab::Vault,
             cx,
         ))
         .child(tab_button(
             "settings-tab-theming",
-            "Theming".into(),
+            SettingsTab::Theming.localized_label(lang).into(),
             SettingsTab::Theming,
             cx,
         ))
         .child(tab_button(
             "settings-tab-voices",
-            "Voices".into(),
+            SettingsTab::Voices.localized_label(lang).into(),
             SettingsTab::Voices,
             cx,
         ))
         .child(tab_button(
             "settings-tab-shared-vm",
-            "Shared VM".into(),
+            SettingsTab::SharedVm.localized_label(lang).into(),
             SettingsTab::SharedVm,
             cx,
         ))
@@ -2475,7 +2631,7 @@ pub fn render_settings_with_tab(
                 .on_click(cx.listener(|this, _ev, _window, cx| {
                     this.trigger_check_for_updates(true, cx);
                 }))
-                .child("Check for updates")
+                .child(t(lang, "settings.updates.checkForUpdates"))
                 .into_any_element(),
         };
 
@@ -2505,7 +2661,7 @@ pub fn render_settings_with_tab(
                                     .text_size(px(15.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.ink)
-                                    .child("Updates"),
+                                    .child(t(lang, "settings.updates.title")),
                             )
                             .child(
                                 div()
@@ -2542,7 +2698,7 @@ pub fn render_settings_with_tab(
                                         this.state.changelog_modal_open = true;
                                         cx.notify();
                                     }))
-                                    .child("Release notes"),
+                                    .child(t(lang, "settings.updates.releaseNotes")),
                             )
                             .child(action_btn),
                     ),
@@ -2630,7 +2786,7 @@ pub fn render_settings_with_tab(
                                 .line_height(px(28.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.ink)
-                                .child("Settings"),
+                                .child(t(lang, "settings.title")),
                         )
                         .child(tab_bar),
                 )

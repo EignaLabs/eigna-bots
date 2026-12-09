@@ -3,7 +3,7 @@
 use gpui::{Image, ImageFormat};
 use std::sync::{Arc, OnceLock};
 
-const EMBEDDED_PLUGIN_ICONS: [(&str, &[u8]); 13] = [
+const EMBEDDED_PLUGIN_ICONS: [(&str, &[u8]); 14] = [
     ("github", include_bytes!("../assets/plugins/github.png")),
     ("slack", include_bytes!("../assets/plugins/slack.png")),
     ("linear", include_bytes!("../assets/plugins/linear.png")),
@@ -17,6 +17,7 @@ const EMBEDDED_PLUGIN_ICONS: [(&str, &[u8]); 13] = [
     ),
     ("gmail", include_bytes!("../assets/plugins/gmail.png")),
     ("figma", include_bytes!("../assets/plugins/figma.png")),
+    ("blender", include_bytes!("../assets/plugins/blender.png")),
     ("discord", include_bytes!("../assets/plugins/discord.png")),
     ("postgres", include_bytes!("../assets/plugins/postgres.png")),
     ("eigna", include_bytes!("../assets/plugins/eigna.png")),
@@ -54,7 +55,8 @@ pub fn canonical_plugin_icon_key(slug_or_name: &str) -> Option<&'static str> {
         "stripe" | "plg-stripe" => Some("stripe"),
         "google-drive" | "googledrive" | "gdrive" | "plg-google-drive" => Some("google-drive"),
         "gmail" | "google-mail" | "googlemail" | "plg-gmail" => Some("gmail"),
-        "figma" | "plg-figma" => Some("figma"),
+        "figma" | "plg-figma" | "figma-mcp" => Some("figma"),
+        "blender" | "plg-blender" | "blender-mcp" => Some("blender"),
         "discord" | "plg-discord" => Some("discord"),
         "postgres" | "postgresql" | "pg" | "plg-postgres" => Some("postgres"),
         "eigna" | "markets" | "markets-mcp" | "eigna-markets" | "edel-markets-mcp"
@@ -175,7 +177,7 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn all_thirteen_embedded_plugin_brand_icons_are_valid_cached_pngs() {
+    fn all_fourteen_embedded_plugin_brand_icons_are_valid_cached_pngs() {
         let mut seen = HashSet::new();
         for (slug, bytes) in EMBEDDED_PLUGIN_ICONS {
             assert!(bytes.len() > 500, "icon {slug} looks truncated");
@@ -190,7 +192,7 @@ mod tests {
             assert_eq!(a.format, ImageFormat::Png);
             assert!(seen.insert(a.id()));
         }
-        assert_eq!(seen.len(), 13);
+        assert_eq!(seen.len(), 14);
     }
 
     #[test]
@@ -206,6 +208,13 @@ mod tests {
         assert_eq!(canonical_plugin_icon_key("postgresql"), Some("postgres"));
         assert_eq!(canonical_plugin_icon_key("Markets MCP"), Some("eigna"));
         assert_eq!(canonical_plugin_icon_key("Edel Markets"), Some("eigna"));
+        assert_eq!(canonical_plugin_icon_key("figma"), Some("figma"));
+        assert_eq!(canonical_plugin_icon_key("Figma MCP"), Some("figma"));
+        assert_eq!(canonical_plugin_icon_key("blender"), Some("blender"));
+        assert_eq!(canonical_plugin_icon_key("plg-blender"), Some("blender"));
+        assert_eq!(canonical_plugin_icon_key("Blender MCP"), Some("blender"));
+        assert!(plugin_icon_for("figma").is_some());
+        assert!(plugin_icon_for("blender").is_some());
         assert_eq!(canonical_plugin_icon_key("unknown-custom-tool"), None);
         assert!(plugin_icon_for("unknown-custom-tool").is_none());
 

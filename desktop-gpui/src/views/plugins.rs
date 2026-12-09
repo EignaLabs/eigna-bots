@@ -235,6 +235,10 @@ pub fn render_plugins(
                         Some(format!("{acc} · Writes gated in Needs you"))
                     } else if app.slug == "onepassword" {
                         Some(format!("{acc} · Metadata & op:// refs only"))
+                    } else if app.slug == "figma" {
+                        Some(format!("{acc} · Comments gated in Needs you"))
+                    } else if app.slug == "blender" {
+                        Some(format!("{acc} · Scripts gated in Needs you"))
                     } else {
                         Some(format!("Connected: {acc}"))
                     }
@@ -1178,6 +1182,10 @@ pub fn render_plugin_connect_modal(
                             .text_color(theme.ok_ink)
                             .child(if slug.eq_ignore_ascii_case("onepassword") {
                                 "Metadata-only access: Bots see vault names, item titles, field labels, and op:// URIs only. Raw secret values are never exposed."
+                            } else if slug.eq_ignore_ascii_case("figma") {
+                                "Design inspection guard: reading files, components, tokens, exports, and comments runs directly; posting Figma comments always asks in Needs you."
+                            } else if slug.eq_ignore_ascii_case("blender") {
+                                "3D studio safety guard: inspecting scenes, objects, materials, and viewport previews runs directly; running Blender Python (bpy) scripts always asks in Needs you."
                             } else {
                                 "Human approval guard: outbound sends, social posts, and video jobs always ask in Needs you. Supports 1Password op://vault/item/field references."
                             }),
@@ -1384,6 +1392,8 @@ pub fn render_plugin_connect_modal(
                                     .when(auth_kind == PluginAuthKind::ApiToken, |box_el| {
                                         let is_edel_markets =
                                             slug.eq_ignore_ascii_case("edel-markets");
+                                        let is_figma = slug.eq_ignore_ascii_case("figma");
+                                        let is_blender = slug.eq_ignore_ascii_case("blender");
                                         box_el.child(
                                             div()
                                                 .flex()
@@ -1396,6 +1406,10 @@ pub fn render_plugin_connect_modal(
                                                         .text_color(theme.ink)
                                                         .child(if is_edel_markets {
                                                             "Edel Markets Bearer Key or Endpoint|Key".into()
+                                                        } else if is_figma {
+                                                            "Figma Token, op:// Reference, or MCP Mode".into()
+                                                        } else if is_blender {
+                                                            "Blender Socket Address or MCP URL".into()
                                                         } else {
                                                             format!("{display_name} API Token")
                                                         }),
@@ -1439,6 +1453,123 @@ pub fn render_plugin_connect_modal(
                                                                         },
                                                                     ))
                                                                     .child("MainNet (mcp.edel-api.xyz)"),
+                                                            ),
+                                                    )
+                                                })
+                                                .when(is_figma, |col| {
+                                                    col.child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .flex_wrap()
+                                                            .gap_1()
+                                                            .child(
+                                                                div()
+                                                                    .id("figma-preset-desktop-mcp")
+                                                                    .px_2()
+                                                                    .py(px(3.0))
+                                                                    .rounded_full()
+                                                                    .cursor_pointer()
+                                                                    .bg(theme.sunk)
+                                                                    .border_1()
+                                                                    .border_color(theme.line_strong)
+                                                                    .hover(|s| {
+                                                                        s.bg(theme.surface_3)
+                                                                            .border_color(
+                                                                                theme.accent,
+                                                                            )
+                                                                    })
+                                                                    .text_size(px(10.5))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(theme.ink)
+                                                                    .on_click(cx.listener(
+                                                                        |this, _ev, _window, cx| {
+                                                                            this.plugin_api_token_input
+                                                                                .update(cx, |i, cx| {
+                                                                                    i.set_text(
+                                                                                        "desktop",
+                                                                                        cx,
+                                                                                    );
+                                                                                });
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child("Figma Desktop MCP (127.0.0.1:3845)"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id("figma-preset-remote-mcp")
+                                                                    .px_2()
+                                                                    .py(px(3.0))
+                                                                    .rounded_full()
+                                                                    .cursor_pointer()
+                                                                    .bg(theme.sunk)
+                                                                    .border_1()
+                                                                    .border_color(theme.line_strong)
+                                                                    .hover(|s| {
+                                                                        s.bg(theme.surface_3)
+                                                                            .border_color(
+                                                                                theme.accent,
+                                                                            )
+                                                                    })
+                                                                    .text_size(px(10.5))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(theme.ink)
+                                                                    .on_click(cx.listener(
+                                                                        |this, _ev, _window, cx| {
+                                                                            this.plugin_api_token_input
+                                                                                .update(cx, |i, cx| {
+                                                                                    i.set_text(
+                                                                                        "https://mcp.figma.com/mcp|",
+                                                                                        cx,
+                                                                                    );
+                                                                                });
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child("Figma Remote MCP"),
+                                                            ),
+                                                    )
+                                                })
+                                                .when(is_blender, |col| {
+                                                    col.child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .flex_wrap()
+                                                            .gap_1()
+                                                            .child(
+                                                                div()
+                                                                    .id("blender-preset-local-socket")
+                                                                    .px_2()
+                                                                    .py(px(3.0))
+                                                                    .rounded_full()
+                                                                    .cursor_pointer()
+                                                                    .bg(theme.sunk)
+                                                                    .border_1()
+                                                                    .border_color(theme.line_strong)
+                                                                    .hover(|s| {
+                                                                        s.bg(theme.surface_3)
+                                                                            .border_color(
+                                                                                theme.accent,
+                                                                            )
+                                                                    })
+                                                                    .text_size(px(10.5))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(theme.ink)
+                                                                    .on_click(cx.listener(
+                                                                        |this, _ev, _window, cx| {
+                                                                            this.plugin_api_token_input
+                                                                                .update(cx, |i, cx| {
+                                                                                    i.set_text(
+                                                                                        "local",
+                                                                                        cx,
+                                                                                    );
+                                                                                });
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                    .child("Local Addon (127.0.0.1:9876)"),
                                                             ),
                                                     )
                                                 })
@@ -2752,15 +2883,15 @@ mod tests {
         let mut state = AppState::bootstrap();
         let mut secrets = SecretStore::default();
 
-        // Seventeen real built-in plugins (including unified Edel Markets), zero fake page 2, zero connected initially.
+        // Nineteen real built-in plugins (including Figma, Blender, and Edel Markets), zero fake page 2, zero connected initially.
         assert_eq!(state.plugin_directory.apps.len(), BUILTIN_PLUGINS.len());
-        assert_eq!(state.plugin_directory.apps.len(), 17);
+        assert_eq!(state.plugin_directory.apps.len(), 19);
         assert!(!state.plugin_directory.has_more());
         assert_eq!(
-            format_plugin_directory_count(17, 0, 0),
-            "17 built-in · 0 custom MCP · 0 connected"
+            format_plugin_directory_count(19, 0, 0),
+            "19 built-in · 0 custom MCP · 0 connected"
         );
-        assert_eq!(CUSTOM_MCP_PRESETS.len(), 5);
+        assert_eq!(CUSTOM_MCP_PRESETS.len(), 6);
         assert_eq!(
             CUSTOM_MCP_PRESETS[0].endpoint_url,
             "https://mcp.facebook.com/whatsapp_business_tools"
@@ -2774,6 +2905,9 @@ mod tests {
             CUSTOM_MCP_PRESETS[2].endpoint_url,
             "https://mcp.edel-api.xyz/mcp"
         );
+        assert!(CUSTOM_MCP_PRESETS
+            .iter()
+            .any(|p| p.id == "figma-mcp" && p.endpoint_url == "https://mcp.figma.com/mcp"));
         for spec in &BUILTIN_PLUGINS {
             assert!(
                 !spec.name.to_ascii_lowercase().contains("edel markets mcp"),
@@ -2822,7 +2956,13 @@ mod tests {
         let social = filter_directory_plugins(&state.plugin_directory.apps, "social");
         assert_eq!(social.len(), 2); // Zernio + X
         let creative = filter_directory_plugins(&state.plugin_directory.apps, "creative");
-        assert_eq!(creative.len(), 1); // Higgsfield
+        assert_eq!(creative.len(), 3); // Higgsfield + Figma + Blender
+        assert!(creative
+            .iter()
+            .any(|p| p.slug == "figma" && p.name == "Figma"));
+        assert!(creative
+            .iter()
+            .any(|p| p.slug == "blender" && p.name == "Blender"));
         let security = filter_directory_plugins(&state.plugin_directory.apps, "security");
         assert_eq!(security.len(), 1); // 1Password
         let finance = filter_directory_plugins(&state.plugin_directory.apps, "finance");

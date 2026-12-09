@@ -1,9 +1,18 @@
 use crate::avatar::embedded_image_for;
+use crate::engines::{DetectedLocalEngine, EngineKind};
+use crate::harness_icons::render_harness_inline_icon;
+use crate::i18n::{t, t_fmt, AppLanguage};
 use crate::permissions::open_target;
-use crate::state::{EignaSignInState, Route};
+use crate::state::{EignaSignInState, Route, ONBOARDING_HARNESS_KINDS, ONBOARDING_TOTAL_STEPS};
 use crate::theme::EignaBotsTheme;
+use crate::views::engines::{
+    connect_local_engine_account, disconnect_engine_account, is_detected_engine_connected,
+};
 use crate::views::shell::EignaBotsShell;
-use gpui::{div, img, prelude::*, px, AnyElement, Context, FontWeight, ObjectFit};
+use gpui::{
+    div, img, prelude::*, px, rgba, svg, AnyElement, Context, FontWeight, MouseButton, ObjectFit,
+    SharedString,
+};
 
 pub const APP_EIGNA_URL: &str = "https://app.eigna.ai";
 pub const EIGNA_WAITLIST_URL: &str = "https://eigna.ai/waitlist";
@@ -442,6 +451,1226 @@ pub fn render_onboarding(
         .into_any_element()
 }
 
+pub const ONBOARDING_QUICK_PLUGINS: [(&str, &str); 4] = [
+    ("gmail", "Gmail"),
+    ("figma", "Figma"),
+    ("blender", "Blender"),
+    ("whatsapp-business", "WhatsApp / Telegram"),
+];
+
+pub const ONBOARDING_FOCUS_CARDS: [(&str, &str, &str, &str); 4] = [
+    (
+        "designer",
+        "icons/pencil.svg",
+        "onboarding.step5.focusDesignerTitle",
+        "onboarding.step5.focusDesignerBody",
+    ),
+    (
+        "founder",
+        "icons/zap.svg",
+        "onboarding.step5.focusFounderTitle",
+        "onboarding.step5.focusFounderBody",
+    ),
+    (
+        "developer",
+        "icons/code.svg",
+        "onboarding.step5.focusDeveloperTitle",
+        "onboarding.step5.focusDeveloperBody",
+    ),
+    (
+        "personal",
+        "icons/sparkles.svg",
+        "onboarding.step5.focusPersonalTitle",
+        "onboarding.step5.focusPersonalBody",
+    ),
+];
+
+/// Builds a baseline [`DetectedLocalEngine`] descriptor for any external harness kind so
+/// onboarding Step 4 can display and enable all supported harnesses even before a scan finishes.
+pub fn fallback_detected_engine_for(kind: EngineKind) -> DetectedLocalEngine {
+    let (id, command, transport, suggested_label) = match kind {
+        EngineKind::ClaudeCode => ("claude-code", "claude", "cli", "Local Claude Code"),
+        EngineKind::Codex => ("codex", "codex", "cli", "Local Codex"),
+        EngineKind::Antigravity => ("antigravity", "agy", "cli", "Local Antigravity"),
+        EngineKind::Cursor => ("cursor", "cursor-agent", "cli", "Local Cursor"),
+        EngineKind::GeminiCli => ("gemini-cli", "gemini", "cli", "Local Gemini CLI"),
+        EngineKind::Ollama => ("ollama", "ollama", "http", "Local Ollama"),
+        EngineKind::LmStudio => ("lmstudio", "lms", "http", "Local LM Studio"),
+        _ => ("custom", "custom", "http", "Local harness"),
+    };
+    DetectedLocalEngine {
+        id: id.to_string(),
+        kind,
+        name: kind.label().to_string(),
+        command: command.to_string(),
+        installed: false,
+        version: None,
+        transport: transport.to_string(),
+        default_endpoint: kind.default_endpoint().map(str::to_string),
+        suggested_label: suggested_label.to_string(),
+        discovered_models: Vec::new(),
+        resolved_path: None,
+    }
+}
+
+/// Renders the 5-step Language-First Interactive Eigna Bots Onboarding modal after sign-in.
+pub fn render_interactive_onboarding_modal(
+    shell: &EignaBotsShell,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let state = &shell.state;
+    let lang = state.language;
+    let step = state.onboarding_step.min(ONBOARDING_TOTAL_STEPS - 1);
+    let step_label = t_fmt(
+        lang,
+        "onboarding.stepProgress",
+        &[
+            ("step", &(step + 1).to_string()),
+            ("total", &ONBOARDING_TOTAL_STEPS.to_string()),
+        ],
+    );
+
+    let progress_bars: Vec<AnyElement> = (0..ONBOARDING_TOTAL_STEPS)
+        .map(|idx| {
+            let active = idx <= step;
+            div()
+                .flex_1()
+                .h(px(3.5))
+                .rounded_full()
+                .bg(if active {
+                    theme.accent
+                } else {
+                    theme.surface_3
+                })
+                .into_any_element()
+        })
+        .collect();
+
+    let step_body: AnyElement = match step {
+        // Step 1: Choose your language (FIRST!)
+        0 => {
+            let lang_cards: Vec<AnyElement> = AppLanguage::ALL
+                .into_iter()
+                .map(|option| {
+                    let selected = lang == option;
+                    let desc_key = match option {
+                        AppLanguage::En => "onboarding.step1.enDesc",
+                        AppLanguage::Es => "onboarding.step1.esDesc",
+                        AppLanguage::De => "onboarding.step1.deDesc",
+                    };
+                    div()
+                        .id(SharedString::from(format!(
+                            "onboarding-lang-{}",
+                            option.code()
+                        )))
+                        .w_full()
+                        .px_4()
+                        .py_3p5()
+                        .rounded_xl()
+                        .cursor_pointer()
+                        .bg(if selected {
+                            theme.raised
+                        } else {
+                            theme.surface_1
+                        })
+                        .border_1()
+                        .border_color(if selected { theme.accent } else { theme.line })
+                        .hover(|s| {
+                            if selected {
+                                s
+                            } else {
+                                s.bg(theme.surface_3).border_color(theme.line_strong)
+                            }
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.set_language(option, cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .w(px(36.0))
+                                        .h(px(36.0))
+                                        .rounded_lg()
+                                        .bg(if selected {
+                                            theme.accent
+                                        } else {
+                                            theme.surface_2
+                                        })
+                                        .border_1()
+                                        .border_color(if selected {
+                                            theme.accent
+                                        } else {
+                                            theme.hairline_subtle
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .font_family(crate::theme::ui_mono_font_family())
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if selected {
+                                            theme.accent_ink
+                                        } else {
+                                            theme.ink
+                                        })
+                                        .child(option.short_badge()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(14.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink)
+                                                .child(option.native_name()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.soft)
+                                                .child(t(lang, desc_key)),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .size(px(18.0))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(if selected {
+                                    theme.accent
+                                } else {
+                                    theme.line_strong
+                                })
+                                .bg(if selected {
+                                    theme.accent
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(selected, |dot| {
+                                    dot.child(
+                                        div().size(px(6.0)).rounded_full().bg(theme.accent_ink),
+                                    )
+                                }),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    svg()
+                                        .path("icons/globe.svg")
+                                        .size(px(14.0))
+                                        .text_color(theme.info_ink),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.info_ink)
+                                        .child(t(lang, "onboarding.step1.badge")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(22.0))
+                                .line_height(px(28.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child(t(lang, "onboarding.step1.title")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .line_height(px(19.0))
+                                .text_color(theme.soft)
+                                .child(t(lang, "onboarding.step1.subtitle")),
+                        ),
+                )
+                .child(div().flex().flex_col().gap_2p5().children(lang_cards))
+                .into_any_element()
+        }
+
+        // Step 2: Meet Eigna Bots
+        1 => {
+            let points = [
+                (
+                    "icons/monitor.svg",
+                    t(lang, "onboarding.step2.point1Title"),
+                    t(lang, "onboarding.step2.point1Body"),
+                ),
+                (
+                    "icons/sparkles.svg",
+                    t(lang, "onboarding.step2.point2Title"),
+                    t(lang, "onboarding.step2.point2Body"),
+                ),
+                (
+                    "icons/lock.svg",
+                    t(lang, "onboarding.step2.point3Title"),
+                    t(lang, "onboarding.step2.point3Body"),
+                ),
+            ];
+            let point_cards: Vec<AnyElement> = points
+                .into_iter()
+                .map(|(icon, title, body)| {
+                    div()
+                        .p_3p5()
+                        .rounded_xl()
+                        .bg(theme.surface_1)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .items_start()
+                        .gap_3()
+                        .child(
+                            div()
+                                .mt(px(1.0))
+                                .size(px(30.0))
+                                .flex_shrink_0()
+                                .rounded_lg()
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.hairline_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(svg().path(icon).size(px(15.0)).text_color(theme.ink)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .line_height(px(18.0))
+                                        .text_color(theme.soft)
+                                        .child(body),
+                                ),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .size(px(46.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .overflow_hidden()
+                                .bg(theme.surface_1)
+                                .border_1()
+                                .border_color(theme.line)
+                                .child(
+                                    img(embedded_image_for("b01"))
+                                        .size_full()
+                                        .rounded_full()
+                                        .object_fit(ObjectFit::Cover),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.info_ink)
+                                        .child(t(lang, "onboarding.step2.badge")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(20.0))
+                                        .line_height(px(26.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink)
+                                        .child(t(lang, "onboarding.step2.title")),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .line_height(px(19.5))
+                        .text_color(theme.soft)
+                        .child(t(lang, "onboarding.step2.subtitle")),
+                )
+                .child(div().flex().flex_col().gap_2p5().children(point_cards))
+                .into_any_element()
+        }
+
+        // Step 3: You Stay in Control (`Needs you`)
+        2 => div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div().flex().items_center().child(
+                            div()
+                                .px_2p5()
+                                .py(px(2.5))
+                                .rounded_full()
+                                .bg(theme.warn_bg)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.warn_ink)
+                                .child(t(lang, "onboarding.step3.badge")),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(21.0))
+                            .line_height(px(27.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.ink)
+                            .child(t(lang, "onboarding.step3.title")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .line_height(px(19.5))
+                            .text_color(theme.soft)
+                            .child(t(lang, "onboarding.step3.subtitle")),
+                    ),
+            )
+            // Visual approval card example
+            .child(
+                div()
+                    .p_4()
+                    .rounded_xl()
+                    .bg(theme.surface_1)
+                    .border_1()
+                    .border_color(theme.warn_ink)
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().size(px(8.0)).rounded_full().bg(theme.warn_ink))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.warn_ink)
+                                            .child(t(lang, "onboarding.step3.exampleHeader")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(theme.warn_bg)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.warn_ink)
+                                    .child(t(lang, "nav.needsYou")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.ink)
+                                    .child(t(lang, "onboarding.step3.exampleTitle")),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .line_height(px(18.0))
+                                    .text_color(theme.soft)
+                                    .child(t(lang, "onboarding.step3.exampleDetail")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .px_3p5()
+                                    .py(px(5.0))
+                                    .rounded_full()
+                                    .bg(theme.accent)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent_ink)
+                                    .child(t(lang, "common.approve")),
+                            )
+                            .child(
+                                div()
+                                    .px_3p5()
+                                    .py(px(5.0))
+                                    .rounded_full()
+                                    .bg(theme.surface_2)
+                                    .border_1()
+                                    .border_color(theme.line_strong)
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.soft)
+                                    .child(t(lang, "common.hold")),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .px_3p5()
+                    .py_2p5()
+                    .rounded_lg()
+                    .bg(theme.surface_1)
+                    .border_1()
+                    .border_color(theme.hairline_subtle)
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .child(
+                        svg()
+                            .path("icons/lock.svg")
+                            .size(px(14.0))
+                            .text_color(theme.ok_ink),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_xs()
+                            .line_height(px(17.5))
+                            .text_color(theme.soft)
+                            .child(t(lang, "onboarding.step3.guardNote")),
+                    ),
+            )
+            .into_any_element(),
+
+        // Step 4: Connect Your Harnesses & Tools
+        3 => {
+            let mode = state.theme_mode;
+            let scanning = state.scanning_engines;
+            let harness_rows: Vec<AnyElement> = ONBOARDING_HARNESS_KINDS
+                .into_iter()
+                .map(|kind| {
+                    let detected = state
+                        .detected_local_engines
+                        .iter()
+                        .find(|e| e.kind == kind)
+                        .cloned()
+                        .unwrap_or_else(|| fallback_detected_engine_for(kind));
+                    let connected_account_id = state
+                        .engine_accounts
+                        .iter()
+                        .find(|a| a.kind == kind)
+                        .map(|a| a.id.clone());
+                    let is_connected = is_detected_engine_connected(state, &detected)
+                        || connected_account_id.is_some();
+                    let is_skipped = state.onboarding_skipped_harnesses.contains(&kind);
+
+                    let (badge_text, badge_bg, badge_ink) = if is_connected {
+                        (t(lang, "common.connected"), theme.ok_bg, theme.ok_ink)
+                    } else if is_skipped {
+                        (t(lang, "onboarding.step4.skipped"), theme.sunk, theme.muted)
+                    } else if detected.installed {
+                        (t(lang, "common.detected"), theme.info_bg, theme.info_ink)
+                    } else if scanning {
+                        (t(lang, "common.scanning"), theme.sunk, theme.muted)
+                    } else {
+                        (t(lang, "common.notDetected"), theme.sunk, theme.muted)
+                    };
+
+                    let det_for_enable = detected.clone();
+                    let remove_id = connected_account_id.clone();
+
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(theme.surface_1)
+                        .border_1()
+                        .border_color(if is_connected {
+                            theme.ok_ink
+                        } else {
+                            theme.hairline_subtle
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2p5()
+                                .child(render_harness_inline_icon(kind, mode, 18.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ink)
+                                                .child(kind.label()),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(badge_bg)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(badge_ink)
+                                                .child(badge_text),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .when(!is_connected, |row| {
+                                    let skip_id = SharedString::from(format!(
+                                        "onboarding-harness-skip-{}",
+                                        detected.id
+                                    ));
+                                    row.child(
+                                        div()
+                                            .id(skip_id)
+                                            .px_2p5()
+                                            .py(px(4.0))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(theme.surface_2)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .hover(|s| s.bg(theme.surface_3))
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.soft)
+                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                this.state.onboarding_toggle_skip_harness(kind);
+                                                cx.notify();
+                                            }))
+                                            .child(t(lang, "common.skip")),
+                                    )
+                                })
+                                .child(if is_connected {
+                                    let btn_id = SharedString::from(format!(
+                                        "onboarding-harness-remove-{}",
+                                        detected.id
+                                    ));
+                                    div()
+                                        .id(btn_id)
+                                        .px_2p5()
+                                        .py(px(4.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.surface_2)
+                                        .border_1()
+                                        .border_color(theme.line_strong)
+                                        .hover(|s| s.bg(theme.surface_3))
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            if let Some(id) = &remove_id {
+                                                disconnect_engine_account(&mut this.state, id);
+                                                this.persist_state();
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(t(lang, "common.remove"))
+                                        .into_any_element()
+                                } else {
+                                    let btn_id = SharedString::from(format!(
+                                        "onboarding-harness-enable-{}",
+                                        detected.id
+                                    ));
+                                    div()
+                                        .id(btn_id)
+                                        .px_3()
+                                        .py(px(4.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(if detected.installed {
+                                            theme.accent
+                                        } else {
+                                            theme.surface_2
+                                        })
+                                        .border_1()
+                                        .border_color(if detected.installed {
+                                            theme.accent
+                                        } else {
+                                            theme.line_strong
+                                        })
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(if detected.installed {
+                                            theme.accent_ink
+                                        } else {
+                                            theme.ink
+                                        })
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            this.state.onboarding_skipped_harnesses.remove(&kind);
+                                            connect_local_engine_account(
+                                                &mut this.state,
+                                                &det_for_enable,
+                                            );
+                                            this.persist_state();
+                                            cx.notify();
+                                        }))
+                                        .child(t(lang, "common.enable"))
+                                        .into_any_element()
+                                }),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            let plugin_pills: Vec<AnyElement> = ONBOARDING_QUICK_PLUGINS
+                .into_iter()
+                .map(|(slug, label)| {
+                    let selected = state.onboarding_pending_plugin_slug.as_deref() == Some(slug);
+                    div()
+                        .id(SharedString::from(format!("onboarding-plugin-pill-{slug}")))
+                        .px_3()
+                        .py(px(5.0))
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(if selected {
+                            theme.accent
+                        } else {
+                            theme.surface_1
+                        })
+                        .border_1()
+                        .border_color(if selected {
+                            theme.accent
+                        } else {
+                            theme.line_strong
+                        })
+                        .hover(|s| if selected { s } else { s.bg(theme.surface_3) })
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(if selected {
+                            theme.accent_ink
+                        } else {
+                            theme.ink
+                        })
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.state.onboarding_toggle_plugin_jump(slug);
+                            cx.notify();
+                        }))
+                        .child(label)
+                        .into_any_element()
+                })
+                .collect();
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.info_ink)
+                                .child(t(lang, "onboarding.step4.badge")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(20.0))
+                                .line_height(px(26.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child(t(lang, "onboarding.step4.title")),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .line_height(px(18.0))
+                                .text_color(theme.soft)
+                                .child(t(lang, "onboarding.step4.subtitle")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.muted)
+                                .child(t(lang, "onboarding.step4.harnessesHeading")),
+                        )
+                        .child(
+                            div()
+                                .id("onboarding-rescan-harnesses")
+                                .px_2p5()
+                                .py(px(3.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.surface_1)
+                                .border_1()
+                                .border_color(theme.line)
+                                .hover(|s| s.bg(theme.surface_3))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.soft)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.trigger_local_engine_scan(cx);
+                                }))
+                                .child(if scanning {
+                                    t(lang, "common.scanning")
+                                } else {
+                                    t(lang, "common.scanAgain")
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("onboarding-harness-list")
+                        .max_h(px(230.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .children(harness_rows),
+                )
+                .child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.hairline_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.muted)
+                                        .child(t(lang, "onboarding.step4.pluginsHeading")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.muted)
+                                        .child(t(lang, "onboarding.step4.pluginsHint")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .children(plugin_pills),
+                        ),
+                )
+                .into_any_element()
+        }
+
+        // Step 5: Pick a Starting Focus & Go
+        _ => {
+            let focus_cards: Vec<AnyElement> = ONBOARDING_FOCUS_CARDS
+                .into_iter()
+                .map(|(focus_id, icon_path, title_key, body_key)| {
+                    let selected = state.onboarding_focus.as_deref() == Some(focus_id);
+                    div()
+                        .id(SharedString::from(format!("onboarding-focus-{focus_id}")))
+                        .flex_1()
+                        .min_w(px(200.0))
+                        .p_3p5()
+                        .rounded_xl()
+                        .cursor_pointer()
+                        .bg(if selected {
+                            theme.raised
+                        } else {
+                            theme.surface_1
+                        })
+                        .border_1()
+                        .border_color(if selected { theme.accent } else { theme.line })
+                        .hover(|s| {
+                            if selected {
+                                s
+                            } else {
+                                s.bg(theme.surface_3).border_color(theme.line_strong)
+                            }
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            this.state
+                                .onboarding_select_focus(Some(focus_id.to_string()));
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .size(px(28.0))
+                                        .rounded_lg()
+                                        .bg(if selected {
+                                            theme.accent
+                                        } else {
+                                            theme.surface_2
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(svg().path(icon_path).size(px(14.0)).text_color(
+                                            if selected {
+                                                theme.accent_ink
+                                            } else {
+                                                theme.ink
+                                            },
+                                        )),
+                                )
+                                .when(selected, |row| {
+                                    row.child(div().size(px(8.0)).rounded_full().bg(theme.accent))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child(t(lang, title_key)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .line_height(px(17.0))
+                                .text_color(theme.soft)
+                                .child(t(lang, body_key)),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ok_ink)
+                                .child(t(lang, "onboarding.step5.badge")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(21.0))
+                                .line_height(px(27.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child(t(lang, "onboarding.step5.title")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .line_height(px(19.0))
+                                .text_color(theme.soft)
+                                .child(t(lang, "onboarding.step5.subtitle")),
+                        ),
+                )
+                .child(div().flex().flex_wrap().gap_2p5().children(focus_cards))
+                .child(
+                    div()
+                        .px_3p5()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(theme.surface_1)
+                        .border_1()
+                        .border_color(theme.hairline_subtle)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            svg()
+                                .path("icons/panel-left.svg")
+                                .size(px(13.5))
+                                .text_color(theme.muted),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(theme.soft)
+                                .child(t(lang, "onboarding.step5.calmWorkspaceNote")),
+                        ),
+                )
+                .into_any_element()
+        }
+    };
+
+    let is_first = step == 0;
+    let is_last = step + 1 >= ONBOARDING_TOTAL_STEPS;
+
+    div()
+        .id("interactive-onboarding-backdrop")
+        .absolute()
+        .inset_0()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+            cx.stop_propagation();
+        })
+        .bg(rgba(0x0b0c0e96))
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .child(
+            div()
+                .id("interactive-onboarding-card")
+                .w(px(540.0))
+                .max_w_full()
+                .p_5()
+                .rounded(px(20.0))
+                .bg(theme.surface_2)
+                .border_1()
+                .border_color(theme.line_strong)
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .on_click(|_ev, _window, cx| {
+                    cx.stop_propagation();
+                })
+                // Top progress bar & step pill
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .px_2p5()
+                                        .py(px(2.5))
+                                        .rounded_full()
+                                        .bg(theme.surface_1)
+                                        .border_1()
+                                        .border_color(theme.hairline_subtle)
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.soft)
+                                        .child(step_label),
+                                )
+                                .child(
+                                    div()
+                                        .id("onboarding-skip-all")
+                                        .px_2p5()
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .text_color(theme.muted)
+                                        .hover(|s| s.bg(theme.surface_3).text_color(theme.ink))
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.state.complete_onboarding();
+                                            this.persist_state();
+                                            cx.notify();
+                                        }))
+                                        .child(t(lang, "common.skipForNow")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .children(progress_bars),
+                        ),
+                )
+                // Active step body
+                .child(step_body)
+                // Footer navigation
+                .child(
+                    div()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(theme.hairline_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(if is_first {
+                            div().into_any_element()
+                        } else {
+                            div()
+                                .id("onboarding-prev-step")
+                                .px_4()
+                                .py(px(7.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.surface_1)
+                                .border_1()
+                                .border_color(theme.line_strong)
+                                .hover(|s| s.bg(theme.surface_3))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.state.onboarding_prev_step();
+                                    cx.notify();
+                                }))
+                                .child(t(lang, "common.back"))
+                                .into_any_element()
+                        })
+                        .child(if is_last {
+                            div()
+                                .id("onboarding-finish-cta")
+                                .px_5()
+                                .py(px(8.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.accent)
+                                .hover(|s| s.opacity(0.92))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.accent_ink)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.state.complete_onboarding();
+                                    this.persist_state();
+                                    cx.notify();
+                                }))
+                                .child(t(lang, "onboarding.step5.startCta"))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id("onboarding-next-step")
+                                .px_5()
+                                .py(px(8.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.accent)
+                                .hover(|s| s.opacity(0.92))
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.accent_ink)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.state.onboarding_next_step();
+                                    cx.notify();
+                                }))
+                                .child(t(lang, "common.continue"))
+                                .into_any_element()
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,5 +1689,19 @@ mod tests {
 
         let custom = sanitize_access_denied_copy("Invite pending review.");
         assert_eq!(custom, "Invite pending review.");
+    }
+
+    #[test]
+    fn onboarding_fallback_harnesses_and_focus_cards_cover_all_required_entries() {
+        assert_eq!(ONBOARDING_TOTAL_STEPS, 5);
+        assert_eq!(ONBOARDING_FOCUS_CARDS.len(), 4);
+        assert_eq!(ONBOARDING_QUICK_PLUGINS.len(), 4);
+
+        for kind in ONBOARDING_HARNESS_KINDS {
+            let det = fallback_detected_engine_for(kind);
+            assert_eq!(det.kind, kind);
+            assert!(!det.id.is_empty());
+            assert!(!det.name.is_empty());
+        }
     }
 }

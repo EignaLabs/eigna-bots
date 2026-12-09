@@ -1,0 +1,178 @@
+{
+  "meta": {
+    "code": "es",
+    "name": "Spanish",
+    "nativeName": "Español"
+  },
+  "common": {
+    "back": "Atrás",
+    "continue": "Continuar",
+    "skip": "Omitir",
+    "skipForNow": "Omitir por ahora",
+    "done": "Listo",
+    "close": "Cerrar",
+    "cancel": "Cancelar",
+    "save": "Guardar",
+    "enable": "Activar",
+    "enabled": "Activado",
+    "connected": "Conectado",
+    "detected": "Detectado",
+    "notDetected": "No instalado",
+    "scanning": "Buscando…",
+    "scanAgain": "Buscar de nuevo",
+    "remove": "Quitar",
+    "approve": "Aprobar",
+    "hold": "Mantener",
+    "open": "Abrir",
+    "settings": "Configuración",
+    "signOut": "Cerrar sesión"
+  },
+  "nav": {
+    "home": "Inicio",
+    "chats": "Chats",
+    "bots": "Bots",
+    "models": "Modelos",
+    "plugins": "Plugins",
+    "needsYou": "Te necesita",
+    "settings": "Configuración",
+    "harnesses": "Harnesses",
+    "routines": "Rutinas",
+    "newBot": "Nuevo Bot",
+    "newGroup": "Nuevo Grupo",
+    "search": "Buscar"
+  },
+  "sidebar": {
+    "showBots": "Mostrar Bots",
+    "hideBots": "Ocultar Bots",
+    "toggleHint": "Mostrar u ocultar la barra de Bots",
+    "noMatches": "No hay Bots ni Grupos que coincidan",
+    "other": "Otros",
+    "restoreOrchestrator": "Restaurar en la barra lateral"
+  },
+  "home": {
+    "greeting": "¿En qué trabajamos hoy?",
+    "emptyHint": "Empieza a escribir con tu modelo privado de Eigna o abre Bots cuando quieras.",
+    "manageHarnesses": "+ Gestionar harnesses"
+  },
+  "settings": {
+    "title": "Configuración",
+    "tabs": {
+      "general": "General",
+      "devices": "Dispositivos",
+      "plugins": "Plugins",
+      "vault": "Bóveda",
+      "theming": "Tema",
+      "voices": "Voces",
+      "sharedVm": "VM compartida",
+      "imports": "Importaciones"
+    },
+    "appearance": {
+      "title": "Apariencia",
+      "light": "Claro",
+      "dark": "Oscuro",
+      "system": "Sistema",
+      "font": "Tipografía",
+      "orgThemeTitle": "Apariencia y tema de organización",
+      "showOrchestratorTitle": "Mostrar Orchestrator Bot en la barra lateral",
+      "showOrchestratorDesc": "Orchestrator Bot no se puede eliminar y se puede restaurar en cualquier momento."
+    },
+    "language": {
+      "title": "Idioma",
+      "subtitle": "Elige el idioma de la interfaz de Eigna Bots.",
+      "english": "English",
+      "spanish": "Español",
+      "german": "Deutsch"
+    },
+    "walkthrough": {
+      "title": "Guía inicial",
+      "subtitle": "Repasa cómo funciona Eigna Bots, cambia de idioma o conecta harnesses externos.",
+      "replayButton": "Repetir introducción"
+    },
+    "updates": {
+      "title": "Actualizaciones",
+      "releaseNotes": "Notas de versión",
+      "releaseChangelog": "Historial de cambios",
+      "whatsNew": "Novedades",
+      "checkForUpdates": "Buscar actualizaciones"
+    },
+    "billing": {
+      "title": "Suscripción Cloud",
+      "manageBilling": "Gestionar facturación"
+    },
+    "vault": {
+      "title": "Bóveda Zero-Knowledge"
+    }
+  },
+  "onboarding": {
+    "stepProgress": "Paso {step} de {total}",
+    "step1": {
+      "badge": "Bienvenido a Eigna Bots",
+      "title": "Elige tu idioma",
+      "subtitle": "Todo se actualiza al instante. Puedes cambiar el idioma en cualquier momento desde Configuración.",
+      "enDesc": "Use Eigna Bots in English",
+      "esDesc": "Usa Eigna Bots en español",
+      "deDesc": "Nutze Eigna Bots auf Deutsch"
+    },
+    "step2": {
+      "badge": "Conoce Eigna Bots",
+      "title": "Compañeros siempre activos, no solo un chat",
+      "subtitle": "No es solo una caja de chat. Es un compañero siempre disponible con su propio ordenador que hace trabajo real mientras te concentras y aprende tu estilo en privado.",
+      "point1Title": "Su propio espacio de trabajo",
+      "point1Body": "Cada Bot puede leer archivos, usar herramientas y trabajar en su propia pantalla en tu equipo o en Eigna Cloud.",
+      "point2Title": "Trabaja mientras te concentras",
+      "point2Body": "Delega borradores, revisiones de diseño, escenas 3D y rutinas programadas sin perder tu ritmo.",
+      "point3Title": "Aprende tu estilo en privado",
+      "point3Body": "Tu trabajo privado permanece en tu propio modelo Eigna y en tu bóveda cifrada, nunca compartido entre empresas."
+    },
+    "step3": {
+      "badge": "Te necesita",
+      "title": "Tú mantienes el control",
+      "subtitle": "Los Bots redactan correos, preparan comentarios en Figma, escriben scripts de Blender o programan publicaciones, y siempre se detienen en Te necesita hasta que pulses Aprobar.",
+      "exampleHeader": "Esperando tu aprobación",
+      "exampleTitle": "Publicar comentario de revisión en Figma",
+      "exampleDetail": "Sugiere ajustar el espaciado en el marco de bienvenida. Nada se envía hasta que lo apruebes.",
+      "guardNote": "Las consultas de solo lectura se ejecutan al momento. Envíos, publicaciones y scripts externos siempre esperan tu confirmación."
+    },
+    "step4": {
+      "badge": "Harnesses y herramientas",
+      "title": "Conecta tus harnesses y herramientas",
+      "subtitle": "El trabajo privado permanece en tu propio modelo Eigna. Conecta harnesses externos para tareas públicas de código o web desde un solo espacio detrás del Privacy Firewall de Eigna.",
+      "harnessesHeading": "Harnesses externos",
+      "pluginsHeading": "Acceso rápido a plugins",
+      "pluginsHint": "Selecciona un plugin para abrirlo justo al terminar:",
+      "mobileSyncHint": "Elige qué harnesses de escritorio usas para coordinar tareas públicas de código detrás del Privacy Firewall de Eigna.",
+      "skipped": "Omitido"
+    },
+    "step5": {
+      "badge": "Todo listo",
+      "title": "Elige tu enfoque inicial",
+      "subtitle": "Opcional. Selecciona en qué trabajas más para empezar con un espacio limpio y enfocado.",
+      "focusDesignerTitle": "Diseño",
+      "focusDesignerBody": "Revisiones en Figma, escenas 3D en Blender y recursos creativos",
+      "focusFounderTitle": "Fundador / Operaciones",
+      "focusFounderBody": "Borradores de correo, agenda, métricas de Stripe y resúmenes diarios",
+      "focusDeveloperTitle": "Desarrollo",
+      "focusDeveloperBody": "Tareas de código, terminal y harnesses externos conectados",
+      "focusPersonalTitle": "Asistente personal",
+      "focusPersonalBody": "Mensajes, recordatorios, investigación y apoyo diario sin ruido",
+      "startCta": "Empezar a usar Eigna Bots",
+      "calmWorkspaceNote": "Tu espacio se abre limpio y con la barra de Bots oculta hasta que la necesites."
+    }
+  },
+  "spotlight": {
+    "eyebrow": "v0.20.0 · Novedades",
+    "headline": "Plugins creativos, bienvenida en tu idioma y espacio en calma",
+    "summary": "Conecta los plugins nativos de Figma y Blender con aprobación en Te necesita, configura tus harnesses en un clic y disfruta de un inicio limpio.",
+    "gotIt": "Entendido",
+    "viewChangelog": "Ver historial",
+    "connectPlugins": "Conectar Plugins",
+    "h1Title": "Plugins nativos de Figma y Blender",
+    "h1Detail": "Inspecciona archivos de Figma, tokens y escenas 3D de Blender manteniendo comentarios y scripts bpy protegidos en Te necesita.",
+    "h2Title": "Bienvenida por idioma y configuración de Harnesses",
+    "h2Detail": "Empieza en tu idioma y conecta Claude Code, Codex, AGY, Cursor, Gemini CLI u Ollama / LM Studio en un clic.",
+    "h3Title": "Espacio limpio por defecto",
+    "h3Detail": "La barra lateral de Bots empieza oculta en la primera visita para evitar ruido visual y se abre con el botón superior izquierdo o Cmd/Ctrl+B.",
+    "h4Title": "Multilenguaje i18n (EN · ES · DE)",
+    "h4Detail": "Cambia al instante entre English, Español y Deutsch en Configuración con un archivo JSON por idioma en Desktop, iOS y Android."
+  }
+}

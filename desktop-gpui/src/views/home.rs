@@ -1,6 +1,7 @@
 use crate::avatar::image_for_coworker;
 use crate::engines::{capabilities_for_model, EngineKind, MediaGenMode};
 use crate::harness_icons::render_harness_inline_icon;
+use crate::i18n::t;
 use crate::state::Route;
 use crate::theme::EignaBotsTheme;
 use crate::views::chat::{
@@ -18,6 +19,7 @@ pub fn render_home(
     cx: &mut Context<EignaBotsShell>,
 ) -> AnyElement {
     let state = &shell.state;
+    let lang = state.language;
     let mode = state.theme_mode;
     let engine_label = shell.effective_engine_label(&state.selected_coworker_id);
     let active_engine_kind = state.resolved_engine_kind_for(&state.selected_coworker_id);
@@ -399,7 +401,7 @@ pub fn render_home(
                     this.state.open_harnesses_settings();
                     cx.notify();
                 }))
-                .child("+ Manage harnesses")
+                .child(t(lang, "home.manageHarnesses"))
                 .into_any_element(),
         );
 
@@ -617,7 +619,7 @@ pub fn render_home(
                                 .line_height(px(32.0))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.ink)
-                                .child("What are we working on?"),
+                                .child(t(lang, "home.greeting")),
                         ),
                 )
                 .when_some(home_engine_popover, |el, pop| el.child(pop))

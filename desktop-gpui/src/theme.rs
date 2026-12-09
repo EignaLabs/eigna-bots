@@ -37,7 +37,9 @@ const ICON_PLUS_SVG: &[u8] = include_bytes!("../assets/icons/plus.svg");
 const ICON_USERS_SVG: &[u8] = include_bytes!("../assets/icons/users.svg");
 const ICON_BOT_SVG: &[u8] = include_bytes!("../assets/icons/bot.svg");
 const ICON_PIN_SVG: &[u8] = include_bytes!("../assets/icons/pin.svg");
+const ICON_PANEL_LEFT_SVG: &[u8] = include_bytes!("../assets/icons/panel-left.svg");
 const ICON_PANEL_RIGHT_SVG: &[u8] = include_bytes!("../assets/icons/panel-right.svg");
+const ICON_GLOBE_SVG: &[u8] = include_bytes!("../assets/icons/globe.svg");
 const ICON_MONITOR_SVG: &[u8] = include_bytes!("../assets/icons/monitor.svg");
 const ICON_TERMINAL_SVG: &[u8] = include_bytes!("../assets/icons/terminal.svg");
 const ICON_FOLDER_SVG: &[u8] = include_bytes!("../assets/icons/folder.svg");
@@ -117,16 +119,19 @@ pub const WHATS_NEW_V0_18_0_HERO_PATH: &str = "whats-new/v0.18.0-hero.png";
 const WHATS_NEW_V0_18_0_HERO_PNG: &[u8] = include_bytes!("../assets/whats-new/v0.18.0-hero.png");
 pub const WHATS_NEW_V0_19_0_HERO_PATH: &str = "whats-new/v0.19.0-hero.png";
 const WHATS_NEW_V0_19_0_HERO_PNG: &[u8] = include_bytes!("../assets/whats-new/v0.19.0-hero.png");
+pub const WHATS_NEW_V0_20_0_HERO_PATH: &str = "whats-new/v0.20.0-hero.png";
+const WHATS_NEW_V0_20_0_HERO_PNG: &[u8] = include_bytes!("../assets/whats-new/v0.20.0-hero.png");
 
-pub const EMBEDDED_MEDIA_ASSETS: [(&str, &[u8]); 4] = [
+pub const EMBEDDED_MEDIA_ASSETS: [(&str, &[u8]); 5] = [
     (WHATS_NEW_V0_16_0_HERO_PATH, WHATS_NEW_V0_16_0_HERO_PNG),
     (WHATS_NEW_V0_17_0_HERO_PATH, WHATS_NEW_V0_17_0_HERO_PNG),
     (WHATS_NEW_V0_18_0_HERO_PATH, WHATS_NEW_V0_18_0_HERO_PNG),
     (WHATS_NEW_V0_19_0_HERO_PATH, WHATS_NEW_V0_19_0_HERO_PNG),
+    (WHATS_NEW_V0_20_0_HERO_PATH, WHATS_NEW_V0_20_0_HERO_PNG),
 ];
 
 /// Embedded vector SVG icons served to GPUI `svg().path(...)` without filesystem dependencies.
-pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 63] = [
+pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 65] = [
     ("icons/settings.svg", ICON_SETTINGS_SVG),
     ("icons/laptop.svg", ICON_LAPTOP_SVG),
     ("icons/refresh-cw.svg", ICON_REFRESH_CW_SVG),
@@ -138,7 +143,9 @@ pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 63] = [
     ("icons/users.svg", ICON_USERS_SVG),
     ("icons/bot.svg", ICON_BOT_SVG),
     ("icons/pin.svg", ICON_PIN_SVG),
+    ("icons/panel-left.svg", ICON_PANEL_LEFT_SVG),
     ("icons/panel-right.svg", ICON_PANEL_RIGHT_SVG),
+    ("icons/globe.svg", ICON_GLOBE_SVG),
     ("icons/monitor.svg", ICON_MONITOR_SVG),
     ("icons/terminal.svg", ICON_TERMINAL_SVG),
     ("icons/folder.svg", ICON_FOLDER_SVG),
@@ -1285,6 +1292,8 @@ mod tests {
             "icons/trash-2.svg",
             "icons/code.svg",
             "icons/x.svg",
+            "icons/panel-left.svg",
+            "icons/globe.svg",
         ];
 
         for path in expected_paths {

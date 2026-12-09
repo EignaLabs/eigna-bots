@@ -29,6 +29,7 @@ use crate::engines::{
     ModelCapabilities, ReasoningEffort, SpeedTier, VideoAspectPreset,
 };
 use crate::executor::{BotAcpDelegationDecision, BotAcpDelegationPolicy};
+use crate::i18n::AppLanguage;
 use crate::imports::{ImportResult, ImportStatus, LocalSessionSummary, LocalSessionsResponse};
 use crate::mcp_client::{DEFAULT_MARKETS_MCP_URL, LEGACY_LOCAL_MARKETS_MCP_URL};
 use crate::permissions::PermissionsSnapshot;
@@ -57,6 +58,16 @@ pub const EIGNA_CLOUD_BILLING_URL: &str = "https://app.eigna.ai/billing/cloud";
 pub const ORCHESTRATOR_BOT_ID: &str = "cw-general";
 pub const ORCHESTRATOR_BOT_NAME: &str = "Orchestrator Bot";
 pub const MAX_DELETED_BOT_TOMBSTONES: usize = 128;
+pub const ONBOARDING_TOTAL_STEPS: usize = 5;
+pub const ONBOARDING_HARNESS_KINDS: [EngineKind; 7] = [
+    EngineKind::ClaudeCode,
+    EngineKind::Codex,
+    EngineKind::Antigravity,
+    EngineKind::Cursor,
+    EngineKind::GeminiCli,
+    EngineKind::Ollama,
+    EngineKind::LmStudio,
+];
 
 pub fn is_immutable_orchestrator_bot(cw: &CoWorker) -> bool {
     cw.is_orchestrator || cw.id == ORCHESTRATOR_BOT_ID
@@ -303,6 +314,20 @@ impl SettingsTab {
             Self::Imports => "Imports",
         }
     }
+
+    pub fn localized_label(self, lang: AppLanguage) -> &'static str {
+        let key = match self {
+            Self::General => "settings.tabs.general",
+            Self::Devices => "settings.tabs.devices",
+            Self::Plugins => "settings.tabs.plugins",
+            Self::Vault => "settings.tabs.vault",
+            Self::Theming => "settings.tabs.theming",
+            Self::Voices => "settings.tabs.voices",
+            Self::SharedVm => "settings.tabs.sharedVm",
+            Self::Imports => "settings.tabs.imports",
+        };
+        crate::i18n::t(lang, key)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -389,6 +414,24 @@ impl Route {
             Self::Forge => "New Bot",
             Self::Settings => "Settings",
             Self::Onboarding => "Sign in",
+        }
+    }
+
+    pub fn localized_label(self, lang: AppLanguage) -> &'static str {
+        match self {
+            Self::Home => crate::i18n::t(lang, "nav.home"),
+            Self::Chat => crate::i18n::t(lang, "nav.chats"),
+            Self::CoWorkers => crate::i18n::t(lang, "nav.bots"),
+            Self::Approvals => crate::i18n::t(lang, "nav.needsYou"),
+            Self::Routines => crate::i18n::t(lang, "nav.routines"),
+            Self::Computer => crate::i18n::t(lang, "settings.tabs.sharedVm"),
+            Self::Plugins => crate::i18n::t(lang, "nav.plugins"),
+            Self::Engines => crate::i18n::t(lang, "nav.harnesses"),
+            Self::Imports => crate::i18n::t(lang, "settings.tabs.imports"),
+            Self::Models => crate::i18n::t(lang, "nav.models"),
+            Self::Forge => crate::i18n::t(lang, "nav.newBot"),
+            Self::Settings => crate::i18n::t(lang, "nav.settings"),
+            Self::Onboarding => self.label(),
         }
     }
 }
@@ -909,6 +952,14 @@ pub struct AppState {
     pub channel_pairing_error: Option<String>,
     pub channel_pairing_states: HashMap<String, Vec<crate::cloud_vms::ChannelState>>,
     pub rebuilding_vm_bot_id: Option<String>,
+    // v0.20.0 Multi-language i18n, calm hidden-by-default Bots sidebar & 5-step interactive onboarding
+    pub language: AppLanguage,
+    pub sidebar_open: bool,
+    pub onboarding_modal_open: bool,
+    pub onboarding_step: usize,
+    pub onboarding_focus: Option<String>,
+    pub onboarding_skipped_harnesses: HashSet<EngineKind>,
+    pub onboarding_pending_plugin_slug: Option<String>,
 }
 
 impl AppState {
@@ -1233,6 +1284,13 @@ impl AppState {
             channel_pairing_error: None,
             channel_pairing_states: HashMap::new(),
             rebuilding_vm_bot_id: None,
+            language: AppLanguage::En,
+            sidebar_open: false,
+            onboarding_modal_open: false,
+            onboarding_step: 0,
+            onboarding_focus: None,
+            onboarding_skipped_harnesses: HashSet::new(),
+            onboarding_pending_plugin_slug: None,
         }
     }
 
@@ -1289,6 +1347,7 @@ impl AppState {
         self.edit_bot_modal_id.is_some()
             || self.confirm_delete_bot_id.is_some()
             || self.confirm_clear_vm_files_bot_id.is_some()
+            || self.onboarding_modal_open
             || self.whats_new_modal_open
             || self.changelog_modal_open
             || self.vm_modal_expanded
@@ -1812,6 +1871,9 @@ impl AppState {
         self.use_org_brand_theme = saved.use_org_brand_theme;
         self.last_seen_feature_modal_version = saved.last_seen_feature_modal_version;
         self.hide_orchestrator_bot = saved.hide_orchestrator_bot;
+        self.language = AppLanguage::from_code(&saved.language);
+        self.sidebar_open = saved.sidebar_open;
+        self.onboarding_focus = saved.onboarding_focus;
         if let Some(ref palette) = self.org_brand_theme {
             self.theming_draft = palette.clone();
         }
@@ -1890,6 +1952,9 @@ impl AppState {
             use_org_brand_theme: self.use_org_brand_theme,
             last_seen_feature_modal_version: self.last_seen_feature_modal_version.clone(),
             hide_orchestrator_bot: self.hide_orchestrator_bot,
+            language: self.language.code().to_string(),
+            sidebar_open: self.sidebar_open,
+            onboarding_focus: self.onboarding_focus.clone(),
         }
     }
 
@@ -3845,7 +3910,6 @@ impl AppState {
         self.has_live_eigna_session = approved;
         self.eigna_sign_in_state = EignaSignInState::Idle;
         self.session_expired = false;
-        self.onboarding_completed = approved;
         self.warming_model_id = None;
     }
 
@@ -3856,6 +3920,8 @@ impl AppState {
         self.hq_entitlement_verified = false;
         self.has_live_eigna_session = false;
         self.onboarding_completed = false;
+        self.onboarding_modal_open = false;
+        self.onboarding_step = 0;
         self.eigna_sign_in_state = EignaSignInState::Idle;
         self.session_expired = false;
         self.warming_model_id = None;
@@ -4510,9 +4576,13 @@ impl AppState {
             })
     }
 
-    /// Returns true ONLY when the current app version is an unseen Minor/Major feature release
-    /// and the user is signed in (NEVER triggers behind the mandatory login gate or on patches).
+    /// Returns true ONLY when the current app version is an unseen Minor/Major feature release,
+    /// the user is signed in, AND first-launch onboarding is already completed (never collides
+    /// with onboarding on a fresh install and NEVER triggers behind the mandatory login gate or on patches).
     pub fn should_show_whats_new_modal(&self) -> bool {
+        if !self.onboarding_completed || self.onboarding_modal_open {
+            return false;
+        }
         let ver = crate::updater::CURRENT_APP_VERSION;
         crate::whats_new::should_show_feature_modal(
             ver,
@@ -4527,6 +4597,106 @@ impl AppState {
         self.whats_new_modal_open = false;
         self.last_seen_feature_modal_version =
             Some(crate::updater::CURRENT_APP_VERSION.to_string());
+    }
+
+    /// Switches the active interface language immediately.
+    pub fn set_language(&mut self, language: AppLanguage) {
+        self.language = language;
+    }
+
+    /// Toggles the left Bots sidebar open/collapsed state and returns the new state.
+    pub fn toggle_sidebar(&mut self) -> bool {
+        self.sidebar_open = !self.sidebar_open;
+        if !self.sidebar_open {
+            self.sidebar_create_menu_open = false;
+            self.user_menu_open = false;
+            self.company_switcher_open = false;
+        }
+        self.sidebar_open
+    }
+
+    /// Explicitly opens or collapses the left Bots sidebar.
+    pub fn set_sidebar_open(&mut self, open: bool) {
+        self.sidebar_open = open;
+        if !open {
+            self.sidebar_create_menu_open = false;
+            self.user_menu_open = false;
+            self.company_switcher_open = false;
+        }
+    }
+
+    /// Returns `true` when the user is signed in and has not completed first-launch onboarding yet.
+    pub fn should_show_onboarding_modal(&self) -> bool {
+        self.is_hq_approved() && !self.onboarding_completed
+    }
+
+    /// Opens (or replays from Settings) the 5-step Language-First Onboarding flow at Step 1.
+    pub fn open_onboarding_modal(&mut self) {
+        self.close_all_popovers();
+        self.whats_new_modal_open = false;
+        self.changelog_modal_open = false;
+        self.onboarding_step = 0;
+        self.onboarding_modal_open = true;
+    }
+
+    /// Advances one step inside the 5-step onboarding modal (clamped to the last step).
+    pub fn onboarding_next_step(&mut self) {
+        if self.onboarding_step + 1 < ONBOARDING_TOTAL_STEPS {
+            self.onboarding_step += 1;
+        }
+    }
+
+    /// Moves back one step inside the 5-step onboarding modal (clamped to Step 1).
+    pub fn onboarding_prev_step(&mut self) {
+        self.onboarding_step = self.onboarding_step.saturating_sub(1);
+    }
+
+    /// Jumps to a specific onboarding step index (`0..ONBOARDING_TOTAL_STEPS`).
+    pub fn onboarding_go_to_step(&mut self, step: usize) {
+        self.onboarding_step = step.min(ONBOARDING_TOTAL_STEPS - 1);
+    }
+
+    /// Marks or unmarks an external harness as explicitly skipped during onboarding Step 4.
+    pub fn onboarding_toggle_skip_harness(&mut self, kind: EngineKind) {
+        if !self.onboarding_skipped_harnesses.remove(&kind) {
+            self.onboarding_skipped_harnesses.insert(kind);
+        }
+    }
+
+    /// Selects (or deselects) an optional starter focus card on onboarding Step 5.
+    pub fn onboarding_select_focus(&mut self, focus: Option<String>) {
+        if self.onboarding_focus == focus {
+            self.onboarding_focus = None;
+        } else {
+            self.onboarding_focus = focus;
+        }
+    }
+
+    /// Selects (or clears) a quick-jump plugin slug on onboarding Step 4 to open immediately on finish.
+    pub fn onboarding_toggle_plugin_jump(&mut self, slug: &str) {
+        if self.onboarding_pending_plugin_slug.as_deref() == Some(slug) {
+            self.onboarding_pending_plugin_slug = None;
+        } else {
+            self.onboarding_pending_plugin_slug = Some(slug.to_string());
+        }
+    }
+
+    /// Completes onboarding, marks the current Spotlight version seen so modals never collide
+    /// on a fresh install, and routes cleanly to Plugins (if a quick-jump plugin was selected) or Home.
+    pub fn complete_onboarding(&mut self) {
+        self.onboarding_completed = true;
+        self.onboarding_modal_open = false;
+        self.onboarding_step = 0;
+        self.whats_new_modal_open = false;
+        self.last_seen_feature_modal_version =
+            Some(crate::updater::CURRENT_APP_VERSION.to_string());
+        if let Some(plugin_slug) = self.onboarding_pending_plugin_slug.take() {
+            self.route = Route::Settings;
+            self.settings_tab = SettingsTab::Plugins;
+            self.plugin_directory.query = plugin_slug;
+        } else if self.route == Route::Onboarding {
+            self.route = Route::Home;
+        }
     }
 
     pub fn mark_message_saved(&mut self, msg_id: &str) {
@@ -6811,6 +6981,10 @@ mod tests {
         assert_eq!(state.eigna_account, Some(account));
         assert_eq!(state.user_name, "Alex");
         assert_eq!(state.company, "Eigna Labs");
+        assert!(!state.onboarding_completed);
+        assert!(state.should_show_onboarding_modal());
+        assert!(!state.should_show_whats_new_modal());
+        state.complete_onboarding();
         assert!(state.onboarding_completed);
         assert_eq!(state.models.len(), 1);
         assert_eq!(state.selected_model_id.as_deref(), Some("mod-coding-v1"));
@@ -10191,5 +10365,172 @@ mod tests {
         state.edit_bot_modal_id = Some("cw-cloud-edit-1".into());
         assert!(state.has_blocking_modal_open());
         assert!(!state.bot_panel_details_open);
+    }
+
+    #[test]
+    fn sidebar_starts_hidden_by_default_and_persists_user_toggle() {
+        let mut fresh = AppState::bootstrap();
+        assert!(
+            !fresh.sidebar_open,
+            "fresh installs must hide the Bots sidebar by default to avoid visual noise"
+        );
+        assert_eq!(fresh.language, AppLanguage::En);
+
+        // Legacy / unset persisted JSON without sidebarOpen or language must default to hidden + English.
+        let legacy_json = r#"{
+            "userName": "Maya",
+            "company": "Studio",
+            "themeMode": "dark",
+            "coworkers": [],
+            "conversations": [],
+            "engineAccounts": [],
+            "coworkerEngineBindings": [],
+            "routines": [],
+            "selectedCoworkerId": "cw-general",
+            "selectedConversationId": "conv-1"
+        }"#;
+        let parsed: PersistedAppState = serde_json::from_str(legacy_json).unwrap();
+        assert!(!parsed.sidebar_open);
+        assert_eq!(parsed.language, "en");
+
+        let mut loaded = AppState::bootstrap();
+        loaded.apply_persisted(parsed);
+        assert!(!loaded.sidebar_open);
+        assert_eq!(loaded.language, AppLanguage::En);
+
+        // Power user opens sidebar and switches language -> persists across reload.
+        assert!(fresh.toggle_sidebar());
+        assert!(fresh.sidebar_open);
+        fresh.set_language(AppLanguage::Es);
+        let persisted = fresh.to_persisted();
+        assert!(persisted.sidebar_open);
+        assert_eq!(persisted.language, "es");
+
+        let mut reloaded = AppState::bootstrap();
+        reloaded.apply_persisted(persisted);
+        assert!(reloaded.sidebar_open);
+        assert_eq!(reloaded.language, AppLanguage::Es);
+
+        // Closing again also persists cleanly.
+        reloaded.set_sidebar_open(false);
+        assert!(!reloaded.sidebar_open);
+        assert!(!reloaded.to_persisted().sidebar_open);
+    }
+
+    #[test]
+    fn language_first_onboarding_steps_harness_connect_spotlight_gate_and_settings_replay() {
+        let mut state = AppState::bootstrap();
+        // Logged out: never show onboarding modal or spotlight behind login gate.
+        assert!(!state.should_show_onboarding_modal());
+        assert!(!state.should_show_whats_new_modal());
+
+        let account = EignaAccount {
+            user_id: "usr-onb".into(),
+            email: "designer@studio.example".into(),
+            name: Some("Clara".into()),
+            role: "owner".into(),
+            org_id: "org-studio".into(),
+            org_slug: "studio".into(),
+            org_name: "Studio".into(),
+            company_id: Some("co-studio".into()),
+            approved: true,
+            memberships: Vec::new(),
+        };
+        state.apply_eigna_sign_in(account, Vec::new());
+
+        // Signed in for the first time -> Onboarding shows first, Spotlight stays suppressed.
+        assert!(state.should_show_onboarding_modal());
+        assert!(!state.should_show_whats_new_modal());
+        state.open_onboarding_modal();
+        assert!(state.onboarding_modal_open);
+        assert!(state.has_blocking_modal_open());
+        assert_eq!(state.onboarding_step, 0);
+
+        // Step 1: Choose language -> switches immediately.
+        state.set_language(AppLanguage::De);
+        assert_eq!(state.language, AppLanguage::De);
+        assert_eq!(
+            crate::i18n::t(state.language, "onboarding.step1.title"),
+            "Wähle deine Sprache"
+        );
+
+        // Step 2 & 3 transitions
+        state.onboarding_next_step();
+        assert_eq!(state.onboarding_step, 1);
+        state.onboarding_next_step();
+        assert_eq!(state.onboarding_step, 2);
+        state.onboarding_prev_step();
+        assert_eq!(state.onboarding_step, 1);
+        state.onboarding_go_to_step(3);
+        assert_eq!(state.onboarding_step, 3);
+
+        // Step 4: Connect detected local harness & skip another harness & pick quick-jump plugin.
+        let claude = DetectedLocalEngine {
+            id: "claude-code".into(),
+            kind: EngineKind::ClaudeCode,
+            name: "Claude Code".into(),
+            command: "claude".into(),
+            installed: true,
+            version: Some("2.1.0".into()),
+            transport: "cli".into(),
+            default_endpoint: None,
+            suggested_label: "Local Claude Code".into(),
+            discovered_models: vec!["sonnet".into()],
+            resolved_path: Some("/usr/local/bin/claude".into()),
+        };
+        state.detected_local_engines.push(claude.clone());
+        let acc = crate::views::engines::connect_local_engine_account(&mut state, &claude);
+        assert_eq!(acc.kind, EngineKind::ClaudeCode);
+        assert!(crate::views::engines::is_detected_engine_connected(
+            &state, &claude
+        ));
+
+        state.onboarding_toggle_skip_harness(EngineKind::Cursor);
+        assert!(state
+            .onboarding_skipped_harnesses
+            .contains(&EngineKind::Cursor));
+        state.onboarding_toggle_skip_harness(EngineKind::Cursor);
+        assert!(!state
+            .onboarding_skipped_harnesses
+            .contains(&EngineKind::Cursor));
+
+        state.onboarding_toggle_plugin_jump("figma");
+        assert_eq!(
+            state.onboarding_pending_plugin_slug.as_deref(),
+            Some("figma")
+        );
+
+        // Step 5: Pick starting focus & complete onboarding.
+        state.onboarding_next_step();
+        assert_eq!(state.onboarding_step, 4);
+        state.onboarding_next_step(); // clamped
+        assert_eq!(state.onboarding_step, 4);
+        state.onboarding_select_focus(Some("designer".into()));
+        assert_eq!(state.onboarding_focus.as_deref(), Some("designer"));
+
+        state.complete_onboarding();
+        assert!(state.onboarding_completed);
+        assert!(!state.onboarding_modal_open);
+        assert!(!state.sidebar_open);
+        assert_eq!(state.route, Route::Settings);
+        assert_eq!(state.settings_tab, SettingsTab::Plugins);
+        assert_eq!(state.plugin_directory.query, "figma");
+        assert_eq!(
+            state.last_seen_feature_modal_version.as_deref(),
+            Some(crate::updater::CURRENT_APP_VERSION)
+        );
+        // Spotlight does NOT collide right after fresh onboarding completes.
+        assert!(!state.should_show_whats_new_modal());
+
+        // Returning user upgrading from v0.19.0 who already completed onboarding DOES see Spotlight.
+        state.last_seen_feature_modal_version = Some("0.19.0".into());
+        assert!(state.should_show_whats_new_modal());
+
+        // Settings "Replay onboarding" reopens at Step 1 and hides Spotlight cleanly.
+        state.whats_new_modal_open = true;
+        state.open_onboarding_modal();
+        assert!(state.onboarding_modal_open);
+        assert!(!state.whats_new_modal_open);
+        assert_eq!(state.onboarding_step, 0);
     }
 }

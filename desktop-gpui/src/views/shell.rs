@@ -60,6 +60,7 @@ use crate::handoff_callback::{
     LoopbackCallbackListener, DEFAULT_CALLBACK_ADDR, PLAN_B_POLL_INTERVAL_MS,
 };
 use crate::harness_icons::{render_harness_avatar_badge, render_harness_logo_tile};
+use crate::i18n::{t, AppLanguage};
 use crate::local_detect::detect_all_local_engines;
 use crate::local_sessions::scan_local_sessions;
 use crate::mcp_client::DEFAULT_MARKETS_MCP_URL;
@@ -437,11 +438,14 @@ impl EignaBotsShell {
             .as_ref()
             .is_some_and(|account| verify_stored_hq_entitlement(&config_dir, &secrets, account));
         state.hydrate_startup_auth(entitlement_verified, has_session_cookie);
-        // Strict Mandatory Sign-In & Workspace Approval Gate: lock the app until signed in & approved.
+        // Strict Mandatory Sign-In & Workspace Approval Gate: lock the entire workspace until signed in.
         if !state.is_hq_approved() {
             state.route = Route::Onboarding;
         } else {
-            if state.should_show_whats_new_modal() {
+            if state.should_show_onboarding_modal() {
+                state.onboarding_modal_open = true;
+                state.whats_new_modal_open = false;
+            } else if state.should_show_whats_new_modal() {
                 state.whats_new_modal_open = true;
             }
             if let Some((route, settings_tab)) = parse_start_route() {
@@ -460,8 +464,9 @@ impl EignaBotsShell {
 
         let root_focus = cx.focus_handle();
 
+        let search_placeholder = t(state.language, "nav.search");
         let search_input = cx.new(|cx| {
-            TextInput::new("sidebar-search-input", "Search", cx)
+            TextInput::new("sidebar-search-input", search_placeholder, cx)
                 .borderless(true)
                 .compact(true)
                 .min_height(22.0)
@@ -1088,6 +1093,8 @@ impl EignaBotsShell {
         });
         state.hq_entitlement_verified = true;
         state.has_live_eigna_session = true;
+        state.onboarding_completed = true;
+        state.sidebar_open = true;
         state.sync_cloud_plan_from_session(Some(CloudPlanTier::Unlimited));
         if let Some(theme) = parse_start_theme() {
             state.theme_mode = theme;
@@ -1575,6 +1582,7 @@ impl EignaBotsShell {
             || scenario == "v0170-whats-new"
             || scenario == "v0180-spotlight-modal"
             || scenario == "v0190-spotlight-modal"
+            || scenario == "v0200-spotlight-modal"
         {
             state.route = Route::Chat;
             state.right_panel_open = false;
@@ -1582,6 +1590,25 @@ impl EignaBotsShell {
             state.last_seen_feature_modal_version = None;
             state.whats_new_modal_open = true;
             state.changelog_modal_open = false;
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+        } else if scenario == "v0200-onboarding" {
+            state.route = Route::Home;
+            state.right_panel_open = false;
+            state.sidebar_open = false;
+            state.status_banner = None;
+            state.onboarding_completed = false;
+            state.onboarding_modal_open = true;
+            state.onboarding_step = 0;
+            state.whats_new_modal_open = false;
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+        } else if scenario == "v0200-calm-workspace" {
+            state.route = Route::Home;
+            state.right_panel_open = false;
+            state.sidebar_open = false;
+            state.status_banner = None;
+            state.onboarding_completed = true;
+            state.onboarding_modal_open = false;
+            state.whats_new_modal_open = false;
             fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
         } else if scenario == "channel-pairing-modal" || scenario == "v0190-channel-pairing" {
             let demo_qr =
@@ -2871,6 +2898,34 @@ impl EignaBotsShell {
         cx.notify();
     }
 
+    pub fn set_language(&mut self, language: AppLanguage, cx: &mut Context<Self>) {
+        self.state.set_language(language);
+        let search_placeholder = t(language, "nav.search");
+        self.search_input.update(cx, |input, cx| {
+            input.set_placeholder(search_placeholder, cx)
+        });
+        self.persist_state();
+        cx.notify();
+    }
+
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.state.toggle_sidebar();
+        self.persist_state();
+        cx.notify();
+    }
+
+    pub fn set_sidebar_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        self.state.set_sidebar_open(open);
+        self.persist_state();
+        cx.notify();
+    }
+
+    pub fn open_onboarding_walkthrough(&mut self, cx: &mut Context<Self>) {
+        self.state.open_onboarding_modal();
+        self.trigger_local_engine_scan(cx);
+        cx.notify();
+    }
+
     pub fn set_auto_router_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.state.auto_router_enabled = enabled;
         self.persist_state();
@@ -3401,7 +3456,10 @@ impl EignaBotsShell {
                             shell.sync_theming_inputs(cx);
                             shell.trigger_fetch_org_brand_theme(cx);
                             shell.trigger_refresh_bot_voices(cx);
-                            if shell.state.should_show_whats_new_modal() {
+                            if shell.state.should_show_onboarding_modal() {
+                                shell.state.open_onboarding_modal();
+                                shell.trigger_local_engine_scan(cx);
+                            } else if shell.state.should_show_whats_new_modal() {
                                 shell.state.whats_new_modal_open = true;
                             }
                             shell.trigger_pull_user_vault_secrets(cx);
@@ -12401,7 +12459,13 @@ impl EignaBotsShell {
         }
         let ks = &event.keystroke;
         let cmd_or_ctrl = ks.modifiers.secondary() || ks.modifiers.control;
-        if ks.modifiers.secondary() && ks.key.eq_ignore_ascii_case("k") {
+        if cmd_or_ctrl && ks.key.eq_ignore_ascii_case("b") {
+            self.toggle_sidebar(cx);
+            cx.stop_propagation();
+        } else if ks.modifiers.secondary() && ks.key.eq_ignore_ascii_case("k") {
+            if !self.state.sidebar_open {
+                self.set_sidebar_open(true, cx);
+            }
             let search = self.search_input.clone();
             search.read(cx).focus(window);
             cx.notify();
@@ -13175,6 +13239,7 @@ impl Render for EignaBotsShell {
             !pinned_roster_rows.is_empty() && !unpinned_roster_rows.is_empty();
         let roster_empty = pinned_roster_rows.is_empty() && unpinned_roster_rows.is_empty();
 
+        let lang = self.state.language;
         let models_count = self.state.models.len();
 
         let nav_items: Vec<_> = Route::NAV
@@ -13227,7 +13292,7 @@ impl Render for EignaBotsShell {
                         this.state.user_menu_open = false;
                         cx.notify();
                     }))
-                    .child(route.label())
+                    .child(route.localized_label(lang))
                     .when_some(badge, |el, (count, warm)| {
                         el.child(
                             div()
@@ -13300,9 +13365,18 @@ impl Render for EignaBotsShell {
         let sidebar_top_pad = px(12.0);
 
         #[cfg(target_os = "macos")]
+        let sidebar_shortcut_hint = "⌘B";
+        #[cfg(not(target_os = "macos"))]
+        let sidebar_shortcut_hint = "Ctrl+B";
+
+        #[cfg(target_os = "macos")]
         let search_shortcut_hint = "⌘K";
         #[cfg(not(target_os = "macos"))]
         let search_shortcut_hint = "Ctrl+K";
+
+        let show_sidebar = self.state.sidebar_open
+            && !(cfg!(debug_assertions)
+                && std::env::var("EIGNA_BOTS_FIXTURE_SIDEBAR").as_deref() == Ok("0"));
 
         #[cfg(target_os = "macos")]
         let show_permissions_chip = !self.state.permissions.all_required_granted()
@@ -13348,101 +13422,140 @@ impl Render for EignaBotsShell {
             .bg(theme.canvas)
             .text_color(theme.ink)
             // Quiet sidebar (surface_1) separated by a crisp 1px hairline right border
-            .when(
-                !(cfg!(debug_assertions)
-                    && std::env::var("EIGNA_BOTS_FIXTURE_SIDEBAR").as_deref() == Ok("0")),
-                |root_el| {
-                    root_el.child(
-                        div()
-                            .w(px(280.0))
-                    .h_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .px_3()
-                    .pb_3()
-                    .pt(sidebar_top_pad)
-                    .bg(theme.surface_1)
-                    .border_r_1()
-                    .border_color(theme.hairline_subtle)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            // Brand header + crisp `+` trigger (New Bot / New Group)
-                            .child(
-                                div()
-                                    .px_2()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .id("brand-home-btn")
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                this.state.route = Route::Home;
-                                                this.state.engine_picker_open = false;
-                                                this.state.composer_plus_menu_open = false;
-                                                this.state.sidebar_create_menu_open = false;
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                div()
-                                                    .text_base()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(theme.ink)
-                                                    .child("Eigna Bots"),
-                                            ),
-                                    )
-                                    .child({
-                                        let create_open = self.state.sidebar_create_menu_open;
-                                        div()
-                                            .id("sidebar-create-trigger")
-                                            .size(px(28.0))
-                                            .rounded_full()
-                                            .cursor_pointer()
-                                            .bg(if create_open {
-                                                theme.surface_3
-                                            } else {
-                                                theme.surface_2
-                                            })
-                                            .border_1()
-                                            .border_color(if create_open {
-                                                theme.line_strong
-                                            } else {
-                                                theme.line
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .hover(|s| {
-                                                s.bg(theme.surface_3)
-                                                    .border_color(theme.line_strong)
-                                            })
-                                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                                let next = !this.state.sidebar_create_menu_open;
-                                                this.state.user_menu_open = false;
-                                                this.state.company_switcher_open = false;
-                                                this.state.sidebar_create_menu_open = next;
-                                                cx.notify();
-                                            }))
-                                            .child(
-                                                svg()
-                                                    .path("icons/plus.svg")
-                                                    .size(px(15.0))
-                                                    .text_color(theme.ink),
-                                            )
-                                    }),
-                            )
+            .when(show_sidebar, |root_el| {
+                root_el.child(
+                    div()
+                        .w(px(280.0))
+                        .h_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .px_3()
+                        .pb_3()
+                        .pt(sidebar_top_pad)
+                        .bg(theme.surface_1)
+                        .border_r_1()
+                        .border_color(theme.hairline_subtle)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                // Brand header + crisp collapse button & `+` trigger (New Bot / New Group)
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .id("brand-home-btn")
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.state.route = Route::Home;
+                                                    this.state.engine_picker_open = false;
+                                                    this.state.composer_plus_menu_open = false;
+                                                    this.state.sidebar_create_menu_open = false;
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .text_base()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.ink)
+                                                        .child("Eigna Bots"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(
+                                                    div()
+                                                        .id("sidebar-collapse-btn")
+                                                        .size(px(28.0))
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .bg(theme.surface_2)
+                                                        .border_1()
+                                                        .border_color(theme.line)
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .hover(|s| {
+                                                            s.bg(theme.surface_3)
+                                                                .border_color(theme.line_strong)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            |this, _ev, _window, cx| {
+                                                                this.set_sidebar_open(false, cx);
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/panel-left.svg")
+                                                                .size(px(14.0))
+                                                                .text_color(theme.soft),
+                                                        ),
+                                                )
+                                                .child({
+                                                    let create_open =
+                                                        self.state.sidebar_create_menu_open;
+                                                    div()
+                                                        .id("sidebar-create-trigger")
+                                                        .size(px(28.0))
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .bg(if create_open {
+                                                            theme.surface_3
+                                                        } else {
+                                                            theme.surface_2
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if create_open {
+                                                            theme.line_strong
+                                                        } else {
+                                                            theme.line
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .hover(|s| {
+                                                            s.bg(theme.surface_3)
+                                                                .border_color(theme.line_strong)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            |this, _ev, _window, cx| {
+                                                                let next = !this
+                                                                    .state
+                                                                    .sidebar_create_menu_open;
+                                                                this.state.user_menu_open = false;
+                                                                this.state.company_switcher_open =
+                                                                    false;
+                                                                this.state
+                                                                    .sidebar_create_menu_open =
+                                                                    next;
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            svg()
+                                                                .path("icons/plus.svg")
+                                                                .size(px(15.0))
+                                                                .text_color(theme.ink),
+                                                        )
+                                                }),
+                                        ),
+                                )
                             // Live interactive Search... ⌘K input
                             .child(
                                 div()
@@ -13509,7 +13622,7 @@ impl Render for EignaBotsShell {
                                             .py_3()
                                             .text_xs()
                                             .text_color(theme.muted)
-                                            .child("No matching Bots or Groups")
+                                            .child(t(lang, "sidebar.noMatches"))
                                             .into_any_element()
                                     } else {
                                         div()
@@ -13527,7 +13640,7 @@ impl Render for EignaBotsShell {
                                                         .text_size(px(10.5))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(theme.ink_faint)
-                                                        .child("Other"),
+                                                        .child(t(lang, "sidebar.other")),
                                                 )
                                             })
                                             .children(unpinned_roster_rows)
@@ -14192,6 +14305,161 @@ impl Render for EignaBotsShell {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
+                    // Calm collapsed-sidebar top bar: accessible top-left Show Bots button (Cmd/Ctrl+B) + quick nav
+                    .when(!show_sidebar, |el| {
+                        #[cfg(target_os = "macos")]
+                        let bar_left_pad = px(82.0);
+                        #[cfg(not(target_os = "macos"))]
+                        let bar_left_pad = px(16.0);
+
+                        el.child(
+                            div()
+                                .w_full()
+                                .flex_shrink_0()
+                                .pl(bar_left_pad)
+                                .pr_4()
+                                .py_2()
+                                .bg(theme.canvas)
+                                .border_b_1()
+                                .border_color(theme.hairline_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("sidebar-expand-btn")
+                                        .px_2p5()
+                                        .py(px(5.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.surface_1)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .hover(|s| {
+                                            s.bg(theme.surface_2)
+                                                .border_color(theme.line_strong)
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.set_sidebar_open(true, cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path("icons/panel-left.svg")
+                                                .size(px(14.0))
+                                                .text_color(theme.ink),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ink)
+                                                .child(t(lang, "sidebar.showBots")),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(0.5))
+                                                .rounded_md()
+                                                .bg(theme.surface_3)
+                                                .font_family(crate::theme::ui_mono_font_family())
+                                                .text_size(px(10.0))
+                                                .text_color(theme.muted)
+                                                .child(sidebar_shortcut_hint),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .when(self.state.route != Route::Home, |row| {
+                                            row.child(
+                                                div()
+                                                    .id("collapsed-nav-home")
+                                                    .px_2p5()
+                                                    .py(px(5.0))
+                                                    .rounded_full()
+                                                    .cursor_pointer()
+                                                    .bg(theme.surface_1)
+                                                    .border_1()
+                                                    .border_color(theme.line)
+                                                    .hover(|s| s.bg(theme.surface_2))
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.soft)
+                                                    .on_click(cx.listener(
+                                                        |this, _ev, _window, cx| {
+                                                            this.state.route = Route::Home;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child(t(lang, "nav.home")),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id("collapsed-nav-models")
+                                                .px_2p5()
+                                                .py(px(5.0))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(if self.state.route == Route::Models {
+                                                    theme.surface_3
+                                                } else {
+                                                    theme.surface_1
+                                                })
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .hover(|s| s.bg(theme.surface_2))
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ink)
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.state.route = Route::Models;
+                                                    cx.notify();
+                                                }))
+                                                .child(t(lang, "nav.models")),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("collapsed-nav-settings")
+                                                .px_2p5()
+                                                .py(px(5.0))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(if self.state.route == Route::Settings {
+                                                    theme.surface_3
+                                                } else {
+                                                    theme.surface_1
+                                                })
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .hover(|s| s.bg(theme.surface_2))
+                                                .flex()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ink)
+                                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                    this.state.open_settings(SettingsTab::General);
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    svg()
+                                                        .path("icons/settings.svg")
+                                                        .size(px(13.0))
+                                                        .text_color(theme.soft),
+                                                )
+                                                .child(t(lang, "nav.settings")),
+                                        ),
+                                ),
+                        )
+                    })
                     .when_some(status_banner, |el, message| {
                         let show_subscribe_cta = self.state.cloud_upgrade_notice.is_some()
                             && !self.state.cloud_quota.plan.allows_cloud();
@@ -14964,7 +15232,7 @@ impl Render for EignaBotsShell {
                                                         .text_xs()
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(theme.ink)
-                                                        .child("Settings"),
+                                                        .child(t(lang, "nav.settings")),
                                                 ),
                                         )
                                         .child(
@@ -15163,7 +15431,7 @@ impl Render for EignaBotsShell {
                                                 .text_xs()
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(theme.danger_ink)
-                                                .child("Sign out"),
+                                                .child(t(lang, "common.signOut")),
                                         )
                                         .into_any_element()
                                 } else {
@@ -15535,7 +15803,7 @@ impl Render for EignaBotsShell {
                                                         .text_xs()
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(theme.ink)
-                                                        .child("New Bot"),
+                                                        .child(t(lang, "nav.newBot")),
                                                 )
                                                 .child(
                                                     div()
@@ -15575,7 +15843,7 @@ impl Render for EignaBotsShell {
                                                         .text_xs()
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(theme.ink)
-                                                        .child("New Group"),
+                                                        .child(t(lang, "nav.newGroup")),
                                                 )
                                                 .child(
                                                     div()
@@ -15627,7 +15895,10 @@ impl Render for EignaBotsShell {
                                                         div()
                                                             .text_size(px(10.5))
                                                             .text_color(theme.muted)
-                                                            .child("Restore to sidebar"),
+                                                            .child(t(
+                                                                lang,
+                                                                "sidebar.restoreOrchestrator",
+                                                            )),
                                                     ),
                                             ),
                                     )
@@ -17131,19 +17402,55 @@ impl Render for EignaBotsShell {
                     )
                 },
             )
-            // Compact "What's New" Feature Spotlight Modal (Minor/Major ONLY, NEVER behind login gate)
+            // 5-step Language-First Interactive Onboarding Modal (shown after sign-in, never collides with Spotlight)
+            .when(
+                self.state.onboarding_modal_open && self.state.is_hq_approved(),
+                |el| el.child(onboarding::render_interactive_onboarding_modal(self, &theme, cx)),
+            )
+            // Compact "What's New" Feature Spotlight Modal (Minor/Major ONLY, NEVER behind login gate or onboarding)
             .when_some(
-                if self.state.whats_new_modal_open && self.state.is_hq_approved() {
+                if self.state.whats_new_modal_open
+                    && !self.state.onboarding_modal_open
+                    && self.state.is_hq_approved()
+                {
                     crate::whats_new::active_spotlight_for(CURRENT_APP_VERSION)
                 } else {
                     None
                 },
                 |el, spotlight| {
                     let hero_img = crate::theme::embedded_media_image(spotlight.hero_asset_path);
+                    let is_v020 = spotlight.version == "0.20.0";
+                    let eyebrow_text = if is_v020 {
+                        t(lang, "spotlight.eyebrow")
+                    } else {
+                        spotlight.eyebrow
+                    };
+                    let headline_text = if is_v020 {
+                        t(lang, "spotlight.headline")
+                    } else {
+                        spotlight.headline
+                    };
+                    let cta_text = if is_v020 {
+                        t(lang, "spotlight.gotIt")
+                    } else {
+                        spotlight.primary_cta_label
+                    };
                     let highlight_rows: Vec<AnyElement> = spotlight
                         .highlights
                         .iter()
-                        .map(|h| {
+                        .enumerate()
+                        .map(|(idx, h)| {
+                            let (h_title, h_detail) = if is_v020 {
+                                match idx {
+                                    0 => (t(lang, "spotlight.h1Title"), t(lang, "spotlight.h1Detail")),
+                                    1 => (t(lang, "spotlight.h2Title"), t(lang, "spotlight.h2Detail")),
+                                    2 => (t(lang, "spotlight.h3Title"), t(lang, "spotlight.h3Detail")),
+                                    3 => (t(lang, "spotlight.h4Title"), t(lang, "spotlight.h4Detail")),
+                                    _ => (h.title, h.detail),
+                                }
+                            } else {
+                                (h.title, h.detail)
+                            };
                             div()
                                 .flex()
                                 .items_start()
@@ -17179,14 +17486,14 @@ impl Render for EignaBotsShell {
                                                 .text_xs()
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(theme.ink)
-                                                .child(h.title),
+                                                .child(h_title),
                                         )
                                         .child(
                                             div()
                                                 .text_size(px(11.5))
                                                 .line_height(px(16.0))
                                                 .text_color(theme.soft)
-                                                .child(h.detail),
+                                                .child(h_detail),
                                         ),
                                 )
                                 .into_any_element()
@@ -17297,7 +17604,7 @@ impl Render for EignaBotsShell {
                                                             .text_size(px(11.0))
                                                             .font_weight(FontWeight::SEMIBOLD)
                                                             .text_color(theme.info_ink)
-                                                            .child(spotlight.eyebrow),
+                                                            .child(eyebrow_text),
                                                     ),
                                             )
                                             .child(
@@ -17306,7 +17613,7 @@ impl Render for EignaBotsShell {
                                                     .line_height(px(23.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.ink)
-                                                    .child(spotlight.headline),
+                                                    .child(headline_text),
                                             ),
                                     )
                                     // 4 Crisp 1-line Feature Highlights
@@ -17350,7 +17657,7 @@ impl Render for EignaBotsShell {
                                                             cx.notify();
                                                         },
                                                     ))
-                                                    .child("View changelog"),
+                                                    .child(t(lang, "spotlight.viewChangelog")),
                                             )
                                             .child(
                                                 div()
@@ -17383,7 +17690,7 @@ impl Render for EignaBotsShell {
                                                                     cx.notify();
                                                                 },
                                                             ))
-                                                            .child("Connect Plugins"),
+                                                            .child(t(lang, "spotlight.connectPlugins")),
                                                     )
                                                     .child(
                                                         div()
@@ -17404,7 +17711,7 @@ impl Render for EignaBotsShell {
                                                                     cx.notify();
                                                                 },
                                                             ))
-                                                            .child(spotlight.primary_cta_label),
+                                                            .child(cta_text),
                                                     ),
                                             ),
                                     ),

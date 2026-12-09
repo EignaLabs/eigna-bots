@@ -12,32 +12,32 @@ public struct RootTabView: View {
         TabView(selection: $store.selectedTab) {
             ChatListView(store: store)
                 .tabItem {
-                    Label("Chats", systemImage: "bubble.left.and.bubble.right.fill")
+                    Label(store.t("nav.chats"), systemImage: "bubble.left.and.bubble.right.fill")
                 }
                 .tag(AppTab.chats)
 
             ModelsView(store: store)
                 .tabItem {
-                    Label("Models", systemImage: "cpu.fill")
+                    Label(store.t("nav.models"), systemImage: "cpu.fill")
                 }
                 .tag(AppTab.models)
 
             PluginsView(store: store)
                 .tabItem {
-                    Label("Plugins", systemImage: "puzzlepiece.extension.fill")
+                    Label(store.t("nav.plugins"), systemImage: "puzzlepiece.extension.fill")
                 }
                 .tag(AppTab.plugins)
 
             ApprovalsView(store: store)
                 .tabItem {
-                    Label("Needs You", systemImage: "hand.raised.fill")
+                    Label(store.t("nav.needsYou"), systemImage: "hand.raised.fill")
                 }
                 .badge(store.pendingApprovalCount)
                 .tag(AppTab.needsYou)
 
             SettingsView(store: store)
                 .tabItem {
-                    Label("Settings", systemImage: "gearshape.fill")
+                    Label(store.t("nav.settings"), systemImage: "gearshape.fill")
                 }
                 .tag(AppTab.settings)
         }
@@ -45,9 +45,13 @@ public struct RootTabView: View {
             BotForgeSheet(store: store)
                 .environment(\.eignaPalette, palette)
         }
+        .fullScreenCover(isPresented: $store.showOnboardingSheet) {
+            OnboardingSheetView(store: store)
+                .environment(\.eignaPalette, palette)
+        }
         .sheet(isPresented: $store.showWhatsNewModal) {
             if let spotlight = WhatsNewStore.activeSpotlight(for: WhatsNewStore.currentAppVersion) {
-                WhatsNewModalView(spotlight: spotlight) {
+                WhatsNewModalView(spotlight: spotlight, language: store.language) {
                     store.dismissWhatsNew()
                 }
                 .environment(\.eignaPalette, palette)

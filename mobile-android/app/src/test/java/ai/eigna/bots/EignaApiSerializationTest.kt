@@ -310,7 +310,10 @@ class EignaApiSerializationTest {
             assertFalse(p.description.lowercase().contains("testnet"))
         }
         assertTrue(catalog.any { it.slug == "edel-markets" && it.name == "Edel Markets" && it.section == PluginSection.FINANCE_TRADING.name })
+        assertTrue(catalog.any { it.slug == "figma" && it.name == "Figma" && it.section == PluginSection.SOCIAL_CREATIVE.name && it.needsYouBadge })
+        assertTrue(catalog.any { it.slug == "blender" && it.name == "Blender" && it.section == PluginSection.SOCIAL_CREATIVE.name && it.needsYouBadge })
         assertTrue(EignaViewModel.MCP_PRESETS.any { it.name == "Edel Markets" && it.defaultUrl == "https://mcp.edel-api.xyz/mcp" })
+        assertTrue(EignaViewModel.MCP_PRESETS.any { it.slug == "mcp-figma" && it.defaultUrl == "https://mcp.figma.com/mcp" })
         for (preset in EignaViewModel.MCP_PRESETS) {
             assertFalse(preset.name.lowercase().contains("edel markets mcp"))
             assertFalse(preset.name.lowercase().contains("testnet"))

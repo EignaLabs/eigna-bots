@@ -28,7 +28,7 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
@@ -50,6 +50,10 @@ pub const SIGNAL_API_BASE_URL: &str = "http://127.0.0.1:8080";
 pub const ZERNIO_API_BASE_URL: &str = "https://zernio.com/api/v1";
 pub const X_API_BASE_URL: &str = "https://api.x.com";
 pub const HIGGSFIELD_API_BASE_URL: &str = "https://platform.higgsfield.ai";
+pub const FIGMA_API_BASE_URL: &str = "https://api.figma.com";
+pub const DEFAULT_FIGMA_DESKTOP_MCP_URL: &str = "http://127.0.0.1:3845/mcp";
+pub const DEFAULT_FIGMA_REMOTE_MCP_URL: &str = "https://mcp.figma.com/mcp";
+pub const DEFAULT_BLENDER_SOCKET_ADDR: &str = "127.0.0.1:9876";
 pub const GITHUB_API_BASE_URL: &str = "https://api.github.com";
 pub const STRIPE_API_BASE_URL: &str = "https://api.stripe.com";
 pub const SLACK_API_BASE_URL: &str = "https://slack.com";
@@ -147,6 +151,9 @@ pub struct PluginApiEndpoints {
     pub zernio_api_base: String,
     pub x_api_base: String,
     pub higgsfield_api_base: String,
+    pub figma_api_base: String,
+    pub figma_desktop_mcp_url: String,
+    pub blender_default_socket: String,
     pub onepassword_connect_base: Option<String>,
     pub github_api_base: String,
     pub stripe_api_base: String,
@@ -168,6 +175,9 @@ impl Default for PluginApiEndpoints {
             zernio_api_base: ZERNIO_API_BASE_URL.to_string(),
             x_api_base: X_API_BASE_URL.to_string(),
             higgsfield_api_base: HIGGSFIELD_API_BASE_URL.to_string(),
+            figma_api_base: FIGMA_API_BASE_URL.to_string(),
+            figma_desktop_mcp_url: DEFAULT_FIGMA_DESKTOP_MCP_URL.to_string(),
+            blender_default_socket: DEFAULT_BLENDER_SOCKET_ADDR.to_string(),
             onepassword_connect_base: None,
             github_api_base: GITHUB_API_BASE_URL.to_string(),
             stripe_api_base: STRIPE_API_BASE_URL.to_string(),
@@ -1726,6 +1736,306 @@ pub fn parse_edel_markets_config(raw: &str) -> (String, Option<String>) {
     )
 }
 
+/// Parsed Figma plugin configuration supporting REST PAT (`figd_...` / `op://...`),
+/// local Figma Desktop MCP (`desktop` / `http://127.0.0.1:3845/mcp`), and remote
+/// Streamable HTTP Figma MCP (`https://mcp.figma.com/mcp|<token>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FigmaPluginConfig {
+    RestApi {
+        token: String,
+    },
+    McpHttp {
+        endpoint_url: String,
+        bearer_token: Option<String>,
+        is_desktop: bool,
+    },
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("https://localhost")
+}
+
+/// Parses a Figma plugin credential / endpoint string into REST API or MCP HTTP mode.
+pub fn parse_figma_config(raw: &str) -> Result<FigmaPluginConfig, String> {
+    parse_figma_config_with_desktop(raw, DEFAULT_FIGMA_DESKTOP_MCP_URL)
+}
+
+fn parse_figma_config_with_desktop(
+    raw: &str,
+    desktop_mcp_url: &str,
+) -> Result<FigmaPluginConfig, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            "Enter a Figma Personal Access Token (`figd_...`), `op://` reference, `desktop`, or MCP URL."
+                .into(),
+        );
+    }
+    if trimmed.eq_ignore_ascii_case("desktop") {
+        return Ok(FigmaPluginConfig::McpHttp {
+            endpoint_url: desktop_mcp_url.to_string(),
+            bearer_token: None,
+            is_desktop: true,
+        });
+    }
+    if let Some((left, right)) = trimmed.split_once('|') {
+        let lhs = left.trim();
+        let rhs = right.trim();
+        let bearer = (!rhs.is_empty()).then(|| rhs.to_string());
+        if lhs.eq_ignore_ascii_case("desktop") {
+            return Ok(FigmaPluginConfig::McpHttp {
+                endpoint_url: desktop_mcp_url.to_string(),
+                bearer_token: bearer,
+                is_desktop: true,
+            });
+        }
+        if lhs.starts_with("http://") || lhs.starts_with("https://") {
+            return Ok(FigmaPluginConfig::McpHttp {
+                endpoint_url: lhs.to_string(),
+                bearer_token: bearer,
+                is_desktop: is_loopback_http_url(lhs),
+            });
+        }
+        return Err(
+            "Figma MCP configuration must be `desktop`, `https://mcp.figma.com/mcp|<token>`, or a `figd_...` token."
+                .into(),
+        );
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Ok(FigmaPluginConfig::McpHttp {
+            endpoint_url: trimmed.to_string(),
+            bearer_token: None,
+            is_desktop: is_loopback_http_url(trimmed),
+        });
+    }
+    Ok(FigmaPluginConfig::RestApi {
+        token: trimmed.to_string(),
+    })
+}
+
+/// Extracts and validates a Figma file key from a full Figma URL (`/design/<key>/...`,
+/// `/file/<key>/...`, `/board/<key>/...`, `/proto/<key>/...`, `/slides/<key>/...`,
+/// including branch URLs `/design/<key>/branch/<branch_key>/...`) or a raw file key.
+pub fn extract_figma_file_key(input: &str) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err("Figma file key or URL is required.".into());
+    }
+    let candidate = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let without_scheme = trimmed
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(trimmed);
+        let without_fragment = without_scheme.split('#').next().unwrap_or(without_scheme);
+        let without_query = without_fragment
+            .split('?')
+            .next()
+            .unwrap_or(without_fragment);
+        let segments: Vec<&str> = without_query.split('/').filter(|s| !s.is_empty()).collect();
+        // segments[0] is host (e.g. www.figma.com), segments[1] is kind (design|file|board|proto|slides)
+        let mut extracted: Option<&str> = None;
+        for (idx, seg) in segments.iter().enumerate() {
+            if matches!(
+                seg.to_ascii_lowercase().as_str(),
+                "design" | "file" | "board" | "proto" | "slides"
+            ) {
+                if let Some(key) = segments.get(idx + 1) {
+                    if segments
+                        .get(idx + 2)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("branch"))
+                    {
+                        if let Some(branch_key) = segments.get(idx + 3) {
+                            extracted = Some(*branch_key);
+                            break;
+                        }
+                    }
+                    extracted = Some(*key);
+                    break;
+                }
+            }
+        }
+        extracted.ok_or_else(|| {
+            "Could not extract Figma file key from URL. Expected `/design/<key>/...` or `/file/<key>/...`."
+                .to_string()
+        })?
+    } else {
+        trimmed
+    };
+    validate_safe_path_segment(candidate, "file_key")
+}
+
+/// Parsed Blender plugin configuration supporting local or custom TCP JSON socket
+/// (`local` / `127.0.0.1:9876` / `host:port`) and Streamable HTTP Blender MCP URLs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlenderPluginConfig {
+    TcpSocket {
+        host: String,
+        port: u16,
+    },
+    McpHttp {
+        endpoint_url: String,
+        bearer_token: Option<String>,
+    },
+}
+
+fn parse_validated_host_port(raw: &str) -> Result<(String, u16), String> {
+    let trimmed = raw.trim();
+    let (host_part, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((h, after)) = rest.split_once("]:") else {
+            return Err("Invalid IPv6 host:port for Blender socket.".into());
+        };
+        (h.trim(), after.trim())
+    } else {
+        let Some((h, p)) = trimmed.rsplit_once(':') else {
+            return Err(
+                "Blender configuration must be `local`, `host:port` (e.g. `127.0.0.1:9876`), or an HTTP MCP URL."
+                    .into(),
+            );
+        };
+        (h.trim(), p.trim())
+    };
+    if host_part.is_empty()
+        || !host_part
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'))
+    {
+        return Err("Blender socket host contains disallowed characters.".into());
+    }
+    let port = port_str
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| "Blender socket port must be between 1 and 65535.".to_string())?;
+    Ok((host_part.to_string(), port))
+}
+
+/// Parses a Blender plugin connection string (`""`, `"local"`, `"host:port"`, or HTTP MCP URL).
+pub fn parse_blender_config(raw: &str) -> Result<BlenderPluginConfig, String> {
+    parse_blender_config_with_default(raw, DEFAULT_BLENDER_SOCKET_ADDR)
+}
+
+fn parse_blender_config_with_default(
+    raw: &str,
+    default_socket: &str,
+) -> Result<BlenderPluginConfig, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
+        let (host, port) = parse_validated_host_port(default_socket)?;
+        return Ok(BlenderPluginConfig::TcpSocket { host, port });
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        if let Some((lhs, rhs)) = trimmed.split_once('|') {
+            let url = lhs.trim();
+            let tok = rhs.trim();
+            return Ok(BlenderPluginConfig::McpHttp {
+                endpoint_url: url.to_string(),
+                bearer_token: (!tok.is_empty()).then(|| tok.to_string()),
+            });
+        }
+        return Ok(BlenderPluginConfig::McpHttp {
+            endpoint_url: trimmed.to_string(),
+            bearer_token: None,
+        });
+    }
+    let (host, port) = parse_validated_host_port(trimmed)?;
+    Ok(BlenderPluginConfig::TcpSocket { host, port })
+}
+
+const MAX_BLENDER_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Sends a single Blender MCP JSON socket command (`{"type": ..., "params": ...}\n`)
+/// and parses the JSON response from the Blender addon socket.
+pub fn blender_socket_command(
+    host: &str,
+    port: u16,
+    command_type: &str,
+    params: Value,
+    timeout_secs: u64,
+) -> Result<Value, String> {
+    let addr_display = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut addrs = addr_display
+        .to_socket_addrs()
+        .map_err(|e| format!("Invalid Blender socket address `{addr_display}`: {e}"))?;
+    let sock_addr = addrs
+        .next()
+        .ok_or_else(|| format!("Could not resolve Blender socket address `{addr_display}`."))?;
+
+    let timeout = Duration::from_secs(timeout_secs.max(1));
+    let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(2)).map_err(|_| {
+        format!(
+            "Blender MCP socket is not listening on {addr_display}. Open Blender and enable the Blender MCP addon."
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let req = json!({
+        "type": command_type,
+        "params": params,
+    });
+    let mut line = req.to_string();
+    line.push('\n');
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|e| format!("Failed sending Blender command `{command_type}`: {e}"))?;
+    let _ = stream.flush();
+
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if raw.len().saturating_add(n) > MAX_BLENDER_RESPONSE_BYTES {
+                    return Err("Blender MCP response exceeded 2 MiB safety limit.".into());
+                }
+                raw.extend_from_slice(&chunk[..n]);
+                if serde_json::from_slice::<Value>(&raw).is_ok() {
+                    break;
+                }
+            }
+            Err(err)
+                if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                    && !raw.is_empty() =>
+            {
+                break;
+            }
+            Err(err) => {
+                return Err(format!("Failed reading Blender response: {err}"));
+            }
+        }
+    }
+    if raw.is_empty() {
+        return Err(format!(
+            "Blender MCP socket at {addr_display} closed without sending a response."
+        ));
+    }
+    let val: Value = serde_json::from_slice(&raw)
+        .map_err(|e| format!("Invalid Blender MCP JSON response: {e}"))?;
+    if val
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+    {
+        let msg = val
+            .get("message")
+            .or_else(|| val.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("Blender reported an error.");
+        return Err(format!("Blender error: {msg}"));
+    }
+    Ok(val.get("result").cloned().unwrap_or(val))
+}
+
 /// Verifies an API-token or OAuth bearer credential against the real service API.
 fn verify_plugin_credential_live(
     endpoints: &PluginApiEndpoints,
@@ -2061,6 +2371,108 @@ fn verify_plugin_credential_live(
             };
             format!("Edel Markets {network} ({} tools)", tools.len())
         }
+        "figma" => {
+            match parse_figma_config_with_desktop(clean_token, &endpoints.figma_desktop_mcp_url)? {
+                FigmaPluginConfig::RestApi { token } => {
+                    let resolved_tok = resolve_secret_value(
+                        &token,
+                        endpoints.onepassword_connect_base.as_deref(),
+                        None,
+                    )?;
+                    let me = figma_get_me(&endpoints.figma_api_base, &resolved_tok)
+                        .map_err(|err| redact_secrets(&err, &[&resolved_tok]))?;
+                    let handle = me
+                        .get("handle")
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().trim_start_matches('@'))
+                        .filter(|s| !s.is_empty());
+                    let email = me
+                        .get("email")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    match (handle, email) {
+                        (Some(h), Some(em)) => format!("Figma (@{h} · {em})"),
+                        (Some(h), None) => format!("Figma (@{h})"),
+                        (None, Some(em)) => format!("Figma ({em})"),
+                        (None, None) => "Figma account".into(),
+                    }
+                }
+                FigmaPluginConfig::McpHttp {
+                    endpoint_url,
+                    bearer_token,
+                    ..
+                } => {
+                    let resolved_bearer = match bearer_token {
+                        Some(ref b) => Some(resolve_secret_value(
+                            b,
+                            endpoints.onepassword_connect_base.as_deref(),
+                            None,
+                        )?),
+                        None => None,
+                    };
+                    let secret_slices: Vec<&str> = resolved_bearer.as_deref().into_iter().collect();
+                    let mcp = StreamableHttpMcpClient::new(&endpoint_url)
+                        .with_bearer_token(resolved_bearer.clone());
+                    let _ = mcp
+                        .initialize()
+                        .map_err(|err| redact_secrets(&err, &secret_slices))?;
+                    let tools = mcp
+                        .list_tools()
+                        .map_err(|err| redact_secrets(&err, &secret_slices))?;
+                    format!("Figma MCP ({} tools)", tools.len())
+                }
+            }
+        }
+        "blender" => {
+            match parse_blender_config_with_default(clean_token, &endpoints.blender_default_socket)?
+            {
+                BlenderPluginConfig::TcpSocket { host, port } => {
+                    let info = blender_socket_command(&host, port, "get_scene_info", json!({}), 2)?;
+                    let scene_name = info
+                        .get("name")
+                        .or_else(|| info.get("scene_name"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Scene");
+                    let obj_count = info
+                        .get("object_count")
+                        .and_then(Value::as_u64)
+                        .or_else(|| {
+                            info.get("objects")
+                                .and_then(Value::as_array)
+                                .map(|a| a.len() as u64)
+                        })
+                        .unwrap_or(0);
+                    let noun = if obj_count == 1 { "object" } else { "objects" };
+                    format!("Blender ({scene_name} · {obj_count} {noun})")
+                }
+                BlenderPluginConfig::McpHttp {
+                    endpoint_url,
+                    bearer_token,
+                } => {
+                    let resolved_bearer = match bearer_token {
+                        Some(ref b) => Some(resolve_secret_value(
+                            b,
+                            endpoints.onepassword_connect_base.as_deref(),
+                            None,
+                        )?),
+                        None => None,
+                    };
+                    let secret_slices: Vec<&str> = resolved_bearer.as_deref().into_iter().collect();
+                    let mcp = StreamableHttpMcpClient::new(&endpoint_url)
+                        .with_bearer_token(resolved_bearer.clone());
+                    let _ = mcp
+                        .initialize()
+                        .map_err(|err| redact_secrets(&err, &secret_slices))?;
+                    let tools = mcp
+                        .list_tools()
+                        .map_err(|err| redact_secrets(&err, &secret_slices))?;
+                    format!("Blender MCP ({} tools)", tools.len())
+                }
+            }
+        }
         other => {
             return Err(format!("Plugin `{other}` does not accept an API token."));
         }
@@ -2076,7 +2488,11 @@ pub fn verify_api_token_plugin(
     slug: &str,
     token: &str,
 ) -> Result<PluginSecretRecord, String> {
-    let raw_token = token.trim();
+    let raw_token = if token.trim().is_empty() && slug.trim().eq_ignore_ascii_case("blender") {
+        "local"
+    } else {
+        token.trim()
+    };
     if raw_token.is_empty() {
         return Err("Enter an API token first.".into());
     }
@@ -3116,6 +3532,197 @@ fn higgsfield_request(
     serde_json::from_str(&body).map_err(|e| format!("Invalid Higgsfield JSON: {e}"))
 }
 
+// ── Figma REST API v1 Helpers ───────────────────────────────────────────────────────────────
+
+fn figma_get_json(base_url: &str, path: &str, token: &str) -> Result<Value, String> {
+    let url = format!("{}{path}", normalize_base(base_url));
+    let client = blocking_http_client(20)?;
+    let resp = client
+        .get(&url)
+        .header("X-Figma-Token", token.trim())
+        .send()
+        .map_err(|e| redact_secrets(&format!("Figma API request failed: {e}"), &[token]))?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(redact_secrets(
+            &format!(
+                "Figma API returned HTTP {}: {}",
+                status.as_u16(),
+                extract_api_error_detail(&body)
+            ),
+            &[token],
+        ));
+    }
+    serde_json::from_str(&body).map_err(|e| format!("Invalid Figma API JSON: {e}"))
+}
+
+pub fn figma_get_me(base_url: &str, token: &str) -> Result<Value, String> {
+    figma_get_json(base_url, "/v1/me", token)
+}
+
+pub fn figma_get_file(
+    base_url: &str,
+    token: &str,
+    file_key_or_url: &str,
+    depth: u32,
+    ids: Option<&str>,
+) -> Result<Value, String> {
+    let key = extract_figma_file_key(file_key_or_url)?;
+    let depth_clamped = depth.clamp(1, 5);
+    let mut path = format!("/v1/files/{key}?depth={depth_clamped}");
+    if let Some(node_ids) = ids.map(str::trim).filter(|s| !s.is_empty()) {
+        path.push_str(&format!("&ids={}", percent_encode(node_ids)));
+    }
+    let raw = figma_get_json(base_url, &path, token)?;
+    let pages: Vec<Value> = raw
+        .pointer("/document/children")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(40)
+                .map(|page| {
+                    let frames: Vec<Value> = page
+                        .get("children")
+                        .and_then(Value::as_array)
+                        .map(|kids| {
+                            kids.iter()
+                                .take(30)
+                                .map(|node| {
+                                    json!({
+                                        "id": node.get("id"),
+                                        "name": node.get("name"),
+                                        "type": node.get("type"),
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    json!({
+                        "id": page.get("id"),
+                        "name": page.get("name"),
+                        "type": page.get("type"),
+                        "children_count": page.get("children").and_then(Value::as_array).map(Vec::len).unwrap_or(0),
+                        "children": frames,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(json!({
+        "file_key": key,
+        "name": raw.get("name").and_then(Value::as_str).unwrap_or(""),
+        "last_modified": raw.get("lastModified"),
+        "version": raw.get("version"),
+        "pages_count": pages.len(),
+        "pages": pages,
+    }))
+}
+
+pub fn figma_get_file_components(
+    base_url: &str,
+    token: &str,
+    file_key_or_url: &str,
+) -> Result<Value, String> {
+    let key = extract_figma_file_key(file_key_or_url)?;
+    let raw = figma_get_json(base_url, &format!("/v1/files/{key}/components"), token)?;
+    let components: Vec<Value> = raw
+        .pointer("/meta/components")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(100)
+                .map(|c| {
+                    json!({
+                        "key": c.get("key"),
+                        "node_id": c.get("node_id"),
+                        "name": c.get("name"),
+                        "description": c.get("description"),
+                        "containing_frame": c.pointer("/containing_frame/name"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(json!({
+        "file_key": key,
+        "count": components.len(),
+        "components": components,
+    }))
+}
+
+pub fn figma_export_images(
+    base_url: &str,
+    token: &str,
+    file_key_or_url: &str,
+    ids: &str,
+    format: &str,
+    scale: f64,
+) -> Result<Value, String> {
+    let key = extract_figma_file_key(file_key_or_url)?;
+    let clean_ids = ids.trim();
+    if clean_ids.is_empty() {
+        return Err("figma_export_images requires `ids` (comma-separated node IDs).".into());
+    }
+    let fmt = match format.trim().to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => "jpg",
+        "svg" => "svg",
+        "pdf" => "pdf",
+        _ => "png",
+    };
+    let clamped_scale = if scale.is_finite() {
+        scale.clamp(0.01, 4.0)
+    } else {
+        2.0
+    };
+    let path = format!(
+        "/v1/images/{key}?ids={}&format={fmt}&scale={clamped_scale}",
+        percent_encode(clean_ids)
+    );
+    let raw = figma_get_json(base_url, &path, token)?;
+    Ok(json!({
+        "file_key": key,
+        "format": fmt,
+        "scale": clamped_scale,
+        "images": raw.get("images").cloned().unwrap_or_else(|| json!({})),
+        "err": raw.get("err").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+pub fn figma_list_comments(
+    base_url: &str,
+    token: &str,
+    file_key_or_url: &str,
+) -> Result<Value, String> {
+    let key = extract_figma_file_key(file_key_or_url)?;
+    let raw = figma_get_json(base_url, &format!("/v1/files/{key}/comments"), token)?;
+    let comments: Vec<Value> = raw
+        .get("comments")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(80)
+                .map(|c| {
+                    json!({
+                        "id": c.get("id"),
+                        "message": c.get("message"),
+                        "user": c.pointer("/user/handle"),
+                        "created_at": c.get("created_at"),
+                        "resolved_at": c.get("resolved_at"),
+                        "parent_id": c.get("parent_id"),
+                        "node_id": c.pointer("/client_meta/node_id"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(json!({
+        "file_key": key,
+        "count": comments.len(),
+        "comments": comments,
+    }))
+}
+
 // ── 1Password Metadata-Only Tools (ZERO raw secret values EVER returned to LLM!) ────────────
 
 fn parse_onepassword_plugin_config(
@@ -3398,10 +4005,15 @@ pub fn is_destructive_plugin_tool(
             | "zernio_schedule_post"
             | "x_create_post"
             | "higgsfield_generate_video"
+            | "figma_post_comment"
+            | "blender_execute_code"
     ) || lower.contains("send_email")
         || lower.contains("gmail_send")
         || lower.contains("send_message")
         || lower.contains("post_message")
+        || lower.contains("post_comment")
+        || lower.contains("execute_code")
+        || lower.contains("execute_blender_code")
         || lower.contains("schedule_post")
         || lower.contains("create_post")
         || lower.contains("create_event")
@@ -3899,6 +4511,145 @@ fn builtin_tool_schemas_for(slug: &str) -> Vec<Value> {
                             "job_id": { "type": "string" }
                         },
                         "required": ["job_id"]
+                    }
+                }
+            }),
+        ],
+        "figma" => vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "figma_get_me",
+                    "description": "Return the authenticated Figma account handle, email, and user ID.",
+                    "parameters": { "type": "object", "properties": {} }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "figma_get_file",
+                    "description": "Inspect a Figma file's pages and top-level frames. Accepts a raw file key or a full Figma design/file URL.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "file_key": { "type": "string", "description": "Figma file key or full https://www.figma.com/design/<key>/... URL" },
+                            "depth": { "type": "integer", "description": "Tree traversal depth (1-5, default 2)" },
+                            "ids": { "type": "string", "description": "Optional comma-separated node IDs to inspect" }
+                        },
+                        "required": ["file_key"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "figma_get_file_components",
+                    "description": "List published and local design system components in a Figma file.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "file_key": { "type": "string", "description": "Figma file key or full Figma URL" }
+                        },
+                        "required": ["file_key"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "figma_export_images",
+                    "description": "Render and return image export URLs for specific Figma node IDs.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "file_key": { "type": "string", "description": "Figma file key or full Figma URL" },
+                            "ids": { "type": "string", "description": "Comma-separated Figma node IDs (e.g. 1:2,1:3)" },
+                            "format": { "type": "string", "description": "Image format: png, jpg, svg, or pdf (default png)" },
+                            "scale": { "type": "number", "description": "Export scale between 0.01 and 4.0 (default 2)" }
+                        },
+                        "required": ["file_key", "ids"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "figma_list_comments",
+                    "description": "List review comments on a Figma file.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "file_key": { "type": "string", "description": "Figma file key or full Figma URL" }
+                        },
+                        "required": ["file_key"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "figma_post_comment",
+                    "description": "Propose posting a comment on a Figma file (always requires Needs you human approval).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "file_key": { "type": "string", "description": "Figma file key or full Figma URL" },
+                            "message": { "type": "string", "description": "Comment body text" },
+                            "node_id": { "type": "string", "description": "Optional target node ID" },
+                            "parent_id": { "type": "string", "description": "Optional parent comment ID to reply to" }
+                        },
+                        "required": ["file_key", "message"]
+                    }
+                }
+            }),
+        ],
+        "blender" => vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "blender_get_scene_info",
+                    "description": "Inspect the active Blender 3D scene name, object list, camera, lighting, and render settings.",
+                    "parameters": { "type": "object", "properties": {} }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "blender_get_object_info",
+                    "description": "Inspect transforms, mesh bounds, modifiers, and materials for a named object in Blender.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string", "description": "Exact object name in the active Blender scene" }
+                        },
+                        "required": ["name"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "blender_get_viewport_screenshot",
+                    "description": "Capture a preview screenshot of the current Blender 3D viewport.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "max_size": { "type": "integer", "description": "Max width/height in pixels (128-2048, default 800)" }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "blender_execute_code",
+                    "description": "Propose running a Blender Python (bpy) script inside Blender (always requires Needs you human approval).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "code": { "type": "string", "description": "Python bpy script to execute inside Blender" }
+                        },
+                        "required": ["code"]
                     }
                 }
             }),
@@ -4415,6 +5166,14 @@ impl PluginToolRuntimeSnapshot {
             "higgsfield_list_models" | "higgsfield_generate_image" | "higgsfield_get_job" => {
                 self.execute_higgsfield_tool(tool_name, &args)
             }
+            "figma_get_me"
+            | "figma_get_file"
+            | "figma_get_file_components"
+            | "figma_export_images"
+            | "figma_list_comments" => self.execute_figma_tool(tool_name, &args),
+            "blender_get_scene_info"
+            | "blender_get_object_info"
+            | "blender_get_viewport_screenshot" => self.execute_blender_tool(tool_name, &args),
             "op_list_vaults" | "op_list_items" => self.execute_onepassword_tool(tool_name, &args),
             "github_list_issues" | "github_list_prs" | "github_get_issue" => {
                 self.execute_github_tool(tool_name, &args)
@@ -5238,6 +5997,270 @@ impl PluginToolRuntimeSnapshot {
             result_json: redact_secrets(&res.to_string(), &redact_list),
             refreshed_secret,
         })
+    }
+
+    fn execute_figma_tool(
+        &mut self,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<PluginToolOutcome, String> {
+        self.ensure_builtin_enabled("figma")?;
+        let (cfg_raw, _, refreshed_secret) =
+            self.resolve_fresh_builtin_token("figma", "Figma is not connected.")?;
+        let cfg = parse_figma_config_with_desktop(&cfg_raw, &self.endpoints.figma_desktop_mcp_url)?;
+        match cfg {
+            FigmaPluginConfig::RestApi { token } => {
+                let resolved_tok = resolve_secret_value(
+                    &token,
+                    self.onepassword_connect_base().as_deref(),
+                    self.onepassword_connect_token().as_deref(),
+                )?;
+                let (res, trace) = match tool_name {
+                    "figma_get_me" => {
+                        let out = figma_get_me(&self.endpoints.figma_api_base, &resolved_tok)
+                            .map_err(|e| redact_secrets(&e, &[&resolved_tok]))?;
+                        (out, "Plugin · Figma · figma_get_me -> ok".to_string())
+                    }
+                    "figma_get_file" => {
+                        let file_key = args
+                            .get("file_key")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| "figma_get_file requires `file_key`.".to_string())?;
+                        let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(2) as u32;
+                        let ids = args.get("ids").and_then(Value::as_str);
+                        let out = figma_get_file(
+                            &self.endpoints.figma_api_base,
+                            &resolved_tok,
+                            file_key,
+                            depth,
+                            ids,
+                        )
+                        .map_err(|e| redact_secrets(&e, &[&resolved_tok]))?;
+                        let trace = format!(
+                            "Plugin · Figma · figma_get_file -> \"{}\"",
+                            out.get("name").and_then(Value::as_str).unwrap_or("file")
+                        );
+                        (out, trace)
+                    }
+                    "figma_get_file_components" => {
+                        let file_key =
+                            args.get("file_key")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    "figma_get_file_components requires `file_key`.".to_string()
+                                })?;
+                        let out = figma_get_file_components(
+                            &self.endpoints.figma_api_base,
+                            &resolved_tok,
+                            file_key,
+                        )
+                        .map_err(|e| redact_secrets(&e, &[&resolved_tok]))?;
+                        let count = out.get("count").and_then(Value::as_u64).unwrap_or(0);
+                        (
+                            out,
+                            format!(
+                                "Plugin · Figma · figma_get_file_components -> {count} components"
+                            ),
+                        )
+                    }
+                    "figma_export_images" => {
+                        let file_key =
+                            args.get("file_key")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    "figma_export_images requires `file_key`.".to_string()
+                                })?;
+                        let ids_joined: String =
+                            if let Some(s) = args.get("ids").and_then(Value::as_str) {
+                                s.to_string()
+                            } else if let Some(arr) = args.get("ids").and_then(Value::as_array) {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            } else {
+                                return Err("figma_export_images requires `ids`.".into());
+                            };
+                        let format = args.get("format").and_then(Value::as_str).unwrap_or("png");
+                        let scale = args.get("scale").and_then(Value::as_f64).unwrap_or(2.0);
+                        let out = figma_export_images(
+                            &self.endpoints.figma_api_base,
+                            &resolved_tok,
+                            file_key,
+                            &ids_joined,
+                            format,
+                            scale,
+                        )
+                        .map_err(|e| redact_secrets(&e, &[&resolved_tok]))?;
+                        (
+                            out,
+                            format!(
+                                "Plugin · Figma · figma_export_images ({format}@{scale}x) -> ok"
+                            ),
+                        )
+                    }
+                    "figma_list_comments" => {
+                        let file_key =
+                            args.get("file_key")
+                                .and_then(Value::as_str)
+                                .ok_or_else(|| {
+                                    "figma_list_comments requires `file_key`.".to_string()
+                                })?;
+                        let out = figma_list_comments(
+                            &self.endpoints.figma_api_base,
+                            &resolved_tok,
+                            file_key,
+                        )
+                        .map_err(|e| redact_secrets(&e, &[&resolved_tok]))?;
+                        let count = out.get("count").and_then(Value::as_u64).unwrap_or(0);
+                        (
+                            out,
+                            format!("Plugin · Figma · figma_list_comments -> {count} comments"),
+                        )
+                    }
+                    _ => unreachable!(),
+                };
+                Ok(PluginToolOutcome::Executed {
+                    plugin_label: "Figma".into(),
+                    trace_line: trace,
+                    result_json: redact_secrets(
+                        &truncate_chars(&res.to_string(), MAX_GMAIL_BODY_CHARS),
+                        &[&resolved_tok],
+                    ),
+                    refreshed_secret,
+                })
+            }
+            FigmaPluginConfig::McpHttp {
+                endpoint_url,
+                bearer_token,
+                ..
+            } => {
+                let resolved_bearer = match bearer_token {
+                    Some(ref b) => Some(resolve_secret_value(
+                        b,
+                        self.onepassword_connect_base().as_deref(),
+                        self.onepassword_connect_token().as_deref(),
+                    )?),
+                    None => None,
+                };
+                let secret_slices: Vec<&str> = resolved_bearer.as_deref().into_iter().collect();
+                let mcp_tool = match tool_name {
+                    "figma_get_me" => "whoami",
+                    "figma_get_file" => "get_metadata",
+                    "figma_get_file_components" => "get_design_context",
+                    "figma_export_images" => "get_screenshot",
+                    "figma_list_comments" => "get_comments",
+                    other => other,
+                };
+                let client = StreamableHttpMcpClient::new(&endpoint_url)
+                    .with_bearer_token(resolved_bearer.clone());
+                let res = client
+                    .call_tool(mcp_tool, args.clone())
+                    .map_err(|e| redact_secrets(&e, &secret_slices))?;
+                let payload = res
+                    .structured
+                    .unwrap_or_else(|| json!({ "text": res.text, "is_error": res.is_error }));
+                Ok(PluginToolOutcome::Executed {
+                    plugin_label: "Figma".into(),
+                    trace_line: format!("Plugin · Figma MCP · {mcp_tool} -> ok"),
+                    result_json: redact_secrets(
+                        &truncate_chars(&payload.to_string(), MAX_GMAIL_BODY_CHARS),
+                        &secret_slices,
+                    ),
+                    refreshed_secret,
+                })
+            }
+        }
+    }
+
+    fn execute_blender_tool(
+        &mut self,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<PluginToolOutcome, String> {
+        self.ensure_builtin_enabled("blender")?;
+        let (cfg_raw, _, refreshed_secret) =
+            self.resolve_fresh_builtin_token("blender", "Blender is not connected.")?;
+        let cfg =
+            parse_blender_config_with_default(&cfg_raw, &self.endpoints.blender_default_socket)?;
+        let (cmd_type, params, trace) = match tool_name {
+            "blender_get_scene_info" => (
+                "get_scene_info",
+                json!({}),
+                "Plugin · Blender · blender_get_scene_info -> ok".to_string(),
+            ),
+            "blender_get_object_info" => {
+                let name = args
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "blender_get_object_info requires `name`.".to_string())?;
+                (
+                    "get_object_info",
+                    json!({ "name": name }),
+                    format!("Plugin · Blender · blender_get_object_info({name}) -> ok"),
+                )
+            }
+            "blender_get_viewport_screenshot" => {
+                let max_size = args
+                    .get("max_size")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(800)
+                    .clamp(128, 2048);
+                (
+                    "get_viewport_screenshot",
+                    json!({ "max_size": max_size }),
+                    format!(
+                        "Plugin · Blender · blender_get_viewport_screenshot({max_size}px) -> ok"
+                    ),
+                )
+            }
+            _ => unreachable!(),
+        };
+
+        match cfg {
+            BlenderPluginConfig::TcpSocket { host, port } => {
+                let res = blender_socket_command(&host, port, cmd_type, params, 10)?;
+                Ok(PluginToolOutcome::Executed {
+                    plugin_label: "Blender".into(),
+                    trace_line: trace,
+                    result_json: truncate_chars(&res.to_string(), MAX_GMAIL_BODY_CHARS),
+                    refreshed_secret,
+                })
+            }
+            BlenderPluginConfig::McpHttp {
+                endpoint_url,
+                bearer_token,
+            } => {
+                let resolved_bearer = match bearer_token {
+                    Some(ref b) => Some(resolve_secret_value(
+                        b,
+                        self.onepassword_connect_base().as_deref(),
+                        self.onepassword_connect_token().as_deref(),
+                    )?),
+                    None => None,
+                };
+                let secret_slices: Vec<&str> = resolved_bearer.as_deref().into_iter().collect();
+                let client = StreamableHttpMcpClient::new(&endpoint_url)
+                    .with_bearer_token(resolved_bearer.clone());
+                let res = client
+                    .call_tool(cmd_type, params)
+                    .map_err(|e| redact_secrets(&e, &secret_slices))?;
+                let payload = res
+                    .structured
+                    .unwrap_or_else(|| json!({ "text": res.text, "is_error": res.is_error }));
+                Ok(PluginToolOutcome::Executed {
+                    plugin_label: "Blender".into(),
+                    trace_line: format!("Plugin · Blender MCP · {cmd_type} -> ok"),
+                    result_json: redact_secrets(
+                        &truncate_chars(&payload.to_string(), MAX_GMAIL_BODY_CHARS),
+                        &secret_slices,
+                    ),
+                    refreshed_secret,
+                })
+            }
+        }
     }
 }
 
@@ -6249,5 +7272,535 @@ mod tests {
             parse_edel_markets_config("http://127.0.0.1:8765/mcp"),
             ("http://127.0.0.1:8765/mcp".to_string(), None)
         );
+    }
+
+    #[test]
+    fn extract_figma_file_key_supports_urls_branches_and_raw_keys() {
+        assert_eq!(
+            extract_figma_file_key("AbCdEf1234567890").unwrap(),
+            "AbCdEf1234567890"
+        );
+        assert_eq!(
+            extract_figma_file_key(
+                "https://www.figma.com/design/XyZ987654321/Eigna-UI?node-id=1-2&t=abc"
+            )
+            .unwrap(),
+            "XyZ987654321"
+        );
+        assert_eq!(
+            extract_figma_file_key("https://www.figma.com/file/FileKey_42/Landing-Page").unwrap(),
+            "FileKey_42"
+        );
+        assert_eq!(
+            extract_figma_file_key(
+                "https://www.figma.com/design/MainKey1/branch/BranchKey2/Design-System"
+            )
+            .unwrap(),
+            "BranchKey2"
+        );
+        assert_eq!(
+            extract_figma_file_key("https://www.figma.com/board/FigJamKey9/Sprint-Map").unwrap(),
+            "FigJamKey9"
+        );
+        assert!(extract_figma_file_key("").is_err());
+        assert!(extract_figma_file_key("https://www.figma.com/community").is_err());
+        assert!(extract_figma_file_key("../secret").is_err());
+    }
+
+    #[test]
+    fn parse_figma_config_handles_rest_op_ref_desktop_and_remote_mcp() {
+        assert_eq!(
+            parse_figma_config("figd_secret_token_123").unwrap(),
+            FigmaPluginConfig::RestApi {
+                token: "figd_secret_token_123".into(),
+            }
+        );
+        assert_eq!(
+            parse_figma_config("op://vault/figma/token").unwrap(),
+            FigmaPluginConfig::RestApi {
+                token: "op://vault/figma/token".into(),
+            }
+        );
+        assert_eq!(
+            parse_figma_config("desktop").unwrap(),
+            FigmaPluginConfig::McpHttp {
+                endpoint_url: DEFAULT_FIGMA_DESKTOP_MCP_URL.into(),
+                bearer_token: None,
+                is_desktop: true,
+            }
+        );
+        assert_eq!(
+            parse_figma_config("http://127.0.0.1:3845/mcp").unwrap(),
+            FigmaPluginConfig::McpHttp {
+                endpoint_url: "http://127.0.0.1:3845/mcp".into(),
+                bearer_token: None,
+                is_desktop: true,
+            }
+        );
+        assert_eq!(
+            parse_figma_config("https://mcp.figma.com/mcp|figd_remote_99").unwrap(),
+            FigmaPluginConfig::McpHttp {
+                endpoint_url: "https://mcp.figma.com/mcp".into(),
+                bearer_token: Some("figd_remote_99".into()),
+                is_desktop: false,
+            }
+        );
+        assert!(parse_figma_config("   ").is_err());
+        assert!(parse_figma_config("bad-prefix|tok").is_err());
+    }
+
+    #[test]
+    fn parse_blender_config_handles_local_host_port_and_http_mcp() {
+        assert_eq!(
+            parse_blender_config("").unwrap(),
+            BlenderPluginConfig::TcpSocket {
+                host: "127.0.0.1".into(),
+                port: 9876,
+            }
+        );
+        assert_eq!(
+            parse_blender_config("local").unwrap(),
+            BlenderPluginConfig::TcpSocket {
+                host: "127.0.0.1".into(),
+                port: 9876,
+            }
+        );
+        assert_eq!(
+            parse_blender_config("127.0.0.1:9877").unwrap(),
+            BlenderPluginConfig::TcpSocket {
+                host: "127.0.0.1".into(),
+                port: 9877,
+            }
+        );
+        assert_eq!(
+            parse_blender_config("[::1]:9876").unwrap(),
+            BlenderPluginConfig::TcpSocket {
+                host: "::1".into(),
+                port: 9876,
+            }
+        );
+        assert_eq!(
+            parse_blender_config("http://127.0.0.1:8766/mcp").unwrap(),
+            BlenderPluginConfig::McpHttp {
+                endpoint_url: "http://127.0.0.1:8766/mcp".into(),
+                bearer_token: None,
+            }
+        );
+        assert_eq!(
+            parse_blender_config("https://blender.internal/mcp|secret_tok").unwrap(),
+            BlenderPluginConfig::McpHttp {
+                endpoint_url: "https://blender.internal/mcp".into(),
+                bearer_token: Some("secret_tok".into()),
+            }
+        );
+        assert!(parse_blender_config("127.0.0.1:0").is_err());
+        assert!(parse_blender_config("not-a-host-port").is_err());
+        assert!(parse_blender_config("bad host:9876").is_err());
+    }
+
+    #[test]
+    fn figma_plugin_verifies_rest_and_mcp_executes_read_tools_and_gates_comments() {
+        let (base, server) = spawn_mock_http_server(8, |method, path, body| {
+            if method == "GET" && path == "/v1/me" {
+                return (
+                    200,
+                    json!({
+                        "id": "u-1",
+                        "handle": "alex",
+                        "email": "alex@example.com"
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "GET" && path == "/v1/files/DesignKey99?depth=2" {
+                return (
+                    200,
+                    json!({
+                        "name": "Eigna Bots Design System",
+                        "lastModified": "2026-12-09T10:00:00Z",
+                        "version": "1042",
+                        "document": {
+                            "children": [
+                                {
+                                    "id": "0:1",
+                                    "name": "Desktop Screens",
+                                    "type": "CANVAS",
+                                    "children": [
+                                        { "id": "1:2", "name": "Plugins Catalog", "type": "FRAME" }
+                                    ]
+                                }
+                            ]
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "GET" && path == "/v1/files/DesignKey99/components" {
+                return (
+                    200,
+                    json!({
+                        "meta": {
+                            "components": [
+                                {
+                                    "key": "cmp-1",
+                                    "node_id": "1:20",
+                                    "name": "PrimaryButton",
+                                    "description": "Obsidian CTA button",
+                                    "containing_frame": { "name": "Buttons" }
+                                }
+                            ]
+                        }
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "GET" && path == "/v1/images/DesignKey99?ids=1%3A2&format=png&scale=2" {
+                return (
+                    200,
+                    json!({
+                        "err": null,
+                        "images": { "1:2": "https://figma-alpha-api.s3.example/frame-1-2.png" }
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "GET" && path == "/v1/files/DesignKey99/comments" {
+                return (
+                    200,
+                    json!({
+                        "comments": [
+                            {
+                                "id": "c-7",
+                                "message": "Tighten spacing to 12px",
+                                "user": { "handle": "alex" },
+                                "created_at": "2026-12-09T11:00:00Z",
+                                "resolved_at": null,
+                                "client_meta": { "node_id": "1:2" }
+                            }
+                        ]
+                    })
+                    .to_string(),
+                );
+            }
+            if method == "POST" && path == "/mcp" {
+                let req: Value = serde_json::from_str(&body).unwrap();
+                let meth = req["method"].as_str().unwrap_or("");
+                if meth == "initialize" {
+                    return (
+                        200,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "serverInfo": { "name": "figma-desktop-mcp", "version": "1.0.0" }
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+                if meth == "tools/list" {
+                    return (
+                        200,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "result": {
+                                "tools": [
+                                    {
+                                        "name": "get_design_context",
+                                        "description": "Read node styles",
+                                        "inputSchema": { "type": "object", "properties": {} }
+                                    },
+                                    {
+                                        "name": "get_screenshot",
+                                        "description": "Capture selected frame",
+                                        "inputSchema": { "type": "object", "properties": {} }
+                                    }
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    );
+                }
+            }
+            (
+                404,
+                json!({ "error": format!("unexpected {method} {path}") }).to_string(),
+            )
+        });
+
+        let endpoints = PluginApiEndpoints {
+            figma_api_base: base.clone(),
+            figma_desktop_mcp_url: format!("{base}/mcp"),
+            ..Default::default()
+        };
+
+        // 1. REST verification -> `Figma (@alex · alex@example.com)`.
+        let rec = verify_api_token_plugin(&endpoints, "figma", "figd_mock_token").unwrap();
+        assert_eq!(
+            rec.account_display(),
+            Some("Figma (@alex · alex@example.com)")
+        );
+
+        // 2. Desktop MCP verification -> `Figma MCP (2 tools)`.
+        let mcp_rec = verify_api_token_plugin(&endpoints, "figma", "desktop").unwrap();
+        assert_eq!(mcp_rec.account_display(), Some("Figma MCP (2 tools)"));
+
+        // 3. Execute all read-only Figma tools through PluginToolRuntimeSnapshot.
+        let mut dir = builtin_plugin_catalog();
+        dir.apps
+            .iter_mut()
+            .find(|a| a.slug == "figma")
+            .unwrap()
+            .enabled = true;
+        let mut secrets = SecretStore::default();
+        secrets.set_plugin_secret("figma", rec);
+
+        let mut rt =
+            PluginToolRuntimeSnapshot::from_app(&dir, &[], &secrets).with_endpoints(endpoints);
+        assert_eq!(rt.openai_tool_schemas().len(), 6);
+
+        let me_out = rt.execute_tool("figma_get_me", "{}", "cw-design").unwrap();
+        match me_out {
+            PluginToolOutcome::Executed { result_json, .. } => {
+                assert!(result_json.contains("alex@example.com"));
+            }
+            other => panic!("expected Executed, got {other:?}"),
+        }
+
+        let file_out = rt
+            .execute_tool(
+                "figma_get_file",
+                r#"{"file_key":"https://www.figma.com/design/DesignKey99/Eigna-UI?node-id=1-2"}"#,
+                "cw-design",
+            )
+            .unwrap();
+        match file_out {
+            PluginToolOutcome::Executed { result_json, .. } => {
+                assert!(result_json.contains("Eigna Bots Design System"));
+                assert!(result_json.contains("Plugins Catalog"));
+            }
+            other => panic!("expected Executed, got {other:?}"),
+        }
+
+        let cmp_out = rt
+            .execute_tool(
+                "figma_get_file_components",
+                r#"{"file_key":"DesignKey99"}"#,
+                "cw-design",
+            )
+            .unwrap();
+        match cmp_out {
+            PluginToolOutcome::Executed { result_json, .. } => {
+                assert!(result_json.contains("PrimaryButton"));
+            }
+            other => panic!("expected Executed, got {other:?}"),
+        }
+
+        let img_out = rt
+            .execute_tool(
+                "figma_export_images",
+                r#"{"file_key":"DesignKey99","ids":"1:2","format":"png","scale":2}"#,
+                "cw-design",
+            )
+            .unwrap();
+        match img_out {
+            PluginToolOutcome::Executed { result_json, .. } => {
+                assert!(result_json.contains("frame-1-2.png"));
+            }
+            other => panic!("expected Executed, got {other:?}"),
+        }
+
+        let comments_out = rt
+            .execute_tool(
+                "figma_list_comments",
+                r#"{"file_key":"DesignKey99"}"#,
+                "cw-design",
+            )
+            .unwrap();
+        match comments_out {
+            PluginToolOutcome::Executed { result_json, .. } => {
+                assert!(result_json.contains("Tighten spacing to 12px"));
+            }
+            other => panic!("expected Executed, got {other:?}"),
+        }
+
+        // 4. Posting comments MUST be gated in Needs you (never hits network).
+        let gated = rt
+            .execute_tool(
+                "figma_post_comment",
+                r#"{"file_key":"DesignKey99","message":"Looks good!"}"#,
+                "cw-design",
+            )
+            .unwrap();
+        match gated {
+            PluginToolOutcome::RequiresApproval {
+                approval, notice, ..
+            } => {
+                assert_eq!(approval.status, "pending");
+                assert!(approval.title.contains("figma_post_comment"));
+                assert!(notice.contains("Needs you"));
+            }
+            other => panic!("expected RequiresApproval, got {other:?}"),
+        }
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn blender_plugin_verifies_socket_executes_scene_tools_and_gates_execute_code() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock blender socket");
+        let port = listener.local_addr().unwrap().port();
+        let socket_addr = format!("127.0.0.1:{port}");
+
+        let server = thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req: Value = serde_json::from_slice(&buf[..n]).unwrap();
+                let cmd_type = req["type"].as_str().unwrap_or("");
+                let resp = match cmd_type {
+                    "get_scene_info" => json!({
+                        "status": "success",
+                        "result": {
+                            "name": "StudioScene",
+                            "object_count": 3,
+                            "objects": ["Camera", "KeyLight", "ObsidianMesh"]
+                        }
+                    }),
+                    "get_object_info" => {
+                        let obj_name = req["params"]["name"].as_str().unwrap_or("");
+                        json!({
+                            "status": "success",
+                            "result": {
+                                "name": obj_name,
+                                "type": "MESH",
+                                "location": [0.0, 0.0, 1.25],
+                                "materials": ["AnodizedObsidian"]
+                            }
+                        })
+                    }
+                    "get_viewport_screenshot" => json!({
+                        "status": "success",
+                        "result": {
+                            "width": 800,
+                            "height": 450,
+                            "format": "png",
+                            "max_size": req["params"]["max_size"]
+                        }
+                    }),
+                    other => json!({
+                        "status": "error",
+                        "message": format!("unexpected blender command {other}")
+                    }),
+                };
+                let _ = stream.write_all(resp.to_string().as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let endpoints = PluginApiEndpoints {
+            blender_default_socket: socket_addr.clone(),
+            ..Default::default()
+        };
+
+        // 1. Verify `"local"` against our local mock Blender socket.
+        let rec = verify_api_token_plugin(&endpoints, "blender", "local").unwrap();
+        assert_eq!(
+            rec.account_display(),
+            Some("Blender (StudioScene · 3 objects)")
+        );
+
+        // 2. Execute scene inspection, object inspection, and viewport screenshot tools.
+        let mut dir = builtin_plugin_catalog();
+        dir.apps
+            .iter_mut()
+            .find(|a| a.slug == "blender")
+            .unwrap()
+            .enabled = true;
+        let mut secrets = SecretStore::default();
+        secrets.set_plugin_secret("blender", rec);
+
+        let mut rt =
+            PluginToolRuntimeSnapshot::from_app(&dir, &[], &secrets).with_endpoints(endpoints);
+        assert_eq!(rt.openai_tool_schemas().len(), 4);
+
+        let scene_out = rt
+            .execute_tool("blender_get_scene_info", "{}", "cw-3d")
+            .unwrap();
+        match scene_out {
+            PluginToolOutcome::Executed { result_json, .. } => {
+                assert!(result_json.contains("StudioScene"));
+                assert!(result_json.contains("ObsidianMesh"));
+            }
+            other => panic!("expected Executed, got {other:?}"),
+        }
+
+        let obj_out = rt
+            .execute_tool(
+                "blender_get_object_info",
+                r#"{"name":"ObsidianMesh"}"#,
+                "cw-3d",
+            )
+            .unwrap();
+        match obj_out {
+            PluginToolOutcome::Executed { result_json, .. } => {
+                assert!(result_json.contains("AnodizedObsidian"));
+            }
+            other => panic!("expected Executed, got {other:?}"),
+        }
+
+        let shot_out = rt
+            .execute_tool(
+                "blender_get_viewport_screenshot",
+                r#"{"max_size":640}"#,
+                "cw-3d",
+            )
+            .unwrap();
+        match shot_out {
+            PluginToolOutcome::Executed { result_json, .. } => {
+                assert!(result_json.contains("\"max_size\":640"));
+            }
+            other => panic!("expected Executed, got {other:?}"),
+        }
+
+        // 3. Executing bpy Python code MUST be gated in Needs you (never hits socket).
+        let gated = rt
+            .execute_tool(
+                "blender_execute_code",
+                r#"{"code":"import bpy; bpy.ops.mesh.primitive_cube_add()"}"#,
+                "cw-3d",
+            )
+            .unwrap();
+        match gated {
+            PluginToolOutcome::RequiresApproval {
+                approval, notice, ..
+            } => {
+                assert_eq!(approval.status, "pending");
+                assert!(approval.title.contains("blender_execute_code"));
+                assert!(notice.contains("Needs you"));
+            }
+            other => panic!("expected RequiresApproval, got {other:?}"),
+        }
+
+        server.join().unwrap();
+
+        // 4. Connection refused against a closed loopback port returns helpful addon message.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        let err = verify_api_token_plugin(
+            &PluginApiEndpoints::default(),
+            "blender",
+            &format!("127.0.0.1:{closed_port}"),
+        )
+        .unwrap_err();
+        assert!(err.contains("Blender MCP socket is not listening"));
+        assert!(err.contains("Blender MCP addon"));
     }
 }
