@@ -13,11 +13,11 @@ use crate::mcp_client::{
     requires_human_approval, GuardedToolOutcome, McpServerInfo, McpToolDescriptor,
     StreamableHttpMcpClient,
 };
-use crate::permissions::open_target;
-use crate::plugin_oauth_client::refresh_broker_oauth_token;
+use crate::permissions::{configure_background_command, open_target};
+use crate::plugin_oauth_client::refresh_broker_oauth_token_with_account;
 use crate::plugins::{
-    builtin_plugin_auth_kind, builtin_plugin_spec, CustomMcpPlugin, DirectoryPluginApp,
-    PluginAuthKind, PluginDirectoryState,
+    builtin_plugin_auth_kind, builtin_plugin_spec, is_google_workspace_slug, CustomMcpPlugin,
+    DirectoryPluginApp, PluginAuthKind, PluginDirectoryState,
 };
 use crate::pq_vault::install_pq_tls_provider;
 use crate::storage::{PluginSecretRecord, SecretStore};
@@ -41,6 +41,15 @@ pub const DEFAULT_GMAIL_OAUTH_CALLBACK_ADDR: &str = "127.0.0.1:4951";
 pub const GMAIL_OAUTH_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const GMAIL_OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const GMAIL_API_BASE_URL: &str = "https://gmail.googleapis.com";
+pub const GOOGLE_CALENDAR_API_BASE_URL: &str = "https://www.googleapis.com";
+pub const GOOGLE_DRIVE_API_BASE_URL: &str = "https://www.googleapis.com";
+pub const GOOGLE_SHEETS_API_BASE_URL: &str = "https://sheets.googleapis.com";
+pub const WHATSAPP_API_BASE_URL: &str = "https://graph.facebook.com";
+pub const TELEGRAM_API_BASE_URL: &str = "https://api.telegram.org";
+pub const SIGNAL_API_BASE_URL: &str = "http://127.0.0.1:8080";
+pub const ZERNIO_API_BASE_URL: &str = "https://zernio.com/api/v1";
+pub const X_API_BASE_URL: &str = "https://api.x.com";
+pub const HIGGSFIELD_API_BASE_URL: &str = "https://platform.higgsfield.ai";
 pub const GITHUB_API_BASE_URL: &str = "https://api.github.com";
 pub const STRIPE_API_BASE_URL: &str = "https://api.stripe.com";
 pub const SLACK_API_BASE_URL: &str = "https://slack.com";
@@ -129,6 +138,16 @@ Not Found";
 pub struct PluginApiEndpoints {
     pub google_token_url: String,
     pub gmail_api_base: String,
+    pub google_calendar_api_base: String,
+    pub google_drive_api_base: String,
+    pub google_sheets_api_base: String,
+    pub whatsapp_api_base: String,
+    pub telegram_api_base: String,
+    pub signal_api_base: String,
+    pub zernio_api_base: String,
+    pub x_api_base: String,
+    pub higgsfield_api_base: String,
+    pub onepassword_connect_base: Option<String>,
     pub github_api_base: String,
     pub stripe_api_base: String,
     pub slack_api_base: String,
@@ -140,12 +159,328 @@ impl Default for PluginApiEndpoints {
         Self {
             google_token_url: GMAIL_OAUTH_TOKEN_URL.to_string(),
             gmail_api_base: GMAIL_API_BASE_URL.to_string(),
+            google_calendar_api_base: GOOGLE_CALENDAR_API_BASE_URL.to_string(),
+            google_drive_api_base: GOOGLE_DRIVE_API_BASE_URL.to_string(),
+            google_sheets_api_base: GOOGLE_SHEETS_API_BASE_URL.to_string(),
+            whatsapp_api_base: WHATSAPP_API_BASE_URL.to_string(),
+            telegram_api_base: TELEGRAM_API_BASE_URL.to_string(),
+            signal_api_base: SIGNAL_API_BASE_URL.to_string(),
+            zernio_api_base: ZERNIO_API_BASE_URL.to_string(),
+            x_api_base: X_API_BASE_URL.to_string(),
+            higgsfield_api_base: HIGGSFIELD_API_BASE_URL.to_string(),
+            onepassword_connect_base: None,
             github_api_base: GITHUB_API_BASE_URL.to_string(),
             stripe_api_base: STRIPE_API_BASE_URL.to_string(),
             slack_api_base: SLACK_API_BASE_URL.to_string(),
             linear_api_base: LINEAR_API_BASE_URL.to_string(),
         }
     }
+}
+
+/// Parsed 1Password secret reference (`op://vault/item/field` or `op://vault/item/section/field`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OnePasswordSecretRef {
+    pub vault: String,
+    pub item: String,
+    pub section: Option<String>,
+    pub field: String,
+}
+
+impl OnePasswordSecretRef {
+    pub fn canonical_uri(&self) -> String {
+        match self.section.as_deref() {
+            Some(sec) => format!("op://{}/{}/{}/{}", self.vault, self.item, sec, self.field),
+            None => format!("op://{}/{}/{}", self.vault, self.item, self.field),
+        }
+    }
+}
+
+/// Returns `true` when `raw` is a 1Password secret reference (`op://...`).
+pub fn is_onepassword_ref(raw: &str) -> bool {
+    raw.trim().starts_with("op://")
+}
+
+fn validate_op_segment(seg: &str, name: &str) -> Result<String, String> {
+    let trimmed = seg.trim();
+    if trimmed.is_empty() {
+        return Err(format!("1Password reference has an empty {name} segment."));
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return Err(format!(
+            "1Password reference has an invalid {name} segment."
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\0' | ';' | '&' | '|' | '`' | '$'))
+    {
+        return Err(format!(
+            "1Password reference contains disallowed characters in {name}."
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Pure parser & validator for `op://vault/item/field` (and `op://vault/item/section/field`).
+pub fn parse_onepassword_ref(raw: &str) -> Result<OnePasswordSecretRef, String> {
+    let trimmed = raw.trim();
+    let Some(rest) = trimmed.strip_prefix("op://") else {
+        return Err("1Password reference must start with `op://`.".into());
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    match parts.as_slice() {
+        [vault, item, field] => Ok(OnePasswordSecretRef {
+            vault: validate_op_segment(vault, "vault")?,
+            item: validate_op_segment(item, "item")?,
+            section: None,
+            field: validate_op_segment(field, "field")?,
+        }),
+        [vault, item, section, field] => Ok(OnePasswordSecretRef {
+            vault: validate_op_segment(vault, "vault")?,
+            item: validate_op_segment(item, "item")?,
+            section: Some(validate_op_segment(section, "section")?),
+            field: validate_op_segment(field, "field")?,
+        }),
+        _ => Err(
+            "1Password reference must have 3 or 4 segments: `op://vault/item/field` or `op://vault/item/section/field`."
+                .into(),
+        ),
+    }
+}
+
+/// Strictly redacts every resolved secret value (and percent-encoded variant) from tool outputs,
+/// trace lines, and error strings so resolved secrets never leak back to the LLM or UI logs.
+pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
+    let mut out = text.to_string();
+    for raw in secrets {
+        let secret = raw.trim();
+        if secret.len() < 4 {
+            continue;
+        }
+        if out.contains(secret) {
+            out = out.replace(secret, "[REDACTED]");
+        }
+        let encoded = percent_encode(secret);
+        if encoded.len() >= 4 && encoded != secret && out.contains(&encoded) {
+            out = out.replace(&encoded, "[REDACTED]");
+        }
+    }
+    out
+}
+
+fn resolve_onepassword_via_connect(
+    connect_base: &str,
+    connect_token: &str,
+    parsed: &OnePasswordSecretRef,
+) -> Result<String, String> {
+    let base = normalize_base(connect_base);
+    let client = blocking_http_client(15)?;
+    let vaults_url = format!("{base}/v1/vaults");
+    let v_resp = client
+        .get(&vaults_url)
+        .header("Authorization", format!("Bearer {}", connect_token.trim()))
+        .send()
+        .map_err(|e| format!("1Password Connect vaults request failed: {e}"))?;
+    if !v_resp.status().is_success() {
+        return Err(format!(
+            "1Password Connect returned HTTP {} listing vaults.",
+            v_resp.status().as_u16()
+        ));
+    }
+    let vaults: Value = serde_json::from_str(&v_resp.text().unwrap_or_default())
+        .map_err(|e| format!("Invalid 1Password Connect vaults JSON: {e}"))?;
+    let vault_id = vaults
+        .as_array()
+        .and_then(|arr| {
+            arr.iter().find_map(|v| {
+                let id = v.get("id").and_then(Value::as_str)?;
+                let name = v.get("name").and_then(Value::as_str).unwrap_or("");
+                if id.eq_ignore_ascii_case(&parsed.vault)
+                    || name.eq_ignore_ascii_case(&parsed.vault)
+                {
+                    Some(id.to_string())
+                } else {
+                    None
+                }
+            })
+        })
+        .ok_or_else(|| format!("1Password vault `{}` not found.", parsed.vault))?;
+
+    let items_url = format!("{base}/v1/vaults/{}/items", percent_encode(&vault_id));
+    let i_resp = client
+        .get(&items_url)
+        .header("Authorization", format!("Bearer {}", connect_token.trim()))
+        .send()
+        .map_err(|e| format!("1Password Connect items request failed: {e}"))?;
+    if !i_resp.status().is_success() {
+        return Err(format!(
+            "1Password Connect returned HTTP {} listing items.",
+            i_resp.status().as_u16()
+        ));
+    }
+    let items: Value = serde_json::from_str(&i_resp.text().unwrap_or_default())
+        .map_err(|e| format!("Invalid 1Password Connect items JSON: {e}"))?;
+    let item_id = items
+        .as_array()
+        .and_then(|arr| {
+            arr.iter().find_map(|it| {
+                let id = it.get("id").and_then(Value::as_str)?;
+                let title = it.get("title").and_then(Value::as_str).unwrap_or("");
+                if id.eq_ignore_ascii_case(&parsed.item) || title.eq_ignore_ascii_case(&parsed.item)
+                {
+                    Some(id.to_string())
+                } else {
+                    None
+                }
+            })
+        })
+        .ok_or_else(|| format!("1Password item `{}` not found.", parsed.item))?;
+
+    let detail_url = format!(
+        "{base}/v1/vaults/{}/items/{}",
+        percent_encode(&vault_id),
+        percent_encode(&item_id)
+    );
+    let d_resp = client
+        .get(&detail_url)
+        .header("Authorization", format!("Bearer {}", connect_token.trim()))
+        .send()
+        .map_err(|e| format!("1Password Connect item fetch failed: {e}"))?;
+    if !d_resp.status().is_success() {
+        return Err(format!(
+            "1Password Connect returned HTTP {} fetching item.",
+            d_resp.status().as_u16()
+        ));
+    }
+    let detail: Value = serde_json::from_str(&d_resp.text().unwrap_or_default())
+        .map_err(|e| format!("Invalid 1Password Connect item JSON: {e}"))?;
+    let section_map: HashMap<String, String> = detail
+        .get("sections")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|s| {
+                    let id = s.get("id").and_then(Value::as_str)?;
+                    let label = s.get("label").and_then(Value::as_str).unwrap_or(id);
+                    Some((id.to_string(), label.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let field_val = detail
+        .get("fields")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find_map(|f| {
+                let label = f.get("label").and_then(Value::as_str).unwrap_or("");
+                let id = f.get("id").and_then(Value::as_str).unwrap_or("");
+                let matches_field = label.eq_ignore_ascii_case(&parsed.field)
+                    || id.eq_ignore_ascii_case(&parsed.field);
+                if !matches_field {
+                    return None;
+                }
+                if let Some(ref want_sec) = parsed.section {
+                    let sec_id = f
+                        .get("section")
+                        .and_then(|s| s.get("id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let sec_lbl = section_map
+                        .get(sec_id)
+                        .map(String::as_str)
+                        .unwrap_or(sec_id);
+                    if !sec_id.eq_ignore_ascii_case(want_sec)
+                        && !sec_lbl.eq_ignore_ascii_case(want_sec)
+                    {
+                        return None;
+                    }
+                }
+                f.get("value")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+        })
+        .ok_or_else(|| {
+            format!(
+                "1Password field `{}` not found on `{}/{}`.",
+                parsed.field, parsed.vault, parsed.item
+            )
+        })?;
+    Ok(field_val)
+}
+
+fn resolve_onepassword_via_cli(uri: &str) -> Result<String, String> {
+    let candidates: [(&str, &[&str]); 2] = [("op-agent", &["read", uri]), ("op", &["read", uri])];
+    let mut last_err = String::new();
+    for (bin, args) in candidates {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(args);
+        configure_background_command(&mut cmd);
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !val.is_empty() {
+                    return Ok(val);
+                }
+                last_err = format!("`{bin} read` returned an empty secret.");
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                last_err = if stderr.is_empty() {
+                    format!("`{bin} read` exited with status {}.", out.status)
+                } else {
+                    format!("`{bin} read` failed: {stderr}")
+                };
+            }
+            Err(err) => {
+                last_err = format!("`{bin}` unavailable: {err}");
+            }
+        }
+    }
+    Err(format!(
+        "Could not resolve 1Password reference `{uri}` ({last_err}). Install `op` CLI or configure OP_CONNECT_HOST + OP_CONNECT_TOKEN."
+    ))
+}
+
+/// Resolves any secret value on demand in memory:
+/// - Plain tokens return unchanged.
+/// - `op://vault/item/field` references resolve via 1Password Connect Server (when `connect_base`
+///   or `OP_CONNECT_HOST` + token are configured) or via local `op-agent` / `op read` subprocess
+///   with hidden window flags (`configure_background_command`).
+pub fn resolve_secret_value(
+    raw: &str,
+    connect_base: Option<&str>,
+    connect_token: Option<&str>,
+) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !is_onepassword_ref(trimmed) {
+        return Ok(trimmed.to_string());
+    }
+    let parsed = parse_onepassword_ref(trimmed)?;
+    let env_host = std::env::var("OP_CONNECT_HOST")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let env_tok = std::env::var("OP_CONNECT_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let effective_base = connect_base
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(env_host.as_deref());
+    let effective_tok = connect_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(env_tok.as_deref());
+
+    if let (Some(base), Some(tok)) = (effective_base, effective_tok) {
+        return resolve_onepassword_via_connect(base, tok, &parsed);
+    }
+    resolve_onepassword_via_cli(&parsed.canonical_uri())
 }
 
 /// Real status of a built-in plugin derived strictly from PQ Vault credentials.
@@ -211,37 +546,61 @@ pub fn plugin_connection_status(
         .map(|s| s.tool_names.len())
         .unwrap_or(app.action_count as usize);
 
-    let Some(record) = secrets.plugin_secret(&app.slug) else {
-        return PluginConnectionStatus::NotConnected;
-    };
-    if !record.has_credentials() {
+    let accounts = secrets.plugin_accounts(&app.slug);
+    if accounts.is_empty() {
         return PluginConnectionStatus::NotConnected;
     }
 
-    if record.is_eigna_oauth() || builtin_plugin_auth_kind(&app.slug) == PluginAuthKind::OAuth2Pkce
-    {
-        let has_refresh = record
-            .refresh_token
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
-        let access_expired = record
-            .expires_at_epoch_secs
-            .is_some_and(|exp| now_epoch_secs() + 60 >= exp);
-        let has_access = record
-            .access_token
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
-        if (!has_access || access_expired) && !has_refresh {
-            return PluginConnectionStatus::NeedsReconnect {
-                account_label: record.account_display().map(str::to_string),
-            };
+    let summary_label = if accounts.len() == 1 {
+        accounts[0].1.account_summary()
+    } else {
+        let names: Vec<String> = accounts
+            .iter()
+            .filter_map(|(_, rec)| rec.account_display().map(str::to_string))
+            .take(3)
+            .collect();
+        if names.is_empty() {
+            Some(format!("{} accounts", accounts.len()))
+        } else {
+            Some(format!(
+                "{} ({} accounts)",
+                names.join(", "),
+                accounts.len()
+            ))
         }
+    };
+
+    let any_usable = accounts.iter().any(|(_, record)| {
+        if record.is_eigna_oauth()
+            || builtin_plugin_auth_kind(&app.slug) == PluginAuthKind::OAuth2Pkce
+        {
+            let has_refresh = record
+                .refresh_token
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            let access_expired = record
+                .expires_at_epoch_secs
+                .is_some_and(|exp| now_epoch_secs() + 60 >= exp);
+            let has_access = record
+                .access_token
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            (has_access && !access_expired) || has_refresh
+        } else {
+            record.has_credentials()
+        }
+    });
+
+    if !any_usable {
+        return PluginConnectionStatus::NeedsReconnect {
+            account_label: summary_label,
+        };
     }
 
     PluginConnectionStatus::Connected {
-        account_label: record.account_display().map(str::to_string),
+        account_label: summary_label,
         tool_count,
         enabled: app.enabled,
     }
@@ -685,7 +1044,8 @@ pub fn exchange_gmail_oauth_code(
         access_token: Some(access_token),
         refresh_token,
         expires_at_epoch_secs: Some(expires_at),
-        account_label: Some(email),
+        account_label: Some(email.clone()),
+        account_email: Some(email),
         api_token: None,
         scope: Some(GMAIL_OAUTH_SCOPE.to_string()),
         auth_source: Some("manual_pkce".to_string()),
@@ -750,8 +1110,15 @@ pub fn refresh_plugin_oauth_if_needed(
         "Sign in with your Eigna account to refresh plugin OAuth credentials.".to_string()
     })?;
 
-    let refreshed = refresh_broker_oauth_token(base, auth, slug, &refresh_token)
-        .map_err(|e| e.user_message())?;
+    let refreshed = refresh_broker_oauth_token_with_account(
+        base,
+        auth,
+        slug,
+        &refresh_token,
+        record.account_email.as_deref(),
+        record.account_label.as_deref(),
+    )
+    .map_err(|e| e.user_message())?;
     record.access_token = Some(refreshed.access_token);
     if let Some(secs) = refreshed.expires_in_secs {
         record.expires_at_epoch_secs = Some(now_epoch.saturating_add((secs as i64).max(60)));
@@ -769,6 +1136,20 @@ pub fn refresh_plugin_oauth_if_needed(
         .filter(|s| !s.is_empty())
     {
         record.scope = Some(sc);
+    }
+    if let Some(em) = refreshed
+        .account_email
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        record.account_email = Some(em);
+    }
+    if let Some(lbl) = refreshed
+        .account_label
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        record.account_label = Some(lbl);
     }
     Ok(true)
 }
@@ -1441,6 +1822,182 @@ fn verify_plugin_credential_live(
                 .unwrap_or("Linear workspace")
                 .to_string()
         }
+        "whatsapp" => {
+            let (waba_or_phone, bearer) = parse_whatsapp_token(clean_token)?;
+            let url = format!(
+                "{}/v21.0/{}?fields=display_phone_number,verified_name",
+                normalize_base(&endpoints.whatsapp_api_base),
+                validate_safe_path_segment(&waba_or_phone, "phone_number_id")?
+            );
+            let resp = client
+                .get(&url)
+                .header("Authorization", format!("Bearer {bearer}"))
+                .send()
+                .map_err(|e| {
+                    redact_secrets(&format!("WhatsApp verification failed: {e}"), &[&bearer])
+                })?;
+            let status = resp.status();
+            let body = resp.text().unwrap_or_default();
+            if !status.is_success() {
+                return Err(redact_secrets(
+                    &format!(
+                        "WhatsApp rejected token (HTTP {}): {}",
+                        status.as_u16(),
+                        extract_api_error_detail(&body)
+                    ),
+                    &[&bearer],
+                ));
+            }
+            let val: Value = serde_json::from_str(&body)
+                .map_err(|e| format!("Invalid WhatsApp API JSON: {e}"))?;
+            val.get("verified_name")
+                .or_else(|| val.get("display_phone_number"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("WhatsApp ({waba_or_phone})"))
+        }
+        "telegram" => {
+            let url = format!(
+                "{}/bot{}/getMe",
+                normalize_base(&endpoints.telegram_api_base),
+                clean_token
+            );
+            let resp = client.get(&url).send().map_err(|e| {
+                redact_secrets(
+                    &format!("Telegram verification failed: {e}"),
+                    &[clean_token],
+                )
+            })?;
+            let status = resp.status();
+            let body = resp.text().unwrap_or_default();
+            if !status.is_success() {
+                return Err(redact_secrets(
+                    &format!(
+                        "Telegram rejected bot token (HTTP {}): {}",
+                        status.as_u16(),
+                        extract_api_error_detail(&body)
+                    ),
+                    &[clean_token],
+                ));
+            }
+            let val: Value = serde_json::from_str(&body)
+                .map_err(|e| format!("Invalid Telegram getMe JSON: {e}"))?;
+            if val.get("ok").and_then(Value::as_bool) != Some(true) {
+                return Err("Telegram rejected bot token.".into());
+            }
+            val.pointer("/result/username")
+                .and_then(Value::as_str)
+                .map(|u| format!("@{u}"))
+                .unwrap_or_else(|| "Telegram Bot".into())
+        }
+        "signal" => {
+            let (bridge_base, number, bearer) =
+                parse_signal_config(clean_token, &endpoints.signal_api_base)?;
+            let url = format!("{}/v1/about", normalize_base(&bridge_base));
+            let mut req = client.get(&url);
+            if let Some(ref b) = bearer {
+                req = req.header("Authorization", format!("Bearer {b}"));
+            }
+            let resp = req.send().map_err(|e| {
+                let secrets_ref: Vec<&str> = bearer.as_deref().into_iter().collect();
+                redact_secrets(&format!("Signal bridge check failed: {e}"), &secrets_ref)
+            })?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "Signal REST bridge returned HTTP {}.",
+                    resp.status().as_u16()
+                ));
+            }
+            format!("Signal ({number})")
+        }
+        "zernio" => {
+            let url = format!("{}/accounts", normalize_base(&endpoints.zernio_api_base));
+            let resp = client
+                .get(&url)
+                .header("Authorization", format!("Bearer {clean_token}"))
+                .send()
+                .map_err(|e| {
+                    redact_secrets(&format!("Zernio verification failed: {e}"), &[clean_token])
+                })?;
+            let status = resp.status();
+            let body = resp.text().unwrap_or_default();
+            if !status.is_success() {
+                return Err(redact_secrets(
+                    &format!(
+                        "Zernio rejected key (HTTP {}): {}",
+                        status.as_u16(),
+                        extract_api_error_detail(&body)
+                    ),
+                    &[clean_token],
+                ));
+            }
+            "Zernio workspace".to_string()
+        }
+        "x" => {
+            let url = format!("{}/2/users/me", normalize_base(&endpoints.x_api_base));
+            let resp = client
+                .get(&url)
+                .header("Authorization", format!("Bearer {clean_token}"))
+                .send()
+                .map_err(|e| {
+                    redact_secrets(&format!("X verification failed: {e}"), &[clean_token])
+                })?;
+            let status = resp.status();
+            let body = resp.text().unwrap_or_default();
+            if !status.is_success() {
+                return Err(redact_secrets(
+                    &format!(
+                        "X rejected token (HTTP {}): {}",
+                        status.as_u16(),
+                        extract_api_error_detail(&body)
+                    ),
+                    &[clean_token],
+                ));
+            }
+            let val: Value =
+                serde_json::from_str(&body).map_err(|e| format!("Invalid X user JSON: {e}"))?;
+            val.pointer("/data/username")
+                .and_then(Value::as_str)
+                .map(|u| format!("@{u}"))
+                .unwrap_or_else(|| "X account".into())
+        }
+        "higgsfield" => {
+            let url = format!(
+                "{}/v1/models",
+                normalize_base(&endpoints.higgsfield_api_base)
+            );
+            let resp = client
+                .get(&url)
+                .header("Authorization", format!("Bearer {clean_token}"))
+                .send()
+                .map_err(|e| {
+                    redact_secrets(
+                        &format!("Higgsfield verification failed: {e}"),
+                        &[clean_token],
+                    )
+                })?;
+            let status = resp.status();
+            let body = resp.text().unwrap_or_default();
+            if !status.is_success() {
+                return Err(redact_secrets(
+                    &format!(
+                        "Higgsfield rejected key (HTTP {}): {}",
+                        status.as_u16(),
+                        extract_api_error_detail(&body)
+                    ),
+                    &[clean_token],
+                ));
+            }
+            "Higgsfield studio".to_string()
+        }
+        "onepassword" => {
+            let vaults = op_list_vaults_with_config(
+                clean_token,
+                endpoints.onepassword_connect_base.as_deref(),
+            )?;
+            let count = vaults.get("count").and_then(Value::as_u64).unwrap_or(0);
+            format!("1Password ({count} vaults)")
+        }
         other => {
             return Err(format!("Plugin `{other}` does not accept an API token."));
         }
@@ -1448,18 +2005,33 @@ fn verify_plugin_credential_live(
     Ok(account_label)
 }
 
-/// Verifies an API-token plugin credential against the real service API before sealing in PQ Vault.
+/// Verifies an API-token plugin credential (including `op://vault/item/field` references resolved
+/// on demand in memory) against the real service API before sealing in PQ Vault.
+/// When an `op://` reference is provided, ONLY the reference URI is stored in Vault.
 pub fn verify_api_token_plugin(
     endpoints: &PluginApiEndpoints,
     slug: &str,
     token: &str,
 ) -> Result<PluginSecretRecord, String> {
-    let clean_token = token.trim();
-    let account_label = verify_plugin_credential_live(endpoints, slug, clean_token, false)?;
+    let raw_token = token.trim();
+    if raw_token.is_empty() {
+        return Err("Enter an API token first.".into());
+    }
+    let resolved = resolve_secret_value(
+        raw_token,
+        endpoints.onepassword_connect_base.as_deref(),
+        None,
+    )?;
+    let account_label = verify_plugin_credential_live(endpoints, slug, &resolved, false)
+        .map_err(|err| redact_secrets(&err, &[&resolved]))?;
     Ok(PluginSecretRecord {
-        api_token: Some(clean_token.to_string()),
+        api_token: Some(raw_token.to_string()),
         account_label: Some(account_label),
-        auth_source: Some("manual_token".to_string()),
+        auth_source: Some(if is_onepassword_ref(raw_token) {
+            "onepassword_ref".to_string()
+        } else {
+            "manual_token".to_string()
+        }),
         ..Default::default()
     })
 }
@@ -1483,27 +2055,97 @@ pub fn test_connected_plugin_with_gateway(
         now_epoch_secs(),
     )?;
     match slug.trim().to_ascii_lowercase().as_str() {
-        "gmail" => {
+        "gmail" | "google-workspace" => {
             let token = working
                 .access_token
                 .as_deref()
-                .ok_or_else(|| "Gmail access token missing.".to_string())?;
+                .ok_or_else(|| "Google access token missing.".to_string())?;
             let email = fetch_gmail_profile(&endpoints.gmail_api_base, token)?;
-            let changed = refreshed || working.account_label.as_deref() != Some(email.as_str());
-            working.account_label = Some(email.clone());
+            let changed = refreshed || working.account_email.as_deref() != Some(email.as_str());
+            working.account_email = Some(email.clone());
+            if working.account_label.is_none() {
+                working.account_label = Some(email.clone());
+            }
+            let display = builtin_plugin_spec(slug)
+                .map(|s| s.name)
+                .unwrap_or("Google");
+            let count = builtin_plugin_spec(slug)
+                .map(|s| s.tool_names.len())
+                .unwrap_or(3);
             Ok((
-                format!("Gmail connected as {email} (3 tools ready)."),
+                format!("{display} connected as {email} ({count} tools ready)."),
                 changed.then_some(working),
             ))
         }
-        other => {
+        "google-calendar" => {
             let token = working
+                .access_token
+                .as_deref()
+                .ok_or_else(|| "Google Calendar access token missing.".to_string())?;
+            let _ = calendar_list_events(
+                &endpoints.google_calendar_api_base,
+                token,
+                "primary",
+                None,
+                None,
+                1,
+            )?;
+            let who = working
+                .account_summary()
+                .unwrap_or_else(|| "Google Calendar".into());
+            Ok((
+                format!("Google Calendar verified ({who})."),
+                refreshed.then_some(working),
+            ))
+        }
+        "google-drive" => {
+            let token = working
+                .access_token
+                .as_deref()
+                .ok_or_else(|| "Google Drive access token missing.".to_string())?;
+            let _ = drive_list_folder(&endpoints.google_drive_api_base, token, "root", 1)?;
+            let who = working
+                .account_summary()
+                .unwrap_or_else(|| "Google Drive".into());
+            Ok((
+                format!("Google Drive verified ({who})."),
+                refreshed.then_some(working),
+            ))
+        }
+        "google-sheets" => {
+            let token = working
+                .access_token
+                .as_deref()
+                .ok_or_else(|| "Google Sheets access token missing.".to_string())?;
+            let _ = drive_search_files(
+                &endpoints.google_drive_api_base,
+                token,
+                "mimeType='application/vnd.google-apps.spreadsheet' and trashed=false",
+                1,
+            );
+            let who = working
+                .account_summary()
+                .unwrap_or_else(|| "Google Sheets".into());
+            Ok((
+                format!("Google Sheets verified ({who})."),
+                refreshed.then_some(working),
+            ))
+        }
+        other => {
+            let raw_token = working
                 .bearer_token()
                 .ok_or_else(|| format!("No credentials saved for {other}."))?
                 .to_string();
+            let resolved = resolve_secret_value(
+                &raw_token,
+                endpoints.onepassword_connect_base.as_deref(),
+                None,
+            )?;
             let use_bearer_linear = working.is_eigna_oauth()
                 || (working.access_token.is_some() && working.api_token.is_none());
-            let label = verify_plugin_credential_live(endpoints, other, &token, use_bearer_linear)?;
+            let label =
+                verify_plugin_credential_live(endpoints, other, &resolved, use_bearer_linear)
+                    .map_err(|err| redact_secrets(&err, &[&resolved]))?;
             let changed = refreshed || working.account_label.as_deref() != Some(label.as_str());
             working.account_label = Some(label.clone());
             Ok((
@@ -1524,18 +2166,37 @@ pub fn test_connected_plugin(
     test_connected_plugin_with_gateway(endpoints, None, None, slug, record)
 }
 
-/// Discovers tools exposed by a user-added Streamable-HTTP MCP plugin.
+/// Discovers tools exposed by a user-added Streamable-HTTP MCP plugin (resolving `op://` bearer
+/// references on demand in memory and redacting any resolved secret from errors).
 pub fn discover_custom_mcp_plugin(
     endpoint_url: &str,
     bearer_token: Option<String>,
+) -> Result<(Option<McpServerInfo>, Vec<McpToolDescriptor>), String> {
+    discover_custom_mcp_plugin_with_connect(endpoint_url, bearer_token, None, None)
+}
+
+pub fn discover_custom_mcp_plugin_with_connect(
+    endpoint_url: &str,
+    bearer_token: Option<String>,
+    connect_base: Option<&str>,
+    connect_token: Option<&str>,
 ) -> Result<(Option<McpServerInfo>, Vec<McpToolDescriptor>), String> {
     let url = endpoint_url.trim();
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("MCP URL must start with http:// or https://.".into());
     }
-    let client = StreamableHttpMcpClient::new(url).with_bearer_token(bearer_token);
+    let resolved_bearer = match bearer_token {
+        Some(raw) if !raw.trim().is_empty() => {
+            Some(resolve_secret_value(&raw, connect_base, connect_token)?)
+        }
+        _ => None,
+    };
+    let secret_slices: Vec<&str> = resolved_bearer.as_deref().into_iter().collect();
+    let client = StreamableHttpMcpClient::new(url).with_bearer_token(resolved_bearer.clone());
     let info = client.initialize().ok();
-    let tools = client.list_tools()?;
+    let tools = client
+        .list_tools()
+        .map_err(|err| redact_secrets(&err, &secret_slices))?;
     Ok((info, tools))
 }
 
@@ -1895,6 +2556,761 @@ fn linear_list_issues(
     Ok(json!({ "count": count, "issues": nodes }))
 }
 
+// ── Google Workspace Tools (Calendar, Drive, Sheets) ─────────────────────────────────────────
+
+pub fn calendar_list_events(
+    base_url: &str,
+    access_token: &str,
+    calendar_id: &str,
+    time_min: Option<&str>,
+    time_max: Option<&str>,
+    max_results: u32,
+) -> Result<Value, String> {
+    let cal = percent_encode(if calendar_id.trim().is_empty() {
+        "primary"
+    } else {
+        calendar_id.trim()
+    });
+    let lim = max_results.clamp(1, 50);
+    let mut url = format!(
+        "{}/calendar/v3/calendars/{cal}/events?singleEvents=true&orderBy=startTime&maxResults={lim}",
+        normalize_base(base_url)
+    );
+    if let Some(tmin) = time_min.map(str::trim).filter(|s| !s.is_empty()) {
+        url.push_str(&format!("&timeMin={}", percent_encode(tmin)));
+    }
+    if let Some(tmax) = time_max.map(str::trim).filter(|s| !s.is_empty()) {
+        url.push_str(&format!("&timeMax={}", percent_encode(tmax)));
+    }
+    let client = blocking_http_client(20)?;
+    let resp = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", access_token.trim()))
+        .send()
+        .map_err(|e| format!("Google Calendar list failed: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "Google Calendar API returned HTTP {}: {}",
+            status.as_u16(),
+            extract_api_error_detail(&body)
+        ));
+    }
+    let val: Value =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid Google Calendar JSON: {e}"))?;
+    let items: Vec<Value> = val
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|ev| {
+                    json!({
+                        "id": ev.get("id"),
+                        "summary": ev.get("summary"),
+                        "start": ev.get("start"),
+                        "end": ev.get("end"),
+                        "location": ev.get("location"),
+                        "html_link": ev.get("htmlLink"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(json!({ "calendar_id": calendar_id, "count": items.len(), "events": items }))
+}
+
+pub fn calendar_freebusy(
+    base_url: &str,
+    access_token: &str,
+    time_min: &str,
+    time_max: &str,
+    calendar_ids: &[String],
+) -> Result<Value, String> {
+    let items: Vec<Value> = if calendar_ids.is_empty() {
+        vec![json!({ "id": "primary" })]
+    } else {
+        calendar_ids.iter().map(|id| json!({ "id": id })).collect()
+    };
+    let url = format!("{}/calendar/v3/freeBusy", normalize_base(base_url));
+    let client = blocking_http_client(20)?;
+    let resp = client
+        .post(&url)
+        .header("Authorization", format!("Bearer {}", access_token.trim()))
+        .json(&json!({
+            "timeMin": time_min.trim(),
+            "timeMax": time_max.trim(),
+            "items": items,
+        }))
+        .send()
+        .map_err(|e| format!("Google Calendar freebusy failed: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "Google Calendar freeBusy returned HTTP {}: {}",
+            status.as_u16(),
+            extract_api_error_detail(&body)
+        ));
+    }
+    serde_json::from_str(&body).map_err(|e| format!("Invalid freeBusy JSON: {e}"))
+}
+
+pub fn drive_search_files(
+    base_url: &str,
+    access_token: &str,
+    query: &str,
+    max_results: u32,
+) -> Result<Value, String> {
+    let lim = max_results.clamp(1, 30);
+    let q = if query.trim().is_empty() {
+        "trashed=false".to_string()
+    } else if query.contains("contains") || query.contains('=') || query.contains("in parents") {
+        query.trim().to_string()
+    } else {
+        let escaped = query.trim().replace('\'', "\\'");
+        format!("name contains '{escaped}' and trashed=false")
+    };
+    let url = format!(
+        "{}/drive/v3/files?q={}&pageSize={lim}&fields=files(id,name,mimeType,modifiedTime,size,webViewLink)",
+        normalize_base(base_url),
+        percent_encode(&q)
+    );
+    let client = blocking_http_client(20)?;
+    let resp = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", access_token.trim()))
+        .send()
+        .map_err(|e| format!("Google Drive search failed: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "Google Drive API returned HTTP {}: {}",
+            status.as_u16(),
+            extract_api_error_detail(&body)
+        ));
+    }
+    let val: Value =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid Google Drive JSON: {e}"))?;
+    let files = val.get("files").cloned().unwrap_or_else(|| json!([]));
+    let count = files.as_array().map(Vec::len).unwrap_or(0);
+    Ok(json!({ "query": q, "count": count, "files": files }))
+}
+
+pub fn drive_list_folder(
+    base_url: &str,
+    access_token: &str,
+    folder_id: &str,
+    max_results: u32,
+) -> Result<Value, String> {
+    let fid = if folder_id.trim().is_empty() {
+        "root".to_string()
+    } else {
+        validate_safe_path_segment(folder_id, "folder_id")?
+    };
+    let q = format!("'{fid}' in parents and trashed=false");
+    drive_search_files(base_url, access_token, &q, max_results)
+}
+
+pub fn drive_read_metadata(
+    base_url: &str,
+    access_token: &str,
+    file_id: &str,
+) -> Result<Value, String> {
+    let safe_id = validate_safe_path_segment(file_id, "file_id")?;
+    let url = format!(
+        "{}/drive/v3/files/{safe_id}?fields=id,name,mimeType,modifiedTime,size,webViewLink,description,owners",
+        normalize_base(base_url)
+    );
+    let client = blocking_http_client(20)?;
+    let resp = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", access_token.trim()))
+        .send()
+        .map_err(|e| format!("Google Drive metadata failed: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "Google Drive metadata returned HTTP {}: {}",
+            status.as_u16(),
+            extract_api_error_detail(&body)
+        ));
+    }
+    serde_json::from_str(&body).map_err(|e| format!("Invalid Google Drive metadata JSON: {e}"))
+}
+
+pub fn sheets_read_range(
+    base_url: &str,
+    access_token: &str,
+    spreadsheet_id: &str,
+    range: &str,
+) -> Result<Value, String> {
+    let safe_id = validate_safe_path_segment(spreadsheet_id, "spreadsheet_id")?;
+    let clean_range = range.trim();
+    if clean_range.is_empty() {
+        return Err("sheets_read_range requires `range` (for example `Sheet1!A1:D20`).".into());
+    }
+    let url = format!(
+        "{}/v4/spreadsheets/{safe_id}/values/{}",
+        normalize_base(base_url),
+        percent_encode(clean_range)
+    );
+    let client = blocking_http_client(20)?;
+    let resp = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", access_token.trim()))
+        .send()
+        .map_err(|e| format!("Google Sheets read failed: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "Google Sheets API returned HTTP {}: {}",
+            status.as_u16(),
+            extract_api_error_detail(&body)
+        ));
+    }
+    serde_json::from_str(&body).map_err(|e| format!("Invalid Google Sheets JSON: {e}"))
+}
+
+// ── Messaging Suite (WhatsApp, Telegram, Signal) & Social/Creative (Zernio, X, Higgsfield) ──
+
+fn parse_whatsapp_token(raw: &str) -> Result<(String, String), String> {
+    let trimmed = raw.trim();
+    let Some((lhs, rhs)) = trimmed.split_once(':') else {
+        return Err(
+            "WhatsApp credentials must be formatted as `phone_number_id:access_token` (or an `op://` reference)."
+                .into(),
+        );
+    };
+    let id = lhs.trim();
+    let tok = rhs.trim();
+    if id.is_empty() || tok.is_empty() {
+        return Err("WhatsApp phone_number_id and access_token must both be non-empty.".into());
+    }
+    Ok((id.to_string(), tok.to_string()))
+}
+
+fn parse_signal_config(
+    raw: &str,
+    default_base: &str,
+) -> Result<(String, String, Option<String>), String> {
+    let parts: Vec<&str> = raw.trim().split('|').map(str::trim).collect();
+    match parts.as_slice() {
+        [number] if number.starts_with('+') => {
+            Ok((default_base.to_string(), (*number).to_string(), None))
+        }
+        [base, number] if (base.starts_with("http://") || base.starts_with("https://")) && !number.is_empty() => {
+            Ok(((*base).to_string(), (*number).to_string(), None))
+        }
+        [base, number, token]
+            if (base.starts_with("http://") || base.starts_with("https://"))
+                && !number.is_empty() =>
+        {
+            Ok((
+                (*base).to_string(),
+                (*number).to_string(),
+                (!token.is_empty()).then(|| (*token).to_string()),
+            ))
+        }
+        _ => Err(
+            "Signal configuration must be `http://127.0.0.1:8080|+number` (or `bridge_url|+number|token`)."
+                .into(),
+        ),
+    }
+}
+
+fn whatsapp_list_templates(
+    base_url: &str,
+    waba_id: &str,
+    access_token: &str,
+    limit: u32,
+) -> Result<Value, String> {
+    let safe_id = validate_safe_path_segment(waba_id, "waba_id")?;
+    let lim = limit.clamp(1, 50);
+    let url = format!(
+        "{}/v21.0/{safe_id}/message_templates?limit={lim}",
+        normalize_base(base_url)
+    );
+    let client = blocking_http_client(20)?;
+    let resp = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", access_token.trim()))
+        .send()
+        .map_err(|e| format!("WhatsApp templates request failed: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "WhatsApp API returned HTTP {}: {}",
+            status.as_u16(),
+            extract_api_error_detail(&body)
+        ));
+    }
+    let val: Value =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid WhatsApp JSON: {e}"))?;
+    let data = val.get("data").cloned().unwrap_or_else(|| json!([]));
+    let count = data.as_array().map(Vec::len).unwrap_or(0);
+    Ok(json!({ "count": count, "templates": data }))
+}
+
+fn telegram_get_updates(
+    base_url: &str,
+    bot_token: &str,
+    offset: Option<i64>,
+    limit: u32,
+) -> Result<Value, String> {
+    let lim = limit.clamp(1, 50);
+    let mut url = format!(
+        "{}/bot{}/getUpdates?limit={lim}",
+        normalize_base(base_url),
+        bot_token.trim()
+    );
+    if let Some(off) = offset {
+        url.push_str(&format!("&offset={off}"));
+    }
+    let client = blocking_http_client(20)?;
+    let resp = client
+        .get(&url)
+        .send()
+        .map_err(|e| redact_secrets(&format!("Telegram getUpdates failed: {e}"), &[bot_token]))?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(redact_secrets(
+            &format!(
+                "Telegram API returned HTTP {}: {}",
+                status.as_u16(),
+                extract_api_error_detail(&body)
+            ),
+            &[bot_token],
+        ));
+    }
+    let val: Value =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid Telegram JSON: {e}"))?;
+    let updates = val.get("result").cloned().unwrap_or_else(|| json!([]));
+    let count = updates.as_array().map(Vec::len).unwrap_or(0);
+    Ok(json!({ "count": count, "updates": updates }))
+}
+
+fn telegram_get_chat(base_url: &str, bot_token: &str, chat_id: &str) -> Result<Value, String> {
+    let url = format!(
+        "{}/bot{}/getChat?chat_id={}",
+        normalize_base(base_url),
+        bot_token.trim(),
+        percent_encode(chat_id.trim())
+    );
+    let client = blocking_http_client(20)?;
+    let resp = client
+        .get(&url)
+        .send()
+        .map_err(|e| redact_secrets(&format!("Telegram getChat failed: {e}"), &[bot_token]))?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(redact_secrets(
+            &format!(
+                "Telegram API returned HTTP {}: {}",
+                status.as_u16(),
+                extract_api_error_detail(&body)
+            ),
+            &[bot_token],
+        ));
+    }
+    let val: Value =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid Telegram JSON: {e}"))?;
+    Ok(val.get("result").cloned().unwrap_or(val))
+}
+
+fn signal_receive_messages(
+    bridge_base: &str,
+    number: &str,
+    bearer: Option<&str>,
+) -> Result<Value, String> {
+    let url = format!(
+        "{}/v1/receive/{}",
+        normalize_base(bridge_base),
+        percent_encode(number.trim())
+    );
+    let client = blocking_http_client(20)?;
+    let mut req = client.get(&url);
+    if let Some(tok) = bearer {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    }
+    let resp = req
+        .send()
+        .map_err(|e| format!("Signal receive request failed: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("Signal bridge returned HTTP {}.", status.as_u16()));
+    }
+    let messages: Value =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid Signal JSON: {e}"))?;
+    let count = messages.as_array().map(Vec::len).unwrap_or(0);
+    Ok(json!({ "account": number, "count": count, "messages": messages }))
+}
+
+fn signal_list_groups(
+    bridge_base: &str,
+    number: &str,
+    bearer: Option<&str>,
+) -> Result<Value, String> {
+    let url = format!(
+        "{}/v1/groups/{}",
+        normalize_base(bridge_base),
+        percent_encode(number.trim())
+    );
+    let client = blocking_http_client(20)?;
+    let mut req = client.get(&url);
+    if let Some(tok) = bearer {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    }
+    let resp = req
+        .send()
+        .map_err(|e| format!("Signal list groups failed: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("Signal bridge returned HTTP {}.", status.as_u16()));
+    }
+    let groups: Value =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid Signal JSON: {e}"))?;
+    let count = groups.as_array().map(Vec::len).unwrap_or(0);
+    Ok(json!({ "account": number, "count": count, "groups": groups }))
+}
+
+fn zernio_get_json(base_url: &str, path: &str, token: &str) -> Result<Value, String> {
+    let url = format!("{}{path}", normalize_base(base_url));
+    let client = blocking_http_client(20)?;
+    let resp = client
+        .get(&url)
+        .header("Authorization", format!("Bearer {}", token.trim()))
+        .send()
+        .map_err(|e| format!("Zernio API request failed: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "Zernio API returned HTTP {}: {}",
+            status.as_u16(),
+            extract_api_error_detail(&body)
+        ));
+    }
+    serde_json::from_str(&body).map_err(|e| format!("Invalid Zernio JSON: {e}"))
+}
+
+fn x_get_json(url: &str, token: &str) -> Result<Value, String> {
+    let client = blocking_http_client(20)?;
+    let resp = client
+        .get(url)
+        .header("Authorization", format!("Bearer {}", token.trim()))
+        .send()
+        .map_err(|e| format!("X API request failed: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "X API returned HTTP {}: {}",
+            status.as_u16(),
+            extract_api_error_detail(&body)
+        ));
+    }
+    serde_json::from_str(&body).map_err(|e| format!("Invalid X API JSON: {e}"))
+}
+
+fn higgsfield_request(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    body_json: Option<Value>,
+) -> Result<Value, String> {
+    let url = format!("{}{path}", normalize_base(base_url));
+    let client = blocking_http_client(30)?;
+    let mut req = match method {
+        "POST" => client.post(&url),
+        _ => client.get(&url),
+    }
+    .header("Authorization", format!("Bearer {}", token.trim()));
+    if let Some(payload) = body_json {
+        req = req.json(&payload);
+    }
+    let resp = req
+        .send()
+        .map_err(|e| format!("Higgsfield API request failed: {e}"))?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "Higgsfield API returned HTTP {}: {}",
+            status.as_u16(),
+            extract_api_error_detail(&body)
+        ));
+    }
+    serde_json::from_str(&body).map_err(|e| format!("Invalid Higgsfield JSON: {e}"))
+}
+
+// ── 1Password Metadata-Only Tools (ZERO raw secret values EVER returned to LLM!) ────────────
+
+fn parse_onepassword_plugin_config(
+    raw: &str,
+    override_connect_base: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    if let Some((base, tok)) = trimmed.split_once('|') {
+        let b = base.trim();
+        let t = tok.trim();
+        if (b.starts_with("http://") || b.starts_with("https://")) && !t.is_empty() {
+            return (Some(b.to_string()), Some(t.to_string()));
+        }
+    }
+    let host = override_connect_base
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            std::env::var("OP_CONNECT_HOST")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let tok = if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("local") {
+        Some(trimmed.to_string())
+    } else {
+        std::env::var("OP_CONNECT_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    (host, tok)
+}
+
+/// Lists 1Password vaults (metadata ONLY: `id` and `name`, zero secret values).
+pub fn op_list_vaults_with_config(
+    plugin_token: &str,
+    override_connect_base: Option<&str>,
+) -> Result<Value, String> {
+    let (connect_base, connect_token) =
+        parse_onepassword_plugin_config(plugin_token, override_connect_base);
+    if let (Some(base), Some(tok)) = (connect_base, connect_token) {
+        let url = format!("{}/v1/vaults", normalize_base(&base));
+        let client = blocking_http_client(15)?;
+        let resp = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {tok}"))
+            .send()
+            .map_err(|e| redact_secrets(&format!("1Password Connect error: {e}"), &[&tok]))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "1Password Connect returned HTTP {} listing vaults.",
+                resp.status().as_u16()
+            ));
+        }
+        let raw: Value = serde_json::from_str(&resp.text().unwrap_or_default())
+            .map_err(|e| format!("Invalid 1Password vaults JSON: {e}"))?;
+        let vaults: Vec<Value> = raw
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|v| {
+                        json!({
+                            "id": v.get("id").and_then(Value::as_str).unwrap_or(""),
+                            "name": v.get("name").and_then(Value::as_str).unwrap_or(""),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Ok(json!({ "count": vaults.len(), "vaults": vaults }));
+    }
+
+    let mut cmd = std::process::Command::new("op");
+    cmd.args(["vault", "list", "--format=json"]);
+    configure_background_command(&mut cmd);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("1Password CLI (`op`) unavailable: {e}"))?;
+    if !out.status.success() {
+        return Err("1Password CLI returned an error listing vaults.".into());
+    }
+    let raw: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("Invalid `op vault list` JSON: {e}"))?;
+    let vaults: Vec<Value> = raw
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .map(|v| {
+                    json!({
+                        "id": v.get("id").and_then(Value::as_str).unwrap_or(""),
+                        "name": v.get("name").and_then(Value::as_str).unwrap_or(""),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(json!({ "count": vaults.len(), "vaults": vaults }))
+}
+
+/// Lists 1Password items in a vault returning ONLY vault names, item titles, field labels,
+/// and `op://vault/item/field` reference URIs. Raw secret values are NEVER returned.
+pub fn op_list_items_with_config(
+    plugin_token: &str,
+    override_connect_base: Option<&str>,
+    vault_name_or_id: Option<&str>,
+) -> Result<Value, String> {
+    let (connect_base, connect_token) =
+        parse_onepassword_plugin_config(plugin_token, override_connect_base);
+    if let (Some(base), Some(tok)) = (connect_base, connect_token) {
+        let vaults_res = op_list_vaults_with_config(plugin_token, Some(&base))?;
+        let vaults = vaults_res
+            .get("vaults")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let target_vault = match vault_name_or_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(want) => vaults.into_iter().find(|v| {
+                let id = v.get("id").and_then(Value::as_str).unwrap_or("");
+                let name = v.get("name").and_then(Value::as_str).unwrap_or("");
+                id.eq_ignore_ascii_case(want) || name.eq_ignore_ascii_case(want)
+            }),
+            None => vaults.into_iter().next(),
+        }
+        .ok_or_else(|| "No matching 1Password vault found.".to_string())?;
+
+        let vid = target_vault
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let vname = target_vault
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(vid);
+        let url = format!(
+            "{}/v1/vaults/{}/items",
+            normalize_base(&base),
+            percent_encode(vid)
+        );
+        let client = blocking_http_client(15)?;
+        let resp = client
+            .get(&url)
+            .header("Authorization", format!("Bearer {tok}"))
+            .send()
+            .map_err(|e| {
+                redact_secrets(&format!("1Password items request failed: {e}"), &[&tok])
+            })?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "1Password Connect returned HTTP {} listing items.",
+                resp.status().as_u16()
+            ));
+        }
+        let raw_items: Value = serde_json::from_str(&resp.text().unwrap_or_default())
+            .map_err(|e| format!("Invalid 1Password items JSON: {e}"))?;
+        let items: Vec<Value> =
+            raw_items
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                    .take(50)
+                    .map(|it| {
+                        let title = it.get("title").and_then(Value::as_str).unwrap_or("Untitled");
+                        let field_labels: Vec<Value> = it
+                            .get("fields")
+                            .and_then(Value::as_array)
+                            .map(|flds| {
+                                flds.iter()
+                                    .filter_map(|f| {
+                                        let label = f
+                                            .get("label")
+                                            .or_else(|| f.get("id"))
+                                            .and_then(Value::as_str)?
+                                            .trim();
+                                        if label.is_empty() {
+                                            return None;
+                                        }
+                                        // NEVER read or include `value`!
+                                        Some(json!({
+                                            "label": label,
+                                            "reference": format!("op://{vname}/{title}/{label}"),
+                                        }))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_else(|| {
+                                vec![json!({
+                                    "label": "credential",
+                                    "reference": format!("op://{vname}/{title}/credential"),
+                                })]
+                            });
+                        json!({
+                            "id": it.get("id").and_then(Value::as_str).unwrap_or(""),
+                            "title": title,
+                            "vault": vname,
+                            "category": it.get("category").and_then(Value::as_str).unwrap_or(""),
+                            "fields": field_labels,
+                        })
+                    })
+                    .collect()
+                })
+                .unwrap_or_default();
+        return Ok(json!({
+            "vault": vname,
+            "count": items.len(),
+            "items": items,
+            "note": "Metadata only. Use the op:// references in plugin configuration; raw secret values are never exposed."
+        }));
+    }
+
+    let mut cmd = std::process::Command::new("op");
+    cmd.args(["item", "list", "--format=json"]);
+    if let Some(v) = vault_name_or_id.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.args(["--vault", v]);
+    }
+    configure_background_command(&mut cmd);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("1Password CLI (`op`) unavailable: {e}"))?;
+    if !out.status.success() {
+        return Err("1Password CLI returned an error listing items.".into());
+    }
+    let raw_items: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("Invalid `op item list` JSON: {e}"))?;
+    let items: Vec<Value> = raw_items
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .take(50)
+                .map(|it| {
+                    let title = it
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Untitled");
+                    let vname = it
+                        .pointer("/vault/name")
+                        .and_then(Value::as_str)
+                        .or(vault_name_or_id)
+                        .unwrap_or("Private");
+                    json!({
+                        "id": it.get("id").and_then(Value::as_str).unwrap_or(""),
+                        "title": title,
+                        "vault": vname,
+                        "category": it.get("category").and_then(Value::as_str).unwrap_or(""),
+                        "reference_template": format!("op://{vname}/{title}/credential"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(json!({
+        "count": items.len(),
+        "items": items,
+        "note": "Metadata only. Raw secret values are never returned."
+    }))
+}
+
 /// Evaluates whether a plugin tool is destructive or sends external communications and therefore
 /// MUST be blocked pending explicit human approval in `"Needs you"`.
 pub fn is_destructive_plugin_tool(
@@ -1908,10 +3324,27 @@ pub fn is_destructive_plugin_tool(
     if lower == "gmail_create_draft" {
         return false;
     }
-    lower.contains("send_email")
+    matches!(
+        lower.as_str(),
+        "calendar_create_event"
+            | "sheets_append_row"
+            | "sheets_update_range"
+            | "whatsapp_send_message"
+            | "telegram_send_message"
+            | "signal_send_message"
+            | "zernio_schedule_post"
+            | "x_create_post"
+            | "higgsfield_generate_video"
+    ) || lower.contains("send_email")
         || lower.contains("gmail_send")
         || lower.contains("send_message")
         || lower.contains("post_message")
+        || lower.contains("schedule_post")
+        || lower.contains("create_post")
+        || lower.contains("create_event")
+        || lower.contains("append_row")
+        || lower.contains("update_range")
+        || lower.contains("generate_video")
         || lower.contains("delete_")
         || lower.contains("remove_")
         || lower.contains("refund")
@@ -1939,17 +3372,26 @@ pub fn custom_mcp_openai_tool_name(plugin_slug: &str, tool_name: &str) -> String
 
 fn builtin_tool_schemas_for(slug: &str) -> Vec<Value> {
     match slug.trim().to_ascii_lowercase().as_str() {
+        "google-workspace" => {
+            let mut all = Vec::new();
+            all.extend(builtin_tool_schemas_for("gmail"));
+            all.extend(builtin_tool_schemas_for("google-calendar"));
+            all.extend(builtin_tool_schemas_for("google-drive"));
+            all.extend(builtin_tool_schemas_for("google-sheets"));
+            all
+        }
         "gmail" => vec![
             json!({
                 "type": "function",
                 "function": {
                     "name": "gmail_search",
-                    "description": "Search the user's connected Gmail inbox using standard Gmail search syntax (for example `from:scaleway OR from:dnb newer_than:7d`) and return message metadata.",
+                    "description": "Search a connected Gmail inbox using standard Gmail search syntax and return message metadata. Pass optional `account` label or email when multiple accounts are connected.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "query": { "type": "string", "description": "Gmail search query string" },
-                            "max_results": { "type": "integer", "description": "Max messages to return (1-20, default 10)" }
+                            "max_results": { "type": "integer", "description": "Max messages to return (1-20, default 10)" },
+                            "account": { "type": "string", "description": "Optional connected Gmail account label or email (e.g. personal, eigna, studio)" }
                         },
                         "required": ["query"]
                     }
@@ -1963,7 +3405,8 @@ fn builtin_tool_schemas_for(slug: &str) -> Vec<Value> {
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "message_id": { "type": "string", "description": "Gmail message ID returned by gmail_search" }
+                            "message_id": { "type": "string", "description": "Gmail message ID returned by gmail_search" },
+                            "account": { "type": "string", "description": "Optional connected Gmail account label or email" }
                         },
                         "required": ["message_id"]
                     }
@@ -1981,9 +3424,441 @@ fn builtin_tool_schemas_for(slug: &str) -> Vec<Value> {
                             "subject": { "type": "string", "description": "Email subject line" },
                             "body": { "type": "string", "description": "Plain-text UTF-8 email body" },
                             "thread_id": { "type": "string", "description": "Optional Gmail threadId to attach the reply draft to" },
-                            "in_reply_to": { "type": "string", "description": "Optional Message-ID header of the message being replied to" }
+                            "in_reply_to": { "type": "string", "description": "Optional Message-ID header of the message being replied to" },
+                            "account": { "type": "string", "description": "Optional connected Gmail account label or email" }
                         },
                         "required": ["to", "subject", "body"]
+                    }
+                }
+            }),
+        ],
+        "google-calendar" => vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "calendar_list_events",
+                    "description": "List upcoming events from Google Calendar.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "calendar_id": { "type": "string", "description": "Calendar ID (default `primary`)" },
+                            "time_min": { "type": "string", "description": "Optional RFC-3339 lower bound" },
+                            "time_max": { "type": "string", "description": "Optional RFC-3339 upper bound" },
+                            "max_results": { "type": "integer", "description": "Max events (1-50)" },
+                            "account": { "type": "string", "description": "Optional Google account label or email" }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "calendar_freebusy",
+                    "description": "Query Google Calendar free/busy intervals across one or more calendars.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "time_min": { "type": "string", "description": "RFC-3339 start timestamp" },
+                            "time_max": { "type": "string", "description": "RFC-3339 end timestamp" },
+                            "calendar_ids": { "type": "array", "items": { "type": "string" }, "description": "Optional list of calendar IDs" },
+                            "account": { "type": "string", "description": "Optional Google account label or email" }
+                        },
+                        "required": ["time_min", "time_max"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "calendar_create_event",
+                    "description": "Propose a new Google Calendar event (always requires human approval in Needs you).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "summary": { "type": "string", "description": "Event title" },
+                            "start": { "type": "string", "description": "RFC-3339 start time" },
+                            "end": { "type": "string", "description": "RFC-3339 end time" },
+                            "calendar_id": { "type": "string", "description": "Optional calendar ID" },
+                            "description": { "type": "string", "description": "Optional event notes" },
+                            "account": { "type": "string", "description": "Optional Google account label or email" }
+                        },
+                        "required": ["summary", "start", "end"]
+                    }
+                }
+            }),
+        ],
+        "google-drive" => vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "drive_search_files",
+                    "description": "Search Google Drive files by filename or Drive query syntax (read-only).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string", "description": "Search term or Drive query" },
+                            "max_results": { "type": "integer", "description": "Max files (1-30)" },
+                            "account": { "type": "string", "description": "Optional Google account label or email" }
+                        },
+                        "required": ["query"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "drive_list_folder",
+                    "description": "List files inside a Google Drive folder by folder ID (default `root`).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "folder_id": { "type": "string", "description": "Google Drive folder ID (default `root`)" },
+                            "max_results": { "type": "integer", "description": "Max files (1-30)" },
+                            "account": { "type": "string", "description": "Optional Google account label or email" }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "drive_read_metadata",
+                    "description": "Read metadata for a Google Drive file by file ID.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "file_id": { "type": "string", "description": "Google Drive file ID" },
+                            "account": { "type": "string", "description": "Optional Google account label or email" }
+                        },
+                        "required": ["file_id"]
+                    }
+                }
+            }),
+        ],
+        "google-sheets" => vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "sheets_read_range",
+                    "description": "Read cell values from a Google Sheet range (for example `Sheet1!A1:D20`).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "spreadsheet_id": { "type": "string", "description": "Google Spreadsheet ID" },
+                            "range": { "type": "string", "description": "A1 range notation" },
+                            "account": { "type": "string", "description": "Optional Google account label or email" }
+                        },
+                        "required": ["spreadsheet_id", "range"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "sheets_append_row",
+                    "description": "Append a row to a Google Sheet (requires human approval in Needs you).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "spreadsheet_id": { "type": "string" },
+                            "range": { "type": "string" },
+                            "values": { "type": "array", "items": { "type": "string" } },
+                            "account": { "type": "string" }
+                        },
+                        "required": ["spreadsheet_id", "range", "values"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "sheets_update_range",
+                    "description": "Update cells in a Google Sheet range (requires human approval in Needs you).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "spreadsheet_id": { "type": "string" },
+                            "range": { "type": "string" },
+                            "values": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
+                            "account": { "type": "string" }
+                        },
+                        "required": ["spreadsheet_id", "range", "values"]
+                    }
+                }
+            }),
+        ],
+        "whatsapp" => vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "whatsapp_list_templates",
+                    "description": "List approved WhatsApp Business message templates.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "waba_id": { "type": "string", "description": "Optional WhatsApp Business Account ID" },
+                            "limit": { "type": "integer", "description": "Max templates (1-50)" }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "whatsapp_send_message",
+                    "description": "Propose sending a WhatsApp Business message (always requires Needs you human approval).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "to": { "type": "string", "description": "Recipient phone number in international format" },
+                            "body": { "type": "string", "description": "Message text" },
+                            "template_name": { "type": "string", "description": "Optional approved template name" }
+                        },
+                        "required": ["to", "body"]
+                    }
+                }
+            }),
+        ],
+        "telegram" => vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "telegram_get_updates",
+                    "description": "Fetch recent Telegram Bot updates (read-only; never joins groups).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "offset": { "type": "integer" },
+                            "limit": { "type": "integer" }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "telegram_get_chat",
+                    "description": "Inspect metadata for a Telegram chat by chat_id.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "chat_id": { "type": "string" }
+                        },
+                        "required": ["chat_id"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "telegram_send_message",
+                    "description": "Propose sending a Telegram message (always requires Needs you human approval).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "chat_id": { "type": "string" },
+                            "text": { "type": "string" }
+                        },
+                        "required": ["chat_id", "text"]
+                    }
+                }
+            }),
+        ],
+        "signal" => vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "signal_receive_messages",
+                    "description": "Receive pending Signal messages via signal-cli-rest-api.",
+                    "parameters": { "type": "object", "properties": {} }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "signal_list_groups",
+                    "description": "List Signal groups visible to the connected account.",
+                    "parameters": { "type": "object", "properties": {} }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "signal_send_message",
+                    "description": "Propose sending a Signal message (always requires Needs you human approval).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "recipients": { "type": "array", "items": { "type": "string" } },
+                            "message": { "type": "string" }
+                        },
+                        "required": ["recipients", "message"]
+                    }
+                }
+            }),
+        ],
+        "zernio" => vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "zernio_list_accounts",
+                    "description": "List social publishing accounts connected in Zernio.",
+                    "parameters": { "type": "object", "properties": {} }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "zernio_list_queue_slots",
+                    "description": "List upcoming Zernio queue slots.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "profile_id": { "type": "string" }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "zernio_schedule_post",
+                    "description": "Propose scheduling a social post in Zernio (always requires Needs you human approval).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "content": { "type": "string" },
+                            "platforms": { "type": "array", "items": { "type": "string" } },
+                            "scheduled_for": { "type": "string" }
+                        },
+                        "required": ["content", "platforms"]
+                    }
+                }
+            }),
+        ],
+        "x" => vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "x_search_recent",
+                    "description": "Search recent public posts on X via API v2.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string" },
+                            "max_results": { "type": "integer" }
+                        },
+                        "required": ["query"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "x_get_user_tweets",
+                    "description": "Read recent posts for an X user ID via API v2.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "user_id": { "type": "string" },
+                            "max_results": { "type": "integer" }
+                        },
+                        "required": ["user_id"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "x_create_post",
+                    "description": "Propose publishing a post on X (always requires Needs you human approval).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "text": { "type": "string" },
+                            "reply_to_tweet_id": { "type": "string" }
+                        },
+                        "required": ["text"]
+                    }
+                }
+            }),
+        ],
+        "higgsfield" => vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "higgsfield_list_models",
+                    "description": "List available creative models in Higgsfield.",
+                    "parameters": { "type": "object", "properties": {} }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "higgsfield_generate_image",
+                    "description": "Submit an image generation job to Higgsfield.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "prompt": { "type": "string" },
+                            "model": { "type": "string" },
+                            "aspect_ratio": { "type": "string" }
+                        },
+                        "required": ["prompt"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "higgsfield_generate_video",
+                    "description": "Propose a Higgsfield video generation job (always requires Needs you human approval).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "prompt": { "type": "string" },
+                            "image_url": { "type": "string" },
+                            "model": { "type": "string" },
+                            "duration_secs": { "type": "integer" }
+                        },
+                        "required": ["prompt"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "higgsfield_get_job",
+                    "description": "Check status and output URLs of a Higgsfield generation job.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "job_id": { "type": "string" }
+                        },
+                        "required": ["job_id"]
+                    }
+                }
+            }),
+        ],
+        "onepassword" => vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "op_list_vaults",
+                    "description": "List 1Password vault names and IDs (metadata only; never returns secret values).",
+                    "parameters": { "type": "object", "properties": {} }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "op_list_items",
+                    "description": "List 1Password item titles, field labels, and op:// reference URIs (metadata only; zero raw secret values ever returned).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "vault": { "type": "string", "description": "Optional vault name or ID" }
+                        }
                     }
                 }
             }),
@@ -2114,16 +3989,26 @@ fn builtin_tool_schemas_for(slug: &str) -> Vec<Value> {
 }
 
 /// Emits standard OpenAI `tools: [{ type: "function", function: { ... } }]` schemas for every
-/// **enabled AND connected** built-in and custom MCP plugin.
+/// **enabled AND connected** built-in and custom MCP plugin, deduplicated by function name.
 pub fn connected_plugin_tool_schemas(
     dir: &PluginDirectoryState,
     custom_mcps: &[CustomMcpPlugin],
     secrets: &SecretStore,
 ) -> Vec<Value> {
     let mut schemas = Vec::new();
+    let mut seen_names = std::collections::HashSet::<String>::new();
     for app in &dir.apps {
         if plugin_connection_status(app, secrets).is_active() {
-            schemas.extend(builtin_tool_schemas_for(&app.slug));
+            for schema in builtin_tool_schemas_for(&app.slug) {
+                let fn_name = schema
+                    .pointer("/function/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if fn_name.is_empty() || seen_names.insert(fn_name) {
+                    schemas.push(schema);
+                }
+            }
         }
     }
     for mcp in custom_mcps {
@@ -2132,6 +4017,9 @@ pub fn connected_plugin_tool_schemas(
         }
         for tool in &mcp.discovered_tools {
             let fn_name = custom_mcp_openai_tool_name(&mcp.slug, &tool.name);
+            if !seen_names.insert(fn_name.clone()) {
+                continue;
+            }
             let params = if tool.input_schema.is_object() {
                 tool.input_schema.clone()
             } else {
@@ -2226,32 +4114,89 @@ impl PluginToolRuntimeSnapshot {
         slug: &str,
         missing_msg: &str,
     ) -> Result<ResolvedBuiltinToken, String> {
-        let mut record = self
-            .plugin_secrets
-            .get(slug)
-            .cloned()
-            .ok_or_else(|| missing_msg.to_string())?;
+        self.resolve_fresh_account_token(slug, None, missing_msg)
+    }
+
+    fn resolve_fresh_account_token(
+        &mut self,
+        slug: &str,
+        account: Option<&str>,
+        missing_msg: &str,
+    ) -> Result<ResolvedBuiltinToken, String> {
+        let store = self.as_secret_store();
+        let resolved_entry = store
+            .resolve_plugin_account(slug, account)
+            .map(|(k, v)| (k, slug.to_string(), v.clone()))
+            .or_else(|| {
+                if is_google_workspace_slug(slug) && !slug.eq_ignore_ascii_case("google-workspace")
+                {
+                    store
+                        .resolve_plugin_account("google-workspace", account)
+                        .map(|(k, v)| (k, "google-workspace".to_string(), v.clone()))
+                } else {
+                    None
+                }
+            });
+
+        let Some((vault_key, provider_slug, mut record)) = resolved_entry else {
+            if let Some(req_acc) = account.map(str::trim).filter(|s| !s.is_empty()) {
+                let available: Vec<String> = store
+                    .plugin_accounts(slug)
+                    .into_iter()
+                    .filter_map(|(_, rec)| rec.account_display().map(str::to_string))
+                    .collect();
+                if !available.is_empty() {
+                    return Err(format!(
+                        "Account `{req_acc}` is not connected for `{slug}`. Connected accounts: {}.",
+                        available.join(", ")
+                    ));
+                }
+            }
+            return Err(missing_msg.to_string());
+        };
+
         let refreshed = refresh_plugin_oauth_if_needed(
             &self.endpoints,
             self.eigna_gateway_base.as_deref(),
             self.eigna_gateway_auth.as_ref(),
-            slug,
+            &provider_slug,
             &mut record,
             now_epoch_secs(),
         )?;
-        let token = record
+        let raw_token = record
             .bearer_token()
             .map(str::to_string)
             .ok_or_else(|| missing_msg.to_string())?;
+        let token = resolve_secret_value(
+            &raw_token,
+            self.endpoints.onepassword_connect_base.as_deref(),
+            self.onepassword_connect_token().as_deref(),
+        )?;
         let is_oauth_bearer = record.is_eigna_oauth()
             || (record.access_token.is_some() && record.api_token.is_none());
         let refreshed_secret = if refreshed {
-            self.plugin_secrets.insert(slug.to_string(), record.clone());
-            Some((slug.to_string(), record))
+            self.plugin_secrets
+                .insert(vault_key.clone(), record.clone());
+            Some((vault_key, record))
         } else {
             None
         };
         Ok((token, is_oauth_bearer, refreshed_secret))
+    }
+
+    fn onepassword_connect_token(&self) -> Option<String> {
+        let rec = self.plugin_secrets.get("onepassword")?;
+        let raw = rec.bearer_token()?;
+        parse_onepassword_plugin_config(raw, self.endpoints.onepassword_connect_base.as_deref()).1
+    }
+
+    fn onepassword_connect_base(&self) -> Option<String> {
+        if let Some(ref b) = self.endpoints.onepassword_connect_base {
+            return Some(b.clone());
+        }
+        let rec = self.plugin_secrets.get("onepassword")?;
+        let raw = rec.bearer_token()?;
+        parse_onepassword_plugin_config(raw, None).0
     }
 
     fn as_secret_store(&self) -> SecretStore {
@@ -2309,12 +4254,25 @@ impl PluginToolRuntimeSnapshot {
                     notice,
                 });
             }
-            let bearer = self
+            let raw_bearer = self
                 .plugin_secrets
                 .get(&mcp.slug)
                 .and_then(|s| s.bearer_token().map(str::to_string));
-            let client = StreamableHttpMcpClient::new(&mcp.endpoint_url).with_bearer_token(bearer);
-            match client.call_tool_guarded(&descriptor.name, args.clone(), &mcp.discovered_tools)? {
+            let resolved_bearer = match raw_bearer {
+                Some(raw) => Some(resolve_secret_value(
+                    &raw,
+                    self.onepassword_connect_base().as_deref(),
+                    self.onepassword_connect_token().as_deref(),
+                )?),
+                None => None,
+            };
+            let secret_slices: Vec<&str> = resolved_bearer.as_deref().into_iter().collect();
+            let client = StreamableHttpMcpClient::new(&mcp.endpoint_url)
+                .with_bearer_token(resolved_bearer.clone());
+            match client
+                .call_tool_guarded(&descriptor.name, args.clone(), &mcp.discovered_tools)
+                .map_err(|err| redact_secrets(&err, &secret_slices))?
+            {
                 GuardedToolOutcome::RequiresHumanApproval(cap) => {
                     let mut item = cap.to_approval_item();
                     item.coworker_id = bot_id.to_string();
@@ -2335,11 +4293,15 @@ impl PluginToolRuntimeSnapshot {
                     let payload = res
                         .structured
                         .unwrap_or_else(|| json!({ "text": res.text, "is_error": res.is_error }));
+                    let safe_json = redact_secrets(
+                        &truncate_chars(&payload.to_string(), MAX_GMAIL_BODY_CHARS),
+                        &secret_slices,
+                    );
                     let summary = format!("Plugin · {} · {} -> ok", mcp.name, descriptor.name);
                     return Ok(PluginToolOutcome::Executed {
                         plugin_label: mcp.name,
                         trace_line: summary,
-                        result_json: truncate_chars(&payload.to_string(), MAX_GMAIL_BODY_CHARS),
+                        result_json: safe_json,
                         refreshed_secret: None,
                     });
                 }
@@ -2369,6 +4331,28 @@ impl PluginToolRuntimeSnapshot {
             "gmail_search" | "gmail_read_message" | "gmail_create_draft" => {
                 self.execute_gmail_tool(tool_name, &args)
             }
+            "calendar_list_events" | "calendar_freebusy" => {
+                self.execute_calendar_tool(tool_name, &args)
+            }
+            "drive_search_files" | "drive_list_folder" | "drive_read_metadata" => {
+                self.execute_drive_tool(tool_name, &args)
+            }
+            "sheets_read_range" => self.execute_sheets_tool(tool_name, &args),
+            "whatsapp_list_templates" => self.execute_whatsapp_tool(tool_name, &args),
+            "telegram_get_updates" | "telegram_get_chat" => {
+                self.execute_telegram_tool(tool_name, &args)
+            }
+            "signal_receive_messages" | "signal_list_groups" => {
+                self.execute_signal_tool(tool_name, &args)
+            }
+            "zernio_list_accounts" | "zernio_list_queue_slots" => {
+                self.execute_zernio_tool(tool_name, &args)
+            }
+            "x_search_recent" | "x_get_user_tweets" => self.execute_x_tool(tool_name, &args),
+            "higgsfield_list_models" | "higgsfield_generate_image" | "higgsfield_get_job" => {
+                self.execute_higgsfield_tool(tool_name, &args)
+            }
+            "op_list_vaults" | "op_list_items" => self.execute_onepassword_tool(tool_name, &args),
             "github_list_issues" | "github_list_prs" | "github_get_issue" => {
                 self.execute_github_tool(tool_name, &args)
             }
@@ -2401,11 +4385,12 @@ impl PluginToolRuntimeSnapshot {
     }
 
     fn ensure_builtin_enabled(&self, slug: &str) -> Result<(), String> {
-        let enabled = self
-            .directory
-            .apps
-            .iter()
-            .any(|a| a.slug.eq_ignore_ascii_case(slug) && a.enabled);
+        let enabled = self.directory.apps.iter().any(|a| {
+            (a.slug.eq_ignore_ascii_case(slug)
+                || (is_google_workspace_slug(slug)
+                    && a.slug.eq_ignore_ascii_case("google-workspace")))
+                && a.enabled
+        });
         if !enabled {
             return Err(format!("Plugin `{slug}` is not enabled."));
         }
@@ -2418,8 +4403,10 @@ impl PluginToolRuntimeSnapshot {
         args: &Value,
     ) -> Result<PluginToolOutcome, String> {
         self.ensure_builtin_enabled("gmail")?;
-        let (token, _, refreshed_secret) = self.resolve_fresh_builtin_token(
+        let account = args.get("account").and_then(Value::as_str);
+        let (token, _, refreshed_secret) = self.resolve_fresh_account_token(
             "gmail",
+            account,
             "Gmail is not connected. Connect Gmail in Settings -> Plugins.",
         )?;
 
@@ -2647,7 +4634,545 @@ impl PluginToolRuntimeSnapshot {
         Ok(PluginToolOutcome::Executed {
             plugin_label: "Linear".into(),
             trace_line: format!("Plugin · Linear · linear_list_issues -> {count} issues"),
-            result_json: res.to_string(),
+            result_json: redact_secrets(&res.to_string(), &[&token]),
+            refreshed_secret,
+        })
+    }
+
+    fn execute_calendar_tool(
+        &mut self,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<PluginToolOutcome, String> {
+        self.ensure_builtin_enabled("google-calendar")?;
+        let account = args.get("account").and_then(Value::as_str);
+        let (token, _, refreshed_secret) = self.resolve_fresh_account_token(
+            "google-calendar",
+            account,
+            "Google Calendar is not connected. Connect Google Calendar or Google Workspace in Settings -> Plugins.",
+        )?;
+        let (out, trace) = match tool_name {
+            "calendar_list_events" => {
+                let cal_id = args
+                    .get("calendar_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("primary");
+                let time_min = args.get("time_min").and_then(Value::as_str);
+                let time_max = args.get("time_max").and_then(Value::as_str);
+                let limit = args
+                    .get("max_results")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(15) as u32;
+                let res = calendar_list_events(
+                    &self.endpoints.google_calendar_api_base,
+                    &token,
+                    cal_id,
+                    time_min,
+                    time_max,
+                    limit,
+                )
+                .map_err(|e| redact_secrets(&e, &[&token]))?;
+                let count = res.get("count").and_then(Value::as_u64).unwrap_or(0);
+                (
+                    res,
+                    format!("Plugin · Google Calendar · calendar_list_events -> {count} events"),
+                )
+            }
+            "calendar_freebusy" => {
+                let time_min = args
+                    .get("time_min")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "calendar_freebusy requires `time_min`.".to_string())?;
+                let time_max = args
+                    .get("time_max")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "calendar_freebusy requires `time_max`.".to_string())?;
+                let cals: Vec<String> = args
+                    .get("calendar_ids")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let res = calendar_freebusy(
+                    &self.endpoints.google_calendar_api_base,
+                    &token,
+                    time_min,
+                    time_max,
+                    &cals,
+                )
+                .map_err(|e| redact_secrets(&e, &[&token]))?;
+                (
+                    res,
+                    "Plugin · Google Calendar · calendar_freebusy -> ok".to_string(),
+                )
+            }
+            _ => unreachable!(),
+        };
+        Ok(PluginToolOutcome::Executed {
+            plugin_label: "Google Calendar".into(),
+            trace_line: trace,
+            result_json: redact_secrets(&out.to_string(), &[&token]),
+            refreshed_secret,
+        })
+    }
+
+    fn execute_drive_tool(
+        &mut self,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<PluginToolOutcome, String> {
+        self.ensure_builtin_enabled("google-drive")?;
+        let account = args.get("account").and_then(Value::as_str);
+        let (token, _, refreshed_secret) = self.resolve_fresh_account_token(
+            "google-drive",
+            account,
+            "Google Drive is not connected. Connect Google Drive or Google Workspace in Settings -> Plugins.",
+        )?;
+        let (out, trace) = match tool_name {
+            "drive_search_files" => {
+                let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+                let limit = args
+                    .get("max_results")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(15) as u32;
+                let res =
+                    drive_search_files(&self.endpoints.google_drive_api_base, &token, query, limit)
+                        .map_err(|e| redact_secrets(&e, &[&token]))?;
+                let count = res.get("count").and_then(Value::as_u64).unwrap_or(0);
+                (
+                    res,
+                    format!("Plugin · Google Drive · drive_search_files -> {count} files"),
+                )
+            }
+            "drive_list_folder" => {
+                let folder_id = args
+                    .get("folder_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("root");
+                let limit = args
+                    .get("max_results")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(20) as u32;
+                let res = drive_list_folder(
+                    &self.endpoints.google_drive_api_base,
+                    &token,
+                    folder_id,
+                    limit,
+                )
+                .map_err(|e| redact_secrets(&e, &[&token]))?;
+                let count = res.get("count").and_then(Value::as_u64).unwrap_or(0);
+                (
+                    res,
+                    format!(
+                        "Plugin · Google Drive · drive_list_folder({folder_id}) -> {count} files"
+                    ),
+                )
+            }
+            "drive_read_metadata" => {
+                let file_id = args
+                    .get("file_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "drive_read_metadata requires `file_id`.".to_string())?;
+                let res =
+                    drive_read_metadata(&self.endpoints.google_drive_api_base, &token, file_id)
+                        .map_err(|e| redact_secrets(&e, &[&token]))?;
+                (
+                    res,
+                    format!("Plugin · Google Drive · drive_read_metadata({file_id}) -> loaded"),
+                )
+            }
+            _ => unreachable!(),
+        };
+        Ok(PluginToolOutcome::Executed {
+            plugin_label: "Google Drive".into(),
+            trace_line: trace,
+            result_json: redact_secrets(&out.to_string(), &[&token]),
+            refreshed_secret,
+        })
+    }
+
+    fn execute_sheets_tool(
+        &mut self,
+        _tool_name: &str,
+        args: &Value,
+    ) -> Result<PluginToolOutcome, String> {
+        self.ensure_builtin_enabled("google-sheets")?;
+        let account = args.get("account").and_then(Value::as_str);
+        let (token, _, refreshed_secret) = self.resolve_fresh_account_token(
+            "google-sheets",
+            account,
+            "Google Sheets is not connected. Connect Google Sheets or Google Workspace in Settings -> Plugins.",
+        )?;
+        let spreadsheet_id = args
+            .get("spreadsheet_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "sheets_read_range requires `spreadsheet_id`.".to_string())?;
+        let range = args
+            .get("range")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "sheets_read_range requires `range`.".to_string())?;
+        let res = sheets_read_range(
+            &self.endpoints.google_sheets_api_base,
+            &token,
+            spreadsheet_id,
+            range,
+        )
+        .map_err(|e| redact_secrets(&e, &[&token]))?;
+        Ok(PluginToolOutcome::Executed {
+            plugin_label: "Google Sheets".into(),
+            trace_line: format!("Plugin · Google Sheets · sheets_read_range({range}) -> ok"),
+            result_json: redact_secrets(&res.to_string(), &[&token]),
+            refreshed_secret,
+        })
+    }
+
+    fn execute_whatsapp_tool(
+        &mut self,
+        _tool_name: &str,
+        args: &Value,
+    ) -> Result<PluginToolOutcome, String> {
+        self.ensure_builtin_enabled("whatsapp")?;
+        let (raw_token, _, refreshed_secret) =
+            self.resolve_fresh_builtin_token("whatsapp", "WhatsApp Business is not connected.")?;
+        let (default_id, bearer) = parse_whatsapp_token(&raw_token)?;
+        let waba_id = args
+            .get("waba_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_id);
+        let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as u32;
+        let res =
+            whatsapp_list_templates(&self.endpoints.whatsapp_api_base, waba_id, &bearer, limit)
+                .map_err(|e| redact_secrets(&e, &[&bearer, &raw_token]))?;
+        let count = res.get("count").and_then(Value::as_u64).unwrap_or(0);
+        Ok(PluginToolOutcome::Executed {
+            plugin_label: "WhatsApp Business".into(),
+            trace_line: format!("Plugin · WhatsApp · whatsapp_list_templates -> {count} templates"),
+            result_json: redact_secrets(&res.to_string(), &[&bearer, &raw_token]),
+            refreshed_secret,
+        })
+    }
+
+    fn execute_telegram_tool(
+        &mut self,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<PluginToolOutcome, String> {
+        self.ensure_builtin_enabled("telegram")?;
+        let (token, _, refreshed_secret) =
+            self.resolve_fresh_builtin_token("telegram", "Telegram is not connected.")?;
+        let (res, trace) = match tool_name {
+            "telegram_get_updates" => {
+                let offset = args.get("offset").and_then(Value::as_i64);
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as u32;
+                let out =
+                    telegram_get_updates(&self.endpoints.telegram_api_base, &token, offset, limit)
+                        .map_err(|e| redact_secrets(&e, &[&token]))?;
+                let count = out.get("count").and_then(Value::as_u64).unwrap_or(0);
+                (
+                    out,
+                    format!("Plugin · Telegram · telegram_get_updates -> {count} updates"),
+                )
+            }
+            "telegram_get_chat" => {
+                let chat_id = args
+                    .get("chat_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "telegram_get_chat requires `chat_id`.".to_string())?;
+                let out = telegram_get_chat(&self.endpoints.telegram_api_base, &token, chat_id)
+                    .map_err(|e| redact_secrets(&e, &[&token]))?;
+                (
+                    out,
+                    format!("Plugin · Telegram · telegram_get_chat({chat_id}) -> loaded"),
+                )
+            }
+            _ => unreachable!(),
+        };
+        Ok(PluginToolOutcome::Executed {
+            plugin_label: "Telegram".into(),
+            trace_line: trace,
+            result_json: redact_secrets(&res.to_string(), &[&token]),
+            refreshed_secret,
+        })
+    }
+
+    fn execute_signal_tool(
+        &mut self,
+        tool_name: &str,
+        _args: &Value,
+    ) -> Result<PluginToolOutcome, String> {
+        self.ensure_builtin_enabled("signal")?;
+        let (cfg, _, refreshed_secret) =
+            self.resolve_fresh_builtin_token("signal", "Signal is not connected.")?;
+        let (bridge_base, number, bearer) =
+            parse_signal_config(&cfg, &self.endpoints.signal_api_base)?;
+        let secret_slices: Vec<&str> = bearer.as_deref().into_iter().collect();
+        let (res, trace) = match tool_name {
+            "signal_receive_messages" => {
+                let out = signal_receive_messages(&bridge_base, &number, bearer.as_deref())
+                    .map_err(|e| redact_secrets(&e, &secret_slices))?;
+                let count = out.get("count").and_then(Value::as_u64).unwrap_or(0);
+                (
+                    out,
+                    format!("Plugin · Signal · signal_receive_messages -> {count} messages"),
+                )
+            }
+            "signal_list_groups" => {
+                let out = signal_list_groups(&bridge_base, &number, bearer.as_deref())
+                    .map_err(|e| redact_secrets(&e, &secret_slices))?;
+                let count = out.get("count").and_then(Value::as_u64).unwrap_or(0);
+                (
+                    out,
+                    format!("Plugin · Signal · signal_list_groups -> {count} groups"),
+                )
+            }
+            _ => unreachable!(),
+        };
+        Ok(PluginToolOutcome::Executed {
+            plugin_label: "Signal".into(),
+            trace_line: trace,
+            result_json: redact_secrets(&res.to_string(), &secret_slices),
+            refreshed_secret,
+        })
+    }
+
+    fn execute_zernio_tool(
+        &mut self,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<PluginToolOutcome, String> {
+        self.ensure_builtin_enabled("zernio")?;
+        let (token, _, refreshed_secret) =
+            self.resolve_fresh_builtin_token("zernio", "Zernio is not connected.")?;
+        let (res, trace) = match tool_name {
+            "zernio_list_accounts" => {
+                let out = zernio_get_json(&self.endpoints.zernio_api_base, "/accounts", &token)
+                    .map_err(|e| redact_secrets(&e, &[&token]))?;
+                (
+                    out,
+                    "Plugin · Zernio · zernio_list_accounts -> ok".to_string(),
+                )
+            }
+            "zernio_list_queue_slots" => {
+                let path = match args
+                    .get("profile_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(pid) => format!("/queue/slots?profileId={}", percent_encode(pid)),
+                    None => "/queue/slots".to_string(),
+                };
+                let out = zernio_get_json(&self.endpoints.zernio_api_base, &path, &token)
+                    .map_err(|e| redact_secrets(&e, &[&token]))?;
+                (
+                    out,
+                    "Plugin · Zernio · zernio_list_queue_slots -> ok".to_string(),
+                )
+            }
+            _ => unreachable!(),
+        };
+        Ok(PluginToolOutcome::Executed {
+            plugin_label: "Zernio".into(),
+            trace_line: trace,
+            result_json: redact_secrets(&res.to_string(), &[&token]),
+            refreshed_secret,
+        })
+    }
+
+    fn execute_x_tool(
+        &mut self,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<PluginToolOutcome, String> {
+        self.ensure_builtin_enabled("x")?;
+        let (token, _, refreshed_secret) =
+            self.resolve_fresh_builtin_token("x", "X is not connected.")?;
+        let (res, trace) = match tool_name {
+            "x_search_recent" => {
+                let query = args
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "x_search_recent requires `query`.".to_string())?;
+                let lim = args
+                    .get("max_results")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(10)
+                    .clamp(10, 50);
+                let url = format!(
+                    "{}/2/tweets/search/recent?query={}&max_results={lim}",
+                    normalize_base(&self.endpoints.x_api_base),
+                    percent_encode(query)
+                );
+                let out = x_get_json(&url, &token).map_err(|e| redact_secrets(&e, &[&token]))?;
+                (
+                    out,
+                    format!("Plugin · X · x_search_recent(\"{query}\") -> ok"),
+                )
+            }
+            "x_get_user_tweets" => {
+                let uid = args
+                    .get("user_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "x_get_user_tweets requires `user_id`.".to_string())?;
+                let safe_uid = validate_safe_path_segment(uid, "user_id")?;
+                let lim = args
+                    .get("max_results")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(10)
+                    .clamp(5, 50);
+                let url = format!(
+                    "{}/2/users/{safe_uid}/tweets?max_results={lim}",
+                    normalize_base(&self.endpoints.x_api_base)
+                );
+                let out = x_get_json(&url, &token).map_err(|e| redact_secrets(&e, &[&token]))?;
+                (
+                    out,
+                    format!("Plugin · X · x_get_user_tweets({safe_uid}) -> ok"),
+                )
+            }
+            _ => unreachable!(),
+        };
+        Ok(PluginToolOutcome::Executed {
+            plugin_label: "X".into(),
+            trace_line: trace,
+            result_json: redact_secrets(&res.to_string(), &[&token]),
+            refreshed_secret,
+        })
+    }
+
+    fn execute_higgsfield_tool(
+        &mut self,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<PluginToolOutcome, String> {
+        self.ensure_builtin_enabled("higgsfield")?;
+        let (token, _, refreshed_secret) =
+            self.resolve_fresh_builtin_token("higgsfield", "Higgsfield is not connected.")?;
+        let (res, trace) = match tool_name {
+            "higgsfield_list_models" => {
+                let out = higgsfield_request(
+                    &self.endpoints.higgsfield_api_base,
+                    "GET",
+                    "/v1/models",
+                    &token,
+                    None,
+                )
+                .map_err(|e| redact_secrets(&e, &[&token]))?;
+                (
+                    out,
+                    "Plugin · Higgsfield · higgsfield_list_models -> ok".to_string(),
+                )
+            }
+            "higgsfield_generate_image" => {
+                let prompt = args
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "higgsfield_generate_image requires `prompt`.".to_string())?;
+                let mut payload = json!({ "prompt": prompt });
+                if let Some(m) = args.get("model").and_then(Value::as_str) {
+                    payload["model"] = Value::String(m.to_string());
+                }
+                if let Some(ar) = args.get("aspect_ratio").and_then(Value::as_str) {
+                    payload["aspect_ratio"] = Value::String(ar.to_string());
+                }
+                let out = higgsfield_request(
+                    &self.endpoints.higgsfield_api_base,
+                    "POST",
+                    "/v1/images/generations",
+                    &token,
+                    Some(payload),
+                )
+                .map_err(|e| redact_secrets(&e, &[&token]))?;
+                (
+                    out,
+                    "Plugin · Higgsfield · higgsfield_generate_image -> queued".to_string(),
+                )
+            }
+            "higgsfield_get_job" => {
+                let job_id = args
+                    .get("job_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "higgsfield_get_job requires `job_id`.".to_string())?;
+                let safe_id = validate_safe_path_segment(job_id, "job_id")?;
+                let out = higgsfield_request(
+                    &self.endpoints.higgsfield_api_base,
+                    "GET",
+                    &format!("/v1/jobs/{safe_id}"),
+                    &token,
+                    None,
+                )
+                .map_err(|e| redact_secrets(&e, &[&token]))?;
+                (
+                    out,
+                    format!("Plugin · Higgsfield · higgsfield_get_job({safe_id}) -> ok"),
+                )
+            }
+            _ => unreachable!(),
+        };
+        Ok(PluginToolOutcome::Executed {
+            plugin_label: "Higgsfield".into(),
+            trace_line: trace,
+            result_json: redact_secrets(&res.to_string(), &[&token]),
+            refreshed_secret,
+        })
+    }
+
+    fn execute_onepassword_tool(
+        &mut self,
+        tool_name: &str,
+        args: &Value,
+    ) -> Result<PluginToolOutcome, String> {
+        self.ensure_builtin_enabled("onepassword")?;
+        let (cfg, _, refreshed_secret) =
+            self.resolve_fresh_builtin_token("onepassword", "1Password is not connected.")?;
+        let connect_tok = parse_onepassword_plugin_config(
+            &cfg,
+            self.endpoints.onepassword_connect_base.as_deref(),
+        )
+        .1;
+        let redact_list: Vec<&str> = connect_tok.as_deref().into_iter().collect();
+        let (res, trace) = match tool_name {
+            "op_list_vaults" => {
+                let out = op_list_vaults_with_config(
+                    &cfg,
+                    self.endpoints.onepassword_connect_base.as_deref(),
+                )
+                .map_err(|e| redact_secrets(&e, &redact_list))?;
+                let count = out.get("count").and_then(Value::as_u64).unwrap_or(0);
+                (
+                    out,
+                    format!(
+                        "Plugin · 1Password · op_list_vaults -> {count} vaults (metadata only)"
+                    ),
+                )
+            }
+            "op_list_items" => {
+                let vault = args.get("vault").and_then(Value::as_str);
+                let out = op_list_items_with_config(
+                    &cfg,
+                    self.endpoints.onepassword_connect_base.as_deref(),
+                    vault,
+                )
+                .map_err(|e| redact_secrets(&e, &redact_list))?;
+                let count = out.get("count").and_then(Value::as_u64).unwrap_or(0);
+                (
+                    out,
+                    format!(
+                        "Plugin · 1Password · op_list_items -> {count} items (op:// refs only)"
+                    ),
+                )
+            }
+            _ => unreachable!(),
+        };
+        Ok(PluginToolOutcome::Executed {
+            plugin_label: "1Password".into(),
+            trace_line: trace,
+            result_json: redact_secrets(&res.to_string(), &redact_list),
             refreshed_secret,
         })
     }
@@ -3302,6 +5827,328 @@ mod tests {
             }
             other => panic!("expected Executed, got {other:?}"),
         }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn enforces_needs_you_human_approval_gate_on_all_outbound_write_and_publish_tools() {
+        let dir = crate::plugins::builtin_plugin_catalog();
+        let secrets = SecretStore::default();
+        let mut rt = PluginToolRuntimeSnapshot::from_app(&dir, &[], &secrets);
+
+        let mandatory_gated = [
+            (
+                "calendar_create_event",
+                r#"{"summary":"Board sync","start":"2026-12-10T09:00:00Z","end":"2026-12-10T10:00:00Z"}"#,
+            ),
+            (
+                "sheets_append_row",
+                r#"{"spreadsheet_id":"sheet1","range":"A1:C1","values":["a","b","c"]}"#,
+            ),
+            (
+                "sheets_update_range",
+                r#"{"spreadsheet_id":"sheet1","range":"A2:B2","values":[["x","y"]]}"#,
+            ),
+            (
+                "whatsapp_send_message",
+                r#"{"to":"+34600111222","body":"Hello from Bot"}"#,
+            ),
+            (
+                "telegram_send_message",
+                r#"{"chat_id":"12345","text":"Deploy update"}"#,
+            ),
+            (
+                "signal_send_message",
+                r#"{"recipients":["+34600111222"],"message":"Ping"}"#,
+            ),
+            (
+                "zernio_schedule_post",
+                r#"{"content":"Launching v0.18.0","platforms":["x","linkedin"]}"#,
+            ),
+            ("x_create_post", r#"{"text":"Shipping v0.18.0 today"}"#),
+            (
+                "higgsfield_generate_video",
+                r#"{"prompt":"Cinematic aerial sunrise"}"#,
+            ),
+        ];
+
+        for (tool, args) in mandatory_gated {
+            assert!(
+                is_destructive_plugin_tool(tool, None),
+                "{tool} MUST be classified destructive / human-gated"
+            );
+            let outcome = rt.execute_tool(tool, args, "cw-general").unwrap();
+            match outcome {
+                PluginToolOutcome::RequiresApproval {
+                    approval,
+                    trace_line,
+                    ..
+                } => {
+                    assert_eq!(approval.status, "pending");
+                    assert!(
+                        trace_line.contains("Needs you"),
+                        "trace must explain Needs you gate for {tool}"
+                    );
+                }
+                other => panic!("expected RequiresApproval for {tool}, got {other:?}"),
+            }
+        }
+
+        // Gmail draft creation remains non-destructive (never sends email).
+        assert!(!is_destructive_plugin_tool("gmail_create_draft", None));
+        assert!(!is_destructive_plugin_tool("calendar_list_events", None));
+        assert!(!is_destructive_plugin_tool("drive_search_files", None));
+        assert!(!is_destructive_plugin_tool("sheets_read_range", None));
+        assert!(!is_destructive_plugin_tool("op_list_items", None));
+    }
+
+    #[test]
+    fn parses_onepassword_refs_resolves_via_connect_mock_redacts_secrets_and_never_returns_values_from_op_tools(
+    ) {
+        // 1. Pure parser validation
+        let r3 = parse_onepassword_ref("op://Work/Zernio/api_key").unwrap();
+        assert_eq!(r3.vault, "Work");
+        assert_eq!(r3.item, "Zernio");
+        assert_eq!(r3.section, None);
+        assert_eq!(r3.field, "api_key");
+        assert_eq!(r3.canonical_uri(), "op://Work/Zernio/api_key");
+
+        let r4 = parse_onepassword_ref("op://Work/WhatsApp/CloudAPI/token").unwrap();
+        assert_eq!(r4.section.as_deref(), Some("CloudAPI"));
+        assert_eq!(r4.canonical_uri(), "op://Work/WhatsApp/CloudAPI/token");
+
+        assert!(parse_onepassword_ref("https://example.com").is_err());
+        assert!(parse_onepassword_ref("op://Work/only-two").is_err());
+        assert!(parse_onepassword_ref("op://Work/../Evil/key").is_err());
+        assert!(parse_onepassword_ref("op://Work/Item/bad;cmd").is_err());
+
+        // 2. Strict secret redaction (raw + percent-encoded)
+        let leaked = "Error calling API with token zn_live_super_secret_999 and encoded zn_live_super_secret_999";
+        let scrubbed = redact_secrets(leaked, &["zn_live_super_secret_999"]);
+        assert!(!scrubbed.contains("zn_live_super_secret_999"));
+        assert!(scrubbed.contains("[REDACTED]"));
+
+        // 3. Recorded mock 1Password Connect Server HTTP API
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let server = thread::spawn(move || {
+            for _ in 0..6 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.starts_with("GET /v1/vaults/v-1/items/it-1 ") {
+                    r#"{"id":"it-1","title":"Zernio","fields":[{"id":"f1","label":"api_key","value":"zn_live_super_secret_999"}]}"#
+                } else if first_line.starts_with("GET /v1/vaults/v-1/items ") {
+                    r#"[{"id":"it-1","title":"Zernio","category":"API_CREDENTIAL","fields":[{"id":"f1","label":"api_key","value":"zn_live_super_secret_999"}]}]"#
+                } else {
+                    r#"[{"id":"v-1","name":"Work"}]"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let resolved = resolve_secret_value(
+            "op://Work/Zernio/api_key",
+            Some(&base),
+            Some("connect_tok_abc"),
+        )
+        .unwrap();
+        assert_eq!(resolved, "zn_live_super_secret_999");
+
+        // 4. Built-in `onepassword` plugin tools return metadata + `op://` refs ONLY (ZERO raw secret values!)
+        let mut dir = crate::plugins::builtin_plugin_catalog();
+        dir.apps
+            .iter_mut()
+            .find(|a| a.slug == "onepassword")
+            .unwrap()
+            .enabled = true;
+        let mut secrets = SecretStore::default();
+        secrets.set_plugin_secret(
+            "onepassword",
+            PluginSecretRecord {
+                api_token: Some(format!("{base}|connect_tok_abc")),
+                account_label: Some("1Password (1 vaults)".into()),
+                ..Default::default()
+            },
+        );
+        let mut rt = PluginToolRuntimeSnapshot::from_app(&dir, &[], &secrets);
+
+        let vaults_out = rt
+            .execute_tool("op_list_vaults", "{}", "cw-general")
+            .unwrap();
+        match vaults_out {
+            PluginToolOutcome::Executed { result_json, .. } => {
+                assert!(result_json.contains("Work"));
+                assert!(!result_json.contains("zn_live_super_secret_999"));
+                assert!(!result_json.contains("connect_tok_abc"));
+            }
+            other => panic!("expected Executed, got {other:?}"),
+        }
+
+        let items_out = rt
+            .execute_tool("op_list_items", r#"{"vault":"Work"}"#, "cw-general")
+            .unwrap();
+        match items_out {
+            PluginToolOutcome::Executed { result_json, .. } => {
+                assert!(result_json.contains("op://Work/Zernio/api_key"));
+                assert!(
+                    !result_json.contains("zn_live_super_secret_999"),
+                    "op_list_items MUST NEVER return raw secret values!"
+                );
+                assert!(!result_json.contains("connect_tok_abc"));
+            }
+            other => panic!("expected Executed, got {other:?}"),
+        }
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn executes_multi_account_gmail_and_google_workspace_tools_against_recorded_mocks() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://127.0.0.1:{}", addr.port());
+        let server = thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("/gmail/v1/users/me/messages") {
+                    assert!(
+                        req.contains("Bearer ya29.tok_studio"),
+                        "expected studio account bearer token, got: {req}"
+                    );
+                    r#"{"messages":[]}"#
+                } else if first_line.contains("/calendar/v3/calendars/primary/events") {
+                    r#"{"items":[{"id":"ev-1","summary":"Eigna Standup"}]}"#
+                } else if first_line.contains("/drive/v3/files") {
+                    r#"{"files":[{"id":"f-1","name":"Q4 Roadmap.pdf"}]}"#
+                } else {
+                    r#"{"range":"Sheet1!A1:B2","values":[["KPI","Value"],["MRR","42000"]]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let mut dir = crate::plugins::builtin_plugin_catalog();
+        for slug in ["gmail", "google-workspace"] {
+            dir.apps
+                .iter_mut()
+                .find(|a| a.slug == slug)
+                .unwrap()
+                .enabled = true;
+        }
+        let mut secrets = SecretStore::default();
+        secrets.set_plugin_account_secret(
+            "gmail",
+            Some("personal"),
+            PluginSecretRecord {
+                access_token: Some("ya29.tok_personal".into()),
+                account_label: Some("personal".into()),
+                account_email: Some("personal@gmail.com".into()),
+                ..Default::default()
+            },
+        );
+        secrets.set_plugin_account_secret(
+            "gmail",
+            Some("studio"),
+            PluginSecretRecord {
+                access_token: Some("ya29.tok_studio".into()),
+                account_label: Some("studio".into()),
+                account_email: Some("studio@acme.example".into()),
+                ..Default::default()
+            },
+        );
+        secrets.set_plugin_secret(
+            "google-workspace",
+            PluginSecretRecord {
+                access_token: Some("ya29.tok_workspace".into()),
+                account_label: Some("eigna".into()),
+                account_email: Some("alex@acme.example".into()),
+                ..Default::default()
+            },
+        );
+
+        let endpoints = PluginApiEndpoints {
+            gmail_api_base: base.clone(),
+            google_calendar_api_base: base.clone(),
+            google_drive_api_base: base.clone(),
+            google_sheets_api_base: base.clone(),
+            ..Default::default()
+        };
+        let mut rt =
+            PluginToolRuntimeSnapshot::from_app(&dir, &[], &secrets).with_endpoints(endpoints);
+
+        // Deduplicated tool schemas: 12 unique Google Workspace tools (no duplicate gmail_search).
+        let schemas = rt.openai_tool_schemas();
+        assert_eq!(schemas.len(), 12);
+
+        // Multi-account Gmail call selects the requested `studio` account token.
+        let g_out = rt
+            .execute_tool(
+                "gmail_search",
+                r#"{"query":"is:unread","account":"studio"}"#,
+                "cw-general",
+            )
+            .unwrap();
+        assert!(matches!(g_out, PluginToolOutcome::Executed { .. }));
+
+        // Unified Google Workspace bundle powers Calendar, Drive, and Sheets seamlessly!
+        let c_out = rt
+            .execute_tool("calendar_list_events", r#"{"max_results":5}"#, "cw-general")
+            .unwrap();
+        match c_out {
+            PluginToolOutcome::Executed { result_json, .. } => {
+                assert!(result_json.contains("Eigna Standup"));
+            }
+            other => panic!("expected Executed, got {other:?}"),
+        }
+
+        let d_out = rt
+            .execute_tool("drive_search_files", r#"{"query":"Roadmap"}"#, "cw-general")
+            .unwrap();
+        match d_out {
+            PluginToolOutcome::Executed { result_json, .. } => {
+                assert!(result_json.contains("Q4 Roadmap.pdf"));
+            }
+            other => panic!("expected Executed, got {other:?}"),
+        }
+
+        let s_out = rt
+            .execute_tool(
+                "sheets_read_range",
+                r#"{"spreadsheet_id":"sp-1","range":"Sheet1!A1:B2"}"#,
+                "cw-general",
+            )
+            .unwrap();
+        match s_out {
+            PluginToolOutcome::Executed { result_json, .. } => {
+                assert!(result_json.contains("42000"));
+            }
+            other => panic!("expected Executed, got {other:?}"),
+        }
+
         server.join().unwrap();
     }
 }

@@ -77,6 +77,21 @@ const ICON_EIGNA_VOICE_4_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voic
 const ICON_EIGNA_VOICE_5_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voice-5.svg");
 const ICON_EIGNA_VOICE_6_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voice-6.svg");
 const ICON_EIGNA_VOICE_7_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voice-7.svg");
+const ICON_APPLE_STORE_SVG: &[u8] = include_bytes!("../assets/icons/apple-store.svg");
+const ICON_GOOGLE_PLAY_SVG: &[u8] = include_bytes!("../assets/icons/google-play.svg");
+const ICON_PLUGIN_GOOGLE_WORKSPACE_SVG: &[u8] =
+    include_bytes!("../assets/icons/plugin-google-workspace.svg");
+const ICON_PLUGIN_GOOGLE_CALENDAR_SVG: &[u8] =
+    include_bytes!("../assets/icons/plugin-google-calendar.svg");
+const ICON_PLUGIN_GOOGLE_SHEETS_SVG: &[u8] =
+    include_bytes!("../assets/icons/plugin-google-sheets.svg");
+const ICON_PLUGIN_WHATSAPP_SVG: &[u8] = include_bytes!("../assets/icons/plugin-whatsapp.svg");
+const ICON_PLUGIN_TELEGRAM_SVG: &[u8] = include_bytes!("../assets/icons/plugin-telegram.svg");
+const ICON_PLUGIN_SIGNAL_SVG: &[u8] = include_bytes!("../assets/icons/plugin-signal.svg");
+const ICON_PLUGIN_ZERNIO_SVG: &[u8] = include_bytes!("../assets/icons/plugin-zernio.svg");
+const ICON_PLUGIN_X_SVG: &[u8] = include_bytes!("../assets/icons/plugin-x.svg");
+const ICON_PLUGIN_HIGGSFIELD_SVG: &[u8] = include_bytes!("../assets/icons/plugin-higgsfield.svg");
+const ICON_PLUGIN_ONEPASSWORD_SVG: &[u8] = include_bytes!("../assets/icons/plugin-onepassword.svg");
 
 /// Static official 7-crossing Eigna vesica mark path served through `EmbeddedAssets`.
 pub const EIGNA_MARK_ICON_PATH: &str = "icons/eigna-mark.svg";
@@ -98,14 +113,17 @@ pub const WHATS_NEW_V0_16_0_HERO_PATH: &str = "whats-new/v0.16.0-hero.png";
 const WHATS_NEW_V0_16_0_HERO_PNG: &[u8] = include_bytes!("../assets/whats-new/v0.16.0-hero.png");
 pub const WHATS_NEW_V0_17_0_HERO_PATH: &str = "whats-new/v0.17.0-hero.png";
 const WHATS_NEW_V0_17_0_HERO_PNG: &[u8] = include_bytes!("../assets/whats-new/v0.17.0-hero.png");
+pub const WHATS_NEW_V0_18_0_HERO_PATH: &str = "whats-new/v0.18.0-hero.png";
+const WHATS_NEW_V0_18_0_HERO_PNG: &[u8] = include_bytes!("../assets/whats-new/v0.18.0-hero.png");
 
-pub const EMBEDDED_MEDIA_ASSETS: [(&str, &[u8]); 2] = [
+pub const EMBEDDED_MEDIA_ASSETS: [(&str, &[u8]); 3] = [
     (WHATS_NEW_V0_16_0_HERO_PATH, WHATS_NEW_V0_16_0_HERO_PNG),
     (WHATS_NEW_V0_17_0_HERO_PATH, WHATS_NEW_V0_17_0_HERO_PNG),
+    (WHATS_NEW_V0_18_0_HERO_PATH, WHATS_NEW_V0_18_0_HERO_PNG),
 ];
 
 /// Embedded vector SVG icons served to GPUI `svg().path(...)` without filesystem dependencies.
-pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 51] = [
+pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 63] = [
     ("icons/settings.svg", ICON_SETTINGS_SVG),
     ("icons/laptop.svg", ICON_LAPTOP_SVG),
     ("icons/refresh-cw.svg", ICON_REFRESH_CW_SVG),
@@ -157,6 +175,27 @@ pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 51] = [
     ("icons/eigna-voice-5.svg", ICON_EIGNA_VOICE_5_SVG),
     ("icons/eigna-voice-6.svg", ICON_EIGNA_VOICE_6_SVG),
     ("icons/eigna-voice-7.svg", ICON_EIGNA_VOICE_7_SVG),
+    ("icons/apple-store.svg", ICON_APPLE_STORE_SVG),
+    ("icons/google-play.svg", ICON_GOOGLE_PLAY_SVG),
+    (
+        "icons/plugin-google-workspace.svg",
+        ICON_PLUGIN_GOOGLE_WORKSPACE_SVG,
+    ),
+    (
+        "icons/plugin-google-calendar.svg",
+        ICON_PLUGIN_GOOGLE_CALENDAR_SVG,
+    ),
+    (
+        "icons/plugin-google-sheets.svg",
+        ICON_PLUGIN_GOOGLE_SHEETS_SVG,
+    ),
+    ("icons/plugin-whatsapp.svg", ICON_PLUGIN_WHATSAPP_SVG),
+    ("icons/plugin-telegram.svg", ICON_PLUGIN_TELEGRAM_SVG),
+    ("icons/plugin-signal.svg", ICON_PLUGIN_SIGNAL_SVG),
+    ("icons/plugin-zernio.svg", ICON_PLUGIN_ZERNIO_SVG),
+    ("icons/plugin-x.svg", ICON_PLUGIN_X_SVG),
+    ("icons/plugin-higgsfield.svg", ICON_PLUGIN_HIGGSFIELD_SVG),
+    ("icons/plugin-onepassword.svg", ICON_PLUGIN_ONEPASSWORD_SVG),
 ];
 
 /// Zero-dependency GPUI `AssetSource` serving embedded vector SVG icons for `svg().path(...)`.
@@ -429,7 +468,7 @@ impl ThemeMode {
     }
 }
 
-/// Eigna Interference v1.0 theme tokens synchronized with `DESIGN.md` and `mobile/src/theme/tokens.ts`.
+/// Eigna Interference v1.0 theme tokens synchronized across Desktop, iOS (`mobile-ios`), and Android (`mobile-android`).
 ///
 /// 4-step surface ladder (`canvas` -> `surface_1` -> `surface_2` -> `surface_3`),
 /// 4-tier ink hierarchy (`ink`, `soft`, `muted`, `ink_faint`),
@@ -1301,9 +1340,46 @@ mod tests {
             );
         }
 
+        let brand_vector_paths = [
+            "icons/apple-store.svg",
+            "icons/google-play.svg",
+            "icons/plugin-google-workspace.svg",
+            "icons/plugin-google-calendar.svg",
+            "icons/plugin-google-sheets.svg",
+            "icons/plugin-whatsapp.svg",
+            "icons/plugin-telegram.svg",
+            "icons/plugin-signal.svg",
+            "icons/plugin-zernio.svg",
+            "icons/plugin-x.svg",
+            "icons/plugin-higgsfield.svg",
+            "icons/plugin-onepassword.svg",
+        ];
+        for path in brand_vector_paths {
+            let bytes = assets
+                .load(path)
+                .expect("asset load should not fail")
+                .unwrap_or_else(|| panic!("missing embedded brand vector svg asset: {path}"));
+            let text = std::str::from_utf8(&bytes).expect("svg must be valid utf-8");
+            assert!(
+                text.contains("<svg ") && text.contains("</svg>"),
+                "{path} must be a complete <svg> document"
+            );
+            assert!(
+                text.contains("viewBox=\"0 0 24 24\""),
+                "{path} must use 24x24 viewBox"
+            );
+            assert!(
+                text.contains("currentColor"),
+                "{path} must inherit currentColor"
+            );
+        }
+
         assert!(assets.load("icons/does-not-exist.svg").unwrap().is_none());
         let listed = assets.list("icons").unwrap();
-        assert_eq!(listed.len(), expected_paths.len() + eigna_svg_paths.len());
+        assert_eq!(
+            listed.len(),
+            expected_paths.len() + eigna_svg_paths.len() + brand_vector_paths.len()
+        );
     }
 
     #[test]

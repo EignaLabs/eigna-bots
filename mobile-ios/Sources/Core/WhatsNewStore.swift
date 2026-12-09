@@ -1,0 +1,250 @@
+import Foundation
+
+public enum ReleaseKind: String, Codable, Sendable {
+    case feature
+    case fix
+}
+
+public struct SemVer: Equatable, Comparable, Sendable {
+    public let major: Int
+    public let minor: Int
+    public let patch: Int
+
+    public init(major: Int, minor: Int, patch: Int) {
+        self.major = major
+        self.minor = minor
+        self.patch = patch
+    }
+
+    public static func < (lhs: SemVer, rhs: SemVer) -> Bool {
+        if lhs.major != rhs.major { return lhs.major < rhs.major }
+        if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
+        return lhs.patch < rhs.patch
+    }
+}
+
+public struct FeatureHighlight: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let icon: String
+    public let title: String
+    public let detail: String
+
+    public init(id: String, icon: String, title: String, detail: String) {
+        self.id = id
+        self.icon = icon
+        self.title = title
+        self.detail = detail
+    }
+}
+
+public struct FeatureSpotlight: Identifiable, Equatable, Sendable {
+    public var id: String { version }
+    public let version: String
+    public let eyebrow: String
+    public let headline: String
+    public let summary: String
+    public let heroAssetName: String
+    public let primaryCtaLabel: String
+    public let highlights: [FeatureHighlight]
+}
+
+public struct ReleaseChangelogEntry: Identifiable, Equatable, Sendable {
+    public var id: String { version }
+    public let version: String
+    public let date: String
+    public let kind: ReleaseKind
+    public let title: String
+    public let bullets: [String]
+}
+
+/// Strict SemVer "What's New" Feature Spotlight gate.
+/// Minor (`x.Y.0`) and Major (`X.0.0`) releases display a compact modal once after login.
+/// Patch hotfixes (`x.y.Z` where `Z > 0`) never show a modal and live strictly in the Changelog.
+public enum WhatsNewStore {
+    public static let currentAppVersion: String = "0.18.0"
+    public static let lastSeenStorageKey: String = "eigna.last_seen_feature_modal_version"
+
+    public static let featureSpotlights: [FeatureSpotlight] = [
+        FeatureSpotlight(
+            version: "0.18.0",
+            eyebrow: "v0.18.0 · What's new",
+            headline: "Pure Native Mobile, Multi-Account Workspace & 24/7 Cloud Routines",
+            summary: "Eigna Bots for iOS is now 100% native SwiftUI with multi-account Google Workspace plugins, 24/7 server-side Routines, and zero-card Cloud trial controls.",
+            heroAssetName: "WhatsNewV0180Hero",
+            primaryCtaLabel: "Continue",
+            highlights: [
+                FeatureHighlight(
+                    id: "native-swiftui",
+                    icon: "iphone",
+                    title: "Pure Native SwiftUI Experience",
+                    detail: "Instant startup, native Keychain storage, smooth 120Hz scrolling, and fullscreen interactive Cloud VM touch control."
+                ),
+                FeatureHighlight(
+                    id: "multi-account-workspace",
+                    icon: "envelope.badge.shield.half.filled",
+                    title: "Multi-Account Workspace & Messaging Plugins",
+                    detail: "Connect multiple Gmail accounts, Calendar, Drive, Sheets, WhatsApp, Telegram, Signal, and 1Password op:// references in one click."
+                ),
+                FeatureHighlight(
+                    id: "cloud-routines-247",
+                    icon: "clock.badge.checkmark",
+                    title: "24/7 Cloud Bot Routines",
+                    detail: "Keep scheduled Bot and Group routines running on Eigna Cloud even while your devices are offline, with instant catch-up run logs."
+                ),
+            ]
+        ),
+        FeatureSpotlight(
+            version: "0.17.0",
+            eyebrow: "v0.17.0 · What's new",
+            headline: "Bot & Group Routines + 1-Click Browser Plugins",
+            summary: "Schedule 24/7 autonomous routines directly inside every Bot or Group and connect Gmail, GitHub, Slack, Linear, and Stripe in one click.",
+            heroAssetName: "WhatsNewV0180Hero",
+            primaryCtaLabel: "Got it",
+            highlights: [
+                FeatureHighlight(
+                    id: "bot-group-routines",
+                    icon: "calendar.badge.clock",
+                    title: "Per-Bot & Group Routines",
+                    detail: "Schedule autonomous routines inside each Bot or Group panel, synced across Desktop and Mobile."
+                ),
+                FeatureHighlight(
+                    id: "one-click-oauth-plugins",
+                    icon: "link.badge.plus",
+                    title: "1-Click Browser OAuth Plugins",
+                    detail: "Connect Gmail, GitHub, Slack, Linear, and Stripe directly in your browser without manual tokens."
+                ),
+            ]
+        ),
+        FeatureSpotlight(
+            version: "0.16.0",
+            eyebrow: "v0.16.0 · What's new",
+            headline: "Duplex Bot Voice, Skills & Zed in Cloud VMs",
+            summary: "Every Bot can speak in its own persistent voice, run slash commands, and open Zed live on Screen.",
+            heroAssetName: "WhatsNewV0180Hero",
+            primaryCtaLabel: "Got it",
+            highlights: [
+                FeatureHighlight(
+                    id: "duplex-voice",
+                    icon: "waveform",
+                    title: "Duplex Bot Voice & Voice Cloning",
+                    detail: "Speak live with Aria, Atlas, or clone your own voice per Bot."
+                ),
+                FeatureHighlight(
+                    id: "cloud-vm-zed",
+                    icon: "macwindow",
+                    title: "Open Zed inside Cloud VMs",
+                    detail: "Launch open-source Zed right from the Cloud VM Screen toolbar."
+                ),
+            ]
+        ),
+    ]
+
+    public static let releaseChangelog: [ReleaseChangelogEntry] = [
+        ReleaseChangelogEntry(
+            version: "0.18.0",
+            date: "2026-12-09",
+            kind: .feature,
+            title: "Pure Native iOS SwiftUI App, Multi-Account Workspace & 24/7 Cloud Routines",
+            bullets: [
+                "Rebuilt Eigna Bots for iOS in 100% pure native Swift 6 and SwiftUI with Security Keychain storage, native Markdown rendering, and PhotosPicker image attachments.",
+                "Added 1-click browser OAuth for unified Google Workspace, multi-account Gmail, Google Calendar, Google Drive, Google Sheets, GitHub, Slack, Linear, and Stripe.",
+                "Added Messaging suite plugins (WhatsApp Business, Telegram, Signal) with mandatory Needs You human approval, plus Zernio, X, Higgsfield, 1Password op:// references, and Streamable HTTP MCP discovery presets.",
+                "Added persistent 24/7 Cloud Bot Routines with offline server-side execution and catch-up run history.",
+                "Added zero-card Trial countdown banner and self-serve Stripe Customer Portal billing controls in Settings.",
+            ]
+        ),
+        ReleaseChangelogEntry(
+            version: "0.17.1",
+            date: "2026-12-08",
+            kind: .fix,
+            title: "Windows Native GUI Subsystem & Fullscreen Interactive VM Screen",
+            bullets: [
+                "Configured the Windows desktop release binary with the native GUI subsystem and hidden background subprocess windows.",
+                "Added Fullscreen expand and exit controls with aspect-fit letterbox-aware pointer mapping to Cloud VM Screen.",
+            ]
+        ),
+        ReleaseChangelogEntry(
+            version: "0.17.0",
+            date: "2026-12-08",
+            kind: .feature,
+            title: "Per-Bot & Group Routines + 1-Click Browser OAuth Plugins",
+            bullets: [
+                "Moved Routines directly inside each Bot and Group panel with natural-language scheduling, cadence presets, Run now, Pause/Resume, and encrypted sync.",
+                "Added 1-click browser OAuth connect for Gmail, GitHub, Slack, Linear, and Stripe via the Eigna OAuth broker.",
+                "Added dedicated Edel Markets MCP branding and tail-first large transcript importing.",
+            ]
+        ),
+        ReleaseChangelogEntry(
+            version: "0.16.1",
+            date: "2026-12-08",
+            kind: .fix,
+            title: "Polish Patch: Edit Modal Focus, Compact Bot Panel, Tables & Harness Spawning",
+            bullets: [
+                "Fixed Edit Bot focus, Look carousel navigation, and Hide/Show Orchestrator Bot controls.",
+                "Added native Markdown table rendering, compact Bot panel with Eigna Cloud badges, and instant local voice preview caching.",
+            ]
+        ),
+        ReleaseChangelogEntry(
+            version: "0.16.0",
+            date: "2026-12-08",
+            kind: .feature,
+            title: "Duplex Bot Voice, Skills, Models Create Bot & Open Zed",
+            bullets: [
+                "Added full-duplex Bot Voice mode with Aria, Atlas, owner voice cloning, and per-Bot persistent voices.",
+                "Added per-Bot skills and commands discovery, Create Bot on Models cards, and Open Zed in Cloud VM Screen toolbars.",
+                "Added the Minor/Major What's New feature spotlight modal and full Release Changelog viewer.",
+            ]
+        ),
+    ]
+
+    public static func normalizeVersion(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("v") {
+            return String(trimmed.dropFirst())
+        }
+        return trimmed
+    }
+
+    public static func parseSemver(_ raw: String) -> SemVer? {
+        let normalized = normalizeVersion(raw)
+        let core = normalized.split(whereSeparator: { $0 == "-" || $0 == "+" }).first.map(String.init) ?? ""
+        let parts = core.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return nil }
+        guard parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isNumber) }),
+              let major = Int(parts[0]),
+              let minor = Int(parts[1]),
+              let patch = Int(parts[2]) else {
+            return nil
+        }
+        return SemVer(major: major, minor: minor, patch: patch)
+    }
+
+    /// Returns `true` strictly for Minor (`x.Y.0`) and Major (`X.0.0`) releases (`patch == 0`).
+    /// Patch hotfixes (`x.y.Z` where `Z > 0`) always return `false`.
+    public static func isFeatureRelease(_ version: String) -> Bool {
+        guard let semver = parseSemver(version) else { return false }
+        return semver.patch == 0
+    }
+
+    public static func activeSpotlight(for version: String) -> FeatureSpotlight? {
+        guard isFeatureRelease(version) else { return nil }
+        let norm = normalizeVersion(version)
+        return featureSpotlights.first(where: { $0.version == norm })
+    }
+
+    /// Pure gate deciding whether to present the "What's New" Feature Spotlight modal.
+    /// Never triggers when logged out, never triggers on patch releases, and never repeats once seen.
+    public static func shouldShowFeatureModal(
+        currentVersion: String,
+        lastSeenVersion: String?,
+        isLoggedIn: Bool = true,
+        hasSpotlight: Bool? = nil
+    ) -> Bool {
+        guard isLoggedIn, isFeatureRelease(currentVersion) else { return false }
+        let spotlightAvailable = hasSpotlight ?? (activeSpotlight(for: currentVersion) != nil)
+        guard spotlightAvailable else { return false }
+        let currentNorm = normalizeVersion(currentVersion)
+        let seenNorm = lastSeenVersion.map(normalizeVersion)
+        return seenNorm != currentNorm
+    }
+}

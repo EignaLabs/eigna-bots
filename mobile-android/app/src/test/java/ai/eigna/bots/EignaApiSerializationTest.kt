@@ -1,0 +1,238 @@
+package ai.eigna.bots
+
+import ai.eigna.bots.core.AuthDeepLinkCallback
+import ai.eigna.bots.core.BillingPortalResponse
+import ai.eigna.bots.core.EignaApiClient
+import ai.eigna.bots.core.GetBotSyncResponse
+import ai.eigna.bots.core.PluginOAuthCallback
+import ai.eigna.bots.core.PluginOAuthExchangeResponse
+import ai.eigna.bots.core.PluginOAuthProvidersResponse
+import ai.eigna.bots.core.PutBotSyncRequest
+import ai.eigna.bots.core.UpsertRoutineRequest
+import ai.eigna.bots.core.VoiceAudioController
+import kotlinx.serialization.encodeToString
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/**
+ * Offline unit tests verifying all api.eigna.ai JSON contracts using recorded mock fixtures.
+ * Zero live network or database calls.
+ */
+class EignaApiSerializationTest {
+
+    @Test
+    fun billingTrialAndPortalFixtures_deserializeAccurately() {
+        val recordedTrialJson = """
+            {
+              "plan": "pro_cloud",
+              "status": "trialing",
+              "is_trial": true,
+              "trial_days_remaining": 11,
+              "trial_ends_at": "2026-12-20T00:00:00Z",
+              "has_stripe_billing": false,
+              "cloud_vms_limit": 3,
+              "cloud_vms_active": 1
+            }
+        """.trimIndent()
+
+        val billing = EignaApiClient.parseBillingStatusJson(recordedTrialJson)
+        assertTrue(billing.isTrial)
+        assertEquals(11, billing.trialDaysRemaining)
+        assertEquals("2026-12-20T00:00:00Z", billing.trialEndsAt)
+        assertFalse(billing.hasStripeBilling)
+        assertEquals("Trial · 11d left · No card required", billing.trialBadgeCopy)
+
+        val recordedPortalJson = """
+            {"url": "https://billing.stripe.com/p/session/test_123"}
+        """.trimIndent()
+        val portal = EignaApiClient.EignaJson.decodeFromString<BillingPortalResponse>(recordedPortalJson)
+        assertEquals("https://billing.stripe.com/p/session/test_123", portal.resolvedUrl)
+    }
+
+    @Test
+    fun routinesAndRunsFixtures_serializeAndDeserializeCleanly() {
+        val recordedRoutinesJson = """
+            {
+              "data": [
+                {
+                  "id": "rtn-01",
+                  "bot_id": "cw-general",
+                  "title": "Morning Gmail Digest",
+                  "instruction": "Daily at 9:00 summarize priority inbox threads",
+                  "cron": "0 9 * * *",
+                  "timezone": "Europe/Madrid",
+                  "enabled": true,
+                  "run_in_cloud": true,
+                  "next_run_at": "2026-12-10T09:00:00Z",
+                  "last_status": "succeeded"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val routines = EignaApiClient.parseRoutinesListJson(recordedRoutinesJson)
+        assertEquals(1, routines.size)
+        assertEquals("rtn-01", routines[0].id)
+        assertTrue(routines[0].runInCloud)
+        assertEquals("0 9 * * *", routines[0].cron)
+
+        val upsertJson = EignaApiClient.EignaJson.encodeToString(
+            UpsertRoutineRequest(
+                botId = "cw-general",
+                title = "Hourly Check",
+                instruction = "Every hour audit open PRs",
+                cron = "0 * * * *",
+                runInCloud = true,
+            ),
+        )
+        assertTrue(upsertJson.contains("\"run_in_cloud\":true"))
+        assertTrue(upsertJson.contains("\"bot_id\":\"cw-general\""))
+
+        val recordedRunsJson = """
+            {
+              "runs": [
+                {
+                  "id": "run-77",
+                  "routine_id": "rtn-01",
+                  "bot_id": "cw-general",
+                  "status": "succeeded",
+                  "summary": "Summarized 4 unread messages.",
+                  "started_at": "2026-12-09T09:00:00Z",
+                  "duration_ms": 1420
+                }
+              ]
+            }
+        """.trimIndent()
+        val runs = EignaApiClient.parseRoutineRunsJson(recordedRunsJson)
+        assertEquals(1, runs.size)
+        assertEquals("run-77", runs[0].id)
+        assertEquals(1420L, runs[0].durationMs)
+    }
+
+    @Test
+    fun pluginsOAuthAndMcpFixtures_parseAndHandleDeepLinks() {
+        val recordedProvidersJson = """
+            {
+              "providers": [
+                {
+                  "slug": "google-workspace",
+                  "name": "Google Workspace",
+                  "configured": true,
+                  "callback_url": "https://api.eigna.ai/v1/plugins/oauth/google-workspace/callback",
+                  "scopes": ["gmail.readonly", "calendar.readonly", "drive.readonly", "spreadsheets.readonly"]
+                },
+                {
+                  "slug": "github",
+                  "name": "GitHub",
+                  "configured": true,
+                  "callback_url": "https://api.eigna.ai/v1/plugins/oauth/github/callback",
+                  "scopes": ["repo", "read:user"]
+                }
+              ]
+            }
+        """.trimIndent()
+        val providers = EignaApiClient.EignaJson.decodeFromString<PluginOAuthProvidersResponse>(recordedProvidersJson).providers
+        assertEquals(2, providers.size)
+        assertEquals("google-workspace", providers[0].slug)
+        assertTrue(providers[0].configured)
+
+        val exchangeJson = """
+            {
+              "provider": "gmail",
+              "access_token": "tok_mock_only",
+              "refresh_token": "ref_mock_only",
+              "expires_in_secs": 3600,
+              "account_label": "founder@eigna.ai"
+            }
+        """.trimIndent()
+        val exchanged = EignaApiClient.EignaJson.decodeFromString<PluginOAuthExchangeResponse>(exchangeJson)
+        assertEquals("founder@eigna.ai", exchanged.accountLabel)
+
+        val pluginCb = EignaApiClient.parsePluginOAuthCallbackUrl(
+            "eigna-bots://plugin-oauth/callback?handoff_code=hc_999&provider=gmail&account=founder%40eigna.ai",
+        )
+        assertTrue(pluginCb is PluginOAuthCallback.Handoff)
+        pluginCb as PluginOAuthCallback.Handoff
+        assertEquals("hc_999", pluginCb.handoffCode)
+        assertEquals("gmail", pluginCb.provider)
+        assertEquals("founder@eigna.ai", pluginCb.account)
+
+        val authCb = EignaApiClient.parseAuthDeepLinkUrl("eigna://auth/callback?handoff_id=ho_123")
+        assertTrue(authCb is AuthDeepLinkCallback.Handoff)
+        assertEquals("ho_123", (authCb as AuthDeepLinkCallback.Handoff).handoffId)
+
+        val recordedMcpSse = """
+            event: message
+            data: {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"whatsapp_send_template","description":"Send WhatsApp Business template"},{"name":"markets_quote","description":"Read market quote"}]}}
+        """.trimIndent()
+        val tools = EignaApiClient.parseMcpToolsResponse(recordedMcpSse)
+        assertEquals(2, tools.size)
+        assertEquals("whatsapp_send_template", tools[0].name)
+    }
+
+    @Test
+    fun syncModelsSseAndSanitizerFixtures_workOffline() {
+        val syncJson = """
+            {
+              "object": "bots.sync",
+              "exists": true,
+              "revision": 42,
+              "schema_version": "eigna_bots_sync_v1",
+              "ciphertext_b64": "RUdTMQAAAA==",
+              "updated_by_device_id": "android-pixel"
+            }
+        """.trimIndent()
+        val sync = EignaApiClient.EignaJson.decodeFromString<GetBotSyncResponse>(syncJson)
+        assertTrue(sync.exists)
+        assertEquals(42L, sync.revision)
+
+        val putPayload = EignaApiClient.EignaJson.encodeToString(
+            PutBotSyncRequest(expectedRevision = 42L, ciphertextB64 = "RUdTMQAAAA==", deviceId = "android-1"),
+        )
+        assertTrue(putPayload.contains("\"expected_revision\":42"))
+
+        val modelsJson = """
+            {
+              "data": [
+                {"id": "acme-coding-v2", "name": "Acme Coding", "business": "coding", "readiness": "ready", "owned_by": "acme"},
+                {"id": "eigna-base", "name": "Eigna Base", "variant": "base", "readiness": "ready"}
+              ]
+            }
+        """.trimIndent()
+        val models = EignaApiClient.parseModelsJson(modelsJson)
+        assertEquals(2, models.size)
+        assertEquals("eigna-base", models[0].id)
+        assertEquals("eigna://base/eigna-base", models[0].protocolUri)
+        assertEquals("acme-coding-v2", models[1].id)
+        assertEquals("eigna://org/acme/model/acme-coding-v2", models[1].protocolUri)
+
+        val sseBody = """
+            data: {"choices":[{"delta":{"reasoning_content":"Checking..."}}]}
+            data: {"choices":[{"delta":{"content":"Hello "}}]}
+            data: {"choices":[{"delta":{"content":"from Eigna!"}}]}
+            data: [DONE]
+        """.trimIndent()
+        val chat = EignaApiClient.parseChatCompletionBody(sseBody)
+        assertEquals("Hello from Eigna!", chat.reply)
+        assertEquals("Checking...", chat.reasoningContent)
+
+        assertEquals(
+            "kernel 6.8-eigna on cloud.eigna.internal",
+            EignaApiClient.sanitizeProviderOutput("kernel 6.8-fly on api.machines.dev"),
+        )
+
+        val pkce = EignaApiClient.generatePkceS256()
+        assertTrue(pkce.verifier.length >= 43)
+        assertTrue(pkce.challenge.length >= 43)
+        assertFalse(pkce.challenge.contains('='))
+
+        val wav = VoiceAudioController.pcm16ToWav(ByteArray(320))
+        assertEquals(364, wav.size)
+        assertEquals("RIFF", String(wav.copyOfRange(0, 4)))
+        assertEquals("WAVE", String(wav.copyOfRange(8, 12)))
+        assertNotNull(EignaApiClient.extractSessionCookie(listOf("__Host-eigna=abc123; Path=/; HttpOnly")))
+    }
+}

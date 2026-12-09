@@ -1,3 +1,7 @@
+use crate::cloud_vms::{
+    build_cloud_gateway_headers, CloudGatewayAuth, CloudHttpRequest, CloudHttpTransport,
+    ReqwestCloudTransport,
+};
 use crate::engines::{
     parse_eigna_model_capabilities, AgentEngineBinding, CreateEngineAccountPayload,
     CreateEngineAccountResponse, DeleteEngineAccountResponse, DetectedLocalEngine, EngineAccount,
@@ -7,8 +11,10 @@ use crate::engines::{
 use crate::imports::{ImportLocalSessionPayload, ImportResult, LocalSessionsResponse};
 use crate::plugins::PagedPluginsResponse;
 use crate::routines::{
-    CreateRoutinePayload, CreateRoutineResponse, ReadRoutineSentencePayload, RoutineReading,
-    RoutineSummary, RoutinesListResponse,
+    CloudBotRoutine, CloudBotRoutineRun, CreateRoutinePayload, CreateRoutineResponse,
+    DeleteCloudBotRoutineResponse, ListCloudBotRoutineRunsResponse, ListCloudBotRoutinesResponse,
+    ReadRoutineSentencePayload, RoutineReading, RoutineSummary, RoutinesListResponse,
+    UpsertCloudBotRoutineRequest,
 };
 use crate::turns::{default_capabilities_header_value, CAPABILITIES_HEADER};
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
@@ -574,6 +580,18 @@ pub fn exchange_eigna_handoff(
     parse_handoff_exchange_response(status, &body, &cookie_refs)
 }
 
+pub fn parse_cloud_plan_slug(raw: &str) -> Option<CloudPlanTier> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "free" | "free_local" => Some(CloudPlanTier::FreeLocal),
+        "pro" | "pro_cloud" => Some(CloudPlanTier::ProCloud),
+        "team" | "team_power" => Some(CloudPlanTier::TeamPower),
+        "enterprise" | "enterprise_swiss" | "enterprise_s" | "enterprise_m" | "enterprise_l"
+        | "enterprise_xl" => Some(CloudPlanTier::EnterpriseSwiss),
+        "unlimited" => Some(CloudPlanTier::Unlimited),
+        _ => None,
+    }
+}
+
 fn extract_cloud_plan_from_value(val: &serde_json::Value) -> Option<CloudPlanTier> {
     let plan_str = val
         .get("cloud_plan")
@@ -581,17 +599,8 @@ fn extract_cloud_plan_from_value(val: &serde_json::Value) -> Option<CloudPlanTie
         .or_else(|| val.get("cloud_quota").and_then(|q| q.get("plan")))
         .or_else(|| val.get("cloudQuota").and_then(|q| q.get("plan")))
         .or_else(|| val.get("plan"))
-        .and_then(|v| v.as_str())?
-        .trim()
-        .to_ascii_lowercase();
-    match plan_str.as_str() {
-        "free" | "free_local" => Some(CloudPlanTier::FreeLocal),
-        "pro" | "pro_cloud" => Some(CloudPlanTier::ProCloud),
-        "team" | "team_power" => Some(CloudPlanTier::TeamPower),
-        "enterprise" | "enterprise_swiss" => Some(CloudPlanTier::EnterpriseSwiss),
-        "unlimited" => Some(CloudPlanTier::Unlimited),
-        _ => None,
-    }
+        .and_then(|v| v.as_str())?;
+    parse_cloud_plan_slug(plan_str)
 }
 
 /// Extracts an optional Eigna Cloud subscription tier from a `/auth/session`,
@@ -1692,6 +1701,400 @@ fn validate_resource_id(id: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
+// ── Zero-Card Trial Status & Stripe Customer Portal (`/v1/billing/cloud/*`, B18) ────────────
+
+pub const BILLING_CLOUD_STATUS_PATH: &str = "/v1/billing/cloud/status";
+pub const BILLING_CLOUD_PORTAL_PATH: &str = "/v1/billing/cloud/portal";
+
+/// Authenticated Cloud billing entitlement & zero-card trial status from `GET /v1/billing/cloud/status`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CloudBillingStatus {
+    #[serde(default)]
+    pub org_id: String,
+    #[serde(default)]
+    pub plan: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub is_unlimited: bool,
+    #[serde(default)]
+    pub is_trial: bool,
+    #[serde(default)]
+    pub grant_source: Option<String>,
+    #[serde(default)]
+    pub trial_ends_at: Option<String>,
+    #[serde(default)]
+    pub trial_days_remaining: Option<u32>,
+    #[serde(default)]
+    pub has_stripe_billing: bool,
+}
+
+impl CloudBillingStatus {
+    /// Resolves the effective [`CloudPlanTier`] for this billing status.
+    pub fn effective_plan_tier(&self) -> Option<CloudPlanTier> {
+        if self.is_unlimited {
+            return Some(CloudPlanTier::Unlimited);
+        }
+        parse_cloud_plan_slug(&self.plan)
+    }
+
+    /// Formats the calm trial pill label (for example `"Pro Trial · 30d left"`), or `None` when not on a trial.
+    pub fn trial_pill_label(&self) -> Option<String> {
+        if !self.is_trial {
+            return None;
+        }
+        let tier = match self.plan.trim().to_ascii_lowercase().as_str() {
+            "pro" | "pro_cloud" => "Pro",
+            "team" | "team_power" => "Team",
+            p if p.starts_with("enterprise") => "Enterprise",
+            _ => {
+                let d = self.display_name.trim();
+                if d.is_empty() {
+                    "Pro"
+                } else {
+                    d
+                }
+            }
+        };
+        match self.trial_days_remaining {
+            Some(days) => Some(format!("{tier} Trial · {days}d left")),
+            None => Some(format!("{tier} Trial")),
+        }
+    }
+
+    /// Formats a clean human-readable trial end date (`YYYY-MM-DD`) when available.
+    pub fn trial_end_date_short(&self) -> Option<&str> {
+        let raw = self.trial_ends_at.as_deref()?.trim();
+        if raw.len() >= 10 {
+            Some(&raw[..10])
+        } else if !raw.is_empty() {
+            Some(raw)
+        } else {
+            None
+        }
+    }
+}
+
+/// Hosted Stripe Customer Billing Portal URL returned by `POST /v1/billing/cloud/portal`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CloudBillingPortalResponse {
+    pub portal_url: String,
+}
+
+pub fn parse_cloud_billing_status(raw: &str) -> Result<CloudBillingStatus, String> {
+    serde_json::from_str(raw).map_err(|e| format!("Invalid cloud billing status JSON: {e}"))
+}
+
+pub fn parse_cloud_billing_portal_response(
+    raw: &str,
+) -> Result<CloudBillingPortalResponse, String> {
+    let parsed: CloudBillingPortalResponse = serde_json::from_str(raw)
+        .map_err(|e| format!("Invalid billing portal response JSON: {e}"))?;
+    let url = parsed.portal_url.trim();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("Billing portal response returned an invalid URL.".into());
+    }
+    Ok(parsed)
+}
+
+pub fn fetch_cloud_billing_status_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    transport: &dyn CloudHttpTransport,
+) -> Result<CloudBillingStatus, String> {
+    let url = format!(
+        "{}{BILLING_CLOUD_STATUS_PATH}",
+        gateway_url.trim_end_matches('/')
+    );
+    let headers = build_cloud_gateway_headers("GET", &url, &[], auth, false)?;
+    let resp = transport.send(&CloudHttpRequest {
+        method: "GET",
+        url,
+        headers,
+        body: None,
+        timeout_secs: 15,
+    })?;
+    if resp.status == 401 || resp.status == 403 {
+        return Err(EIGNA_SESSION_EXPIRED_MSG.to_string());
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(format!("Billing status returned HTTP {}.", resp.status));
+    }
+    parse_cloud_billing_status(&resp.body)
+}
+
+pub fn fetch_cloud_billing_status(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+) -> Result<CloudBillingStatus, String> {
+    let transport = ReqwestCloudTransport::new()?;
+    fetch_cloud_billing_status_with_transport(gateway_url, auth, &transport)
+}
+
+pub fn create_cloud_billing_portal_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    return_url: Option<&str>,
+    transport: &dyn CloudHttpTransport,
+) -> Result<CloudBillingPortalResponse, String> {
+    let url = format!(
+        "{}{BILLING_CLOUD_PORTAL_PATH}",
+        gateway_url.trim_end_matches('/')
+    );
+    let payload = match return_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ret) => serde_json::json!({ "return_url": ret }),
+        None => serde_json::json!({}),
+    };
+    let body = serde_json::to_vec(&payload)
+        .map_err(|e| format!("Failed encoding billing portal payload: {e}"))?;
+    let headers = build_cloud_gateway_headers("POST", &url, &body, auth, true)?;
+    let resp = transport.send(&CloudHttpRequest {
+        method: "POST",
+        url,
+        headers,
+        body: Some(body),
+        timeout_secs: 15,
+    })?;
+    if resp.status == 401 || resp.status == 403 {
+        return Err(EIGNA_SESSION_EXPIRED_MSG.to_string());
+    }
+    if resp.status == 404 {
+        return Err("No linked Stripe billing profile for this workspace yet.".into());
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(format!("Billing portal returned HTTP {}.", resp.status));
+    }
+    parse_cloud_billing_portal_response(&resp.body)
+}
+
+pub fn create_cloud_billing_portal(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    return_url: Option<&str>,
+) -> Result<CloudBillingPortalResponse, String> {
+    let transport = ReqwestCloudTransport::new()?;
+    create_cloud_billing_portal_with_transport(gateway_url, auth, return_url, &transport)
+}
+
+// ── 24/7 Cloud Bot Routines Gateway Client (`/v1/bots/routines/*`, B19) ─────────────────────
+
+pub const BOTS_ROUTINES_PATH: &str = "/v1/bots/routines";
+pub const BOTS_ROUTINE_RUNS_PATH: &str = "/v1/bots/routines/runs";
+
+pub fn list_cloud_bot_routines_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    transport: &dyn CloudHttpTransport,
+) -> Result<Vec<CloudBotRoutine>, String> {
+    let url = format!("{}{BOTS_ROUTINES_PATH}", gateway_url.trim_end_matches('/'));
+    let headers = build_cloud_gateway_headers("GET", &url, &[], auth, false)?;
+    let resp = transport.send(&CloudHttpRequest {
+        method: "GET",
+        url,
+        headers,
+        body: None,
+        timeout_secs: 15,
+    })?;
+    if resp.status == 401 || resp.status == 403 {
+        return Err(EIGNA_SESSION_EXPIRED_MSG.to_string());
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(format!(
+            "Cloud routines list returned HTTP {}.",
+            resp.status
+        ));
+    }
+    let parsed: ListCloudBotRoutinesResponse = serde_json::from_str(&resp.body)
+        .map_err(|e| format!("Invalid cloud routines JSON: {e}"))?;
+    Ok(parsed.data)
+}
+
+pub fn list_cloud_bot_routines(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+) -> Result<Vec<CloudBotRoutine>, String> {
+    let transport = ReqwestCloudTransport::new()?;
+    list_cloud_bot_routines_with_transport(gateway_url, auth, &transport)
+}
+
+pub fn upsert_cloud_bot_routine_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    routine_id: &str,
+    payload: &UpsertCloudBotRoutineRequest,
+    transport: &dyn CloudHttpTransport,
+) -> Result<CloudBotRoutine, String> {
+    let clean_id = validate_resource_id(routine_id)?;
+    let url = format!(
+        "{}{BOTS_ROUTINES_PATH}/{}",
+        gateway_url.trim_end_matches('/'),
+        encode_query_component(clean_id)
+    );
+    let body = serde_json::to_vec(payload)
+        .map_err(|e| format!("Failed encoding cloud routine payload: {e}"))?;
+    let headers = build_cloud_gateway_headers("PUT", &url, &body, auth, true)?;
+    let resp = transport.send(&CloudHttpRequest {
+        method: "PUT",
+        url,
+        headers,
+        body: Some(body),
+        timeout_secs: 15,
+    })?;
+    if resp.status == 401 || resp.status == 403 {
+        return Err(EIGNA_SESSION_EXPIRED_MSG.to_string());
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(format!("Cloud routine save returned HTTP {}.", resp.status));
+    }
+    serde_json::from_str(&resp.body).map_err(|e| format!("Invalid cloud routine JSON: {e}"))
+}
+
+pub fn upsert_cloud_bot_routine(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    routine_id: &str,
+    payload: &UpsertCloudBotRoutineRequest,
+) -> Result<CloudBotRoutine, String> {
+    let transport = ReqwestCloudTransport::new()?;
+    upsert_cloud_bot_routine_with_transport(gateway_url, auth, routine_id, payload, &transport)
+}
+
+pub fn delete_cloud_bot_routine_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    routine_id: &str,
+    transport: &dyn CloudHttpTransport,
+) -> Result<DeleteCloudBotRoutineResponse, String> {
+    let clean_id = validate_resource_id(routine_id)?;
+    let url = format!(
+        "{}{BOTS_ROUTINES_PATH}/{}",
+        gateway_url.trim_end_matches('/'),
+        encode_query_component(clean_id)
+    );
+    let headers = build_cloud_gateway_headers("DELETE", &url, &[], auth, false)?;
+    let resp = transport.send(&CloudHttpRequest {
+        method: "DELETE",
+        url,
+        headers,
+        body: None,
+        timeout_secs: 15,
+    })?;
+    if resp.status == 401 || resp.status == 403 {
+        return Err(EIGNA_SESSION_EXPIRED_MSG.to_string());
+    }
+    if resp.status == 404 {
+        return Ok(DeleteCloudBotRoutineResponse {
+            deleted: false,
+            id: clean_id.to_string(),
+        });
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(format!(
+            "Cloud routine delete returned HTTP {}.",
+            resp.status
+        ));
+    }
+    serde_json::from_str(&resp.body).map_err(|e| format!("Invalid cloud routine delete JSON: {e}"))
+}
+
+pub fn delete_cloud_bot_routine(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    routine_id: &str,
+) -> Result<DeleteCloudBotRoutineResponse, String> {
+    let transport = ReqwestCloudTransport::new()?;
+    delete_cloud_bot_routine_with_transport(gateway_url, auth, routine_id, &transport)
+}
+
+pub fn run_cloud_bot_routine_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    routine_id: &str,
+    transport: &dyn CloudHttpTransport,
+) -> Result<CloudBotRoutineRun, String> {
+    let clean_id = validate_resource_id(routine_id)?;
+    let url = format!(
+        "{}{BOTS_ROUTINES_PATH}/{}/run",
+        gateway_url.trim_end_matches('/'),
+        encode_query_component(clean_id)
+    );
+    let headers = build_cloud_gateway_headers("POST", &url, &[], auth, false)?;
+    let resp = transport.send(&CloudHttpRequest {
+        method: "POST",
+        url,
+        headers,
+        body: None,
+        timeout_secs: 45,
+    })?;
+    if resp.status == 401 || resp.status == 403 {
+        return Err(EIGNA_SESSION_EXPIRED_MSG.to_string());
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(format!("Cloud routine run returned HTTP {}.", resp.status));
+    }
+    serde_json::from_str(&resp.body).map_err(|e| format!("Invalid cloud routine run JSON: {e}"))
+}
+
+pub fn run_cloud_bot_routine(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    routine_id: &str,
+) -> Result<CloudBotRoutineRun, String> {
+    let transport = ReqwestCloudTransport::new()?;
+    run_cloud_bot_routine_with_transport(gateway_url, auth, routine_id, &transport)
+}
+
+pub fn list_cloud_bot_routine_runs_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    routine_id: Option<&str>,
+    limit: Option<u32>,
+    transport: &dyn CloudHttpTransport,
+) -> Result<Vec<CloudBotRoutineRun>, String> {
+    let mut query = Vec::new();
+    if let Some(rid) = routine_id.map(str::trim).filter(|s| !s.is_empty()) {
+        query.push(format!("routine_id={}", encode_query_component(rid)));
+    }
+    if let Some(lim) = limit {
+        query.push(format!("limit={}", lim.clamp(1, 50)));
+    }
+    let mut url = format!(
+        "{}{BOTS_ROUTINE_RUNS_PATH}",
+        gateway_url.trim_end_matches('/')
+    );
+    if !query.is_empty() {
+        url.push('?');
+        url.push_str(&query.join("&"));
+    }
+    let headers = build_cloud_gateway_headers("GET", &url, &[], auth, false)?;
+    let resp = transport.send(&CloudHttpRequest {
+        method: "GET",
+        url,
+        headers,
+        body: None,
+        timeout_secs: 15,
+    })?;
+    if resp.status == 401 || resp.status == 403 {
+        return Err(EIGNA_SESSION_EXPIRED_MSG.to_string());
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(format!("Cloud routine runs returned HTTP {}.", resp.status));
+    }
+    let parsed: ListCloudBotRoutineRunsResponse = serde_json::from_str(&resp.body)
+        .map_err(|e| format!("Invalid cloud routine runs JSON: {e}"))?;
+    Ok(parsed.data)
+}
+
+pub fn list_cloud_bot_routine_runs(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    routine_id: Option<&str>,
+    limit: Option<u32>,
+) -> Result<Vec<CloudBotRoutineRun>, String> {
+    let transport = ReqwestCloudTransport::new()?;
+    list_cloud_bot_routine_runs_with_transport(gateway_url, auth, routine_id, limit, &transport)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2500,11 +2903,11 @@ mod tests {
             responses: Mutex::new(VecDeque::from(vec![
                 CloudHttpResponse {
                     status: 200,
-                    body: r##"{"org_id":"org-edel","theme":{"primary":"#041914","accent":"#a8fad1","bg":"#ffffff"}}"##.into(),
+                    body: r##"{"org_id":"org-helvetia","theme":{"primary":"#041914","accent":"#a8fad1","bg":"#ffffff"}}"##.into(),
                 },
                 CloudHttpResponse {
                     status: 200,
-                    body: r##"{"org_id":"org-edel","theme":{"primary":"#050505","accent":"#dfe3e6","bg":"#f5f6f7"}}"##.into(),
+                    body: r##"{"org_id":"org-helvetia","theme":{"primary":"#050505","accent":"#dfe3e6","bg":"#f5f6f7"}}"##.into(),
                 },
                 CloudHttpResponse {
                     status: 409,
@@ -2524,7 +2927,7 @@ mod tests {
             &transport,
         )
         .unwrap();
-        assert_eq!(fetched.org_id, "org-edel");
+        assert_eq!(fetched.org_id, "org-helvetia");
         assert_eq!(fetched.theme, Some(norm.clone()));
 
         let bsns = BrandThemePalette {
@@ -2578,5 +2981,247 @@ mod tests {
             serde_json::from_slice(reqs[1].body.as_deref().unwrap()).unwrap();
         assert_eq!(put_body["theme"]["accent"], "#dfe3e6");
         assert_eq!(put_body["expected"]["primary"], "#041914");
+    }
+
+    #[test]
+    fn parses_cloud_billing_status_trial_pill_and_stripe_portal_with_recorded_mocks() {
+        use crate::cloud_vms::{
+            CloudGatewayAuth, CloudHttpRequest, CloudHttpResponse, CloudHttpTransport,
+        };
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        struct QueueTransport {
+            responses: Mutex<VecDeque<CloudHttpResponse>>,
+            recorded: Mutex<Vec<CloudHttpRequest>>,
+        }
+        impl CloudHttpTransport for QueueTransport {
+            fn send(&self, req: &CloudHttpRequest) -> Result<CloudHttpResponse, String> {
+                self.recorded.lock().unwrap().push(req.clone());
+                Ok(self.responses.lock().unwrap().pop_front().unwrap())
+            }
+        }
+
+        let auth = CloudGatewayAuth {
+            session_cookie: Some("__Host-eigna=mock-session".into()),
+            api_key: None,
+            delegation_token: None,
+        };
+        let transport = QueueTransport {
+            responses: Mutex::new(VecDeque::from(vec![
+                CloudHttpResponse {
+                    status: 200,
+                    body: r#"{"org_id":"org-acme","plan":"pro","display_name":"Pro Cloud","is_unlimited":false,"is_trial":true,"grant_source":"trial","trial_ends_at":"2027-01-08T00:00:00Z","trial_days_remaining":30,"has_stripe_billing":true}"#.into(),
+                },
+                CloudHttpResponse {
+                    status: 200,
+                    body: r#"{"portal_url":"https://billing.stripe.com/p/session/test_live_123"}"#.into(),
+                },
+                CloudHttpResponse {
+                    status: 404,
+                    body: r#"{"error":"no_stripe_customer"}"#.into(),
+                },
+            ])),
+            recorded: Mutex::new(Vec::new()),
+        };
+
+        let status =
+            fetch_cloud_billing_status_with_transport("https://api.eigna.ai", &auth, &transport)
+                .unwrap();
+        assert!(status.is_trial);
+        assert_eq!(status.trial_days_remaining, Some(30));
+        assert_eq!(status.trial_end_date_short(), Some("2027-01-08"));
+        assert_eq!(
+            status.trial_pill_label().as_deref(),
+            Some("Pro Trial · 30d left")
+        );
+        assert!(status.has_stripe_billing);
+        assert_eq!(status.effective_plan_tier(), Some(CloudPlanTier::ProCloud));
+
+        let portal = create_cloud_billing_portal_with_transport(
+            "https://api.eigna.ai",
+            &auth,
+            Some("https://bots.eigna.ai"),
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(
+            portal.portal_url,
+            "https://billing.stripe.com/p/session/test_live_123"
+        );
+
+        let missing_err = create_cloud_billing_portal_with_transport(
+            "https://api.eigna.ai",
+            &auth,
+            None,
+            &transport,
+        )
+        .unwrap_err();
+        assert!(missing_err.contains("No linked Stripe billing profile"));
+
+        let reqs = transport.recorded.lock().unwrap();
+        assert_eq!(reqs[0].method, "GET");
+        assert_eq!(reqs[0].url, "https://api.eigna.ai/v1/billing/cloud/status");
+        assert_eq!(reqs[1].method, "POST");
+        assert_eq!(reqs[1].url, "https://api.eigna.ai/v1/billing/cloud/portal");
+        let body_json: serde_json::Value =
+            serde_json::from_slice(reqs[1].body.as_deref().unwrap()).unwrap();
+        assert_eq!(body_json["return_url"], "https://bots.eigna.ai");
+    }
+
+    #[test]
+    fn syncs_247_cloud_bot_routines_crud_run_and_overnight_history_with_recorded_mocks() {
+        use crate::cloud_vms::{
+            CloudGatewayAuth, CloudHttpRequest, CloudHttpResponse, CloudHttpTransport,
+        };
+        use crate::routines::{merge_cloud_routines, RoutineChannel, RoutineSummary};
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        struct QueueTransport {
+            responses: Mutex<VecDeque<CloudHttpResponse>>,
+            recorded: Mutex<Vec<CloudHttpRequest>>,
+        }
+        impl CloudHttpTransport for QueueTransport {
+            fn send(&self, req: &CloudHttpRequest) -> Result<CloudHttpResponse, String> {
+                self.recorded.lock().unwrap().push(req.clone());
+                Ok(self.responses.lock().unwrap().pop_front().unwrap())
+            }
+        }
+
+        let auth = CloudGatewayAuth {
+            session_cookie: Some("__Host-eigna=mock-session".into()),
+            api_key: None,
+            delegation_token: None,
+        };
+        let transport = QueueTransport {
+            responses: Mutex::new(VecDeque::from(vec![
+                CloudHttpResponse {
+                    status: 200,
+                    body: r#"{"id":"rtn-overnight","bot_id":"cw-general","bot_name":"Orchestrator Bot","group_id":null,"title":"Inbox digest","instruction":"Summarize overnight inbox","cron":"0 8 * * *","interval_minutes":null,"timezone":"Europe/Madrid","enabled":true,"run_when_offline":true,"model":"eigna-base","target_vm_id":null,"last_run_at":null,"last_run_status":null,"last_output_preview":null,"next_run_at":"2026-12-10T07:00:00Z","updated_at":"2026-12-09T01:00:00Z"}"#.into(),
+                },
+                CloudHttpResponse {
+                    status: 200,
+                    body: r#"{"object":"list","data":[{"id":"rtn-overnight","bot_id":"cw-general","bot_name":"Orchestrator Bot","group_id":null,"title":"Inbox digest","instruction":"Summarize overnight inbox","cron":"0 8 * * *","interval_minutes":null,"timezone":"Europe/Madrid","enabled":true,"run_when_offline":true,"model":"eigna-base","target_vm_id":null,"last_run_at":"2026-12-09T07:00:02Z","last_run_status":"succeeded","last_output_preview":"3 new client emails summarized.","next_run_at":"2026-12-10T07:00:00Z","updated_at":"2026-12-09T07:00:02Z"}]}"#.into(),
+                },
+                CloudHttpResponse {
+                    status: 200,
+                    body: r#"{"run_id":"run-1","routine_id":"rtn-overnight","bot_id":"cw-general","bot_name":"Orchestrator Bot","group_id":null,"title":"Inbox digest","trigger":"manual","status":"succeeded","model":"eigna-base","output":"Full overnight summary","output_preview":"3 new client emails summarized.","error_code":null,"duration_ms":840,"ran_at":"2026-12-09T07:00:02Z"}"#.into(),
+                },
+                CloudHttpResponse {
+                    status: 200,
+                    body: r#"{"object":"list","data":[{"run_id":"run-1","routine_id":"rtn-overnight","bot_id":"cw-general","bot_name":"Orchestrator Bot","group_id":null,"title":"Inbox digest","trigger":"scheduled","status":"succeeded","model":"eigna-base","output":"Full overnight summary","output_preview":"3 new client emails summarized.","error_code":null,"duration_ms":840,"ran_at":"2026-12-09T07:00:02Z"}]}"#.into(),
+                },
+                CloudHttpResponse {
+                    status: 200,
+                    body: r#"{"deleted":true,"id":"rtn-overnight"}"#.into(),
+                },
+            ])),
+            recorded: Mutex::new(Vec::new()),
+        };
+
+        let local_rtn = RoutineSummary {
+            id: "rtn-overnight".into(),
+            agent_id: "cw-general".into(),
+            bot_id: Some("cw-general".into()),
+            group_id: None,
+            schedule: "Daily 8:00 (0 8 * * *)".into(),
+            cron: Some("0 8 * * *".into()),
+            interval_minutes: None,
+            timezone: "Europe/Madrid".into(),
+            instruction: "Summarize overnight inbox".into(),
+            title: Some("Inbox digest".into()),
+            channel: RoutineChannel {
+                id: "conv-1".into(),
+                name: Some("Orchestrator Bot".into()),
+                title: None,
+                gone: false,
+            },
+            enabled: true,
+            run_when_offline: true,
+            cloud_synced: false,
+            target_vm_id: None,
+            next_run_at: "Next slot".into(),
+            last_run: None,
+            last_run_epoch_secs: None,
+            last_summary: None,
+        };
+        let payload = local_rtn.to_cloud_upsert("Orchestrator Bot", "eigna-base");
+        let saved = upsert_cloud_bot_routine_with_transport(
+            "https://api.eigna.ai",
+            &auth,
+            "rtn-overnight",
+            &payload,
+            &transport,
+        )
+        .unwrap();
+        assert!(saved.run_when_offline);
+        assert_eq!(saved.next_run_at.as_deref(), Some("2026-12-10T07:00:00Z"));
+
+        let listed =
+            list_cloud_bot_routines_with_transport("https://api.eigna.ai", &auth, &transport)
+                .unwrap();
+        let mut local_vec = vec![local_rtn];
+        let merged = merge_cloud_routines(&mut local_vec, listed, &[]);
+        assert_eq!(merged, 1);
+        assert!(local_vec[0].cloud_synced);
+        assert_eq!(
+            local_vec[0].last_summary.as_deref(),
+            Some("3 new client emails summarized.")
+        );
+
+        let ran = run_cloud_bot_routine_with_transport(
+            "https://api.eigna.ai",
+            &auth,
+            "rtn-overnight",
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(ran.status, "succeeded");
+        assert_eq!(ran.duration_ms, 840);
+
+        let runs = list_cloud_bot_routine_runs_with_transport(
+            "https://api.eigna.ai",
+            &auth,
+            Some("rtn-overnight"),
+            Some(20),
+            &transport,
+        )
+        .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].trigger, "scheduled");
+
+        let deleted = delete_cloud_bot_routine_with_transport(
+            "https://api.eigna.ai",
+            &auth,
+            "rtn-overnight",
+            &transport,
+        )
+        .unwrap();
+        assert!(deleted.deleted);
+
+        let reqs = transport.recorded.lock().unwrap();
+        assert_eq!(reqs[0].method, "PUT");
+        assert_eq!(
+            reqs[0].url,
+            "https://api.eigna.ai/v1/bots/routines/rtn-overnight"
+        );
+        assert_eq!(reqs[1].method, "GET");
+        assert_eq!(reqs[1].url, "https://api.eigna.ai/v1/bots/routines");
+        assert_eq!(reqs[2].method, "POST");
+        assert_eq!(
+            reqs[2].url,
+            "https://api.eigna.ai/v1/bots/routines/rtn-overnight/run"
+        );
+        assert_eq!(reqs[3].method, "GET");
+        assert_eq!(
+            reqs[3].url,
+            "https://api.eigna.ai/v1/bots/routines/runs?routine_id=rtn-overnight&limit=20"
+        );
+        assert_eq!(reqs[4].method, "DELETE");
+        assert_eq!(
+            reqs[4].url,
+            "https://api.eigna.ai/v1/bots/routines/rtn-overnight"
+        );
     }
 }

@@ -1,0 +1,560 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		027FE9D3E3F0C5DF0DB8C538 /* OnePasswordRef.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02B4730745794A82C168F71F /* OnePasswordRef.swift */; };
+		0BA9E0CDDB8944DF6E7BAA61 /* OnePasswordRefTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 306A74F84AFD42E7F85B1C85 /* OnePasswordRefTests.swift */; };
+		0F99654BBD8030490EC710B0 /* APIContractDecodingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8DBEB8F3A8E38423E42B0AB9 /* APIContractDecodingTests.swift */; };
+		173351E50DD6E078FC538ABE /* ChatDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A443948B24F9DC22B7B718 /* ChatDetailView.swift */; };
+		1AB85C7BAFE7D8841000DED1 /* EignaModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6EF21EACAED84773EAC79E3C /* EignaModels.swift */; };
+		1B798B27FE64C4584C7FE2ED /* CloudVMPointerMath.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0E7D912A42D6450FC4754F /* CloudVMPointerMath.swift */; };
+		3809828A4C10097B5BFD5341 /* CloudVMPointerMathTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CF5F09E4E29143DE2098F4E /* CloudVMPointerMathTests.swift */; };
+		4A852FB2C2927B73B98F1D35 /* WhatsNewStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E9F1FA1C897E137C9819CB1 /* WhatsNewStoreTests.swift */; };
+		5704B2EACF8D5CC4C735A1AE /* PluginsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D560B143BDC8613084942D34 /* PluginsView.swift */; };
+		655AC7F4C80EB5B33AB428B1 /* RootTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2DD27ECC6F328A1B81C5976 /* RootTabView.swift */; };
+		67E961196945E6608A414A65 /* WhatsNewModalView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAA6D41A8F55D75DE5C1F746 /* WhatsNewModalView.swift */; };
+		68C5A15E3E7B9D1986E379E1 /* EignaAPIClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33B4820A435FE6639F195347 /* EignaAPIClient.swift */; };
+		79FA20306619AC6D08D7AC92 /* WebAuthSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = 63B41092BE5F8FE44CF455FD /* WebAuthSession.swift */; };
+		7A23B1CB9E92AE28C8AD66B7 /* WhatsNewStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF86304B1D666E4EFC699141 /* WhatsNewStore.swift */; };
+		82B0C1E0A646EB859D7594FA /* LoginView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1F6A522E23ABE1245049B94 /* LoginView.swift */; };
+		8586FD6AE87AB6A9558FE76D /* CloudVMFullscreenView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95A07415A48A4D08D54F4B95 /* CloudVMFullscreenView.swift */; };
+		95B818DAC45FF3C5560209DA /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9EDC2B8FB7FB9CBACA6E3BFC /* SettingsView.swift */; };
+		A7073BFDD9BCE78FBFF108DC /* ModelsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F2229006BD4F8A0494784E1 /* ModelsView.swift */; };
+		A902CAA54B6843F43C2C5BE2 /* KeychainStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = C180CFC766D4566760621356 /* KeychainStore.swift */; };
+		AA4A02D5B4206EB0EA71D670 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 23FFF2151745D07A84009CB8 /* Assets.xcassets */; };
+		B8CE0BD569BF676B49950448 /* EignaTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A7F7E82CF6DE57F22507EC8 /* EignaTheme.swift */; };
+		C6261BDD0C8AA3F42E855147 /* MarkdownMessageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C8BAE418F1634A3C9A351FB /* MarkdownMessageView.swift */; };
+		C70C1145446E33F1FBED9C01 /* EignaBotsApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47D83727E0F8EDDC24181B44 /* EignaBotsApp.swift */; };
+		D8F54124FDB79DD79B9DC931 /* VoiceAudioController.swift in Sources */ = {isa = PBXBuildFile; fileRef = D518538F32D740E17CD75258 /* VoiceAudioController.swift */; };
+		E74B0432AEE97BE389194571 /* ChatListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47829E9E36218BA7F4A8216A /* ChatListView.swift */; };
+		F728931142DFDBF7BBB1559B /* ApprovalsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E22AD7C5C0FE9D0FF5D23586 /* ApprovalsView.swift */; };
+		F94D7EC150C71C46DB6200D9 /* AppStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDB7AC59EC72A42C9617D094 /* AppStore.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		EE2654ADE26ED1D7A37C41BB /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 45FDF8D61FB75BB3C224A1A8 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = CDE599DEA27C68A64C07BF39;
+			remoteInfo = EignaBots;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		02B4730745794A82C168F71F /* OnePasswordRef.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnePasswordRef.swift; sourceTree = "<group>"; };
+		0D1DDB5B58D8900B89677D67 /* EignaBots.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = EignaBots.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		0D4DBA03A99CC99A984B6884 /* EignaBotsTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = EignaBotsTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		23FFF2151745D07A84009CB8 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		2C8BAE418F1634A3C9A351FB /* MarkdownMessageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownMessageView.swift; sourceTree = "<group>"; };
+		306A74F84AFD42E7F85B1C85 /* OnePasswordRefTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnePasswordRefTests.swift; sourceTree = "<group>"; };
+		33B4820A435FE6639F195347 /* EignaAPIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EignaAPIClient.swift; sourceTree = "<group>"; };
+		47829E9E36218BA7F4A8216A /* ChatListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatListView.swift; sourceTree = "<group>"; };
+		47D83727E0F8EDDC24181B44 /* EignaBotsApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EignaBotsApp.swift; sourceTree = "<group>"; };
+		5A7F7E82CF6DE57F22507EC8 /* EignaTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EignaTheme.swift; sourceTree = "<group>"; };
+		5F2229006BD4F8A0494784E1 /* ModelsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelsView.swift; sourceTree = "<group>"; };
+		63B41092BE5F8FE44CF455FD /* WebAuthSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebAuthSession.swift; sourceTree = "<group>"; };
+		6CF5F09E4E29143DE2098F4E /* CloudVMPointerMathTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudVMPointerMathTests.swift; sourceTree = "<group>"; };
+		6EF21EACAED84773EAC79E3C /* EignaModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EignaModels.swift; sourceTree = "<group>"; };
+		8DBEB8F3A8E38423E42B0AB9 /* APIContractDecodingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = APIContractDecodingTests.swift; sourceTree = "<group>"; };
+		95A07415A48A4D08D54F4B95 /* CloudVMFullscreenView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudVMFullscreenView.swift; sourceTree = "<group>"; };
+		9E9F1FA1C897E137C9819CB1 /* WhatsNewStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhatsNewStoreTests.swift; sourceTree = "<group>"; };
+		9EDC2B8FB7FB9CBACA6E3BFC /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		A1F6A522E23ABE1245049B94 /* LoginView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoginView.swift; sourceTree = "<group>"; };
+		A2DD27ECC6F328A1B81C5976 /* RootTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootTabView.swift; sourceTree = "<group>"; };
+		AB0E7D912A42D6450FC4754F /* CloudVMPointerMath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudVMPointerMath.swift; sourceTree = "<group>"; };
+		C180CFC766D4566760621356 /* KeychainStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeychainStore.swift; sourceTree = "<group>"; };
+		C7A443948B24F9DC22B7B718 /* ChatDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatDetailView.swift; sourceTree = "<group>"; };
+		CF86304B1D666E4EFC699141 /* WhatsNewStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhatsNewStore.swift; sourceTree = "<group>"; };
+		D518538F32D740E17CD75258 /* VoiceAudioController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceAudioController.swift; sourceTree = "<group>"; };
+		D560B143BDC8613084942D34 /* PluginsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginsView.swift; sourceTree = "<group>"; };
+		DAA6D41A8F55D75DE5C1F746 /* WhatsNewModalView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WhatsNewModalView.swift; sourceTree = "<group>"; };
+		E22AD7C5C0FE9D0FF5D23586 /* ApprovalsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ApprovalsView.swift; sourceTree = "<group>"; };
+		FDB7AC59EC72A42C9617D094 /* AppStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppStore.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		0049E6BC7248445D4058026F /* Theme */ = {
+			isa = PBXGroup;
+			children = (
+				5A7F7E82CF6DE57F22507EC8 /* EignaTheme.swift */,
+			);
+			path = Theme;
+			sourceTree = "<group>";
+		};
+		2AD63BD743EDB9B7D836344B = {
+			isa = PBXGroup;
+			children = (
+				3D9556E29F6C31A9229ECE97 /* Sources */,
+				52186DD58C8512E78F9F3C34 /* Tests */,
+				AC261E2E7B0EABFEA54E496E /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		3D9556E29F6C31A9229ECE97 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				23FFF2151745D07A84009CB8 /* Assets.xcassets */,
+				4568F0056489067933C372A6 /* Core */,
+				0049E6BC7248445D4058026F /* Theme */,
+				C2C71EA1572F50D1510172F1 /* Views */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		4568F0056489067933C372A6 /* Core */ = {
+			isa = PBXGroup;
+			children = (
+				FDB7AC59EC72A42C9617D094 /* AppStore.swift */,
+				AB0E7D912A42D6450FC4754F /* CloudVMPointerMath.swift */,
+				33B4820A435FE6639F195347 /* EignaAPIClient.swift */,
+				6EF21EACAED84773EAC79E3C /* EignaModels.swift */,
+				C180CFC766D4566760621356 /* KeychainStore.swift */,
+				02B4730745794A82C168F71F /* OnePasswordRef.swift */,
+				D518538F32D740E17CD75258 /* VoiceAudioController.swift */,
+				63B41092BE5F8FE44CF455FD /* WebAuthSession.swift */,
+				CF86304B1D666E4EFC699141 /* WhatsNewStore.swift */,
+			);
+			path = Core;
+			sourceTree = "<group>";
+		};
+		52186DD58C8512E78F9F3C34 /* Tests */ = {
+			isa = PBXGroup;
+			children = (
+				7388193EC44C5B47FF2E05A4 /* EignaBotsTests */,
+			);
+			path = Tests;
+			sourceTree = "<group>";
+		};
+		7388193EC44C5B47FF2E05A4 /* EignaBotsTests */ = {
+			isa = PBXGroup;
+			children = (
+				8DBEB8F3A8E38423E42B0AB9 /* APIContractDecodingTests.swift */,
+				6CF5F09E4E29143DE2098F4E /* CloudVMPointerMathTests.swift */,
+				306A74F84AFD42E7F85B1C85 /* OnePasswordRefTests.swift */,
+				9E9F1FA1C897E137C9819CB1 /* WhatsNewStoreTests.swift */,
+			);
+			path = EignaBotsTests;
+			sourceTree = "<group>";
+		};
+		AC261E2E7B0EABFEA54E496E /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				0D1DDB5B58D8900B89677D67 /* EignaBots.app */,
+				0D4DBA03A99CC99A984B6884 /* EignaBotsTests.xctest */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		C2C71EA1572F50D1510172F1 /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				E22AD7C5C0FE9D0FF5D23586 /* ApprovalsView.swift */,
+				C7A443948B24F9DC22B7B718 /* ChatDetailView.swift */,
+				47829E9E36218BA7F4A8216A /* ChatListView.swift */,
+				95A07415A48A4D08D54F4B95 /* CloudVMFullscreenView.swift */,
+				47D83727E0F8EDDC24181B44 /* EignaBotsApp.swift */,
+				A1F6A522E23ABE1245049B94 /* LoginView.swift */,
+				2C8BAE418F1634A3C9A351FB /* MarkdownMessageView.swift */,
+				5F2229006BD4F8A0494784E1 /* ModelsView.swift */,
+				D560B143BDC8613084942D34 /* PluginsView.swift */,
+				A2DD27ECC6F328A1B81C5976 /* RootTabView.swift */,
+				9EDC2B8FB7FB9CBACA6E3BFC /* SettingsView.swift */,
+				DAA6D41A8F55D75DE5C1F746 /* WhatsNewModalView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		7D94F21C02F7B13D15562C64 /* EignaBotsTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 6A5209FA24FD565A33B6203C /* Build configuration list for PBXNativeTarget "EignaBotsTests" */;
+			buildPhases = (
+				411C719ECA63623A88499828 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				D609D8DFFDEEBBE08D7FCB67 /* PBXTargetDependency */,
+			);
+			name = EignaBotsTests;
+			packageProductDependencies = (
+			);
+			productName = EignaBotsTests;
+			productReference = 0D4DBA03A99CC99A984B6884 /* EignaBotsTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
+		CDE599DEA27C68A64C07BF39 /* EignaBots */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 635E676F63D9FC251C58239B /* Build configuration list for PBXNativeTarget "EignaBots" */;
+			buildPhases = (
+				A7AD27B74FBA9DB441C485BB /* Sources */,
+				220970D1A83CCF6B8E7A0BBD /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = EignaBots;
+			packageProductDependencies = (
+			);
+			productName = EignaBots;
+			productReference = 0D1DDB5B58D8900B89677D67 /* EignaBots.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		45FDF8D61FB75BB3C224A1A8 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					7D94F21C02F7B13D15562C64 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+					CDE599DEA27C68A64C07BF39 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 7F3CA97601BD31CA2CE29A26 /* Build configuration list for PBXProject "EignaBots" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 2AD63BD743EDB9B7D836344B;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = AC261E2E7B0EABFEA54E496E /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				CDE599DEA27C68A64C07BF39 /* EignaBots */,
+				7D94F21C02F7B13D15562C64 /* EignaBotsTests */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		220970D1A83CCF6B8E7A0BBD /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				AA4A02D5B4206EB0EA71D670 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		411C719ECA63623A88499828 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				0F99654BBD8030490EC710B0 /* APIContractDecodingTests.swift in Sources */,
+				3809828A4C10097B5BFD5341 /* CloudVMPointerMathTests.swift in Sources */,
+				0BA9E0CDDB8944DF6E7BAA61 /* OnePasswordRefTests.swift in Sources */,
+				4A852FB2C2927B73B98F1D35 /* WhatsNewStoreTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A7AD27B74FBA9DB441C485BB /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F94D7EC150C71C46DB6200D9 /* AppStore.swift in Sources */,
+				F728931142DFDBF7BBB1559B /* ApprovalsView.swift in Sources */,
+				173351E50DD6E078FC538ABE /* ChatDetailView.swift in Sources */,
+				E74B0432AEE97BE389194571 /* ChatListView.swift in Sources */,
+				8586FD6AE87AB6A9558FE76D /* CloudVMFullscreenView.swift in Sources */,
+				1B798B27FE64C4584C7FE2ED /* CloudVMPointerMath.swift in Sources */,
+				68C5A15E3E7B9D1986E379E1 /* EignaAPIClient.swift in Sources */,
+				C70C1145446E33F1FBED9C01 /* EignaBotsApp.swift in Sources */,
+				1AB85C7BAFE7D8841000DED1 /* EignaModels.swift in Sources */,
+				B8CE0BD569BF676B49950448 /* EignaTheme.swift in Sources */,
+				A902CAA54B6843F43C2C5BE2 /* KeychainStore.swift in Sources */,
+				82B0C1E0A646EB859D7594FA /* LoginView.swift in Sources */,
+				C6261BDD0C8AA3F42E855147 /* MarkdownMessageView.swift in Sources */,
+				A7073BFDD9BCE78FBFF108DC /* ModelsView.swift in Sources */,
+				027FE9D3E3F0C5DF0DB8C538 /* OnePasswordRef.swift in Sources */,
+				5704B2EACF8D5CC4C735A1AE /* PluginsView.swift in Sources */,
+				655AC7F4C80EB5B33AB428B1 /* RootTabView.swift in Sources */,
+				95B818DAC45FF3C5560209DA /* SettingsView.swift in Sources */,
+				D8F54124FDB79DD79B9DC931 /* VoiceAudioController.swift in Sources */,
+				79FA20306619AC6D08D7AC92 /* WebAuthSession.swift in Sources */,
+				67E961196945E6608A414A65 /* WhatsNewModalView.swift in Sources */,
+				7A23B1CB9E92AE28C8AD66B7 /* WhatsNewStore.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		D609D8DFFDEEBBE08D7FCB67 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = CDE599DEA27C68A64C07BF39 /* EignaBots */;
+			targetProxy = EE2654ADE26ED1D7A37C41BB /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		155BBD13A5E3C7CACAB98465 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 22;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Sources/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.18.0;
+				PRODUCT_BUNDLE_IDENTIFIER = ai.eigna.bots.mobile;
+				PRODUCT_NAME = EignaBots;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		3562DD45854DD68923833C7F /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 22;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Sources/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 0.18.0;
+				PRODUCT_BUNDLE_IDENTIFIER = ai.eigna.bots.mobile;
+				PRODUCT_NAME = EignaBots;
+				SDKROOT = iphoneos;
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		3AE4A3656D83E0489D51C45E /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = ai.eigna.bots.mobile.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/EignaBots.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/EignaBots";
+			};
+			name = Debug;
+		};
+		4DD35033069C81927B0BE682 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = ai.eigna.bots.mobile.tests;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/EignaBots.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/EignaBots";
+			};
+			name = Release;
+		};
+		5D611C25DECE69089F138ACA /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		B932DF10994F41F09291C886 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = "";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		635E676F63D9FC251C58239B /* Build configuration list for PBXNativeTarget "EignaBots" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				3562DD45854DD68923833C7F /* Debug */,
+				155BBD13A5E3C7CACAB98465 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		6A5209FA24FD565A33B6203C /* Build configuration list for PBXNativeTarget "EignaBotsTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				3AE4A3656D83E0489D51C45E /* Debug */,
+				4DD35033069C81927B0BE682 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		7F3CA97601BD31CA2CE29A26 /* Build configuration list for PBXProject "EignaBots" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				5D611C25DECE69089F138ACA /* Debug */,
+				B932DF10994F41F09291C886 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 45FDF8D61FB75BB3C224A1A8 /* Project object */;
+}

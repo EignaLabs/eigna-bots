@@ -1,0 +1,336 @@
+package ai.eigna.bots.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Extension
+import androidx.compose.material.icons.rounded.NotificationsActive
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.unit.dp
+import ai.eigna.bots.core.EignaUiState
+import ai.eigna.bots.core.EignaViewModel
+import ai.eigna.bots.ui.components.WhatsNewDialog
+import ai.eigna.bots.ui.theme.LocalEignaColors
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun MainScaffold(
+    state: EignaUiState,
+    viewModel: EignaViewModel,
+) {
+    val colors = LocalEignaColors.current
+    var selectedTab by remember { mutableIntStateOf(0) }
+    var showForgeSheet by remember { mutableStateOf(false) }
+    var forgeInitialModelId by remember { mutableStateOf("eigna-base") }
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(state.toastMessage) {
+        val msg = state.toastMessage
+        if (!msg.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearToast()
+        }
+    }
+
+    val activeBot = state.selectedBotId?.let { id -> state.bots.firstOrNull { it.id == id } }
+
+    if (activeBot != null) {
+        ChatDetailScreen(
+            bot = activeBot,
+            state = state,
+            viewModel = viewModel,
+            onBack = { viewModel.selectBot(null) },
+        )
+    } else {
+        Scaffold(
+            containerColor = colors.canvas,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            bottomBar = {
+                NavigationBar(
+                    containerColor = colors.surface1,
+                    tonalElevation = 0.dp,
+                ) {
+                    val navItemColors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = colors.accentInk,
+                        selectedTextColor = colors.ink,
+                        indicatorColor = colors.accent,
+                        unselectedIconColor = colors.muted,
+                        unselectedTextColor = colors.muted,
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 0,
+                        onClick = { selectedTab = 0 },
+                        icon = { Icon(Icons.Rounded.ChatBubbleOutline, contentDescription = "Chats") },
+                        label = { Text("Chats", style = MaterialTheme.typography.labelSmall) },
+                        colors = navItemColors,
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 1,
+                        onClick = { selectedTab = 1 },
+                        icon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = "Models") },
+                        label = { Text("Models", style = MaterialTheme.typography.labelSmall) },
+                        colors = navItemColors,
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 2,
+                        onClick = { selectedTab = 2 },
+                        icon = { Icon(Icons.Rounded.Extension, contentDescription = "Plugins") },
+                        label = { Text("Plugins", style = MaterialTheme.typography.labelSmall) },
+                        colors = navItemColors,
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 3,
+                        onClick = { selectedTab = 3 },
+                        icon = {
+                            BadgedBox(
+                                badge = {
+                                    if (state.pendingApprovalsCount > 0) {
+                                        Badge { Text("${state.pendingApprovalsCount}") }
+                                    }
+                                },
+                            ) {
+                                Icon(Icons.Rounded.NotificationsActive, contentDescription = "Needs You")
+                            }
+                        },
+                        label = { Text("Needs You", style = MaterialTheme.typography.labelSmall) },
+                        colors = navItemColors,
+                    )
+                    NavigationBarItem(
+                        selected = selectedTab == 4,
+                        onClick = { selectedTab = 4 },
+                        icon = { Icon(Icons.Rounded.Settings, contentDescription = "Settings") },
+                        label = { Text("Settings", style = MaterialTheme.typography.labelSmall) },
+                        colors = navItemColors,
+                    )
+                }
+            },
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            ) {
+                when (selectedTab) {
+                    0 -> ChatsScreen(
+                        state = state,
+                        onSelectBot = { viewModel.selectBot(it) },
+                        onTogglePin = { viewModel.toggleBotPin(it) },
+                        onToggleHideOrchestrator = { viewModel.toggleHideOrchestrator(it) },
+                        onSwitchOrg = { viewModel.switchOrganization(it) },
+                        onOpenForge = {
+                            forgeInitialModelId = "eigna-base"
+                            showForgeSheet = true
+                        },
+                    )
+                    1 -> ModelsScreen(
+                        state = state,
+                        onCreateBotForModel = { model ->
+                            forgeInitialModelId = model.id
+                            showForgeSheet = true
+                        },
+                    )
+                    2 -> PluginsScreen(
+                        state = state,
+                        viewModel = viewModel,
+                        onNavigateToVmChat = { selectedTab = 0 },
+                    )
+                    3 -> ApprovalsScreen(
+                        state = state,
+                        onDecide = { id, approve -> viewModel.decideApproval(id, approve) },
+                    )
+                    4 -> SettingsScreen(
+                        state = state,
+                        viewModel = viewModel,
+                    )
+                }
+            }
+        }
+    }
+
+    // New Bot / Group Forge sheet
+    if (showForgeSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showForgeSheet = false },
+            sheetState = sheetState,
+            containerColor = colors.surface1,
+        ) {
+            BotForgeSheetContent(
+                state = state,
+                initialModelId = forgeInitialModelId,
+                onCreate = { name, role, modelId, prompt, cloudEnabled, isGroup ->
+                    viewModel.createBot(
+                        name = name,
+                        role = role,
+                        modelId = modelId,
+                        systemPrompt = prompt,
+                        cloudEnabled = cloudEnabled,
+                        isGroup = isGroup,
+                    )
+                    showForgeSheet = false
+                },
+            )
+        }
+    }
+
+    // Strict SemVer #185 What's New Spotlight Modal (ONLY after sign-in, ONLY for Minor/Major)
+    state.activeWhatsNewSpotlight?.let { spotlight ->
+        WhatsNewDialog(
+            spotlight = spotlight,
+            onDismiss = { viewModel.dismissWhatsNewModal() },
+            onOpenChangelog = {
+                selectedTab = 4
+                viewModel.setShowChangelogDialog(true)
+            },
+        )
+    }
+}
+
+@Composable
+private fun BotForgeSheetContent(
+    state: EignaUiState,
+    initialModelId: String,
+    onCreate: (name: String, role: String, modelId: String, prompt: String, cloudEnabled: Boolean, isGroup: Boolean) -> Unit,
+) {
+    val colors = LocalEignaColors.current
+    var name by remember { mutableStateOf("") }
+    var role by remember { mutableStateOf("") }
+    var prompt by remember { mutableStateOf("") }
+    var selectedModel by remember(initialModelId) { mutableStateOf(initialModelId) }
+    var cloudEnabled by remember { mutableStateOf(true) }
+    var isGroup by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 18.dp, vertical = 12.dp)
+            .padding(bottom = 24.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Text(
+            text = if (isGroup) "Create Bot Group" else "Create New Bot",
+            style = MaterialTheme.typography.titleLarge,
+            color = colors.ink,
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Create as Multi-Bot Group", style = MaterialTheme.typography.bodyMedium, color = colors.soft)
+            Switch(checked = isGroup, onCheckedChange = { isGroup = it })
+        }
+
+        OutlinedTextField(
+            value = name,
+            onValueChange = { name = it },
+            singleLine = true,
+            placeholder = { Text(if (isGroup) "Group name (e.g. Launch War Room)" else "Bot name (e.g. Revenue Analyst)", color = colors.muted) },
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+        )
+        OutlinedTextField(
+            value = role,
+            onValueChange = { role = it },
+            singleLine = true,
+            placeholder = { Text("Role or focus", color = colors.muted) },
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+        )
+
+        Text("MODEL", style = MaterialTheme.typography.labelSmall, color = colors.muted)
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            state.models.forEach { model ->
+                val active = selectedModel == model.id
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(if (active) colors.accent else colors.surface2)
+                        .clickable { selectedModel = model.id }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = model.name,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (active) colors.accentInk else colors.soft,
+                    )
+                }
+            }
+        }
+
+        OutlinedTextField(
+            value = prompt,
+            onValueChange = { prompt = it },
+            minLines = 2,
+            maxLines = 4,
+            placeholder = { Text("Instructions (optional)", color = colors.muted) },
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Isolated 24/7 Cloud Bot VM", style = MaterialTheme.typography.bodyMedium, color = colors.soft)
+            Switch(checked = cloudEnabled, onCheckedChange = { cloudEnabled = it })
+        }
+
+        Button(
+            onClick = { onCreate(name, role, selectedModel, prompt, cloudEnabled, isGroup) },
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = colors.accent,
+                contentColor = colors.accentInk,
+            ),
+        ) {
+            Text(if (isGroup) "Create Group" else "Create Bot")
+        }
+    }
+}

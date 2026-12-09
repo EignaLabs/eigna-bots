@@ -2282,6 +2282,44 @@ pub fn render_bot_right_panel(
                                             )
                                             .child("Open Zed")
                                     })
+                                    .child({
+                                        let cw_id_wa = cw_id.clone();
+                                        div()
+                                            .id("bot-panel-vm-whatsapp-web")
+                                            .px_2()
+                                            .py(px(2.5))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(theme.canvas)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .hover(|s| {
+                                                s.bg(theme.surface_3)
+                                                    .border_color(theme.line_strong)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.ink)
+                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                this.trigger_send_cloud_vm_input(
+                                                    cw_id_wa.clone(),
+                                                    CloudVmInputPayload::navigate(
+                                                        "https://web.whatsapp.com",
+                                                    ),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path("icons/plugin-whatsapp.svg")
+                                                    .size(px(11.0))
+                                                    .text_color(rgb(0x25d366)),
+                                            )
+                                            .child("WhatsApp Web")
+                                    })
                                     .child(quick_pill("bot-panel-vm-refresh", "Refresh").on_click(
                                         cx.listener(move |this, _ev, _window, cx| {
                                             this.trigger_fetch_cloud_vm_screen(
@@ -4300,21 +4338,25 @@ pub fn render_bot_right_panel(
         }
         BotPanelTab::Vault => render_user_vault_panel(shell, theme, "bot-panel-vault", cx),
         BotPanelTab::Routines => {
-            let (target_name, target_scope, scoped_routines) = if let Some(group) = active_group {
-                (
-                    group.name.clone(),
-                    RoutineTargetScope::Group(group.id.clone()),
-                    state.routines_for_group(&group.id),
-                )
-            } else {
-                (
-                    cw_name.clone(),
-                    RoutineTargetScope::Bot(cw_id.clone()),
-                    state.routines_for_bot(&cw_id),
-                )
-            };
+            let (target_name, target_scope, scoped_routines, scoped_runs) =
+                if let Some(group) = active_group {
+                    (
+                        group.name.clone(),
+                        RoutineTargetScope::Group(group.id.clone()),
+                        state.routines_for_group(&group.id),
+                        state.runs_for_group(&group.id),
+                    )
+                } else {
+                    (
+                        cw_name.clone(),
+                        RoutineTargetScope::Bot(cw_id.clone()),
+                        state.routines_for_bot(&cw_id),
+                        state.runs_for_bot(&cw_id),
+                    )
+                };
             let count = scoped_routines.len();
             let scope_for_add = target_scope.clone();
+            let draft_cloud_on = state.routine_draft_run_when_offline;
 
             let preset_chips: Vec<_> = PANEL_ROUTINE_CADENCE_PRESETS
                 .iter()
@@ -4414,8 +4456,10 @@ pub fn render_bot_right_panel(
                 .map(|rtn| {
                     let title = rtn.title.clone().unwrap_or_else(|| rtn.instruction.clone());
                     let enabled = rtn.enabled;
+                    let cloud_247 = rtn.run_when_offline;
                     let rtn_id_run = rtn.id.clone();
                     let rtn_id_toggle = rtn.id.clone();
+                    let rtn_id_cloud = rtn.id.clone();
                     let rtn_id_del = rtn.id.clone();
                     let last_run_line = match rtn.last_run.as_ref() {
                         Some(lr) => {
@@ -4465,19 +4509,67 @@ pub fn render_bot_right_panel(
                                 )
                                 .child(
                                     div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
                                         .flex_shrink_0()
-                                        .px_2()
-                                        .py(px(1.5))
-                                        .rounded_full()
-                                        .bg(if enabled { theme.ok_bg } else { theme.sunk })
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(if enabled {
-                                            theme.ok_ink
-                                        } else {
-                                            theme.muted
-                                        })
-                                        .child(if enabled { "Active" } else { "Paused" }),
+                                        .child(
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "panel-cloud-routine-{}",
+                                                    rtn.id
+                                                )))
+                                                .px_2()
+                                                .py(px(1.5))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(if cloud_247 {
+                                                    theme.info_bg
+                                                } else {
+                                                    theme.sunk
+                                                })
+                                                .border_1()
+                                                .border_color(if cloud_247 {
+                                                    theme.info_ink
+                                                } else {
+                                                    theme.hairline_subtle
+                                                })
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if cloud_247 {
+                                                    theme.info_ink
+                                                } else {
+                                                    theme.muted
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _ev, _window, cx| {
+                                                        this.toggle_routine_cloud_sync(
+                                                            rtn_id_cloud.clone(),
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(if cloud_247 {
+                                                    "24/7 Cloud"
+                                                } else {
+                                                    "Local only"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.5))
+                                                .rounded_full()
+                                                .bg(if enabled { theme.ok_bg } else { theme.sunk })
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if enabled {
+                                                    theme.ok_ink
+                                                } else {
+                                                    theme.muted
+                                                })
+                                                .child(if enabled { "Active" } else { "Paused" }),
+                                        ),
                                 ),
                         )
                         .when(show_instruction, |el| {
@@ -4575,6 +4667,10 @@ pub fn render_bot_right_panel(
                                                 this.state.toggle_routine_enabled(&rtn_id_toggle)
                                             {
                                                 this.persist_state();
+                                                this.trigger_sync_single_cloud_routine(
+                                                    rtn_id_toggle.clone(),
+                                                    cx,
+                                                );
                                                 this.trigger_push_bots_sync(cx);
                                                 this.state.status_banner = Some(if now_on {
                                                     "Routine enabled.".into()
@@ -4603,6 +4699,10 @@ pub fn render_bot_right_panel(
                                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                                             delete_routine_by_id(&mut this.state, &rtn_id_del);
                                             this.persist_state();
+                                            this.trigger_delete_cloud_routine(
+                                                rtn_id_del.clone(),
+                                                cx,
+                                            );
                                             this.trigger_push_bots_sync(cx);
                                             cx.notify();
                                         }))
@@ -4681,9 +4781,39 @@ pub fn render_bot_right_panel(
                                 .pt_0p5()
                                 .child(
                                     div()
+                                        .id("bot-panel-routine-cloud-toggle")
+                                        .px_2p5()
+                                        .py(px(4.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(if draft_cloud_on {
+                                            theme.info_bg
+                                        } else {
+                                            theme.canvas
+                                        })
+                                        .border_1()
+                                        .border_color(if draft_cloud_on {
+                                            theme.info_ink
+                                        } else {
+                                            theme.line
+                                        })
                                         .text_size(px(10.5))
-                                        .text_color(theme.muted)
-                                        .child("24/7 background scheduler"),
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(if draft_cloud_on {
+                                            theme.info_ink
+                                        } else {
+                                            theme.soft
+                                        })
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.state.routine_draft_run_when_offline =
+                                                !this.state.routine_draft_run_when_offline;
+                                            cx.notify();
+                                        }))
+                                        .child(if draft_cloud_on {
+                                            "24/7 Cloud: On"
+                                        } else {
+                                            "24/7 Cloud: Off"
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -4702,7 +4832,7 @@ pub fn render_bot_right_panel(
                                             let reading = read_routine_sentence_offline(&raw);
                                             match reading {
                                                 RoutineReading::Ready { draft } => {
-                                                    create_routine_for_target(
+                                                    let created = create_routine_for_target(
                                                         &mut this.state,
                                                         &draft,
                                                         scope_for_add.clone(),
@@ -4710,6 +4840,12 @@ pub fn render_bot_right_panel(
                                                     this.routine_input
                                                         .update(cx, |i, cx| i.clear(cx));
                                                     this.persist_state();
+                                                    if created.run_when_offline {
+                                                        this.trigger_sync_single_cloud_routine(
+                                                            created.id,
+                                                            cx,
+                                                        );
+                                                    }
                                                     this.trigger_push_bots_sync(cx);
                                                 }
                                                 other => {
@@ -4743,6 +4879,153 @@ pub fn render_bot_right_panel(
                         .gap_2()
                         .children(routine_cards)
                         .into_any_element()
+                })
+                // Overnight & recent 24/7 Cloud routine run history
+                .child({
+                    let run_rows: Vec<AnyElement> = scoped_runs
+                        .into_iter()
+                        .take(8)
+                        .map(|run| {
+                            let ok = run.status.eq_ignore_ascii_case("succeeded");
+                            let dur = if run.duration_ms >= 1000 {
+                                format!("{:.1}s", run.duration_ms as f64 / 1000.0)
+                            } else {
+                                format!("{}ms", run.duration_ms.max(0))
+                            };
+                            let when_short: String = run.ran_at.chars().take(16).collect();
+                            div()
+                                .p_2p5()
+                                .rounded(px(10.0))
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.hairline_subtle)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink)
+                                                .child(run.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(if ok {
+                                                    theme.ok_bg
+                                                } else {
+                                                    theme.danger_bg
+                                                })
+                                                .text_size(px(9.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if ok {
+                                                    theme.ok_ink
+                                                } else {
+                                                    theme.danger_ink
+                                                })
+                                                .child(run.status.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(theme.muted)
+                                        .child(format!(
+                                            "{} · {} · {}",
+                                            when_short.replace('T', " "),
+                                            if run.trigger.is_empty() {
+                                                "scheduled"
+                                            } else {
+                                                run.trigger.as_str()
+                                            },
+                                            dur
+                                        )),
+                                )
+                                .when(!run.output_preview.trim().is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .line_height(px(14.5))
+                                            .text_color(theme.soft)
+                                            .child(run.output_preview.clone()),
+                                    )
+                                })
+                                .into_any_element()
+                        })
+                        .collect();
+
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .pt_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.soft)
+                                        .child("Overnight & Cloud History"),
+                                )
+                                .child(
+                                    div()
+                                        .id("bot-panel-refresh-cloud-routines")
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.surface_2)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .text_size(px(10.0))
+                                        .text_color(theme.soft)
+                                        .hover(|s| s.text_color(theme.ink))
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.trigger_refresh_cloud_routines(cx);
+                                        }))
+                                        .child(if state.syncing_cloud_routines {
+                                            "Syncing…"
+                                        } else {
+                                            "Refresh"
+                                        }),
+                                ),
+                        )
+                        .child(if run_rows.is_empty() {
+                            div()
+                                .p_2p5()
+                                .rounded(px(10.0))
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.hairline_subtle)
+                                .text_size(px(10.5))
+                                .text_color(theme.muted)
+                                .child("Overnight 24/7 Cloud runs will appear here when you reconnect.")
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .children(run_rows)
+                                .into_any_element()
+                        })
                 })
                 .into_any_element()
         }
@@ -5393,6 +5676,44 @@ pub fn render_vm_expanded_modal(
                                                     .text_color(theme.soft),
                                             )
                                             .child("Open Zed")
+                                    })
+                                    .child({
+                                        let cw_id_wa = cw_id.clone();
+                                        div()
+                                            .id("vm-modal-whatsapp-web")
+                                            .px_2()
+                                            .py(px(2.5))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(theme.canvas)
+                                            .border_1()
+                                            .border_color(theme.line)
+                                            .hover(|s| {
+                                                s.bg(theme.surface_3)
+                                                    .border_color(theme.line_strong)
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(theme.ink)
+                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                this.trigger_send_cloud_vm_input(
+                                                    cw_id_wa.clone(),
+                                                    CloudVmInputPayload::navigate(
+                                                        "https://web.whatsapp.com",
+                                                    ),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                svg()
+                                                    .path("icons/plugin-whatsapp.svg")
+                                                    .size(px(11.5))
+                                                    .text_color(rgb(0x25d366)),
+                                            )
+                                            .child("WhatsApp Web")
                                     })
                                     .child(quick_pill("vm-modal-refresh", "Refresh").on_click(
                                         cx.listener(move |this, _ev, _window, cx| {

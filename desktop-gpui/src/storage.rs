@@ -155,6 +155,8 @@ pub struct PluginSecretRecord {
     pub expires_at_epoch_secs: Option<i64>,
     #[serde(default)]
     pub account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_email: Option<String>,
     #[serde(default)]
     pub api_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,8 +199,59 @@ impl PluginSecretRecord {
     pub fn account_display(&self) -> Option<&str> {
         self.account_label
             .as_deref()
+            .or(self.account_email.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
+    }
+
+    pub fn account_summary(&self) -> Option<String> {
+        let label = self
+            .account_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let email = self
+            .account_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (label, email) {
+            (Some(l), Some(e)) if !l.eq_ignore_ascii_case(e) => Some(format!("{l} · {e}")),
+            (Some(l), _) => Some(l.to_string()),
+            (None, Some(e)) => Some(e.to_string()),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Normalizes a multi-account label suffix (`personal`, `eigna`, `studio`) for Vault keys.
+pub fn normalize_plugin_account_label(label: &str) -> String {
+    label
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
+
+/// Builds the canonical PQ Vault map key for a plugin credential:
+/// `slug` for default/single-account entries or `slug::label` for named multi-account entries.
+pub fn plugin_account_vault_key(slug: &str, account_label: Option<&str>) -> String {
+    let base = slug.trim().to_ascii_lowercase();
+    match account_label
+        .map(normalize_plugin_account_label)
+        .filter(|l| !l.is_empty() && l != "default")
+    {
+        Some(lbl) => format!("{base}::{lbl}"),
+        None => base,
     }
 }
 
@@ -373,7 +426,60 @@ impl SecretStore {
 
     pub fn plugin_secret(&self, slug: &str) -> Option<&PluginSecretRecord> {
         let key = slug.trim().to_ascii_lowercase();
-        self.plugin_secrets.get(&key)
+        self.plugin_secrets.get(&key).or_else(|| {
+            let prefix = format!("{key}::");
+            self.plugin_secrets
+                .iter()
+                .filter(|(k, _)| k.starts_with(&prefix))
+                .min_by(|(a, _), (b, _)| a.cmp(b))
+                .map(|(_, v)| v)
+        })
+    }
+
+    /// Returns all stored account records for `slug` (both primary `slug` and multi-account
+    /// `slug::<label>` keys) in deterministic key order.
+    pub fn plugin_accounts(&self, slug: &str) -> Vec<(String, &PluginSecretRecord)> {
+        let key = slug.trim().to_ascii_lowercase();
+        let prefix = format!("{key}::");
+        let mut out: Vec<(String, &PluginSecretRecord)> = self
+            .plugin_secrets
+            .iter()
+            .filter(|(k, v)| v.has_credentials() && (**k == key || k.starts_with(&prefix)))
+            .map(|(k, v)| (k.clone(), v))
+            .collect();
+        out.sort_by(|(a, _), (b, _)| a.cmp(b));
+        out
+    }
+
+    /// Resolves a specific connected account for `slug` by optional `account` selector (matching
+    /// label suffix, `account_label`, or `account_email` case-insensitively).
+    pub fn resolve_plugin_account(
+        &self,
+        slug: &str,
+        account: Option<&str>,
+    ) -> Option<(String, &PluginSecretRecord)> {
+        let accounts = self.plugin_accounts(slug);
+        if accounts.is_empty() {
+            return None;
+        }
+        let Some(query) = account.map(str::trim).filter(|s| !s.is_empty()) else {
+            return accounts.into_iter().next();
+        };
+        let norm_q = normalize_plugin_account_label(query);
+        let base = slug.trim().to_ascii_lowercase();
+        let exact_key = format!("{base}::{norm_q}");
+        accounts.into_iter().find(|(k, rec)| {
+            k.eq_ignore_ascii_case(&exact_key)
+                || k.eq_ignore_ascii_case(query)
+                || rec.account_label.as_deref().is_some_and(|l| {
+                    l.trim().eq_ignore_ascii_case(query)
+                        || normalize_plugin_account_label(l) == norm_q
+                })
+                || rec
+                    .account_email
+                    .as_deref()
+                    .is_some_and(|e| e.trim().eq_ignore_ascii_case(query))
+        })
     }
 
     pub fn set_plugin_secret(&mut self, slug: impl Into<String>, record: PluginSecretRecord) {
@@ -394,14 +500,31 @@ impl SecretStore {
         }
     }
 
+    pub fn set_plugin_account_secret(
+        &mut self,
+        slug: &str,
+        account_label: Option<&str>,
+        record: PluginSecretRecord,
+    ) -> String {
+        let key = plugin_account_vault_key(slug, account_label);
+        self.set_plugin_secret(key.clone(), record);
+        key
+    }
+
     pub fn remove_plugin_secret(&mut self, slug: &str) {
         let key = slug.trim().to_ascii_lowercase();
+        let prefix = format!("{key}::");
+        self.plugin_secrets
+            .retain(|k, _| *k != key && !k.starts_with(&prefix));
+    }
+
+    pub fn remove_plugin_account_key(&mut self, vault_key: &str) {
+        let key = vault_key.trim().to_ascii_lowercase();
         self.plugin_secrets.remove(&key);
     }
 
     pub fn has_plugin_credentials(&self, slug: &str) -> bool {
-        self.plugin_secret(slug)
-            .is_some_and(PluginSecretRecord::has_credentials)
+        !self.plugin_accounts(slug).is_empty()
     }
 
     pub fn user_vault_secrets(&self) -> &BTreeMap<String, String> {
@@ -1279,6 +1402,7 @@ mod tests {
                 refresh_token: Some("1//0g_real_refresh_token_abc".into()),
                 expires_at_epoch_secs: Some(1_900_000_000),
                 account_label: Some("alex@acme.example".into()),
+                account_email: Some("alex@acme.example".into()),
                 api_token: None,
                 scope: None,
                 auth_source: None,
@@ -1472,5 +1596,81 @@ mod tests {
         assert!(clear_bot_workspace_files_in(&fake_home, "../eigna-bots").is_err());
 
         let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    #[test]
+    fn pq_vault_stores_and_resolves_multiple_labeled_gmail_accounts_independently() {
+        let dir = unique_temp_dir("multi-account-gmail-vault");
+        let mut secrets = SecretStore::default();
+        let k1 = secrets.set_plugin_account_secret(
+            "gmail",
+            Some("personal"),
+            PluginSecretRecord {
+                access_token: Some("ya29.personal_secret_token".into()),
+                refresh_token: Some("1//personal_ref".into()),
+                account_label: Some("personal".into()),
+                account_email: Some("alex@gmail.example".into()),
+                auth_source: Some("eigna_oauth".into()),
+                ..Default::default()
+            },
+        );
+        let k2 = secrets.set_plugin_account_secret(
+            "gmail",
+            Some("eigna"),
+            PluginSecretRecord {
+                access_token: Some("ya29.eigna_secret_token".into()),
+                refresh_token: Some("1//eigna_ref".into()),
+                account_label: Some("eigna".into()),
+                account_email: Some("alex@acme.example".into()),
+                auth_source: Some("eigna_oauth".into()),
+                ..Default::default()
+            },
+        );
+        let k3 = secrets.set_plugin_account_secret(
+            "gmail",
+            Some("studio"),
+            PluginSecretRecord {
+                access_token: Some("ya29.studio_secret_token".into()),
+                refresh_token: Some("1//0x_ref".into()),
+                account_label: Some("studio".into()),
+                account_email: Some("studio@acme.example".into()),
+                auth_source: Some("eigna_oauth".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(k1, "gmail::personal");
+        assert_eq!(k2, "gmail::eigna");
+        assert_eq!(k3, "gmail::studio");
+
+        save_secrets_to_dir(&dir, &secrets).unwrap();
+        let loaded = load_secrets_from_dir(&dir);
+        assert!(loaded.has_plugin_credentials("gmail"));
+        assert_eq!(loaded.plugin_accounts("gmail").len(), 3);
+
+        let (rk, rec) = loaded
+            .resolve_plugin_account("gmail", Some("eigna"))
+            .unwrap();
+        assert_eq!(rk, "gmail::eigna");
+        assert_eq!(rec.access_token.as_deref(), Some("ya29.eigna_secret_token"));
+
+        let (_, by_email) = loaded
+            .resolve_plugin_account("gmail", Some("studio@acme.example"))
+            .unwrap();
+        assert_eq!(
+            by_email.access_token.as_deref(),
+            Some("ya29.studio_secret_token")
+        );
+
+        let mut removed = loaded.clone();
+        removed.remove_plugin_account_key(&k2);
+        assert_eq!(removed.plugin_accounts("gmail").len(), 2);
+        assert!(removed
+            .resolve_plugin_account("gmail", Some("eigna"))
+            .is_none());
+        assert!(removed
+            .resolve_plugin_account("gmail", Some("personal"))
+            .is_some());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

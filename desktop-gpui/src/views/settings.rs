@@ -23,14 +23,18 @@ use crate::views::{
     engines::render_harnesses_section,
     imports,
     plan_badge::{
-        render_metallic_badge_static, render_plan_badge, spec_for_material, MetallicMaterial,
-        PlanBadgeHoverState, PlanBadgeSize,
+        render_metallic_badge_static, render_plan_badge, render_trial_badge, spec_for_material,
+        MetallicMaterial, PlanBadgeHoverState, PlanBadgeSize,
     },
     plugins,
     shell::EignaBotsShell,
 };
 use crate::zk_data::{ZK_SELF_CUSTODY_SUMMARY, ZK_WALLET_PASSKEY_NOTE};
-use gpui::{div, prelude::*, px, svg, AnyElement, Context, FontWeight, Rgba, SharedString};
+use gpui::{div, prelude::*, px, rgba, svg, AnyElement, Context, FontWeight, Rgba, SharedString};
+
+pub const MOBILE_IOS_DOWNLOAD_URL: &str = "https://bots.eigna.ai#mobile-ios";
+pub const MOBILE_ANDROID_DOWNLOAD_URL: &str =
+    "https://github.com/EignaLabs/eigna-bots/releases/latest";
 
 #[cfg(target_os = "macos")]
 fn status_badge_colors(status: PermissionStatus, theme: &EignaBotsTheme) -> (Rgba, Rgba) {
@@ -1099,8 +1103,17 @@ pub fn render_settings_with_tab(
                         .flex()
                         .items_center()
                         .gap_1p5()
+                        .when_some(state.trial_badge_label(), |el, trial_lbl| {
+                            el.child(render_trial_badge(
+                                "settings-account-trial-badge",
+                                trial_lbl,
+                                PlanBadgeSize::Regular,
+                                theme,
+                            ))
+                        })
                         .when(
-                            active_cloud_plan_badge_label(state.cloud_quota.plan).is_some(),
+                            state.trial_badge_label().is_none()
+                                && active_cloud_plan_badge_label(state.cloud_quota.plan).is_some(),
                             |el| {
                                 el.child(render_plan_badge(
                                     "settings-account-plan-badge",
@@ -1986,29 +1999,131 @@ pub fn render_settings_with_tab(
                             .child(plan_badge_text)
                             .into_any_element()
                     } else {
+                        let trial_badge = state.trial_badge_label();
+                        let has_stripe = state.has_stripe_billing();
+                        let opening_portal = state.opening_billing_portal;
                         div()
                             .flex()
                             .items_center()
+                            .flex_wrap()
                             .gap_2()
-                            .child(render_plan_badge(
-                                "settings-cloud-plan-badge",
-                                quota.plan,
-                                PlanBadgeSize::Regular,
-                                shell,
-                                theme,
-                                cx,
-                            ))
-                            .when(quota.plan != CloudPlanTier::Unlimited, |row| {
+                            .when_some(trial_badge.clone(), |row, lbl| {
+                                row.child(render_trial_badge(
+                                    "settings-cloud-trial-badge",
+                                    lbl,
+                                    PlanBadgeSize::Regular,
+                                    theme,
+                                ))
+                            })
+                            .when(trial_badge.is_none(), |row| {
+                                row.child(render_plan_badge(
+                                    "settings-cloud-plan-badge",
+                                    quota.plan,
+                                    PlanBadgeSize::Regular,
+                                    shell,
+                                    theme,
+                                    cx,
+                                ))
+                                .when(quota.plan != CloudPlanTier::Unlimited, |r| {
+                                    r.child(
+                                        div()
+                                            .font_family(crate::theme::ui_mono_font_family())
+                                            .text_xs()
+                                            .text_color(theme.muted)
+                                            .child(quota.plan.price_label()),
+                                    )
+                                })
+                            })
+                            .when(has_stripe, |row| {
                                 row.child(
                                     div()
-                                        .font_family(crate::theme::ui_mono_font_family())
+                                        .id("settings-manage-billing-btn")
+                                        .px_3p5()
+                                        .py(px(5.5))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.sunk)
+                                        .border_1()
+                                        .border_color(theme.line_strong)
+                                        .hover(|s| s.bg(theme.raised))
                                         .text_xs()
-                                        .text_color(theme.muted)
-                                        .child(quota.plan.price_label()),
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            if !this.state.opening_billing_portal {
+                                                this.trigger_open_billing_portal(cx);
+                                            }
+                                        }))
+                                        .child(if opening_portal {
+                                            "Opening billing…"
+                                        } else {
+                                            "Manage billing"
+                                        }),
                                 )
                             })
                             .into_any_element()
                     }),
+            )
+            .when_some(
+                state
+                    .cloud_billing_status
+                    .as_ref()
+                    .filter(|s| s.is_trial)
+                    .cloned(),
+                |card, billing| {
+                    let expiry_copy = match billing.trial_end_date_short() {
+                        Some(date) => format!(
+                            "Zero-card trial active through {date}. Upgrade anytime to keep isolated Cloud VMs and 24/7 routines running."
+                        ),
+                        None => "Zero-card trial active. Upgrade anytime to keep isolated Cloud VMs and 24/7 routines running.".to_string(),
+                    };
+                    let (strip_bg, strip_border, strip_ink) = match theme.mode {
+                        ThemeMode::Dark => (rgba(0x38bdf814), rgba(0x7dd3fc38), theme.ink),
+                        ThemeMode::Light => (rgba(0x0284c710), rgba(0x0284c733), theme.ink),
+                    };
+                    card.child(
+                        div()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(strip_bg)
+                            .border_1()
+                            .border_color(strip_border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(220.0))
+                                    .text_xs()
+                                    .line_height(px(17.5))
+                                    .text_color(strip_ink)
+                                    .child(expiry_copy),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-trial-upgrade-link")
+                                    .px_3()
+                                    .py(px(5.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(theme.surface_2)
+                                    .border_1()
+                                    .border_color(theme.line_strong)
+                                    .hover(|s| s.bg(theme.surface_3))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.ink)
+                                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                                        this.state.open_cloud_subscribe_modal();
+                                        cx.notify();
+                                    }))
+                                    .child("Upgrade"),
+                            ),
+                    )
+                },
             )
             .child(
                 div()
@@ -2151,6 +2266,118 @@ pub fn render_settings_with_tab(
                         ),
                 )
             })
+    };
+
+    let mobile_apps_card = {
+        let store_btn = |id: &'static str,
+                         icon_path: &'static str,
+                         title: &'static str,
+                         subtitle: &'static str,
+                         url: &'static str| {
+            div()
+                .id(id)
+                .flex_1()
+                .min_w(px(230.0))
+                .px_4()
+                .py_3()
+                .rounded_xl()
+                .cursor_pointer()
+                .bg(theme.surface_2)
+                .border_1()
+                .border_color(theme.line_strong)
+                .hover(|s| s.bg(theme.surface_3).border_color(theme.accent))
+                .flex()
+                .items_center()
+                .gap_3()
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    let _ = open_target(url);
+                    this.state.status_banner = Some(format!("Opened {title} download page."));
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .size(px(36.0))
+                        .rounded(px(10.0))
+                        .bg(theme.canvas)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(svg().path(icon_path).size(px(19.0)).text_color(theme.ink)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.5))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme.soft)
+                                .child(subtitle),
+                        ),
+                )
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded_xl()
+            .bg(theme.surface_1)
+            .border_1()
+            .border_color(theme.line)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.ink)
+                            .child("Get Eigna Bots on Mobile"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(theme.soft)
+                            .child("Run your Bots, 24/7 Cloud Routines, voice mode, and PQ Vault on native iOS and Android."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(store_btn(
+                        "settings-download-ios-btn",
+                        "icons/apple-store.svg",
+                        "Download for iOS",
+                        "App Store & TestFlight · Native SwiftUI",
+                        MOBILE_IOS_DOWNLOAD_URL,
+                    ))
+                    .child(store_btn(
+                        "settings-download-android-btn",
+                        "icons/google-play.svg",
+                        "Download for Android",
+                        "Google Play & APK · Native Kotlin",
+                        MOBILE_ANDROID_DOWNLOAD_URL,
+                    )),
+            )
     };
 
     let updates_card = {
@@ -2375,6 +2602,7 @@ pub fn render_settings_with_tab(
                 .gap_4()
                 .child(account_and_eigna_card)
                 .child(cloud_credits_card)
+                .child(mobile_apps_card)
                 .child(privacy_card)
                 .child(appearance_card)
                 .child(updates_card)

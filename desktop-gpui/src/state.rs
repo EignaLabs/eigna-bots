@@ -1,8 +1,8 @@
 use crate::api::{
     canonical_bot_uri, resolve_eigna_gateway_url, ApprovalItem, BotGroup, BotHandoffEvent,
-    BrandThemePalette, ChatMessage, CoWorker, ComputerState, ConversationSummary, EignaAccount,
-    EignaBotsClient, HandoffKind, HandoffStatus, HealthStatus, ModelItem, PluginItem, ReplyQuote,
-    DEFAULT_EIGNA_MODEL_ID,
+    BrandThemePalette, ChatMessage, CloudBillingStatus, CoWorker, ComputerState,
+    ConversationSummary, EignaAccount, EignaBotsClient, HandoffKind, HandoffStatus, HealthStatus,
+    ModelItem, PluginItem, ReplyQuote, DEFAULT_EIGNA_MODEL_ID,
 };
 use crate::bot_spawner::{
     build_bot_to_bot_handoffs, build_queued_specialist_model_item, parse_ask_bot_directives,
@@ -893,6 +893,13 @@ pub struct AppState {
     // v0.16.1 Optional sidebar visibility toggle for non-deletable Orchestrator Bot & compact right Bot card
     pub hide_orchestrator_bot: bool,
     pub bot_panel_details_open: bool,
+    // v0.18.0 24/7 Cloud Routines sync & overnight history, Zero-Card Trial + Stripe Portal, MCP presets
+    pub routine_draft_run_when_offline: bool,
+    pub cloud_routine_runs: Vec<crate::routines::CloudBotRoutineRun>,
+    pub syncing_cloud_routines: bool,
+    pub cloud_billing_status: Option<CloudBillingStatus>,
+    pub opening_billing_portal: bool,
+    pub add_mcp_selected_preset_id: Option<String>,
 }
 
 impl AppState {
@@ -1203,6 +1210,12 @@ impl AppState {
             changelog_modal_open: false,
             hide_orchestrator_bot: false,
             bot_panel_details_open: false,
+            routine_draft_run_when_offline: true,
+            cloud_routine_runs: Vec::new(),
+            syncing_cloud_routines: false,
+            cloud_billing_status: None,
+            opening_billing_portal: false,
+            add_mcp_selected_preset_id: None,
         }
     }
 
@@ -3332,6 +3345,58 @@ impl AppState {
         Some(rtn.enabled)
     }
 
+    pub fn toggle_routine_run_when_offline(&mut self, routine_id: &str) -> Option<bool> {
+        let rtn = self.routines.iter_mut().find(|r| r.id == routine_id)?;
+        rtn.run_when_offline = !rtn.run_when_offline;
+        if !rtn.run_when_offline {
+            rtn.cloud_synced = false;
+        }
+        Some(rtn.run_when_offline)
+    }
+
+    pub fn runs_for_bot(&self, bot_id: &str) -> Vec<&crate::routines::CloudBotRoutineRun> {
+        self.cloud_routine_runs
+            .iter()
+            .filter(|run| {
+                run.group_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_none_or(str::is_empty)
+                    && run.bot_id == bot_id
+            })
+            .collect()
+    }
+
+    pub fn runs_for_group(&self, group_id: &str) -> Vec<&crate::routines::CloudBotRoutineRun> {
+        self.cloud_routine_runs
+            .iter()
+            .filter(|run| run.group_id.as_deref().map(str::trim) == Some(group_id))
+            .collect()
+    }
+
+    /// Applies an authoritative `GET /v1/billing/cloud/status` payload, syncing plan tier,
+    /// zero-card trial status, and Stripe Customer Portal eligibility.
+    pub fn apply_cloud_billing_status(&mut self, status: CloudBillingStatus) {
+        if let Some(tier) = status.effective_plan_tier() {
+            self.apply_synced_cloud_plan(tier);
+        }
+        self.cloud_billing_status = Some(status);
+    }
+
+    /// Returns the calm trial badge text (for example `"Pro Trial · 30d left"`) when active.
+    pub fn trial_badge_label(&self) -> Option<String> {
+        self.cloud_billing_status
+            .as_ref()
+            .and_then(CloudBillingStatus::trial_pill_label)
+    }
+
+    /// Returns `true` when the workspace has a linked Stripe billing profile for self-serve portal.
+    pub fn has_stripe_billing(&self) -> bool {
+        self.cloud_billing_status
+            .as_ref()
+            .is_some_and(|s| s.has_stripe_billing)
+    }
+
     pub fn toggle_helpful_message(&mut self, message_id: &str) -> bool {
         if self.helpful_message_ids.contains(message_id) {
             self.helpful_message_ids.remove(message_id);
@@ -4183,7 +4248,7 @@ impl AppState {
             .unwrap_or(crate::bot_voice::DEFAULT_BOT_VOICE_ID)
     }
 
-    /// Human-readable voice name for a Bot (`Aria`, `Atlas`, or cloned name like `Omar`).
+    /// Human-readable voice name for a Bot (`Aria`, `Atlas`, or cloned name like `Alex`).
     pub fn coworker_voice_display_name(&self, coworker_id: &str) -> String {
         let vid = self.coworker_voice_id(coworker_id);
         crate::bot_voice::voice_display_name(Some(vid), &self.available_voices)
@@ -9976,7 +10041,7 @@ mod tests {
                 Some("iVBORw0KGgo=".into()),
             )
             .expect("cloud bot identity update succeeds");
-        assert!(state.set_coworker_voice("cw-cloud-edit-1", Some("eigna-org-abc-omar-01".into())));
+        assert!(state.set_coworker_voice("cw-cloud-edit-1", Some("eigna-org-abc-alex-01".into())));
         assert!(state.set_coworker_inherit_host_skills("cw-cloud-edit-1", false));
 
         // Persists cleanly through PersistedAppState round-trip.
@@ -9991,7 +10056,7 @@ mod tests {
         assert_eq!(edited.runtime_mode, SandboxRuntimeMode::EignaCloud);
         assert_eq!(edited.outfit_id.as_deref(), Some("b07"));
         assert_eq!(edited.custom_avatar_b64.as_deref(), Some("iVBORw0KGgo="));
-        assert_eq!(edited.voice_id.as_deref(), Some("eigna-org-abc-omar-01"));
+        assert_eq!(edited.voice_id.as_deref(), Some("eigna-org-abc-alex-01"));
         assert!(!edited.inherit_host_skills);
 
         // Survives cross-device bot_sync merge cleanly into a peer device.
@@ -10006,7 +10071,7 @@ mod tests {
         assert_eq!(synced.runtime_mode, SandboxRuntimeMode::EignaCloud);
         assert_eq!(synced.outfit_id.as_deref(), Some("b07"));
         assert_eq!(synced.custom_avatar_b64.as_deref(), Some("iVBORw0KGgo="));
-        assert_eq!(synced.voice_id.as_deref(), Some("eigna-org-abc-omar-01"));
+        assert_eq!(synced.voice_id.as_deref(), Some("eigna-org-abc-alex-01"));
         assert!(!synced.inherit_host_skills);
 
         // Blocking modal check covers Edit Bot modal and defaults to false.

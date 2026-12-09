@@ -392,7 +392,7 @@ pub fn clone_owner_voice_with_transport(
 ) -> Result<BotVoiceProfile, String> {
     let clean_name = sanitize_single_line(name, MAX_VOICE_NAME_CHARS);
     if clean_name.is_empty() {
-        return Err("Enter a voice name before cloning (for example Omar).".into());
+        return Err("Enter a voice name before cloning (for example Alex).".into());
     }
     if audio_bytes.len() < MIN_CLONE_AUDIO_BYTES {
         return Err("Record or upload a voice clip of at least 3 seconds.".into());
@@ -1140,8 +1140,8 @@ mod tests {
                 description: "Calm baritone".into(),
             },
             BotVoiceProfile {
-                id: "eigna-org-a1b2c3d4e5f6-omar-99ab12".into(),
-                name: "Omar".into(),
+                id: "eigna-org-a1b2c3d4e5f6-alex-99ab12".into(),
+                name: "Alex".into(),
                 origin: "cloned".into(),
                 language: "Multilingual".into(),
                 description: "Custom organization voice".into(),
@@ -1154,10 +1154,10 @@ mod tests {
         assert_eq!(voice_display_name(None, &catalog), "Aria");
         assert_eq!(voice_display_name(Some("eigna-atlas"), &catalog), "Atlas");
         assert_eq!(
-            voice_display_name(Some("eigna-org-a1b2c3d4e5f6-omar-99ab12"), &catalog),
-            "Omar"
+            voice_display_name(Some("eigna-org-a1b2c3d4e5f6-alex-99ab12"), &catalog),
+            "Alex"
         );
-        assert_eq!(catalog[2].display_label(), "Omar (Cloned)");
+        assert_eq!(catalog[2].display_label(), "Alex (Cloned)");
         assert_eq!(catalog[0].display_label(), "Aria");
     }
 
@@ -1170,7 +1170,7 @@ mod tests {
             "voices": [
                 {"id": "eigna-aria", "name": "Aria", "origin": "builtin", "language": "Multilingual", "description": "Warm, articulate studio voice"},
                 {"id": "eigna-atlas", "name": "Atlas", "origin": "builtin", "language": "Multilingual", "description": "Calm, grounded studio baritone"},
-                {"id": "eigna-org-123456abcdef-omar-ab12cd", "name": "Omar", "origin": "cloned", "language": "Multilingual", "description": "Custom organization voice"}
+                {"id": "eigna-org-123456abcdef-alex-ab12cd", "name": "Alex", "origin": "cloned", "language": "Multilingual", "description": "Custom organization voice"}
             ]
         }"#;
         let mock = MockVoiceTransport::new(vec![CloudHttpResponse {
@@ -1182,7 +1182,7 @@ mod tests {
         assert_eq!(voices.len(), 3);
         assert_eq!(voices[0].id, "eigna-aria");
         assert_eq!(voices[1].id, "eigna-atlas");
-        assert_eq!(voices[2].name, "Omar");
+        assert_eq!(voices[2].name, "Alex");
         assert!(voices[2].is_cloned());
 
         let sent = &mock.captured.borrow()[0];
@@ -1193,8 +1193,8 @@ mod tests {
     #[test]
     fn clone_owner_voice_sends_strict_allowed_keys_and_parses_201() {
         let recorded = r#"{
-            "id": "eigna-org-123456abcdef-omar-7f8e9a",
-            "name": "Omar",
+            "id": "eigna-org-123456abcdef-alex-7f8e9a",
+            "name": "Alex",
             "origin": "cloned",
             "language": "English",
             "voice_engine": "eigna-voice-studio-v1"
@@ -1207,15 +1207,15 @@ mod tests {
         let cloned = clone_owner_voice_with_transport(
             "https://api.eigna.ai",
             &test_auth(),
-            "Omar",
+            "Alex",
             &sample,
             Some("Hello from Eigna Bots."),
             Some("English"),
             &mock,
         )
         .unwrap();
-        assert_eq!(cloned.id, "eigna-org-123456abcdef-omar-7f8e9a");
-        assert_eq!(cloned.name, "Omar");
+        assert_eq!(cloned.id, "eigna-org-123456abcdef-alex-7f8e9a");
+        assert_eq!(cloned.name, "Alex");
         assert!(cloned.is_cloned());
 
         let sent = &mock.captured.borrow()[0];
@@ -1230,7 +1230,7 @@ mod tests {
                 "unexpected clone key: {key}"
             );
         }
-        assert_eq!(obj["name"], "Omar");
+        assert_eq!(obj["name"], "Alex");
         assert_eq!(obj["ref_text"], "Hello from Eigna Bots.");
         assert_eq!(obj["language"], "English");
     }
@@ -1286,7 +1286,7 @@ mod tests {
             "text": "All systems are green and ready for launch.",
             "audio_b64": wav_b64,
             "mime_type": "audio/wav",
-            "voice_id": "eigna-org-123456abcdef-omar-7f8e9a",
+            "voice_id": "eigna-org-123456abcdef-alex-7f8e9a",
             "model": "kata-voice-duplex-v1"
         })
         .to_string();
@@ -1318,19 +1318,19 @@ mod tests {
         let req = build_duplex_voice_request(
             "Release Bot",
             Some("Keep answers crisp."),
-            Some("eigna-org-123456abcdef-omar-7f8e9a"),
+            Some("eigna-org-123456abcdef-alex-7f8e9a"),
             None,
             &history,
         )
         .unwrap();
         assert_eq!(req.messages.len(), MAX_DUPLEX_MESSAGES);
-        assert_eq!(req.voice_id, "eigna-org-123456abcdef-omar-7f8e9a");
+        assert_eq!(req.voice_id, "eigna-org-123456abcdef-alex-7f8e9a");
 
         let res =
             run_duplex_voice_turn_with_transport("https://api.eigna.ai", &test_auth(), &req, &mock)
                 .unwrap();
         assert_eq!(res.model, "kata-voice-duplex-v1");
-        assert_eq!(res.voice_id, "eigna-org-123456abcdef-omar-7f8e9a");
+        assert_eq!(res.voice_id, "eigna-org-123456abcdef-alex-7f8e9a");
         assert!(res.text.contains("All systems are green"));
 
         let sent = &mock.captured.borrow()[0];
@@ -1376,13 +1376,13 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&tmp);
-        let path = voice_preview_cache_path_in(&tmp, "eigna-org-abc-omar-01");
+        let path = voice_preview_cache_path_in(&tmp, "eigna-org-abc-alex-01");
         assert!(path.ends_with(
             Path::new("cache")
                 .join("voice-previews")
-                .join("eigna-org-abc-omar-01.wav")
+                .join("eigna-org-abc-alex-01.wav")
         ));
-        assert!(load_cached_voice_preview_in(&tmp, "eigna-org-abc-omar-01").is_none());
+        assert!(load_cached_voice_preview_in(&tmp, "eigna-org-abc-alex-01").is_none());
 
         // Reject invalid non-WAV payloads
         assert!(save_cached_voice_preview_in(&tmp, "eigna-aria", b"not-a-wav").is_err());
@@ -1391,8 +1391,8 @@ mod tests {
         let mut fake_wav = Vec::with_capacity(64);
         fake_wav.extend_from_slice(b"RIFF");
         fake_wav.extend_from_slice(&[0u8; 60]);
-        save_cached_voice_preview_in(&tmp, "eigna-org-abc-omar-01", &fake_wav).unwrap();
-        let loaded = load_cached_voice_preview_in(&tmp, "eigna-org-abc-omar-01").unwrap();
+        save_cached_voice_preview_in(&tmp, "eigna-org-abc-alex-01", &fake_wav).unwrap();
+        let loaded = load_cached_voice_preview_in(&tmp, "eigna-org-abc-alex-01").unwrap();
         assert_eq!(loaded, fake_wav);
         let _ = fs::remove_dir_all(&tmp);
 

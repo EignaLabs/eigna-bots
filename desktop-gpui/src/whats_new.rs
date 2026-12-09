@@ -4,7 +4,9 @@
 //! Patch hotfixes (`x.y.Z` where `Z > 0`) MUST NEVER trigger the modal and appear exclusively in
 //! the full Release Changelog viewer.
 
-use crate::theme::{WHATS_NEW_V0_16_0_HERO_PATH, WHATS_NEW_V0_17_0_HERO_PATH};
+use crate::theme::{
+    WHATS_NEW_V0_16_0_HERO_PATH, WHATS_NEW_V0_17_0_HERO_PATH, WHATS_NEW_V0_18_0_HERO_PATH,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeatureHighlight {
@@ -47,6 +49,29 @@ pub struct ReleaseChangelogEntry {
     pub title: &'static str,
     pub bullets: &'static [&'static str],
 }
+
+const V0_18_0_HIGHLIGHTS: &[FeatureHighlight] = &[
+    FeatureHighlight {
+        icon_path: "icons/plugin-google-workspace.svg",
+        title: "Google Workspace & Multi-Account Gmail",
+        detail: "Connect multiple labeled Gmail accounts, Calendar, Drive, and Sheets in one click with write actions held in Needs you.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/refresh-cw.svg",
+        title: "24/7 Cloud Routines & Overnight History",
+        detail: "Toggle 24/7 Cloud on any Bot or Group routine to run while offline and review overnight results on reconnect.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/plugin-whatsapp.svg",
+        title: "Messaging, Creative, 1Password & MCP Presets",
+        detail: "WhatsApp, Telegram, Signal, Zernio, X, Higgsfield, on-demand op:// secret resolution, and 1-click Streamable HTTP MCP presets.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/laptop.svg",
+        title: "Native iOS & Android Apps + Billing Portal",
+        detail: "Download native Eigna Bots mobile apps in Settings alongside zero-card Pro Trial status and self-serve Stripe billing.",
+    },
+];
 
 const V0_17_0_HIGHLIGHTS: &[FeatureHighlight] = &[
     FeatureHighlight {
@@ -91,6 +116,15 @@ const V0_16_0_HIGHLIGHTS: &[FeatureHighlight] = &[
 
 pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
     FeatureSpotlight {
+        version: "0.18.0",
+        eyebrow: "v0.18.0 · What's new",
+        headline: "Google Workspace, 24/7 Cloud Routines & Messaging Suite",
+        summary: "Connect multi-account Gmail, Calendar, Drive, Sheets, WhatsApp, Telegram, Signal, Zernio, X, Higgsfield, 1Password op:// secrets, and native mobile apps.",
+        hero_asset_path: WHATS_NEW_V0_18_0_HERO_PATH,
+        primary_cta_label: "Got it",
+        highlights: V0_18_0_HIGHLIGHTS,
+    },
+    FeatureSpotlight {
         version: "0.17.0",
         eyebrow: "v0.17.0 · What's new",
         headline: "Bot & Group Routines + 1-Click Browser Plugins",
@@ -111,6 +145,19 @@ pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
 ];
 
 pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
+    ReleaseChangelogEntry {
+        version: "0.18.0",
+        date: "2026-12-09",
+        kind: ReleaseKind::Feature,
+        title: "Google Workspace Multi-Account Plugins, 24/7 Cloud Routines, Messaging Suite & Native Mobile",
+        bullets: &[
+            "Added multi-account Gmail support with independent encrypted Vault credentials plus 1-click Google Calendar, Google Drive, Google Sheets, and unified Google Workspace bundle plugins.",
+            "Added 24/7 Cloud Routine sync with per-routine run-when-offline toggle, cloud badges, and overnight run history inside every Bot and Group Routines tab.",
+            "Added WhatsApp Business (plus persistent Cloud VM WhatsApp Web shortcut), Telegram, Signal, Zernio, X, and Higgsfield plugins with mandatory Needs you human approval on every outbound send, publish, or video generation action.",
+            "Added on-demand 1Password op://vault/item/field secret resolution with strict output redaction, metadata-only 1Password plugin tools, and 1-click Custom Streamable HTTP MCP quick-presets.",
+            "Added zero-card Pro Trial countdown pill, self-serve Manage billing Stripe Customer Portal button, and iOS and Android native mobile app download cards in Settings.",
+        ],
+    },
     ReleaseChangelogEntry {
         version: "0.17.1",
         date: "2026-12-08",
@@ -280,6 +327,13 @@ mod tests {
     #[test]
     fn should_show_feature_modal_enforces_login_semver_spotlight_and_seen_version_gates() {
         // Minor unseen while signed in with spotlight -> TRUE
+        assert!(should_show_feature_modal("0.18.0", None, true, true));
+        assert!(should_show_feature_modal(
+            "0.18.0",
+            Some("0.17.1"),
+            true,
+            true
+        ));
         assert!(should_show_feature_modal("0.17.0", None, true, true));
         assert!(should_show_feature_modal(
             "0.17.0",
@@ -296,15 +350,18 @@ mod tests {
         ));
         assert!(should_show_feature_modal(
             "1.0.0",
-            Some("0.17.0"),
+            Some("0.18.0"),
             true,
             true
         ));
 
         // Logged out (mandatory login gate) -> FALSE
+        assert!(!should_show_feature_modal("0.18.0", None, false, true));
         assert!(!should_show_feature_modal("0.17.0", None, false, true));
 
         // Patch release -> FALSE even when signed in and unseen
+        assert!(!is_feature_release("0.18.1"));
+        assert!(!should_show_feature_modal("0.18.1", None, true, true));
         assert!(!is_feature_release("0.17.1"));
         assert!(!should_show_feature_modal("0.17.1", None, true, true));
         assert!(!should_show_feature_modal(
@@ -322,41 +379,44 @@ mod tests {
             true
         ));
         assert!(!should_show_feature_modal("0.13.2", None, true, true));
-        assert_eq!(RELEASE_CHANGELOG[0].version, "0.17.1");
-        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[1].version, "0.17.0");
-        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[2].version, "0.16.1");
-        assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[0].version, "0.18.0");
+        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[1].version, "0.17.1");
+        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[2].version, "0.17.0");
+        assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[3].version, "0.16.1");
+        assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Fix);
 
         // Already seen -> FALSE
         assert!(!should_show_feature_modal(
-            "0.17.0",
-            Some("0.17.0"),
+            "0.18.0",
+            Some("0.18.0"),
             true,
             true
         ));
         assert!(!should_show_feature_modal(
-            "0.17.0",
-            Some("v0.17.0"),
+            "0.18.0",
+            Some("v0.18.0"),
             true,
             true
         ));
 
         // Missing spotlight definition -> FALSE
-        assert!(!should_show_feature_modal("0.18.0", None, true, false));
+        assert!(!should_show_feature_modal("0.19.0", None, true, false));
     }
 
     #[test]
-    fn active_spotlight_v0_17_0_hero_asset_is_embedded_and_copy_is_compliant() {
-        let spotlight = active_spotlight_for("0.17.0").expect("v0.17.0 spotlight must exist");
+    fn active_spotlight_v0_18_0_hero_asset_is_embedded_and_copy_is_compliant() {
+        let spotlight = active_spotlight_for("0.18.0").expect("v0.18.0 spotlight must exist");
         assert_eq!(
             spotlight.headline,
-            "Bot & Group Routines + 1-Click Browser Plugins"
+            "Google Workspace, 24/7 Cloud Routines & Messaging Suite"
         );
-        assert_eq!(spotlight.highlights.len(), 3);
+        assert_eq!(spotlight.highlights.len(), 4);
+        assert!(active_spotlight_for("0.17.0").is_some());
         assert!(active_spotlight_for("0.16.0").is_some());
-        assert!(active_spotlight_for("0.16.1").is_none());
+        assert!(active_spotlight_for("0.17.1").is_none());
 
         let assets = EmbeddedAssets;
         for sp in FEATURE_SPOTLIGHTS {

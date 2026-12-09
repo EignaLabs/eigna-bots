@@ -346,6 +346,9 @@ fn build_local_routine(
             gone: false,
         },
         enabled: true,
+        run_when_offline: state.routine_draft_run_when_offline,
+        cloud_synced: false,
+        target_vm_id: None,
         next_run_at: "Next scheduled slot".into(),
         last_run: None,
         last_run_epoch_secs: None,
@@ -585,9 +588,11 @@ pub fn render_routines(
             let title = rtn.title.clone().unwrap_or_else(|| rtn.instruction.clone());
             let rtn_id_run = rtn.id.clone();
             let rtn_id_toggle = rtn.id.clone();
+            let rtn_id_cloud = rtn.id.clone();
             let rtn_id_del = rtn.id.clone();
             let rtn_id_bot = rtn.id.clone();
             let enabled = rtn.enabled;
+            let cloud_247 = rtn.run_when_offline;
             let can_switch_bot = state.coworkers.len() > 1;
             let last_run_label = rtn
                 .last_run
@@ -632,6 +637,39 @@ pub fn render_routines(
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.ink)
                                         .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("routine-cloud-{}", rtn.id)))
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(if cloud_247 { theme.info_bg } else { theme.sunk })
+                                        .border_1()
+                                        .border_color(if cloud_247 {
+                                            theme.info_ink
+                                        } else {
+                                            theme.line
+                                        })
+                                        .text_color(if cloud_247 {
+                                            theme.info_ink
+                                        } else {
+                                            theme.muted
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            this.toggle_routine_cloud_sync(
+                                                rtn_id_cloud.clone(),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(if cloud_247 {
+                                            "24/7 Cloud"
+                                        } else {
+                                            "Local only"
+                                        }),
                                 )
                                 .child(
                                     div()

@@ -73,6 +73,85 @@ pub fn plugin_icon_for(slug_or_name: &str) -> Option<Arc<Image>> {
         .map(|(_, img)| Arc::clone(img))
 }
 
+/// Vector SVG icon specification for built-in plugins backed by embedded SVGs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PluginVectorIcon {
+    pub svg_path: &'static str,
+    pub bg_rgb: u32,
+    pub fg_rgb: u32,
+}
+
+/// Resolves an embedded vector SVG brand icon for plugins shipped as crisp SVGs.
+pub fn plugin_vector_icon_for(slug_or_name: &str) -> Option<PluginVectorIcon> {
+    let clean = slug_or_name
+        .trim()
+        .to_ascii_lowercase()
+        .replace(['_', ' '], "-");
+    match clean.as_str() {
+        "google-workspace" | "googleworkspace" | "workspace" | "plg-google-workspace" => {
+            Some(PluginVectorIcon {
+                svg_path: "icons/plugin-google-workspace.svg",
+                bg_rgb: 0x1a73e8,
+                fg_rgb: 0xffffff,
+            })
+        }
+        "google-calendar" | "googlecalendar" | "gcal" | "calendar" | "plg-google-calendar" => {
+            Some(PluginVectorIcon {
+                svg_path: "icons/plugin-google-calendar.svg",
+                bg_rgb: 0x1a73e8,
+                fg_rgb: 0xffffff,
+            })
+        }
+        "google-sheets" | "googlesheets" | "gsheets" | "sheets" | "plg-google-sheets" => {
+            Some(PluginVectorIcon {
+                svg_path: "icons/plugin-google-sheets.svg",
+                bg_rgb: 0x0f9d58,
+                fg_rgb: 0xffffff,
+            })
+        }
+        "whatsapp" | "whatsapp-business" | "whatsapp-business-mcp" | "plg-whatsapp" => {
+            Some(PluginVectorIcon {
+                svg_path: "icons/plugin-whatsapp.svg",
+                bg_rgb: 0x1ea952,
+                fg_rgb: 0xffffff,
+            })
+        }
+        "telegram" | "telegram-bot" | "plg-telegram" => Some(PluginVectorIcon {
+            svg_path: "icons/plugin-telegram.svg",
+            bg_rgb: 0x26a5e4,
+            fg_rgb: 0xffffff,
+        }),
+        "signal" | "signal-cli" | "plg-signal" => Some(PluginVectorIcon {
+            svg_path: "icons/plugin-signal.svg",
+            bg_rgb: 0x3a76f0,
+            fg_rgb: 0xffffff,
+        }),
+        "zernio" | "plg-zernio" => Some(PluginVectorIcon {
+            svg_path: "icons/plugin-zernio.svg",
+            bg_rgb: 0x5b5ce6,
+            fg_rgb: 0xffffff,
+        }),
+        "x" | "twitter" | "x-api" | "plg-x" => Some(PluginVectorIcon {
+            svg_path: "icons/plugin-x.svg",
+            bg_rgb: 0x121418,
+            fg_rgb: 0xffffff,
+        }),
+        "higgsfield" | "plg-higgsfield" => Some(PluginVectorIcon {
+            svg_path: "icons/plugin-higgsfield.svg",
+            bg_rgb: 0x7c3aed,
+            fg_rgb: 0xffffff,
+        }),
+        "onepassword" | "1password" | "1password-connect" | "op" | "plg-onepassword" => {
+            Some(PluginVectorIcon {
+                svg_path: "icons/plugin-onepassword.svg",
+                bg_rgb: 0x0572ec,
+                fg_rgb: 0xffffff,
+            })
+        }
+        _ => None,
+    }
+}
+
 /// Computes a 1-2 character uppercase fallback monogram for unknown custom plugins.
 pub fn plugin_fallback_monogram(name: &str) -> String {
     let words: Vec<&str> = name
@@ -133,5 +212,37 @@ mod tests {
         assert_eq!(plugin_fallback_monogram("Custom Webhook"), "CW");
         assert_eq!(plugin_fallback_monogram("Datadog"), "DA");
         assert_eq!(plugin_fallback_monogram(""), "PL");
+    }
+
+    #[test]
+    fn resolves_all_v0180_vector_plugin_icons_from_embedded_assets() {
+        use crate::theme::EmbeddedAssets;
+        use gpui::AssetSource;
+
+        let assets = EmbeddedAssets;
+        let slugs = [
+            "google-workspace",
+            "google-calendar",
+            "google-sheets",
+            "whatsapp",
+            "telegram",
+            "signal",
+            "zernio",
+            "x",
+            "higgsfield",
+            "onepassword",
+        ];
+        for slug in slugs {
+            let icon = plugin_vector_icon_for(slug)
+                .unwrap_or_else(|| panic!("expected vector icon for {slug}"));
+            let bytes = assets
+                .load(icon.svg_path)
+                .expect("asset source error")
+                .unwrap_or_else(|| panic!("missing embedded svg {}", icon.svg_path));
+            let svg = std::str::from_utf8(&bytes).unwrap();
+            assert!(svg.contains("<svg ") && svg.contains("</svg>"));
+        }
+        assert!(plugin_vector_icon_for("1Password").is_some());
+        assert!(plugin_vector_icon_for("WhatsApp Business").is_some());
     }
 }

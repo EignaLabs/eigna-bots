@@ -1,8 +1,13 @@
 /target
 **/target/
 node_modules
-.expo/
 **/dist/
+mobile-android/.gradle/
+mobile-android/build/
+mobile-android/app/build/
+mobile-android/local.properties
+mobile-ios/DerivedData/
+*.xcarchive
 .env
 .env.*
 .DS_Store

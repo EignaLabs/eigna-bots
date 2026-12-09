@@ -739,6 +739,53 @@ pub fn render_plan_badge(
     .into_any_element()
 }
 
+/// Renders a calm ice-blue zero-card Trial countdown pill (`Pro Trial · 30d left`).
+/// Designed to stay quiet and non-nagging across dark and light modes.
+pub fn render_trial_badge(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    size_preset: PlanBadgeSize,
+    theme: &EignaBotsTheme,
+) -> AnyElement {
+    let (px_h, py_v, font_px) = match size_preset {
+        PlanBadgeSize::Compact => (px(7.5), px(2.0), px(10.0)),
+        PlanBadgeSize::Regular => (px(9.5), px(2.5), px(11.0)),
+    };
+    let (bg_col, border_col, ink_col) = match theme.mode {
+        ThemeMode::Dark => (rgba(0x38bdf822), rgba(0x7dd3fc55), rgb(0xbfe8ff)),
+        ThemeMode::Light => (rgba(0x0284c718), rgba(0x0284c744), rgb(0x0369a1)),
+    };
+    div()
+        .id(id.into())
+        .flex_shrink_0()
+        .rounded_full()
+        .px(px_h)
+        .py(py_v)
+        .bg(bg_col)
+        .border_1()
+        .border_color(border_col)
+        .flex()
+        .items_center()
+        .gap(px(4.5))
+        .child(
+            div()
+                .size(px(5.5))
+                .rounded_full()
+                .bg(ink_col)
+                .flex_shrink_0(),
+        )
+        .child(
+            div()
+                .whitespace_nowrap()
+                .text_size(font_px)
+                .line_height(px(f32::from(font_px) + 3.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ink_col)
+                .child(label.into()),
+        )
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,304 @@
+package ai.eigna.bots.ui.screens
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import ai.eigna.bots.core.BotProfile
+import ai.eigna.bots.core.EignaUiState
+import ai.eigna.bots.ui.components.BotAvatarBadge
+import ai.eigna.bots.ui.components.StatusPill
+import ai.eigna.bots.ui.theme.LocalEignaColors
+
+@Composable
+fun ChatsScreen(
+    state: EignaUiState,
+    onSelectBot: (String) -> Unit,
+    onTogglePin: (String) -> Unit,
+    onToggleHideOrchestrator: (Boolean) -> Unit,
+    onSwitchOrg: (String) -> Unit,
+    onOpenForge: () -> Unit,
+) {
+    val colors = LocalEignaColors.current
+    var orgMenuExpanded by remember { mutableStateOf(false) }
+
+    val visibleBots = state.bots.filter { bot ->
+        !(state.hideOrchestratorBot && bot.isOrchestrator)
+    }
+    val pinned = visibleBots.filter { it.pinned }
+    val unpinned = visibleBots.filterNot { it.pinned }
+    val account = state.account
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(colors.canvas),
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 92.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { orgMenuExpanded = true }
+                                .padding(horizontal = 4.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Column {
+                                Text(
+                                    text = "Chats",
+                                    style = MaterialTheme.typography.headlineMedium,
+                                    color = colors.ink,
+                                )
+                                Text(
+                                    text = account?.orgName ?: "Eigna Workspace",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.muted,
+                                )
+                            }
+                            if ((account?.memberships?.size ?: 0) > 1) {
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = "Switch organization",
+                                    tint = colors.muted,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+
+                        DropdownMenu(
+                            expanded = orgMenuExpanded,
+                            onDismissRequest = { orgMenuExpanded = false },
+                            modifier = Modifier.background(colors.surface2),
+                        ) {
+                            account?.memberships.orEmpty().forEach { membership ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = membership.orgDisplayName.ifBlank { membership.orgSlug },
+                                            color = colors.ink,
+                                        )
+                                    },
+                                    onClick = {
+                                        orgMenuExpanded = false
+                                        onSwitchOrg(membership.orgSlug)
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (state.billingStatus.isTrial) {
+                            StatusPill(
+                                text = "Trial · ${state.billingStatus.trialDaysRemaining}d",
+                                background = colors.infoBg,
+                                foreground = colors.infoInk,
+                            )
+                        }
+                        IconButton(
+                            onClick = { onToggleHideOrchestrator(!state.hideOrchestratorBot) },
+                        ) {
+                            Icon(
+                                imageVector = if (state.hideOrchestratorBot) {
+                                    Icons.Rounded.VisibilityOff
+                                } else {
+                                    Icons.Rounded.Visibility
+                                },
+                                contentDescription = if (state.hideOrchestratorBot) {
+                                    "Show Orchestrator Bot"
+                                } else {
+                                    "Hide Orchestrator Bot"
+                                },
+                                tint = colors.muted,
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (pinned.isNotEmpty()) {
+                item {
+                    Text(
+                        text = "PINNED",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.muted,
+                        modifier = Modifier.padding(top = 6.dp, start = 2.dp),
+                    )
+                }
+                items(pinned, key = { "pin-${it.id}" }) { bot ->
+                    BotConversationRow(
+                        bot = bot,
+                        onClick = { onSelectBot(bot.id) },
+                        onTogglePin = { onTogglePin(bot.id) },
+                    )
+                }
+            }
+
+            item {
+                Text(
+                    text = "BOTS & GROUPS",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.muted,
+                    modifier = Modifier.padding(top = 8.dp, start = 2.dp),
+                )
+            }
+
+            items(unpinned, key = { it.id }) { bot ->
+                BotConversationRow(
+                    bot = bot,
+                    onClick = { onSelectBot(bot.id) },
+                    onTogglePin = { onTogglePin(bot.id) },
+                )
+            }
+        }
+
+        FloatingActionButton(
+            onClick = onOpenForge,
+            containerColor = colors.accent,
+            contentColor = colors.accentInk,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(18.dp),
+        ) {
+            Icon(imageVector = Icons.Rounded.Add, contentDescription = "Create Bot or Group")
+        }
+    }
+}
+
+@Composable
+private fun BotConversationRow(
+    bot: BotProfile,
+    onClick: () -> Unit,
+    onTogglePin: () -> Unit,
+) {
+    val colors = LocalEignaColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(colors.surface1)
+            .border(1.dp, colors.hairline, RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        BotAvatarBadge(
+            name = bot.name,
+            isGroup = bot.isGroup,
+            isOrchestrator = bot.isOrchestrator,
+            size = 44.dp,
+        )
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = bot.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (bot.isGroup) {
+                    StatusPill(
+                        text = "Group",
+                        background = colors.infoBg,
+                        foreground = colors.infoInk,
+                    )
+                }
+                if (bot.cloudEnabled) {
+                    val awake = bot.cloudPowerState == "awake"
+                    StatusPill(
+                        text = if (awake) "Cloud Awake" else "Cloud",
+                        background = if (awake) colors.okBg else colors.surface2,
+                        foreground = if (awake) colors.okInk else colors.muted,
+                    )
+                }
+            }
+            Text(
+                text = bot.lastPreview.ifBlank { bot.role },
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
+        Column(
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = bot.updatedAtLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.muted,
+            )
+            IconButton(
+                onClick = onTogglePin,
+                modifier = Modifier.size(28.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PushPin,
+                    contentDescription = if (bot.pinned) "Unpin" else "Pin",
+                    tint = if (bot.pinned) colors.accent else colors.muted.copy(alpha = 0.45f),
+                    modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+    }
+}

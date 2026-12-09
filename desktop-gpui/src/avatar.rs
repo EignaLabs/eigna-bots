@@ -12,46 +12,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const EIGNA_BOT_ART_MANIFEST_JSON: &str = include_str!("../../shared/eigna-bot-art.json");
 
 const EMBEDDED_WEBP: [(&str, &[u8]); 10] = [
-    (
-        "b01",
-        include_bytes!("../../mobile/assets/avatars/b01.webp"),
-    ),
-    (
-        "b02",
-        include_bytes!("../../mobile/assets/avatars/b02.webp"),
-    ),
-    (
-        "b03",
-        include_bytes!("../../mobile/assets/avatars/b03.webp"),
-    ),
-    (
-        "b04",
-        include_bytes!("../../mobile/assets/avatars/b04.webp"),
-    ),
-    (
-        "b05",
-        include_bytes!("../../mobile/assets/avatars/b05.webp"),
-    ),
-    (
-        "b06",
-        include_bytes!("../../mobile/assets/avatars/b06.webp"),
-    ),
-    (
-        "b07",
-        include_bytes!("../../mobile/assets/avatars/b07.webp"),
-    ),
-    (
-        "b08",
-        include_bytes!("../../mobile/assets/avatars/b08.webp"),
-    ),
-    (
-        "b09",
-        include_bytes!("../../mobile/assets/avatars/b09.webp"),
-    ),
-    (
-        "b10",
-        include_bytes!("../../mobile/assets/avatars/b10.webp"),
-    ),
+    ("b01", include_bytes!("../assets/avatars/b01.webp")),
+    ("b02", include_bytes!("../assets/avatars/b02.webp")),
+    ("b03", include_bytes!("../assets/avatars/b03.webp")),
+    ("b04", include_bytes!("../assets/avatars/b04.webp")),
+    ("b05", include_bytes!("../assets/avatars/b05.webp")),
+    ("b06", include_bytes!("../assets/avatars/b06.webp")),
+    ("b07", include_bytes!("../assets/avatars/b07.webp")),
+    ("b08", include_bytes!("../assets/avatars/b08.webp")),
+    ("b09", include_bytes!("../assets/avatars/b09.webp")),
+    ("b10", include_bytes!("../assets/avatars/b10.webp")),
 ];
 
 static EMBEDDED_IMAGES: OnceLock<Vec<(&'static str, Arc<Image>)>> = OnceLock::new();

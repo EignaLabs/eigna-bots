@@ -1,0 +1,242 @@
+package ai.eigna.bots.core
+
+/**
+ * Strict SemVer "What's New" Feature Spotlight Modal gate.
+ *
+ * Minor (`x.Y.0`) and Major (`X.0.0`) releases present the compact Feature Spotlight modal once
+ * after login (gated by `last_seen_feature_modal_version`, never behind the mandatory login gate).
+ * Patch hotfixes (`x.y.Z` where `Z > 0`) MUST NEVER show the modal and belong strictly in the
+ * full Release Changelog viewer.
+ */
+enum class ReleaseKind {
+    FEATURE,
+    FIX,
+}
+
+data class FeatureHighlight(
+    val id: String,
+    val title: String,
+    val detail: String,
+)
+
+data class FeatureSpotlight(
+    val version: String,
+    val eyebrow: String,
+    val headline: String,
+    val summary: String,
+    val primaryCtaLabel: String,
+    val highlights: List<FeatureHighlight>,
+)
+
+data class ReleaseChangelogEntry(
+    val version: String,
+    val date: String,
+    val kind: ReleaseKind,
+    val title: String,
+    val bullets: List<String>,
+)
+
+data class SemverTriple(
+    val major: Int,
+    val minor: Int,
+    val patch: Int,
+)
+
+object WhatsNewStore {
+    const val CURRENT_APP_VERSION: String = "0.18.0"
+    const val PREF_KEY_LAST_SEEN: String = "last_seen_feature_modal_version"
+
+    val FEATURE_SPOTLIGHTS: List<FeatureSpotlight> = listOf(
+        FeatureSpotlight(
+            version = "0.18.0",
+            eyebrow = "v0.18.0 · What's new",
+            headline = "Pure Native Android, 24/7 Cloud Routines & Messaging Suite",
+            summary = "Eigna Bots for Android is now 100% pure native Kotlin and Jetpack Compose with 24/7 Cloud Routines, 1-click OAuth Google Workspace, WhatsApp/Telegram/Signal plugins, 1Password references, and instant Free Trial billing.",
+            primaryCtaLabel = "Explore v0.18.0",
+            highlights = listOf(
+                FeatureHighlight(
+                    id = "native-kotlin-compose",
+                    title = "100% Native Kotlin & Jetpack Compose",
+                    detail = "Hardware-accelerated Material 3 obsidian and daylight surfaces, Android Keystore encrypted storage, and dynamic org brand accent theming.",
+                ),
+                FeatureHighlight(
+                    id = "cloud-routines-247",
+                    title = "24/7 Cloud Routines & Run History",
+                    detail = "Schedule autonomous Bot and Group routines directly on Eigna Cloud with 1-click cadence presets, Run now, and live run logs.",
+                ),
+                FeatureHighlight(
+                    id = "workspace-messaging-plugins",
+                    title = "Google Workspace, Messaging & MCP Presets",
+                    detail = "1-click Chrome Custom Tabs OAuth for Multi-Gmail, Calendar, Drive, Sheets, GitHub, Slack, Linear, Stripe, plus WhatsApp, Telegram, Signal, 1Password op:// refs, and Streamable HTTP MCP presets.",
+                ),
+                FeatureHighlight(
+                    id = "trial-billing-portal",
+                    title = "Free Trial & Stripe Billing Portal",
+                    detail = "Track active trial days remaining with zero card required and manage cloud billing in one tap.",
+                ),
+            ),
+        ),
+        FeatureSpotlight(
+            version = "0.17.0",
+            eyebrow = "v0.17.0 · What's new",
+            headline = "Bot & Group Routines + 1-Click Browser Plugins",
+            summary = "Schedule 24/7 autonomous routines directly inside every Bot or Group and connect Gmail, GitHub, Slack, Linear, and Stripe in one click.",
+            primaryCtaLabel = "Got it",
+            highlights = listOf(
+                FeatureHighlight(
+                    id = "bot-group-routines",
+                    title = "Per-Bot & Group Routines",
+                    detail = "Schedule 24/7 autonomous routines directly inside each Bot or Group panel (Routines tab), synced across Desktop and Mobile.",
+                ),
+                FeatureHighlight(
+                    id = "one-click-oauth-plugins",
+                    title = "1-Click Browser OAuth Plugins",
+                    detail = "Connect Gmail, GitHub, Slack, Linear, and Stripe directly in your browser with zero manual Client IDs or pasted tokens.",
+                ),
+                FeatureHighlight(
+                    id = "edel-markets-tail-imports",
+                    title = "Edel Markets MCP & Tail Imports",
+                    detail = "Dedicated Finance & Trading MCP branding plus tail-first large transcript importing.",
+                ),
+            ),
+        ),
+        FeatureSpotlight(
+            version = "0.16.0",
+            eyebrow = "v0.16.0 · What's new",
+            headline = "Duplex Bot Voice, Skills & Zed in Cloud VMs",
+            summary = "Every Bot can now speak in its own persistent voice, run slash commands, and open Zed live on Screen.",
+            primaryCtaLabel = "Got it",
+            highlights = listOf(
+                FeatureHighlight(
+                    id = "duplex-voice",
+                    title = "Duplex Bot Voice & Voice Cloning",
+                    detail = "Speak live with Aria, Atlas, or clone your own voice per Bot in Settings.",
+                ),
+                FeatureHighlight(
+                    id = "slash-commands",
+                    title = "Bot Skills, Commands & / Autocomplete",
+                    detail = "Trigger Bot and built-in slash commands right from the chat composer.",
+                ),
+                FeatureHighlight(
+                    id = "models-create-bot",
+                    title = "Models to Create Bot",
+                    detail = "Launch a pre-bound specialist Bot directly from any model card.",
+                ),
+                FeatureHighlight(
+                    id = "cloud-vm-zed",
+                    title = "Open Zed inside Cloud VMs",
+                    detail = "Launch open-source Zed right from the Cloud VM Screen toolbar.",
+                ),
+            ),
+        ),
+    )
+
+    val RELEASE_CHANGELOG: List<ReleaseChangelogEntry> = listOf(
+        ReleaseChangelogEntry(
+            version = "0.18.0",
+            date = "2026-12-09",
+            kind = ReleaseKind.FEATURE,
+            title = "Native Kotlin & Jetpack Compose App, 24/7 Cloud Routines, Workspace Plugins & Trial Billing",
+            bullets = listOf(
+                "Rebuilt Eigna Bots for Android in 100% pure native Kotlin 2 and Jetpack Compose Material 3 with Android Keystore AES256-GCM secret storage.",
+                "Added 24/7 Cloud Routines backed by /v1/bots/routines with live run history, instant Run now, and per-Bot/Group schedules.",
+                "Added unified Google Workspace 1-click OAuth (Multi-Gmail, Calendar, Drive, Sheets), Messaging Suite (WhatsApp, Telegram, Signal with Needs you alerts), Social & Creative plugins (Zernio, X, Higgsfield), 1Password op:// reference safety, and Streamable HTTP MCP presets.",
+                "Added Cloud Trial status visibility (No card required) and 1-tap Stripe Customer Portal management in Settings.",
+            ),
+        ),
+        ReleaseChangelogEntry(
+            version = "0.17.1",
+            date = "2026-12-08",
+            kind = ReleaseKind.FIX,
+            title = "Windows Native GUI Subsystem & Fullscreen Interactive VM Screen",
+            bullets = listOf(
+                "Configured the Windows desktop release binary with the native GUI subsystem so launching Eigna Bots never flashes a stray terminal window.",
+                "Added Fullscreen buttons across Cloud VM Screen toolbars with letterbox-aware click and touch accuracy.",
+                "Added fullscreen expand and exit toggle with aspect-fit touch mapping to Mobile Eigna Cloud Screen.",
+            ),
+        ),
+        ReleaseChangelogEntry(
+            version = "0.17.0",
+            date = "2026-12-08",
+            kind = ReleaseKind.FEATURE,
+            title = "Per-Bot & Group Routines + 1-Click Browser OAuth Plugins",
+            bullets = listOf(
+                "Moved Routines directly inside each Bot and each Group panel with natural-language scheduling, 1-click cadence presets, Run now, Pause/Resume, and encrypted cross-device sync.",
+                "Added 1-click browser OAuth connect for Gmail, GitHub, Slack, Linear, and Stripe via the Eigna OAuth broker with automatic token refresh.",
+                "Added dedicated Edel Markets MCP (Finance & Trading) branding and tail-first large transcript importing.",
+            ),
+        ),
+        ReleaseChangelogEntry(
+            version = "0.16.1",
+            date = "2026-12-08",
+            kind = ReleaseKind.FIX,
+            title = "Polish Patch: Edit Modal Focus, Compact Bot Panel, Tables & Harness Spawning",
+            bullets = listOf(
+                "Fixed Edit Bot modal input focus, Look carousel navigation across all 11 looks, and Hide/Show Orchestrator Bot controls.",
+                "Fixed Orchestrator Bot external harness spawning behind the Privacy Firewall.",
+                "Added native Markdown table rendering, snug user image bubbles, Eigna Labs marks on model cards, and instant local voice preview caching.",
+            ),
+        ),
+        ReleaseChangelogEntry(
+            version = "0.16.0",
+            date = "2026-12-08",
+            kind = ReleaseKind.FEATURE,
+            title = "Duplex Bot Voice, Skills, Models Create Bot & Open Zed",
+            bullets = listOf(
+                "Added full-duplex Bot Voice mode with Aria, Atlas, owner voice cloning, and per-Bot persistent voices synced across devices.",
+                "Added per-Bot skills and slash commands with / autocomplete.",
+                "Replaced Use with Create Bot on Models cards and added Open Zed to Cloud VM Screen toolbars.",
+                "Added the Minor/Major What's New feature spotlight modal and full Release Changelog viewer.",
+            ),
+        ),
+    )
+
+    fun normalizeVersionStr(version: String): String =
+        version.trim().removePrefix("v").removePrefix("V")
+
+    fun parseSemver(version: String): SemverTriple? {
+        val core = normalizeVersionStr(version).substringBefore('-').substringBefore('+')
+        val parts = core.split('.')
+        if (parts.size != 3) return null
+        val nums = parts.map { part ->
+            if (part.isNotEmpty() && part.all { it.isDigit() }) part.toIntOrNull() else null
+        }
+        val major = nums[0] ?: return null
+        val minor = nums[1] ?: return null
+        val patch = nums[2] ?: return null
+        return SemverTriple(major = major, minor = minor, patch = patch)
+    }
+
+    /**
+     * Returns true ONLY for Minor (`x.Y.0`) and Major (`X.0.0`) feature releases (`patch == 0`).
+     * Patch hotfixes (`x.y.Z` where `Z > 0`) ALWAYS return false.
+     */
+    fun isFeatureRelease(version: String): Boolean {
+        val parsed = parseSemver(version) ?: return false
+        return parsed.patch == 0
+    }
+
+    /**
+     * Pure gate deciding whether to show the compact What's New Spotlight modal.
+     * Never triggers when logged out, never triggers on patch releases, and never repeats once seen.
+     */
+    fun shouldShowFeatureModal(
+        currentVersion: String,
+        lastSeenVersion: String?,
+        isLoggedIn: Boolean,
+        hasSpotlight: Boolean = activeSpotlightFor(currentVersion) != null,
+    ): Boolean {
+        if (!isLoggedIn || !hasSpotlight || !isFeatureRelease(currentVersion)) {
+            return false
+        }
+        val currentNorm = normalizeVersionStr(currentVersion)
+        val seenNorm = lastSeenVersion?.takeIf { it.isNotBlank() }?.let(::normalizeVersionStr)
+        return seenNorm != currentNorm
+    }
+
+    fun activeSpotlightFor(version: String): FeatureSpotlight? {
+        if (!isFeatureRelease(version)) return null
+        val norm = normalizeVersionStr(version)
+        return FEATURE_SPOTLIGHTS.firstOrNull { it.version == norm }
+    }
+}

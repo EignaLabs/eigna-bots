@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <queries>
+        <intent>
+            <action android:name="android.support.customtabs.action.CustomTabsService" />
+        </intent>
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.EignaBots"
+        android:usesCleartextTraffic="true">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- Eigna Auth & Billing Return Deep Links: eigna://auth/callback, eigna://plugin-oauth/callback, eigna://billing/return -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="eigna" android:host="auth" android:pathPrefix="/callback" />
+                <data android:scheme="eigna" android:host="plugin-oauth" android:pathPrefix="/callback" />
+                <data android:scheme="eigna" android:host="oauth" android:pathPrefix="/callback" />
+                <data android:scheme="eigna" android:host="billing" android:pathPrefix="/return" />
+            </intent-filter>
+
+            <!-- Eigna Bots Deep Links: eigna-bots://auth/callback, eigna-bots://plugin-oauth/callback, eigna-bots://oauth/callback -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="eigna-bots" android:host="auth" android:pathPrefix="/callback" />
+                <data android:scheme="eigna-bots" android:host="plugin-oauth" android:pathPrefix="/callback" />
+                <data android:scheme="eigna-bots" android:host="oauth" android:pathPrefix="/callback" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

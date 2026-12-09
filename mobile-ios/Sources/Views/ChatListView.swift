@@ -1,0 +1,277 @@
+import SwiftUI
+
+public struct ChatListView: View {
+    @Bindable var store: AppStore
+    @Environment(\.eignaPalette) private var palette
+    @State private var path: [String] = []
+    @State private var searchText = ""
+
+    public init(store: AppStore) {
+        self.store = store
+    }
+
+    private var visibleBots: [BotProfile] {
+        store.bots.filter { bot in
+            if store.hideOrchestrator && bot.isOrchestrator { return false }
+            if searchText.trimmingCharacters(in: .whitespaces).isEmpty { return true }
+            let q = searchText.lowercased()
+            return bot.name.lowercased().contains(q) || bot.role.lowercased().contains(q)
+        }
+    }
+
+    private var pinnedBots: [BotProfile] {
+        visibleBots.filter(\.pinned)
+    }
+
+    private var otherBots: [BotProfile] {
+        visibleBots.filter { !$0.pinned }
+    }
+
+    public var body: some View {
+        NavigationStack(path: $path) {
+            ZStack(alignment: .bottomTrailing) {
+                palette.bg.swiftUIColor.ignoresSafeArea()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        // Search & Orchestrator toggle bar
+                        HStack(spacing: 10) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.subheadline)
+                                    .foregroundStyle(palette.muted.swiftUIColor)
+                                TextField("Search Bots & Groups", text: $searchText)
+                                    .font(.subheadline)
+                                    .foregroundStyle(palette.ink.swiftUIColor)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.border.swiftUIColor, lineWidth: 1))
+
+                            Button {
+                                withAnimation(.spring(response: 0.25)) {
+                                    store.hideOrchestrator.toggle()
+                                }
+                            } label: {
+                                Image(systemName: store.hideOrchestrator ? "eye.slash" : "circle.hexagongrid")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(store.hideOrchestrator ? palette.muted.swiftUIColor : palette.ink.swiftUIColor)
+                                    .frame(width: 40, height: 40)
+                                    .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 12))
+                                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.border.swiftUIColor, lineWidth: 1))
+                            }
+                            .accessibilityLabel(store.hideOrchestrator ? "Show Orchestrator Bot" : "Hide Orchestrator Bot")
+                        }
+
+                        if !pinnedBots.isEmpty {
+                            sectionHeader("Pinned Bots")
+                            VStack(spacing: 8) {
+                                ForEach(pinnedBots) { bot in
+                                    botRow(bot)
+                                }
+                            }
+                        }
+
+                        if !store.groups.isEmpty {
+                            sectionHeader("Groups")
+                            VStack(spacing: 8) {
+                                ForEach(store.groups) { group in
+                                    groupRow(group)
+                                }
+                            }
+                        }
+
+                        if !otherBots.isEmpty {
+                            sectionHeader("All Bots")
+                            VStack(spacing: 8) {
+                                ForEach(otherBots) { bot in
+                                    botRow(bot)
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 10)
+                    .padding(.bottom, 84)
+                }
+
+                // Floating New Bot Forge CTA
+                Button {
+                    store.showBotForgeSheet = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(palette.accentInk.swiftUIColor)
+                        .frame(width: 54, height: 54)
+                        .background(palette.accent.swiftUIColor, in: Circle())
+                        .shadow(color: .black.opacity(0.32), radius: 12, y: 6)
+                }
+                .padding(.trailing, 20)
+                .padding(.bottom, 18)
+                .accessibilityLabel("Create Bot")
+            }
+            .navigationTitle("Chats")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if let account = store.account {
+                        Menu {
+                            ForEach(account.memberships) { membership in
+                                Button {
+                                    Task { await store.switchOrg(to: membership) }
+                                } label: {
+                                    if membership.orgId == account.orgId {
+                                        Label(membership.orgDisplayName, systemImage: "checkmark")
+                                    } else {
+                                        Text(membership.orgDisplayName)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                EignaMarkView(height: 15, color: palette.ink.swiftUIColor)
+                                Text(account.orgName)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(palette.ink.swiftUIColor)
+                                Image(systemName: "chevron.down")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(palette.muted.swiftUIColor)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(palette.surface.swiftUIColor, in: Capsule())
+                            .overlay(Capsule().stroke(palette.border.swiftUIColor, lineWidth: 1))
+                        }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        store.showBotForgeSheet = true
+                    } label: {
+                        Image(systemName: "square.and.pencil")
+                            .foregroundStyle(palette.ink.swiftUIColor)
+                    }
+                }
+            }
+            .navigationDestination(for: String.self) { botId in
+                ChatDetailView(store: store, botId: botId)
+            }
+            .onAppear {
+                if let preselected = store.selectedBotId, path.isEmpty {
+                    path = [preselected]
+                }
+            }
+            .onChange(of: store.selectedBotId) { _, newId in
+                if let newId, path.last != newId {
+                    path = [newId]
+                }
+            }
+        }
+    }
+
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title)
+            .font(.caption.weight(.semibold))
+            .textCase(.uppercase)
+            .tracking(0.6)
+            .foregroundStyle(palette.muted.swiftUIColor)
+    }
+
+    private func botRow(_ bot: BotProfile) -> some View {
+        NavigationLink(value: bot.id) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(palette.elevated.swiftUIColor)
+                        .frame(width: 44, height: 44)
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.border.swiftUIColor, lineWidth: 1))
+                    Image(systemName: bot.avatarSymbol)
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(palette.ink.swiftUIColor)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(bot.name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(palette.ink.swiftUIColor)
+                            .lineLimit(1)
+                        if bot.runtimeMode == .cloud {
+                            StatusPill("Cloud VM", bg: palette.elevated.swiftUIColor, fg: palette.muted.swiftUIColor)
+                        }
+                    }
+                    Text(lastPreview(for: bot))
+                        .font(.caption)
+                        .foregroundStyle(palette.muted.swiftUIColor)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                VStack(alignment: .trailing, spacing: 5) {
+                    if bot.unreadCount > 0 {
+                        Text("\(bot.unreadCount)")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(palette.accentInk.swiftUIColor)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(palette.accent.swiftUIColor, in: Capsule())
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(palette.muted.swiftUIColor)
+                }
+            }
+            .padding(12)
+            .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border.swiftUIColor, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func groupRow(_ group: BotGroup) -> some View {
+        let primaryBotId = group.memberBotIds.first ?? store.bots.first?.id ?? "cw-general"
+        return NavigationLink(value: primaryBotId) {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12)
+                        .fill(palette.elevated.swiftUIColor)
+                        .frame(width: 44, height: 44)
+                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.border.swiftUIColor, lineWidth: 1))
+                    Image(systemName: "person.2.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(palette.ink.swiftUIColor)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(group.name)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.ink.swiftUIColor)
+                    Text("\(group.memberBotIds.count) Bots · Shared routines & thread")
+                        .font(.caption)
+                        .foregroundStyle(palette.muted.swiftUIColor)
+                }
+                Spacer()
+                if group.unreadCount > 0 {
+                    Text("\(group.unreadCount)")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(palette.accentInk.swiftUIColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(palette.accent.swiftUIColor, in: Capsule())
+                }
+            }
+            .padding(12)
+            .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border.swiftUIColor, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func lastPreview(for bot: BotProfile) -> String {
+        if let last = store.messagesByBot[bot.id]?.last {
+            return last.content.replacingOccurrences(of: "\n", with: " ")
+        }
+        return bot.role
+    }
+}

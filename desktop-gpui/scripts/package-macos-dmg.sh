@@ -28,7 +28,7 @@ mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources/characters/eigna
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/eigna-bots-desktop"
 chmod +x "$APP_DIR/Contents/MacOS/eigna-bots-desktop"
 cp "$ROOT_DIR/desktop-gpui/assets/icon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
-cp "$ROOT_DIR/mobile/assets/avatars/"*.webp "$APP_DIR/Contents/Resources/characters/eigna-bots/"
+cp "$ROOT_DIR/desktop-gpui/assets/avatars/"*.webp "$APP_DIR/Contents/Resources/characters/eigna-bots/"
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

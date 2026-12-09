@@ -1,7 +1,7 @@
 {
   "version": "graphite-figure-v1",
   "webBasePath": "/characters/eigna-bots",
-  "repoAssetDir": "mobile/assets/avatars",
+  "repoAssetDir": "desktop-gpui/assets/avatars",
   "defaultId": "b01",
   "outfits": [
     {

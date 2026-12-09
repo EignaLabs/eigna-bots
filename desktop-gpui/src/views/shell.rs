@@ -63,19 +63,21 @@ use crate::local_sessions::scan_local_sessions;
 use crate::permissions::open_target;
 #[cfg(target_os = "macos")]
 use crate::permissions::{prompt_accessibility_access, PermissionKind, PermissionStatus};
-use crate::plugin_oauth_client::{run_one_click_plugin_oauth_flow, PluginOAuthError};
+use crate::plugin_oauth_client::{run_one_click_plugin_oauth_flow_with_account, PluginOAuthError};
 use crate::plugin_runtime::{
     discover_custom_mcp_plugin, now_epoch_secs, run_gmail_oauth_pkce_flow,
     test_connected_plugin_with_gateway, verify_api_token_plugin, PluginApiEndpoints,
     PluginToolRuntimeSnapshot,
 };
 use crate::plugins::{
-    builtin_plugin_auth_kind, builtin_plugin_spec, oauth_provider_display, slugify_custom_mcp_name,
-    CustomMcpPlugin, PluginAuthKind,
+    builtin_plugin_auth_kind, builtin_plugin_spec, custom_mcp_preset_by_id, oauth_provider_display,
+    slugify_custom_mcp_name, supports_multi_account, CustomMcpPlugin, PluginAuthKind,
 };
 use crate::pq_vault::PqVaultIdentity;
 use crate::router::{route_turn, RouteRequest};
-use crate::routines::{current_local_wall_clock, is_routine_due, RoutineLastRun};
+use crate::routines::{
+    current_local_wall_clock, is_routine_due, merge_cloud_routines, RoutineLastRun,
+};
 use crate::state::{
     active_cloud_plan_badge_label, asset_skeleton_kind_for, cloud_subscribe_url,
     coworker_uses_cybersecurity_model, directives_require_bots_sync, initials_for_name,
@@ -104,7 +106,7 @@ use crate::views::{
     approvals, bot_panel, chat, coworkers,
     forge::{self, LookCarouselTarget},
     home, models, onboarding,
-    plan_badge::{render_plan_badge, PlanBadgeHoverState, PlanBadgeSize},
+    plan_badge::{render_plan_badge, render_trial_badge, PlanBadgeHoverState, PlanBadgeSize},
     plugins, routines, settings,
 };
 use crate::vm_runtime::{
@@ -227,6 +229,7 @@ pub struct EignaBotsShell {
     pub settings_markets_mcp_input: Entity<TextInput>,
     pub plugin_oauth_client_id_input: Entity<TextInput>,
     pub plugin_oauth_client_secret_input: Entity<TextInput>,
+    pub plugin_account_label_input: Entity<TextInput>,
     pub plugin_api_token_input: Entity<TextInput>,
     pub custom_mcp_name_input: Entity<TextInput>,
     pub custom_mcp_url_input: Entity<TextInput>,
@@ -575,10 +578,22 @@ impl EignaBotsShell {
                 .masked(true)
                 .compact(true)
         });
+        let plugin_account_label_input = cx.new(|cx| {
+            TextInput::new(
+                "plugin-account-label-input",
+                "personal, work, studio (optional)",
+                cx,
+            )
+            .compact(true)
+        });
         let plugin_api_token_input = cx.new(|cx| {
-            TextInput::new("plugin-api-token-input", "Paste API token", cx)
-                .masked(true)
-                .compact(true)
+            TextInput::new(
+                "plugin-api-token-input",
+                "Paste API token or op:// reference",
+                cx,
+            )
+            .masked(true)
+            .compact(true)
         });
         let custom_mcp_name_input = cx.new(|cx| {
             TextInput::new("custom-mcp-name-input", "e.g. Scaleway Ops MCP", cx).compact(true)
@@ -806,7 +821,7 @@ impl EignaBotsShell {
                 .min_height(30.0)
         });
         let voice_clone_name_input = cx.new(|cx| {
-            TextInput::new("settings-voice-clone-name", "Omar", cx)
+            TextInput::new("settings-voice-clone-name", "Alex", cx)
                 .compact(true)
                 .min_height(30.0)
         });
@@ -966,6 +981,7 @@ impl EignaBotsShell {
             settings_markets_mcp_input,
             plugin_oauth_client_id_input,
             plugin_oauth_client_secret_input,
+            plugin_account_label_input,
             plugin_api_token_input,
             custom_mcp_name_input,
             custom_mcp_url_input,
@@ -1031,6 +1047,8 @@ impl EignaBotsShell {
             shell.trigger_inspect_shared_vm(cx);
             shell.trigger_register_zk_public_key(cx);
             shell.trigger_sync_devices(false, cx);
+            shell.trigger_refresh_cloud_billing_status(cx);
+            shell.trigger_refresh_cloud_routines(cx);
             shell.start_live_bot_sync_loop(cx);
         }
 
@@ -1463,6 +1481,9 @@ impl EignaBotsShell {
                         gone: false,
                     },
                     enabled: true,
+                    run_when_offline: true,
+                    cloud_synced: true,
+                    target_vm_id: None,
                     next_run_at: "Every 30 minutes".into(),
                     last_run: Some(RoutineLastRun {
                         status: Some("succeeded".into()),
@@ -1489,6 +1510,9 @@ impl EignaBotsShell {
                         gone: false,
                     },
                     enabled: false,
+                    run_when_offline: false,
+                    cloud_synced: false,
+                    target_vm_id: None,
                     next_run_at: "Weekdays 09:00".into(),
                     last_run: None,
                     last_run_epoch_secs: None,
@@ -1518,16 +1542,16 @@ impl EignaBotsShell {
                 .set_user_vault_secret("GITHUB_TOKEN", "ghp_fixture_masked_87654321".into())
                 .ok();
             state.vault_sync_status = Some("Encrypted in PQ Vault · Synced to Cloud VMs".into());
-        } else if scenario == "theming-edel" {
+        } else if scenario == "theming-brand" {
             let edel = BrandThemePalette {
                 primary: "#041914".into(),
                 accent: "#a8fad1".into(),
                 bg: "#ffffff".into(),
             };
-            state.company = "Edel Finance".into();
+            state.company = "Helvetia Lab".into();
             if let Some(acc) = state.eigna_account.as_mut() {
-                acc.org_name = "Edel Finance".into();
-                acc.org_slug = "edel".into();
+                acc.org_name = "Helvetia Lab".into();
+                acc.org_slug = "helvetia".into();
             }
             state.org_brand_theme = Some(edel.clone());
             state.theming_draft = edel;
@@ -1537,13 +1561,96 @@ impl EignaBotsShell {
             state.right_panel_open = false;
             state.status_banner = None;
             fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
-        } else if scenario == "whats-new-modal" || scenario == "v0170-whats-new" {
+        } else if scenario == "whats-new-modal"
+            || scenario == "v0170-whats-new"
+            || scenario == "v0180-spotlight-modal"
+        {
             state.route = Route::Chat;
             state.right_panel_open = false;
             state.status_banner = None;
             state.last_seen_feature_modal_version = None;
             state.whats_new_modal_open = true;
             state.changelog_modal_open = false;
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+        } else if scenario == "v0180-plugins-workspace-comms-mcp" {
+            state.route = Route::Settings;
+            state.settings_tab = SettingsTab::Plugins;
+            state.right_panel_open = false;
+            state.status_banner = None;
+            fixture_secrets.set_plugin_account_secret(
+                "gmail",
+                Some("personal"),
+                PluginSecretRecord {
+                    access_token: Some("ya29.fixture_personal".into()),
+                    refresh_token: Some("1//fixture_personal".into()),
+                    account_label: Some("personal".into()),
+                    account_email: Some("alex@gmail.com".into()),
+                    auth_source: Some("eigna_oauth".into()),
+                    ..Default::default()
+                },
+            );
+            fixture_secrets.set_plugin_account_secret(
+                "gmail",
+                Some("eigna"),
+                PluginSecretRecord {
+                    access_token: Some("ya29.fixture_eigna".into()),
+                    refresh_token: Some("1//fixture_eigna".into()),
+                    account_label: Some("eigna".into()),
+                    account_email: Some("alex@acme.example".into()),
+                    auth_source: Some("eigna_oauth".into()),
+                    ..Default::default()
+                },
+            );
+            state.set_directory_plugin_enabled("gmail", true);
+            fixture_secrets.set_plugin_secret(
+                "google-workspace",
+                PluginSecretRecord {
+                    access_token: Some("ya29.fixture_ws".into()),
+                    refresh_token: Some("1//fixture_ws".into()),
+                    account_label: Some("eigna".into()),
+                    account_email: Some("alex@acme.example".into()),
+                    auth_source: Some("eigna_oauth".into()),
+                    ..Default::default()
+                },
+            );
+            state.set_directory_plugin_enabled("google-workspace", true);
+            fixture_secrets.set_plugin_secret(
+                "onepassword",
+                PluginSecretRecord {
+                    api_token: Some("local".into()),
+                    account_label: Some("1Password (3 vaults)".into()),
+                    auth_source: Some("manual_token".into()),
+                    ..Default::default()
+                },
+            );
+            state.set_directory_plugin_enabled("onepassword", true);
+            fixture_secrets.set_plugin_secret(
+                "whatsapp",
+                PluginSecretRecord {
+                    api_token: Some("op://Work/WhatsApp/business_token".into()),
+                    account_label: Some("Acme Support".into()),
+                    auth_source: Some("onepassword_ref".into()),
+                    ..Default::default()
+                },
+            );
+            state.set_directory_plugin_enabled("whatsapp", true);
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+        } else if scenario == "v0180-settings-mobile-trial-billing" {
+            state.route = Route::Settings;
+            state.settings_tab = SettingsTab::General;
+            state.right_panel_open = false;
+            state.status_banner = None;
+            state.apply_cloud_billing_status(crate::api::CloudBillingStatus {
+                org_id: "org-fixture".into(),
+                plan: "pro".into(),
+                display_name: "Pro Cloud".into(),
+                is_unlimited: false,
+                is_trial: true,
+                grant_source: Some("trial".into()),
+                trial_ends_at: Some("2027-01-08T00:00:00Z".into()),
+                trial_days_remaining: Some(30),
+                has_stripe_billing: true,
+            });
             fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
         } else if scenario == "v0170-bot-routines" {
             state.route = Route::Chat;
@@ -1575,6 +1682,9 @@ impl EignaBotsShell {
                         gone: false,
                     },
                     enabled: true,
+                    run_when_offline: true,
+                    cloud_synced: true,
+                    target_vm_id: None,
                     next_run_at: "Every 30 minutes".into(),
                     last_run: Some(RoutineLastRun {
                         status: Some("succeeded".into()),
@@ -1604,6 +1714,9 @@ impl EignaBotsShell {
                         gone: false,
                     },
                     enabled: false,
+                    run_when_offline: false,
+                    cloud_synced: false,
+                    target_vm_id: None,
                     next_run_at: "Weekdays 08:30".into(),
                     last_run: None,
                     last_run_epoch_secs: None,
@@ -1651,6 +1764,9 @@ impl EignaBotsShell {
                         gone: false,
                     },
                     enabled: true,
+                    run_when_offline: true,
+                    cloud_synced: true,
+                    target_vm_id: None,
                     next_run_at: "Weekdays 08:30".into(),
                     last_run: Some(RoutineLastRun {
                         status: Some("succeeded".into()),
@@ -1680,6 +1796,9 @@ impl EignaBotsShell {
                         gone: false,
                     },
                     enabled: true,
+                    run_when_offline: true,
+                    cloud_synced: true,
+                    target_vm_id: None,
                     next_run_at: "Top of every hour".into(),
                     last_run: None,
                     last_run_epoch_secs: None,
@@ -1735,14 +1854,14 @@ impl EignaBotsShell {
                     description: "Calm, grounded studio baritone".into(),
                 },
                 crate::bot_voice::BotVoiceProfile {
-                    id: "eigna-org-a1b2c3d4e5f6-omar-fx01".into(),
-                    name: "Omar".into(),
+                    id: "eigna-org-a1b2c3d4e5f6-alex-fx01".into(),
+                    name: "Alex".into(),
                     origin: "cloned".into(),
                     language: "Multilingual".into(),
                     description: "Custom organization voice".into(),
                 },
             ];
-            state.voice_clone_sample_name = Some("omar-voice-8s.wav".into());
+            state.voice_clone_sample_name = Some("alex-voice-8s.wav".into());
             state.voice_clone_sample_bytes = Some(vec![0x52u8; 256 * 1024]);
         } else if scenario == "chat-duplex-slash" {
             state.route = Route::Chat;
@@ -1750,7 +1869,7 @@ impl EignaBotsShell {
             state.active_group_id = None;
             state.right_panel_open = false;
             state.status_banner = None;
-            let omar_voice_id = "eigna-org-a1b2c3d4e5f6-omar-fx01".to_string();
+            let alex_voice_id = "eigna-org-a1b2c3d4e5f6-alex-fx01".to_string();
             state.available_voices = vec![
                 crate::bot_voice::BotVoiceProfile {
                     id: crate::bot_voice::BUILTIN_VOICE_ARIA.into(),
@@ -1767,14 +1886,14 @@ impl EignaBotsShell {
                     description: "Calm, grounded studio baritone".into(),
                 },
                 crate::bot_voice::BotVoiceProfile {
-                    id: omar_voice_id.clone(),
-                    name: "Omar".into(),
+                    id: alex_voice_id.clone(),
+                    name: "Alex".into(),
                     origin: "cloned".into(),
                     language: "Multilingual".into(),
                     description: "Custom organization voice".into(),
                 },
             ];
-            state.set_coworker_voice("cw-coding-fixture", Some(omar_voice_id));
+            state.set_coworker_voice("cw-coding-fixture", Some(alex_voice_id));
             state.duplex_voice_active = true;
             state.composer_draft = "/".into();
             if let Ok(dirs) =
@@ -1822,7 +1941,7 @@ impl EignaBotsShell {
                         content: "All unit suites are green, voice cloning is live in Settings, and the Cloud VM screen toolbar now opens Zed directly."
                             .into(),
                         timestamp: "17:10".into(),
-                        engine_label: Some("Duplex Voice · Omar".into()),
+                        engine_label: Some("Duplex Voice · Alex".into()),
                         routing_receipt: Some("kata-voice-duplex-v1".into()),
                         reasoning_content: None,
                         handoffs: Vec::new(),
@@ -2494,7 +2613,12 @@ impl EignaBotsShell {
                     .masked(true)
                     .compact(true)
             }),
-            plugin_api_token_input: make_input("fx-plg-tok", "Paste API token", cx),
+            plugin_account_label_input: make_input(
+                "fx-plg-acc-lbl",
+                "personal, work, studio (optional)",
+                cx,
+            ),
+            plugin_api_token_input: make_input("fx-plg-tok", "Paste API token or op://", cx),
             custom_mcp_name_input: make_input("fx-mcp-name", "Plugin name", cx),
             custom_mcp_url_input: make_input("fx-mcp-url", "https://mcp.example.com/mcp", cx),
             custom_mcp_token_input: make_input("fx-mcp-tok", "Bearer token", cx),
@@ -2555,11 +2679,11 @@ impl EignaBotsShell {
                     .min_height(30.0)
             }),
             voice_clone_name_input: cx.new(|cx| {
-                let mut input = TextInput::new("fx-voice-clone-name", "Omar", cx)
+                let mut input = TextInput::new("fx-voice-clone-name", "Alex", cx)
                     .compact(true)
                     .min_height(30.0);
                 if scenario == "settings-voices" {
-                    input = input.with_initial("Omar Studio");
+                    input = input.with_initial("Alex Studio");
                 }
                 input
             }),
@@ -4166,6 +4290,7 @@ impl EignaBotsShell {
             &self.settings_markets_mcp_input,
             &self.plugin_oauth_client_id_input,
             &self.plugin_oauth_client_secret_input,
+            &self.plugin_account_label_input,
             &self.plugin_api_token_input,
             &self.custom_mcp_name_input,
             &self.custom_mcp_url_input,
@@ -6482,7 +6607,7 @@ impl EignaBotsShell {
             .trim()
             .to_string();
         if name.is_empty() {
-            self.state.voices_error = Some("Enter a voice name (for example Omar).".into());
+            self.state.voices_error = Some("Enter a voice name (for example Alex).".into());
             cx.notify();
             return;
         }
@@ -10449,6 +10574,8 @@ impl EignaBotsShell {
         self.state.plugin_connect_error = None;
         self.state.plugin_connect_advanced_open = false;
 
+        self.plugin_account_label_input
+            .update(cx, |i, cx| i.clear(cx));
         if builtin_plugin_auth_kind(&slug) == PluginAuthKind::OAuth2Pkce {
             let existing_cid = self
                 .secrets
@@ -10524,12 +10651,31 @@ impl EignaBotsShell {
         ));
         cx.notify();
 
+        let account_label = if supports_multi_account(&slug) {
+            let raw = self
+                .plugin_account_label_input
+                .read(cx)
+                .text()
+                .trim()
+                .to_string();
+            (!raw.is_empty()).then_some(raw)
+        } else {
+            None
+        };
+        let account_label_bg = account_label.clone();
+
         let slug_bg = slug.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    run_one_click_plugin_oauth_flow(&gateway_base, &auth, &slug_bg, cancel)
+                    run_one_click_plugin_oauth_flow_with_account(
+                        &gateway_base,
+                        &auth,
+                        &slug_bg,
+                        account_label_bg.as_deref(),
+                        cancel,
+                    )
                 })
                 .await;
             this.update(cx, |shell, cx| {
@@ -10542,15 +10688,29 @@ impl EignaBotsShell {
                 match res {
                     Ok(record) => {
                         let label = record
-                            .account_display()
-                            .unwrap_or(&display_name)
-                            .to_string();
-                        shell.secrets.set_plugin_secret(&slug, record);
+                            .account_summary()
+                            .unwrap_or_else(|| display_name.clone());
+                        if supports_multi_account(&slug) {
+                            let store_lbl = account_label
+                                .clone()
+                                .or_else(|| record.account_label.clone())
+                                .or_else(|| record.account_email.clone());
+                            shell.secrets.set_plugin_account_secret(
+                                &slug,
+                                store_lbl.as_deref(),
+                                record,
+                            );
+                        } else {
+                            shell.secrets.set_plugin_secret(&slug, record);
+                        }
                         shell.persist_secrets();
                         shell.state.set_directory_plugin_enabled(&slug, true);
                         shell.state.plugin_connect_modal_slug = None;
                         shell.state.plugin_connect_error = None;
                         shell.state.plugin_connect_advanced_open = false;
+                        shell
+                            .plugin_account_label_input
+                            .update(cx, |i, cx| i.clear(cx));
                         shell.state.status_banner =
                             Some(format!("{display_name} connected as {label}."));
                         shell
@@ -10797,13 +10957,61 @@ impl EignaBotsShell {
         cx.notify();
     }
 
+    pub fn disconnect_plugin_account(
+        &mut self,
+        slug: String,
+        vault_key: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.secrets.remove_plugin_account_key(&vault_key);
+        self.persist_secrets();
+        if !self.secrets.has_plugin_credentials(&slug) {
+            self.state.set_directory_plugin_enabled(&slug, false);
+        }
+        let display = builtin_plugin_spec(&slug)
+            .map(|s| s.name.to_string())
+            .unwrap_or_else(|| slug.clone());
+        self.state.status_banner = Some(format!(
+            "Removed account `{vault_key}` from {display} in PQ Vault."
+        ));
+        self.persist_state();
+        cx.notify();
+    }
+
     pub fn open_add_mcp_modal(&mut self, cx: &mut Context<Self>) {
         self.state.add_mcp_modal_open = true;
         self.state.add_mcp_busy = false;
         self.state.add_mcp_error = None;
+        self.state.add_mcp_selected_preset_id = Some("custom-http-mcp".into());
         self.custom_mcp_name_input.update(cx, |i, cx| i.clear(cx));
         self.custom_mcp_url_input.update(cx, |i, cx| i.clear(cx));
         self.custom_mcp_token_input.update(cx, |i, cx| i.clear(cx));
+        cx.notify();
+    }
+
+    pub fn open_add_mcp_modal_with_preset(&mut self, preset_id: String, cx: &mut Context<Self>) {
+        self.state.add_mcp_modal_open = true;
+        self.state.add_mcp_busy = false;
+        self.state.add_mcp_error = None;
+        self.apply_custom_mcp_preset(preset_id, cx);
+    }
+
+    pub fn apply_custom_mcp_preset(&mut self, preset_id: String, cx: &mut Context<Self>) {
+        self.state.add_mcp_selected_preset_id = Some(preset_id.clone());
+        self.state.add_mcp_error = None;
+        if let Some(preset) = custom_mcp_preset_by_id(&preset_id) {
+            let name_val = preset.name.to_string();
+            let url_val = if preset.endpoint_url == "https://" {
+                String::new()
+            } else {
+                preset.endpoint_url.to_string()
+            };
+            self.custom_mcp_name_input
+                .update(cx, |i, cx| i.set_text(name_val, cx));
+            self.custom_mcp_url_input
+                .update(cx, |i, cx| i.set_text(url_val, cx));
+            self.custom_mcp_token_input.update(cx, |i, cx| i.clear(cx));
+        }
         cx.notify();
     }
 
@@ -11350,6 +11558,198 @@ impl EignaBotsShell {
         .detach();
     }
 
+    pub fn toggle_routine_cloud_sync(&mut self, routine_id: String, cx: &mut Context<Self>) {
+        let Some(now_cloud) = self.state.toggle_routine_run_when_offline(&routine_id) else {
+            return;
+        };
+        self.persist_state();
+        if now_cloud {
+            self.state.status_banner = Some("24/7 Cloud sync enabled for routine.".into());
+            self.trigger_sync_single_cloud_routine(routine_id, cx);
+        } else {
+            self.state.status_banner = Some("Switched routine to Local only.".into());
+            self.trigger_delete_cloud_routine(routine_id, cx);
+        }
+        self.trigger_push_bots_sync(cx);
+        cx.notify();
+    }
+
+    pub fn trigger_sync_single_cloud_routine(
+        &mut self,
+        routine_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rtn) = self
+            .state
+            .routines
+            .iter()
+            .find(|r| r.id == routine_id)
+            .cloned()
+        else {
+            return;
+        };
+        if !rtn.run_when_offline {
+            return;
+        }
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            return;
+        }
+        let gateway_base = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let bot_id = rtn.effective_bot_id().to_string();
+        let bot_name = self
+            .state
+            .coworker_by_id(&bot_id)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| bot_id.clone());
+        let payload = rtn.to_cloud_upsert(&bot_name, crate::api::DEFAULT_EIGNA_MODEL_ID);
+        let rid = routine_id.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::api::upsert_cloud_bot_routine(&gateway_base, &auth, &rid, &payload)
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Ok(cloud_rtn) = res {
+                    if let Some(slot) = shell.state.routines.iter_mut().find(|r| r.id == routine_id)
+                    {
+                        slot.cloud_synced = true;
+                        if let Some(next_at) = cloud_rtn.next_run_at {
+                            slot.next_run_at = next_at;
+                        }
+                    }
+                    shell.persist_state();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_delete_cloud_routine(&mut self, routine_id: String, cx: &mut Context<Self>) {
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            return;
+        }
+        let gateway_base = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        cx.spawn(async move |_this, cx| {
+            let _ = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::api::delete_cloud_bot_routine(&gateway_base, &auth, &routine_id)
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    pub fn trigger_refresh_cloud_routines(&mut self, cx: &mut Context<Self>) {
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            return;
+        }
+        let gateway_base = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        self.state.syncing_cloud_routines = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let routines = crate::api::list_cloud_bot_routines(&gateway_base, &auth)?;
+                    let runs = crate::api::list_cloud_bot_routine_runs(
+                        &gateway_base,
+                        &auth,
+                        None,
+                        Some(30),
+                    )
+                    .unwrap_or_default();
+                    Ok::<_, String>((routines, runs))
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.syncing_cloud_routines = false;
+                if let Ok((remote_routines, runs)) = res {
+                    merge_cloud_routines(
+                        &mut shell.state.routines,
+                        remote_routines,
+                        &shell.state.deleted_routine_ids,
+                    );
+                    shell.state.cloud_routine_runs = runs;
+                    shell.persist_state();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_refresh_cloud_billing_status(&mut self, cx: &mut Context<Self>) {
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            return;
+        }
+        let gateway_base = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::api::fetch_cloud_billing_status(&gateway_base, &auth) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if let Ok(status) = res {
+                    shell.state.apply_cloud_billing_status(status);
+                    shell.persist_state();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_open_billing_portal(&mut self, cx: &mut Context<Self>) {
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            self.state.status_banner =
+                Some("Sign in with your Eigna account to manage billing.".into());
+            cx.notify();
+            return;
+        }
+        let gateway_base = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        self.state.opening_billing_portal = true;
+        self.state.status_banner = Some("Opening Stripe billing portal…".into());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::api::create_cloud_billing_portal(
+                        &gateway_base,
+                        &auth,
+                        Some("https://bots.eigna.ai"),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.opening_billing_portal = false;
+                match res {
+                    Ok(resp) => {
+                        let _ = open_target(&resp.portal_url);
+                        shell.state.status_banner =
+                            Some("Opened Stripe Customer Billing Portal in your browser.".into());
+                    }
+                    Err(err) => {
+                        shell.state.status_banner = Some(format!("Billing portal error: {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn run_routine_now(&mut self, routine_id: String, cx: &mut Context<Self>) {
         let Some(rtn) = self
             .state
@@ -11398,6 +11798,39 @@ impl EignaBotsShell {
             if let Some(slot) = self.state.routines.iter_mut().find(|r| r.id == routine_id) {
                 slot.channel.id = conv_id;
             }
+        }
+        if rtn.run_when_offline && rtn.cloud_synced && self.cloud_gateway_auth().has_credentials() {
+            let gateway_base = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+            let auth = self.cloud_gateway_auth();
+            let rid = routine_id.clone();
+            cx.spawn(async move |this, cx| {
+                let res =
+                    cx.background_executor()
+                        .spawn(async move {
+                            crate::api::run_cloud_bot_routine(&gateway_base, &auth, &rid)
+                        })
+                        .await;
+                let _ = this.update(cx, |shell, cx| {
+                    if let Ok(run) = res {
+                        if let Some(slot) = shell
+                            .state
+                            .routines
+                            .iter_mut()
+                            .find(|r| r.id == run.routine_id)
+                        {
+                            slot.last_summary = Some(run.output_preview.clone());
+                            slot.last_run = Some(RoutineLastRun {
+                                status: Some(run.status.clone()),
+                                at: Some(run.ran_at.clone()),
+                            });
+                        }
+                        shell.state.cloud_routine_runs.insert(0, run);
+                        shell.persist_state();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
         self.state.route = Route::Chat;
         self.update_composer_placeholder(cx);
@@ -13083,8 +13516,10 @@ impl Render for EignaBotsShell {
                                                     .child({
                                                         let active_plan =
                                                             self.state.cloud_quota.plan;
-                                                        let show_plan_badge =
-                                                            active_cloud_plan_badge_label(
+                                                        let trial_label =
+                                                            self.state.trial_badge_label();
+                                                        let show_plan_badge = trial_label.is_some()
+                                                            || active_cloud_plan_badge_label(
                                                                 active_plan,
                                                             )
                                                             .is_some();
@@ -13115,16 +13550,29 @@ impl Render for EignaBotsShell {
                                                                     .when(
                                                                         has_sub && show_plan_badge,
                                                                         |row| {
-                                                                            row.child(
-                                                                                render_plan_badge(
-                                                                                    "sidebar-plan-badge",
-                                                                                    active_plan,
-                                                                                    PlanBadgeSize::Compact,
-                                                                                    self,
-                                                                                    &theme,
-                                                                                    cx,
-                                                                                ),
-                                                                            )
+                                                                            if let Some(ref t_lbl) =
+                                                                                trial_label
+                                                                            {
+                                                                                row.child(
+                                                                                    render_trial_badge(
+                                                                                        "sidebar-trial-badge",
+                                                                                        t_lbl.clone(),
+                                                                                        PlanBadgeSize::Compact,
+                                                                                        &theme,
+                                                                                    ),
+                                                                                )
+                                                                            } else {
+                                                                                row.child(
+                                                                                    render_plan_badge(
+                                                                                        "sidebar-plan-badge",
+                                                                                        active_plan,
+                                                                                        PlanBadgeSize::Compact,
+                                                                                        self,
+                                                                                        &theme,
+                                                                                        cx,
+                                                                                    ),
+                                                                                )
+                                                                            }
                                                                         },
                                                                     ),
                                                             )
@@ -13144,7 +13592,16 @@ impl Render for EignaBotsShell {
                                                                         div()
                                                                             .flex()
                                                                             .items_center()
-                                                                            .child(
+                                                                            .child(if let Some(ref t_lbl) =
+                                                                                trial_label
+                                                                            {
+                                                                                render_trial_badge(
+                                                                                    "sidebar-trial-badge",
+                                                                                    t_lbl.clone(),
+                                                                                    PlanBadgeSize::Compact,
+                                                                                    &theme,
+                                                                                )
+                                                                            } else {
                                                                                 render_plan_badge(
                                                                                     "sidebar-plan-badge",
                                                                                     active_plan,
@@ -13152,8 +13609,8 @@ impl Render for EignaBotsShell {
                                                                                     self,
                                                                                     &theme,
                                                                                     cx,
-                                                                                ),
-                                                                            ),
+                                                                                )
+                                                                            }),
                                                                     )
                                                                 },
                                                             )

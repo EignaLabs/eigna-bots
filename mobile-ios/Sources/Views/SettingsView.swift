@@ -1,0 +1,406 @@
+import SwiftUI
+
+public struct SettingsView: View {
+    @Bindable var store: AppStore
+    @Environment(\.eignaPalette) private var palette
+
+    @State private var newVaultKey = ""
+    @State private var newVaultValue = ""
+    @State private var showChangelogSheet = false
+
+    public init(store: AppStore) {
+        self.store = store
+    }
+
+    public var body: some View {
+        NavigationStack {
+            ZStack {
+                palette.bg.swiftUIColor.ignoresSafeArea()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 18) {
+                        // Profile & Org Switcher Card
+                        if let account = store.account {
+                            VStack(alignment: .leading, spacing: 12) {
+                                HStack(spacing: 12) {
+                                    ZStack {
+                                        Circle()
+                                            .fill(palette.elevated.swiftUIColor)
+                                            .frame(width: 48, height: 48)
+                                            .overlay(Circle().stroke(palette.border.swiftUIColor, lineWidth: 1))
+                                        Text(account.initials)
+                                            .font(.subheadline.weight(.bold))
+                                            .foregroundStyle(palette.ink.swiftUIColor)
+                                    }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(account.displayName)
+                                            .font(.headline)
+                                            .foregroundStyle(palette.ink.swiftUIColor)
+                                        Text(account.email)
+                                            .font(.caption)
+                                            .foregroundStyle(palette.muted.swiftUIColor)
+                                    }
+                                    Spacer()
+                                    StatusPill(account.role.capitalized, bg: palette.elevated.swiftUIColor, fg: palette.muted.swiftUIColor)
+                                }
+
+                                if account.memberships.count > 1 {
+                                    Divider().overlay(palette.border.swiftUIColor)
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text("Active organization")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(palette.muted.swiftUIColor)
+                                            .textCase(.uppercase)
+                                        HStack(spacing: 8) {
+                                            ForEach(account.memberships) { org in
+                                                let active = org.orgId == account.orgId
+                                                Button {
+                                                    Task { await store.switchOrg(to: org) }
+                                                } label: {
+                                                    Text(org.orgDisplayName)
+                                                        .font(.caption.weight(.semibold))
+                                                        .padding(.horizontal, 11)
+                                                        .padding(.vertical, 7)
+                                                        .background(active ? palette.accent.swiftUIColor : palette.elevated.swiftUIColor, in: Capsule())
+                                                        .foregroundStyle(active ? palette.accentInk.swiftUIColor : palette.ink.swiftUIColor)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            .padding(16)
+                            .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 16))
+                            .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.border.swiftUIColor, lineWidth: 1))
+                        }
+
+                        // Cloud Plan, Zero-Card Trial Banner & Stripe Customer Portal (B18)
+                        billingCard
+
+                        // Appearance & Dynamic Org Brand Theme
+                        appearanceCard
+
+                        // Zero-Knowledge Keychain Vault
+                        vaultCard
+
+                        // Release Notes & Sign Out
+                        VStack(spacing: 10) {
+                            Button {
+                                showChangelogSheet = true
+                            } label: {
+                                HStack {
+                                    Label("Release Changelog", systemImage: "doc.text.magnifyingglass")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(palette.ink.swiftUIColor)
+                                    Spacer()
+                                    Text("v\(WhatsNewStore.currentAppVersion)")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(palette.muted.swiftUIColor)
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(palette.muted.swiftUIColor)
+                                }
+                                .padding(14)
+                                .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 14))
+                                .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border.swiftUIColor, lineWidth: 1))
+                            }
+
+                            Button {
+                                store.showWhatsNewModal = true
+                            } label: {
+                                HStack {
+                                    Label("What's New in v0.18.0", systemImage: "sparkles")
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(palette.ink.swiftUIColor)
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(palette.muted.swiftUIColor)
+                                }
+                                .padding(14)
+                                .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 14))
+                                .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border.swiftUIColor, lineWidth: 1))
+                            }
+
+                            Button(role: .destructive) {
+                                Task { await store.signOut() }
+                            } label: {
+                                Text("Sign out")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 13)
+                                    .background(palette.dangerBg.swiftUIColor, in: RoundedRectangle(cornerRadius: 14))
+                                    .foregroundStyle(palette.dangerInk.swiftUIColor)
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle("Settings")
+            .navigationBarTitleDisplayMode(.large)
+            .sheet(isPresented: $showChangelogSheet) {
+                ChangelogSheetView()
+                    .environment(\.eignaPalette, palette)
+            }
+        }
+    }
+
+    private var billingCard: some View {
+        let billing = store.billingStatus
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Cloud Subscription")
+                        .font(.caption.weight(.semibold))
+                        .textCase(.uppercase)
+                        .tracking(0.6)
+                        .foregroundStyle(palette.muted.swiftUIColor)
+                    Text(billing?.displayName ?? "Eigna Cloud")
+                        .font(.headline)
+                        .foregroundStyle(palette.ink.swiftUIColor)
+                }
+                Spacer()
+                StatusPill(
+                    billing?.isUnlimited == true ? "Unlimited" : (billing?.plan.uppercased() ?? "FREE"),
+                    bg: palette.elevated.swiftUIColor,
+                    fg: palette.ink.swiftUIColor
+                )
+            }
+
+            // Prominent zero-card Trial countdown banner
+            if let trialBanner = billing?.trialBannerText {
+                HStack(spacing: 8) {
+                    Image(systemName: "clock.badge.checkmark.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.okInk.swiftUIColor)
+                    Text(trialBanner)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.okInk.swiftUIColor)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(palette.okBg.swiftUIColor, in: RoundedRectangle(cornerRadius: 12))
+            }
+
+            if let limits = billing?.limits {
+                HStack(spacing: 12) {
+                    quotaTile(label: "Cloud VMs", value: "\(limits.maxCloudVms)")
+                    quotaTile(label: "VM Hours / mo", value: "\(limits.monthlyVmHoursCap)h")
+                    quotaTile(label: "RPM Cap", value: "\(limits.rpmCap)")
+                }
+            }
+
+            Button {
+                Task { await store.openBillingPortal() }
+            } label: {
+                HStack {
+                    Image(systemName: "creditcard.fill")
+                        .font(.subheadline)
+                    Text("Manage billing")
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Image(systemName: "arrow.up.right")
+                        .font(.caption.weight(.bold))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .background(palette.accent.swiftUIColor, in: RoundedRectangle(cornerRadius: 12))
+                .foregroundStyle(palette.accentInk.swiftUIColor)
+            }
+        }
+        .padding(16)
+        .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.border.swiftUIColor, lineWidth: 1))
+    }
+
+    private func quotaTile(label: String, value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(value)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(palette.ink.swiftUIColor)
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(palette.muted.swiftUIColor)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var appearanceCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Appearance & Organization Theme")
+                .font(.caption.weight(.semibold))
+                .textCase(.uppercase)
+                .tracking(0.6)
+                .foregroundStyle(palette.muted.swiftUIColor)
+
+            Picker("Theme", selection: Binding(
+                get: { store.themePreference },
+                set: { store.setThemePreference($0) }
+            )) {
+                ForEach(ThemePreference.allCases) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(BrandPreset.all) { preset in
+                        let selected = store.orgBrandTheme == preset.palette
+                        Button {
+                            Task { await store.applyBrandPreset(preset) }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(RGBColor(hex: preset.palette?.accent ?? "#8E95A2")?.swiftUIColor ?? .gray)
+                                    .frame(width: 12, height: 12)
+                                Text(preset.name)
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(selected ? palette.accent.swiftUIColor : palette.elevated.swiftUIColor, in: Capsule())
+                            .foregroundStyle(selected ? palette.accentInk.swiftUIColor : palette.ink.swiftUIColor)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.border.swiftUIColor, lineWidth: 1))
+    }
+
+    private var vaultCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Zero-Knowledge Keychain Vault")
+                    .font(.caption.weight(.semibold))
+                    .textCase(.uppercase)
+                    .tracking(0.6)
+                    .foregroundStyle(palette.muted.swiftUIColor)
+                Spacer()
+                StatusPill("iOS Keychain", bg: palette.elevated.swiftUIColor, fg: palette.muted.swiftUIColor, icon: "lock.shield.fill")
+            }
+
+            if store.vaultSecrets.isEmpty {
+                Text("No local Vault secrets yet. Store environment tokens or op:// pointers sealed in iOS Keychain.")
+                    .font(.caption)
+                    .foregroundStyle(palette.muted.swiftUIColor)
+            } else {
+                ForEach(store.vaultSecrets) { entry in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(entry.key)
+                                .font(.system(.caption, design: .monospaced).weight(.semibold))
+                                .foregroundStyle(palette.ink.swiftUIColor)
+                            Text(entry.maskedPreview)
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(palette.muted.swiftUIColor)
+                        }
+                        Spacer()
+                        Button(role: .destructive) {
+                            store.deleteVaultSecret(key: entry.key)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.caption)
+                        }
+                    }
+                    .padding(9)
+                    .background(palette.bg.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField("KEY_NAME", text: $newVaultKey)
+                    .font(.system(.caption, design: .monospaced))
+                    .textInputAutocapitalization(.characters)
+                    .autocorrectionDisabled()
+                    .padding(9)
+                    .background(palette.bg.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border.swiftUIColor, lineWidth: 1))
+
+                SecureField("Secret or op://...", text: $newVaultValue)
+                    .font(.system(.caption, design: .monospaced))
+                    .padding(9)
+                    .background(palette.bg.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border.swiftUIColor, lineWidth: 1))
+
+                Button("Seal") {
+                    store.saveVaultSecret(key: newVaultKey, value: newVaultValue)
+                    newVaultKey = ""
+                    newVaultValue = ""
+                }
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(palette.accent.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                .foregroundStyle(palette.accentInk.swiftUIColor)
+            }
+        }
+        .padding(16)
+        .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.border.swiftUIColor, lineWidth: 1))
+    }
+}
+
+private struct ChangelogSheetView: View {
+    @Environment(\.eignaPalette) private var palette
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ZStack {
+                palette.bg.swiftUIColor.ignoresSafeArea()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        ForEach(WhatsNewStore.releaseChangelog) { entry in
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text("v\(entry.version)")
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(palette.ink.swiftUIColor)
+                                    StatusPill(
+                                        entry.kind == .feature ? "Feature" : "Fix",
+                                        bg: entry.kind == .feature ? palette.infoBg.swiftUIColor : palette.elevated.swiftUIColor,
+                                        fg: entry.kind == .feature ? palette.infoInk.swiftUIColor : palette.muted.swiftUIColor
+                                    )
+                                    Spacer()
+                                    Text(entry.date)
+                                        .font(.caption2)
+                                        .foregroundStyle(palette.muted.swiftUIColor)
+                                }
+                                Text(entry.title)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(palette.ink.swiftUIColor)
+                                ForEach(entry.bullets, id: \.self) { bullet in
+                                    HStack(alignment: .top, spacing: 6) {
+                                        Text("•")
+                                            .foregroundStyle(palette.muted.swiftUIColor)
+                                        Text(bullet)
+                                            .font(.caption)
+                                            .foregroundStyle(palette.muted.swiftUIColor)
+                                    }
+                                }
+                            }
+                            .padding(14)
+                            .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 14))
+                            .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border.swiftUIColor, lineWidth: 1))
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+            .navigationTitle("Release Changelog")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+}

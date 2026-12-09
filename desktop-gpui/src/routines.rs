@@ -103,6 +103,15 @@ pub struct RoutineSummary {
     pub channel: RoutineChannel,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// When true, syncs to Eigna's 24/7 Cloud Bot Routine scheduler (`/v1/bots/routines/*`)
+    /// so the routine keeps running while local devices are offline or asleep.
+    #[serde(default = "default_true")]
+    pub run_when_offline: bool,
+    /// True once synced with Eigna's 24/7 Cloud Bot Routine scheduler.
+    #[serde(default)]
+    pub cloud_synced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_vm_id: Option<String>,
     pub next_run_at: String,
     #[serde(default)]
     pub last_run: Option<RoutineLastRun>,
@@ -530,6 +539,302 @@ pub fn parse_create_routine_response(raw: &str) -> Result<RoutineSummary, serde_
     Ok(parsed.routine)
 }
 
+// ── 24/7 Cloud Bot Routines Gateway Contract (`/v1/bots/routines/*`, B19) ───────────────────
+
+/// Server-side scheduled Cloud Bot Routine returned by `GET /v1/bots/routines` and
+/// `PUT /v1/bots/routines/{routine_id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CloudBotRoutine {
+    pub id: String,
+    pub bot_id: String,
+    #[serde(default)]
+    pub bot_name: String,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    pub title: String,
+    pub instruction: String,
+    #[serde(default)]
+    pub cron: Option<String>,
+    #[serde(default)]
+    pub interval_minutes: Option<i32>,
+    #[serde(default)]
+    pub timezone: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub run_when_offline: bool,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub target_vm_id: Option<String>,
+    #[serde(default)]
+    pub last_run_at: Option<String>,
+    #[serde(default)]
+    pub last_run_status: Option<String>,
+    #[serde(default)]
+    pub last_output_preview: Option<String>,
+    #[serde(default)]
+    pub next_run_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// Recorded execution summary of a single 24/7 Cloud Bot Routine run returned by
+/// `POST /v1/bots/routines/{routine_id}/run` and `GET /v1/bots/routines/runs`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CloudBotRoutineRun {
+    pub run_id: String,
+    pub routine_id: String,
+    pub bot_id: String,
+    #[serde(default)]
+    pub bot_name: String,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub trigger: String,
+    pub status: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub output: String,
+    #[serde(default)]
+    pub output_preview: String,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub duration_ms: i64,
+    pub ran_at: String,
+}
+
+/// Request payload for `PUT /v1/bots/routines/{routine_id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpsertCloudBotRoutineRequest {
+    pub bot_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bot_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    pub title: String,
+    pub instruction: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval_minutes: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    pub enabled: bool,
+    pub run_when_offline: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_vm_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListCloudBotRoutinesResponse {
+    #[serde(default)]
+    pub object: String,
+    #[serde(default)]
+    pub data: Vec<CloudBotRoutine>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteCloudBotRoutineResponse {
+    pub deleted: bool,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListCloudBotRoutineRunsResponse {
+    #[serde(default)]
+    pub object: String,
+    #[serde(default)]
+    pub data: Vec<CloudBotRoutineRun>,
+}
+
+/// Resolves a valid IANA timezone identifier for the local machine (e.g. `Europe/Madrid`),
+/// falling back cleanly to `UTC` whenever unavailable so gateway IANA validation always succeeds.
+pub fn detect_local_iana_timezone() -> String {
+    if let Ok(tz) = std::env::var("TZ") {
+        let trimmed = tz.trim().trim_start_matches(':');
+        if trimmed.contains('/') && !trimmed.contains("..") && trimmed.len() <= 64 {
+            return trimmed.to_string();
+        }
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(link) = std::fs::read_link("/etc/localtime") {
+            let s = link.to_string_lossy();
+            if let Some((_, zone)) = s.rsplit_once("zoneinfo/") {
+                let clean = zone.trim_start_matches('/');
+                if !clean.is_empty() && clean.len() <= 64 {
+                    return clean.to_string();
+                }
+            }
+        }
+    }
+    "UTC".to_string()
+}
+
+/// Normalizes UI timezone placeholders (`""`, `"Local"`) to a real IANA timezone string.
+pub fn normalize_iana_timezone(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("local") {
+        detect_local_iana_timezone()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+impl RoutineSummary {
+    /// Builds a gateway `PUT /v1/bots/routines/{routine_id}` request body for 24/7 Cloud sync.
+    pub fn to_cloud_upsert(&self, bot_name: &str, model: &str) -> UpsertCloudBotRoutineRequest {
+        let cron = self.effective_cron();
+        let interval_minutes = if cron.is_some() {
+            None
+        } else {
+            self.interval_minutes
+                .map(|m| m.max(MIN_ROUTINE_INTERVAL_MINUTES) as i32)
+        };
+        let title_clean: String = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.instruction.trim())
+            .chars()
+            .take(160)
+            .collect();
+        let instr_clean: String = self.instruction.trim().chars().take(8000).collect();
+        let clean_model = if model.trim().is_empty() {
+            "eigna-base"
+        } else {
+            model.trim()
+        };
+        UpsertCloudBotRoutineRequest {
+            bot_id: self.effective_bot_id().to_string(),
+            bot_name: (!bot_name.trim().is_empty())
+                .then(|| bot_name.trim().chars().take(120).collect()),
+            group_id: self.group_id.clone().filter(|s| !s.trim().is_empty()),
+            title: if title_clean.is_empty() {
+                "Scheduled routine".into()
+            } else {
+                title_clean
+            },
+            instruction: if instr_clean.is_empty() {
+                "Check status and summarize updates.".into()
+            } else {
+                instr_clean
+            },
+            cron: cron.or_else(|| {
+                if interval_minutes.is_none() {
+                    Some("0 9 * * 1-5".to_string())
+                } else {
+                    None
+                }
+            }),
+            interval_minutes,
+            timezone: Some(normalize_iana_timezone(&self.timezone)),
+            enabled: self.enabled,
+            run_when_offline: self.run_when_offline,
+            model: Some(clean_model.to_string()),
+            target_vm_id: self.target_vm_id.clone().filter(|s| !s.trim().is_empty()),
+        }
+    }
+
+    /// Hydrates a local [`RoutineSummary`] from an authoritative server [`CloudBotRoutine`].
+    pub fn from_cloud(cloud: &CloudBotRoutine) -> Self {
+        let schedule = cloud
+            .cron
+            .as_deref()
+            .map(format_schedule_label)
+            .or_else(|| cloud.interval_minutes.map(|m| format!("Every {m}m")))
+            .unwrap_or_else(|| "Scheduled".into());
+        let is_group = cloud
+            .group_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let last_run = cloud.last_run_at.as_ref().map(|at| RoutineLastRun {
+            status: cloud.last_run_status.clone(),
+            at: Some(at.clone()),
+        });
+        Self {
+            id: cloud.id.clone(),
+            agent_id: cloud.bot_id.clone(),
+            bot_id: (!is_group).then(|| cloud.bot_id.clone()),
+            group_id: cloud.group_id.clone().filter(|s| !s.trim().is_empty()),
+            schedule,
+            cron: cloud.cron.clone(),
+            interval_minutes: cloud.interval_minutes.and_then(|m| u32::try_from(m).ok()),
+            timezone: if cloud.timezone.trim().is_empty() {
+                "UTC".into()
+            } else {
+                cloud.timezone.clone()
+            },
+            instruction: cloud.instruction.clone(),
+            title: Some(cloud.title.clone()),
+            channel: RoutineChannel {
+                id: format!("cloud-rtn-{}", cloud.id),
+                name: (!cloud.bot_name.trim().is_empty()).then(|| cloud.bot_name.clone()),
+                title: Some(cloud.title.clone()),
+                gone: false,
+            },
+            enabled: cloud.enabled,
+            run_when_offline: cloud.run_when_offline,
+            cloud_synced: true,
+            target_vm_id: cloud.target_vm_id.clone(),
+            next_run_at: cloud
+                .next_run_at
+                .clone()
+                .unwrap_or_else(|| "Next scheduled slot".into()),
+            last_run,
+            last_run_epoch_secs: None,
+            last_summary: cloud.last_output_preview.clone(),
+        }
+    }
+}
+
+/// Merges authoritative remote 24/7 Cloud routines into local `routines`, respecting tombstoned
+/// deletions and preserving local-only routines (`run_when_offline == false`).
+pub fn merge_cloud_routines(
+    local: &mut Vec<RoutineSummary>,
+    remote: Vec<CloudBotRoutine>,
+    deleted_ids: &[String],
+) -> usize {
+    let mut updated = 0usize;
+    for cloud in remote {
+        if deleted_ids.iter().any(|d| d == &cloud.id) {
+            continue;
+        }
+        let converted = RoutineSummary::from_cloud(&cloud);
+        if let Some(existing) = local.iter_mut().find(|r| r.id == cloud.id) {
+            existing.title = converted.title;
+            existing.instruction = converted.instruction;
+            existing.cron = converted.cron;
+            existing.interval_minutes = converted.interval_minutes;
+            existing.schedule = converted.schedule;
+            existing.timezone = converted.timezone;
+            existing.enabled = converted.enabled;
+            existing.run_when_offline = converted.run_when_offline;
+            existing.cloud_synced = true;
+            existing.target_vm_id = converted.target_vm_id;
+            existing.next_run_at = converted.next_run_at;
+            if converted.last_run.is_some() {
+                existing.last_run = converted.last_run;
+            }
+            if converted.last_summary.is_some() {
+                existing.last_summary = converted.last_summary;
+            }
+        } else {
+            local.push(converted);
+        }
+        updated += 1;
+    }
+    updated
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -657,6 +962,9 @@ mod tests {
                 gone: false,
             },
             enabled,
+            run_when_offline: true,
+            cloud_synced: false,
+            target_vm_id: None,
             next_run_at: "Next slot".into(),
             last_run: None,
             last_run_epoch_secs: None,

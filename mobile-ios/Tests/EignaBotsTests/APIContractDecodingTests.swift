@@ -1,0 +1,286 @@
+import Foundation
+import XCTest
+@testable import EignaBots
+
+private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handler else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
+final class APIContractDecodingTests: XCTestCase {
+    private func makeMockClient(
+        handler: @escaping (URLRequest) throws -> (HTTPURLResponse, Data)
+    ) -> EignaAPIClient {
+        MockURLProtocol.handler = handler
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [MockURLProtocol.self]
+        return EignaAPIClient(baseURL: "https://api.eigna.ai", session: URLSession(configuration: config))
+    }
+
+    func testBillingTrialStatusAndStripePortalContracts() async throws {
+        let statusJSON = """
+        {
+          "org_id": "org_123",
+          "plan": "pro",
+          "display_name": "Pro Cloud",
+          "is_unlimited": false,
+          "is_trial": true,
+          "grant_source": "trial",
+          "trial_ends_at": "2026-12-23T00:00:00Z",
+          "trial_days_remaining": 14,
+          "has_stripe_billing": true,
+          "limits": {
+            "max_cloud_vms": 4,
+            "monthly_vm_hours_cap": 200,
+            "sustained_concurrency": 6,
+            "burst_concurrency": 12,
+            "rpm_cap": 180,
+            "monthly_training_gpu_hours_cap": 10,
+            "price_eur_cents": 4900,
+            "excl_vat": true,
+            "allow_included_dedicated_48gb": false
+          }
+        }
+        """
+        let portalJSON = #"{"portal_url":"https://billing.stripe.com/p/session/test_123"}"#
+
+        let client = makeMockClient { req in
+            XCTAssertEqual(req.value(forHTTPHeaderField: "X-Eigna-Protocol"), "eigna/1")
+            XCTAssertEqual(req.value(forHTTPHeaderField: "X-Eigna-Origin"), "eigna-bots-ios")
+            let url = req.url!
+            if url.path == "/v1/billing/cloud/status" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(statusJSON.utf8))
+            }
+            if url.path == "/v1/billing/cloud/portal" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(portalJSON.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let auth = EignaAuthCredentials(sessionCookie: "__Host-eigna=tok_abc")
+        let status = try await client.fetchCloudBillingStatus(auth: auth)
+        XCTAssertTrue(status.isTrial)
+        XCTAssertEqual(status.trialDaysRemaining, 14)
+        XCTAssertTrue(status.hasStripeBilling)
+        XCTAssertEqual(status.trialBannerText, "Trial · 14d left · No card required")
+
+        let portal = try await client.createBillingPortalSession(auth: auth)
+        XCTAssertEqual(portal.portalUrl, "https://billing.stripe.com/p/session/test_123")
+    }
+
+    func testRoutines247ListAndRunContracts() async throws {
+        let listJSON = """
+        {
+          "object": "list",
+          "data": [
+            {
+              "id": "rt-morning",
+              "bot_id": "bot-ops",
+              "bot_name": "Operations Bot",
+              "group_id": null,
+              "title": "Morning Brief",
+              "instruction": "Summarize inbox and calendar",
+              "cron": "30 8 * * 1-5",
+              "interval_minutes": null,
+              "timezone": "Europe/Madrid",
+              "enabled": true,
+              "run_when_offline": true,
+              "model": "eigna-base",
+              "target_vm_id": "vm-01",
+              "last_run_at": "2026-12-09T07:30:00Z",
+              "last_run_status": "succeeded",
+              "last_output_preview": "All clear",
+              "next_run_at": "2026-12-10T07:30:00Z",
+              "updated_at": "2026-12-09T07:30:01Z"
+            }
+          ]
+        }
+        """
+        let runJSON = """
+        {
+          "run_id": "run-01",
+          "routine_id": "rt-morning",
+          "bot_id": "bot-ops",
+          "bot_name": "Operations Bot",
+          "group_id": null,
+          "title": "Morning Brief",
+          "trigger": "manual",
+          "status": "succeeded",
+          "model": "eigna-base",
+          "output": "Inbox triaged.",
+          "output_preview": "Inbox triaged.",
+          "error_code": null,
+          "duration_ms": 940,
+          "ran_at": "2026-12-09T08:00:00Z"
+        }
+        """
+
+        let client = makeMockClient { req in
+            let url = req.url!
+            if url.path == "/v1/bots/routines" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(listJSON.utf8))
+            }
+            if url.path == "/v1/bots/routines/rt-morning/run" {
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(runJSON.utf8))
+            }
+            return (HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+
+        let auth = EignaAuthCredentials(sessionCookie: "__Host-eigna=tok_abc")
+        let list = try await client.listRoutines(auth: auth)
+        XCTAssertEqual(list.count, 1)
+        XCTAssertTrue(list[0].runWhenOffline)
+        XCTAssertEqual(list[0].cadenceLabel, "Weekdays 8:30")
+
+        let run = try await client.runRoutineNow(auth: auth, routineId: "rt-morning")
+        XCTAssertEqual(run.status, "succeeded")
+        XCTAssertEqual(run.durationMs, 940)
+    }
+
+    func testPluginOAuthCallbackAndExchangeContracts() async throws {
+        let cb1 = URL(string: "eigna-bots://oauth/callback?handoff_code=hc_999&provider=google-workspace&account=Work")!
+        XCTAssertEqual(
+            EignaAPIClient.parsePluginOAuthCallbackURL(cb1),
+            .handoff(handoffCode: "hc_999", provider: "google-workspace", account: "Work")
+        )
+        let cb2 = URL(string: "eigna://plugin-oauth/callback?error=access_denied&provider=gmail")!
+        XCTAssertEqual(
+            EignaAPIClient.parsePluginOAuthCallbackURL(cb2),
+            .error(error: "access_denied", provider: "gmail")
+        )
+
+        let exchangeJSON = """
+        {
+          "provider": "google-workspace",
+          "access_token": "ya29.mock",
+          "refresh_token": "1//mock",
+          "expires_in_secs": 3600,
+          "scope": "gmail.readonly calendar.readonly",
+          "account_label": "Work",
+          "account_email": "alex@acme.example"
+        }
+        """
+        let client = makeMockClient { req in
+            XCTAssertEqual(req.url?.path, "/v1/plugins/oauth/google-workspace/exchange")
+            return (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(exchangeJSON.utf8))
+        }
+        let exchanged = try await client.exchangePluginOAuthHandoff(
+            auth: EignaAuthCredentials(sessionCookie: "__Host-eigna=tok"),
+            provider: "google-workspace",
+            handoffCode: "hc_999"
+        )
+        XCTAssertEqual(exchanged.accountLabel, "Work")
+        XCTAssertEqual(exchanged.accountEmail, "alex@acme.example")
+    }
+
+    func testModelsSyncSSEAndMCPDecoding() throws {
+        let modelsJSON = """
+        {
+          "data": [
+            {"id": "eigna-legal", "name": "EU Legal", "kind": "legal", "version": "v2", "readiness": "warming", "owned_by": "eigna-labs"},
+            {"id": "eigna-base", "name": "Eigna Base", "kind": "base", "version": "v3", "readiness": "ready"}
+          ]
+        }
+        """
+        let models = try EignaAPIClient.parseModelsResponse(from: Data(modelsJSON.utf8))
+        XCTAssertEqual(models.count, 2)
+        XCTAssertEqual(models[0].id, "eigna-base")
+        XCTAssertEqual(models[0].tier, .base)
+        XCTAssertEqual(models[1].status, .warming)
+
+        let syncJSON = #"{"exists":true,"revision":7,"schema_version":"eigna_bots_sync_v1","ciphertext_b64":"RUdTMQ=="}"#
+        let sync = try JSONDecoder().decode(BotSyncEnvelope.self, from: Data(syncJSON.utf8))
+        XCTAssertTrue(sync.exists)
+        XCTAssertEqual(sync.revision, 7)
+
+        let sseDelta = EignaAPIClient.parseSSELine(#"data: {"choices":[{"delta":{"content":"Hello ","reasoning_content":"Plan"}}]}"#)
+        XCTAssertEqual(sseDelta?.content, "Hello ")
+        XCTAssertEqual(sseDelta?.reasoningContent, "Plan")
+        XCTAssertNil(EignaAPIClient.parseSSELine("data: [DONE]"))
+
+        let mcpJSON = """
+        {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"markets_propose_trade","description":"Propose trade","annotations":{"destructiveHint":true}}]}}
+        """
+        let tools = EignaAPIClient.parseMCPToolsList(from: Data(mcpJSON.utf8))
+        XCTAssertEqual(tools.count, 1)
+        XCTAssertTrue(tools[0].destructiveHint)
+
+        // Dynamic Org Brand Theme contrast guarantee
+        let brandPalette = EignaPalette.resolve(
+            isDark: true,
+            brand: BrandThemePalette(primary: "#041914", accent: "#10B981", bg: "#FFFFFF")
+        )
+        XCTAssertGreaterThanOrEqual(brandPalette.accent.contrastRatio(with: brandPalette.accentInk), 4.5)
+
+        // Markdown table + fenced code parser
+        let md = "Intro\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```swift\nlet x = 1\n```"
+        let blocks = MarkdownMessageView.parseBlocks(md)
+        XCTAssertEqual(blocks.count, 3)
+        if case .table(let headers, let rows) = blocks[1] {
+            XCTAssertEqual(headers, ["A", "B"])
+            XCTAssertEqual(rows, [["1", "2"]])
+        } else {
+            XCTFail("Expected table block")
+        }
+    }
+
+    func testPKCESessionCookieAndMultimodalPayload() throws {
+        // RFC 7636 known test vector: SHA256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+        let challenge = EignaAPIClient.pkceS256Challenge(verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+        XCTAssertEqual(challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+
+        let cookie = EignaAPIClient.extractSessionCookie(fromSetCookieHeaders: [
+            "other=123; Path=/",
+            "__Host-eigna=session_secret_99; Path=/; HttpOnly; Secure; SameSite=Lax",
+        ])
+        XCTAssertEqual(cookie, "__Host-eigna=session_secret_99")
+
+        let history = [
+            ChatMessage(
+                role: "user",
+                content: "Inspect this screenshot",
+                attachments: [ChatImageAttachment(dataUri: "data:image/png;base64,iVBORw0KGgo=", mimeType: "image/png")]
+            ),
+        ]
+        let payloadData = try EignaAPIClient.buildChatCompletionPayload(
+            modelId: "eigna-base",
+            systemPrompt: "Be concise.",
+            history: history,
+            reasoningEffort: .high,
+            stream: true
+        )
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: payloadData) as? [String: Any])
+        XCTAssertEqual(obj["model"] as? String, "eigna-base")
+        XCTAssertEqual(obj["stream"] as? Bool, true)
+        let messages = try XCTUnwrap(obj["messages"] as? [[String: Any]])
+        XCTAssertEqual(messages.count, 2)
+        let userContent = try XCTUnwrap(messages[1]["content"] as? [[String: Any]])
+        XCTAssertEqual(userContent.count, 2)
+        XCTAssertEqual(userContent[1]["type"] as? String, "image_url")
+
+        let store = InMemorySecretStore()
+        try store.set("tok_1", forKey: KeychainKey.sessionCookie.rawValue)
+        XCTAssertEqual(store.string(forKey: KeychainKey.sessionCookie.rawValue), "tok_1")
+        store.delete(forKey: KeychainKey.sessionCookie.rawValue)
+        XCTAssertNil(store.string(forKey: KeychainKey.sessionCookie.rawValue))
+    }
+}

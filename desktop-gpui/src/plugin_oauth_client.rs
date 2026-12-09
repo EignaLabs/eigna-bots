@@ -78,6 +78,8 @@ pub struct OAuthExchangeResponse {
     #[serde(default)]
     pub scope: Option<String>,
     pub account_label: String,
+    #[serde(default)]
+    pub account_email: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -89,6 +91,10 @@ pub struct OAuthRefreshResponse {
     pub expires_in_secs: Option<u64>,
     #[serde(default)]
     pub scope: Option<String>,
+    #[serde(default)]
+    pub account_email: Option<String>,
+    #[serde(default)]
+    pub account_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +129,7 @@ pub struct BrokerHandoffCallback {
     pub handoff_code: String,
     pub provider: String,
     pub account: Option<String>,
+    pub account_email: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +225,7 @@ pub fn parse_broker_loopback_request(
     let mut handoff_code: Option<String> = None;
     let mut provider: Option<String> = None;
     let mut account: Option<String> = None;
+    let mut account_email: Option<String> = None;
     let mut error: Option<String> = None;
 
     for pair in query.split('&') {
@@ -226,6 +234,7 @@ pub fn parse_broker_loopback_request(
                 "handoff_code" => handoff_code = Some(percent_decode(v)),
                 "provider" => provider = Some(percent_decode(v)),
                 "account" => account = Some(percent_decode(v)),
+                "account_email" => account_email = Some(percent_decode(v)),
                 "error" => error = Some(percent_decode(v)),
                 _ => {}
             }
@@ -255,6 +264,9 @@ pub fn parse_broker_loopback_request(
             account: account
                 .map(|a| a.trim().to_string())
                 .filter(|a| !a.is_empty()),
+            account_email: account_email
+                .map(|e| e.trim().to_string())
+                .filter(|e| !e.is_empty()),
         }),
         None => BrokerCallbackParse::Invalid,
     }
@@ -470,19 +482,24 @@ pub fn fetch_oauth_providers(
     Ok(parsed.providers)
 }
 
-/// Calls `POST /v1/plugins/oauth/{provider}/start` with `{ "redirect_uri": ... }`.
-pub fn start_broker_oauth(
+/// Calls `POST /v1/plugins/oauth/{provider}/start` with `{ "redirect_uri": ..., "account_label"?: ... }`.
+pub fn start_broker_oauth_with_account(
     gateway_base: &str,
     auth: &CloudGatewayAuth,
     provider: &str,
     redirect_uri: &str,
+    account_label: Option<&str>,
 ) -> Result<OAuthStartResponse, PluginOAuthError> {
     let slug = provider.trim().to_ascii_lowercase();
     let url = format!(
         "{}/v1/plugins/oauth/{slug}/start",
         normalize_gateway_base(gateway_base)
     );
-    let payload_bytes = serde_json::to_vec(&json!({ "redirect_uri": redirect_uri.trim() }))
+    let mut payload = json!({ "redirect_uri": redirect_uri.trim() });
+    if let Some(lbl) = account_label.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["account_label"] = Value::String(lbl.to_string());
+    }
+    let payload_bytes = serde_json::to_vec(&payload)
         .map_err(|e| PluginOAuthError::Failed(format!("Failed encoding start payload: {e}")))?;
     let headers = build_cloud_gateway_headers("POST", &url, &payload_bytes, auth, true)
         .map_err(PluginOAuthError::AuthRequired)?;
@@ -504,6 +521,16 @@ pub fn start_broker_oauth(
     }
     serde_json::from_str(&body)
         .map_err(|e| PluginOAuthError::Failed(format!("Invalid OAuth start JSON: {e}")))
+}
+
+/// Calls `POST /v1/plugins/oauth/{provider}/start` with `{ "redirect_uri": ... }`.
+pub fn start_broker_oauth(
+    gateway_base: &str,
+    auth: &CloudGatewayAuth,
+    provider: &str,
+    redirect_uri: &str,
+) -> Result<OAuthStartResponse, PluginOAuthError> {
+    start_broker_oauth_with_account(gateway_base, auth, provider, redirect_uri, None)
 }
 
 /// Calls `POST /v1/plugins/oauth/exchange` with `{ "handoff_code": ... }`.
@@ -540,19 +567,28 @@ pub fn exchange_broker_handoff(
         .map_err(|e| PluginOAuthError::Failed(format!("Invalid OAuth exchange JSON: {e}")))
 }
 
-/// Calls `POST /v1/plugins/oauth/{provider}/refresh` with `{ "refresh_token": ... }`.
-pub fn refresh_broker_oauth_token(
+/// Calls `POST /v1/plugins/oauth/{provider}/refresh` with `{ "refresh_token": ..., "account_email"?, "account_label"? }`.
+pub fn refresh_broker_oauth_token_with_account(
     gateway_base: &str,
     auth: &CloudGatewayAuth,
     provider: &str,
     refresh_token: &str,
+    account_email: Option<&str>,
+    account_label: Option<&str>,
 ) -> Result<OAuthRefreshResponse, PluginOAuthError> {
     let slug = provider.trim().to_ascii_lowercase();
     let url = format!(
         "{}/v1/plugins/oauth/{slug}/refresh",
         normalize_gateway_base(gateway_base)
     );
-    let payload_bytes = serde_json::to_vec(&json!({ "refresh_token": refresh_token.trim() }))
+    let mut payload = json!({ "refresh_token": refresh_token.trim() });
+    if let Some(email) = account_email.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["account_email"] = Value::String(email.to_string());
+    }
+    if let Some(lbl) = account_label.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["account_label"] = Value::String(lbl.to_string());
+    }
+    let payload_bytes = serde_json::to_vec(&payload)
         .map_err(|e| PluginOAuthError::Failed(format!("Failed encoding refresh payload: {e}")))?;
     let headers = build_cloud_gateway_headers("POST", &url, &payload_bytes, auth, true)
         .map_err(PluginOAuthError::AuthRequired)?;
@@ -576,6 +612,16 @@ pub fn refresh_broker_oauth_token(
         .map_err(|e| PluginOAuthError::Failed(format!("Invalid OAuth refresh JSON: {e}")))
 }
 
+/// Calls `POST /v1/plugins/oauth/{provider}/refresh` with `{ "refresh_token": ... }`.
+pub fn refresh_broker_oauth_token(
+    gateway_base: &str,
+    auth: &CloudGatewayAuth,
+    provider: &str,
+    refresh_token: &str,
+) -> Result<OAuthRefreshResponse, PluginOAuthError> {
+    refresh_broker_oauth_token_with_account(gateway_base, auth, provider, refresh_token, None, None)
+}
+
 /// Converts a redeemed broker exchange bundle into a PQ-Vault-ready [`PluginSecretRecord`].
 pub fn secret_record_from_exchange(
     ex: OAuthExchangeResponse,
@@ -591,6 +637,7 @@ pub fn secret_record_from_exchange(
         refresh_token: ex.refresh_token.filter(|s| !s.trim().is_empty()),
         expires_at_epoch_secs,
         account_label: Some(ex.account_label),
+        account_email: ex.account_email.filter(|s| !s.trim().is_empty()),
         api_token: None,
         scope: ex.scope.filter(|s| !s.trim().is_empty()),
         auth_source: Some(OAUTH_SOURCE_EIGNA_BROKER.to_string()),
@@ -598,16 +645,12 @@ pub fn secret_record_from_exchange(
     }
 }
 
-/// Executes the complete 1-click browser OAuth flow for any built-in plugin:
-/// 1. Binds ephemeral loopback TCP listener (`127.0.0.1:0`, port >= 1024).
-/// 2. Calls `POST {gateway}/v1/plugins/oauth/{provider}/start`.
-/// 3. Opens `authorize_url` in the system browser.
-/// 4. Captures `handoff_code` on `/oauth/callback` and serves branded completion HTML.
-/// 5. Redeems `handoff_code` via `POST {gateway}/v1/plugins/oauth/exchange`.
-pub fn run_one_click_plugin_oauth_flow(
+/// Executes the complete 1-click browser OAuth flow with optional multi-account `account_label`.
+pub fn run_one_click_plugin_oauth_flow_with_account(
     gateway_base: &str,
     auth: &CloudGatewayAuth,
     provider: &str,
+    account_label: Option<&str>,
     cancel: Arc<AtomicBool>,
 ) -> Result<PluginSecretRecord, PluginOAuthError> {
     let slug = provider.trim().to_ascii_lowercase();
@@ -621,7 +664,13 @@ pub fn run_one_click_plugin_oauth_flow(
         addr.port()
     );
 
-    let started = match start_broker_oauth(gateway_base, auth, &slug, &redirect_uri) {
+    let started = match start_broker_oauth_with_account(
+        gateway_base,
+        auth,
+        &slug,
+        &redirect_uri,
+        account_label,
+    ) {
         Ok(res) => res,
         Err(err) => {
             cancel.store(true, Ordering::Relaxed);
@@ -664,8 +713,27 @@ pub fn run_one_click_plugin_oauth_flow(
         None => return Err(PluginOAuthError::Cancelled),
     };
 
-    let exchanged = exchange_broker_handoff(gateway_base, auth, &cb.handoff_code)?;
+    let mut exchanged = exchange_broker_handoff(gateway_base, auth, &cb.handoff_code)?;
+    if exchanged.account_email.is_none() {
+        exchanged.account_email = cb.account_email;
+    }
+    if let Some(custom_lbl) = account_label.map(str::trim).filter(|s| !s.is_empty()) {
+        if exchanged.account_email.is_none() && exchanged.account_label.contains('@') {
+            exchanged.account_email = Some(exchanged.account_label.clone());
+        }
+        exchanged.account_label = custom_lbl.to_string();
+    }
     Ok(secret_record_from_exchange(exchanged, now_epoch_secs()))
+}
+
+/// Executes the complete 1-click browser OAuth flow for any built-in plugin.
+pub fn run_one_click_plugin_oauth_flow(
+    gateway_base: &str,
+    auth: &CloudGatewayAuth,
+    provider: &str,
+    cancel: Arc<AtomicBool>,
+) -> Result<PluginSecretRecord, PluginOAuthError> {
+    run_one_click_plugin_oauth_flow_with_account(gateway_base, auth, provider, None, cancel)
 }
 
 #[cfg(test)]
@@ -715,6 +783,21 @@ mod tests {
                 handoff_code: "hc_live_abc123".into(),
                 provider: "github".into(),
                 account: Some("@alex".into()),
+                account_email: None,
+            })
+        );
+
+        let ws_ok = parse_broker_loopback_request(
+            "GET /oauth/callback?handoff_code=hc_ws_1&provider=google-workspace&account=eigna&account_email=alex%40acme.example HTTP/1.1",
+            "google-workspace",
+        );
+        assert_eq!(
+            ws_ok,
+            BrokerCallbackParse::Handoff(BrokerHandoffCallback {
+                handoff_code: "hc_ws_1".into(),
+                provider: "google-workspace".into(),
+                account: Some("eigna".into()),
+                account_email: Some("alex@acme.example".into()),
             })
         );
 
@@ -842,5 +925,33 @@ mod tests {
                 .unwrap();
         assert_eq!(refreshed.access_token, "ya29.rotated_access");
         assert_eq!(refreshed.expires_in_secs, Some(3599));
+
+        // 5. Multi-account Google Workspace start + exchange preserves account_label & account_email
+        let ws_start_url = spawn_single_response_server(
+            "200 OK",
+            r#"{"authorize_url":"https://accounts.google.com/o/oauth2/v2/auth?prompt=consent+select_account&state=st_ws","state":"st_ws","expires_in_secs":600}"#,
+        );
+        let ws_started = start_broker_oauth_with_account(
+            &ws_start_url,
+            &mock_auth(),
+            "google-workspace",
+            "http://127.0.0.1:49201/oauth/callback",
+            Some("studio"),
+        )
+        .unwrap();
+        assert_eq!(ws_started.state, "st_ws");
+
+        let ws_ex_url = spawn_single_response_server(
+            "200 OK",
+            r#"{"provider":"google-workspace","access_token":"ya29.ws_access","refresh_token":"1//ws_refresh","expires_in_secs":3600,"scope":"gmail.readonly calendar.events drive.readonly spreadsheets","account_label":"studio","account_email":"studio@acme.example"}"#,
+        );
+        let ws_ex = exchange_broker_handoff(&ws_ex_url, &mock_auth(), "hc_ws_999").unwrap();
+        let ws_rec = secret_record_from_exchange(ws_ex, 1_700_000_000);
+        assert_eq!(ws_rec.account_label.as_deref(), Some("studio"));
+        assert_eq!(ws_rec.account_email.as_deref(), Some("studio@acme.example"));
+        assert_eq!(
+            ws_rec.account_summary().as_deref(),
+            Some("studio · studio@acme.example")
+        );
     }
 }
