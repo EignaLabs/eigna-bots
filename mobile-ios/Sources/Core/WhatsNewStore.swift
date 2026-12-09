@@ -61,7 +61,7 @@ public struct ReleaseChangelogEntry: Identifiable, Equatable, Sendable {
 /// Minor (`x.Y.0`) and Major (`X.0.0`) releases display a compact modal once after login.
 /// Patch hotfixes (`x.y.Z` where `Z > 0`) never show a modal and live strictly in the Changelog.
 public enum WhatsNewStore {
-    public static let currentAppVersion: String = "0.18.0"
+    public static let currentAppVersion: String = "0.18.1"
     public static let lastSeenStorageKey: String = "eigna.last_seen_feature_modal_version"
 
     public static let featureSpotlights: [FeatureSpotlight] = [
@@ -140,6 +140,17 @@ public enum WhatsNewStore {
     ]
 
     public static let releaseChangelog: [ReleaseChangelogEntry] = [
+        ReleaseChangelogEntry(
+            version: "0.18.1",
+            date: "2026-12-09",
+            kind: .fix,
+            title: "Native Ubuntu .deb Packages, Eigna Local Node Auto-Detection & Windows Signing Readiness",
+            bullets: [
+                "Added first-class Eigna Local Node (http://127.0.0.1:8400/v1, with EIGNA_LOCAL_NODE_URL override) auto-detection so local models auto-attach on startup and work in one click with any Bot.",
+                "Added native Ubuntu .deb desktop packages for linux-amd64 and linux-arm64 with eigna:// and eigna-bots:// desktop handlers and zero libfuse2 dependency.",
+                "Added conditional Azure Artifact Signing support to the Windows desktop release pipeline and lockstep v0.18.1 mobile builds across iOS and Android.",
+            ]
+        ),
         ReleaseChangelogEntry(
             version: "0.18.0",
             date: "2026-12-09",

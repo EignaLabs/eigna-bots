@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 pub enum EngineKind {
     #[serde(rename = "eigna")]
     Eigna,
+    #[serde(rename = "eigna-local")]
+    EignaLocal,
     #[serde(rename = "openai")]
     OpenAi,
     #[serde(rename = "anthropic")]
@@ -48,8 +50,9 @@ pub enum EngineKind {
 
 impl EngineKind {
     /// Exhaustive list of every supported engine kind (used for palette and test coverage).
-    pub const ALL: [EngineKind; 16] = [
+    pub const ALL: [EngineKind; 17] = [
         EngineKind::Eigna,
+        EngineKind::EignaLocal,
         EngineKind::OpenAi,
         EngineKind::Anthropic,
         EngineKind::GoogleGemini,
@@ -68,8 +71,9 @@ impl EngineKind {
     ];
 
     /// OpenBot / OpenClaw 1-step provider picker order (logo tiles, zero manual model/name fields).
-    pub const CONNECT_PROVIDERS: [EngineKind; 8] = [
+    pub const CONNECT_PROVIDERS: [EngineKind; 9] = [
         EngineKind::Eigna,
+        EngineKind::EignaLocal,
         EngineKind::OpenAi,
         EngineKind::Anthropic,
         EngineKind::GoogleGemini,
@@ -79,11 +83,12 @@ impl EngineKind {
         EngineKind::OpenAiCompatible,
     ];
 
-    pub const API_PROVIDERS: [EngineKind; 9] = [
+    pub const API_PROVIDERS: [EngineKind; 10] = [
         EngineKind::OpenAi,
         EngineKind::Anthropic,
         EngineKind::GoogleGemini,
         EngineKind::OpenRouter,
+        EngineKind::EignaLocal,
         EngineKind::Ollama,
         EngineKind::LmStudio,
         EngineKind::Privatemode,
@@ -94,6 +99,7 @@ impl EngineKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Eigna => "Eigna",
+            Self::EignaLocal => "Eigna Local Node",
             Self::OpenAi => "OpenAI",
             Self::Anthropic => "Anthropic",
             Self::GoogleGemini => "Google Gemini",
@@ -115,6 +121,7 @@ impl EngineKind {
     pub fn default_endpoint(self) -> Option<&'static str> {
         match self {
             Self::Eigna => Some("https://api.eigna.ai/v1"),
+            Self::EignaLocal => Some("http://127.0.0.1:8400/v1"),
             Self::OpenAi => Some("https://api.openai.com/v1"),
             Self::Anthropic => Some("https://api.anthropic.com/v1"),
             Self::GoogleGemini => Some("https://generativelanguage.googleapis.com/v1beta"),
@@ -133,16 +140,21 @@ impl EngineKind {
     }
 
     /// Returns true ONLY for providers where the user may configure a custom Base URL:
-    /// Ollama, LM Studio, and Custom OpenAI-compatible endpoints.
+    /// Eigna Local Node, Ollama, LM Studio, and Custom OpenAI-compatible endpoints.
     pub fn needs_base_url_input(self) -> bool {
         matches!(
             self,
-            Self::Ollama | Self::LmStudio | Self::OpenAiCompatible | Self::Custom
+            Self::EignaLocal
+                | Self::Ollama
+                | Self::LmStudio
+                | Self::OpenAiCompatible
+                | Self::Custom
         )
     }
 
     pub fn base_url_placeholder(self) -> &'static str {
         match self {
+            Self::EignaLocal => "http://127.0.0.1:8400/v1",
             Self::Ollama => "http://127.0.0.1:11434/v1",
             Self::LmStudio => "http://127.0.0.1:1234/v1",
             _ => "https://api.example.com/v1",
@@ -156,9 +168,11 @@ impl EngineKind {
             Self::Anthropic => "Paste API key",
             Self::GoogleGemini => "Paste API key",
             Self::OpenRouter => "Paste API key",
-            Self::Ollama | Self::LmStudio | Self::OpenAiCompatible | Self::Custom => {
-                "API key (optional)"
-            }
+            Self::EignaLocal
+            | Self::Ollama
+            | Self::LmStudio
+            | Self::OpenAiCompatible
+            | Self::Custom => "API key (optional)",
             _ => "Paste API key",
         }
     }
@@ -166,6 +180,7 @@ impl EngineKind {
     pub fn default_model(self) -> &'static str {
         match self {
             Self::Eigna => "eigna-base",
+            Self::EignaLocal => "eigna-base",
             Self::OpenAi => "gpt-4.1-mini",
             Self::Anthropic => "claude-sonnet-4-20250514",
             Self::GoogleGemini => "gemini-2.5-flash",
@@ -187,7 +202,7 @@ impl EngineKind {
     /// cannot be reached while connecting.
     pub fn fallback_discovered_models(self) -> Vec<String> {
         let list: &[&str] = match self {
-            Self::Eigna => &["eigna-base"],
+            Self::Eigna | Self::EignaLocal => &["eigna-base"],
             Self::OpenAi => &["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "o4-mini"],
             Self::Anthropic => &[
                 "claude-sonnet-4-20250514",
@@ -281,6 +296,10 @@ impl EngineKind {
                 | Self::Cursor
         )
     }
+
+    pub fn is_local_http(self) -> bool {
+        matches!(self, Self::EignaLocal | Self::Ollama | Self::LmStudio)
+    }
 }
 
 /// Authentication mode for a connected engine account.
@@ -338,6 +357,29 @@ impl EngineAccount {
             return deduplicate_antigravity_models(&out);
         }
         out
+    }
+
+    /// Returns true if `model_id` is a valid explicit model override for this account.
+    /// Non-Eigna external accounts ignore cloud `"eigna-*"` fallbacks, whereas `EignaLocal`
+    /// accepts locally hosted `"eigna-*"` models while skipping cloud default placeholders.
+    pub fn accepts_explicit_model(&self, model_id: &str) -> bool {
+        let clean = model_id.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        match self.kind {
+            EngineKind::Eigna => true,
+            EngineKind::EignaLocal => {
+                if clean == "eigna-default" {
+                    return false;
+                }
+                if clean == "eigna-base" {
+                    return self.discovered_models.iter().any(|m| m == clean);
+                }
+                true
+            }
+            _ => !clean.starts_with("eigna-"),
+        }
     }
 }
 
@@ -899,6 +941,7 @@ pub fn supported_efforts_for_with_codex_cache(
             ReasoningEffort::XHigh,
         ],
         EngineKind::Eigna
+        | EngineKind::EignaLocal
         | EngineKind::GoogleGemini
         | EngineKind::GeminiCli
         | EngineKind::Cursor
@@ -1797,7 +1840,9 @@ pub fn capabilities_for_model_with_codex_cache(
 ) -> ModelCapabilities {
     let mut caps = ModelCapabilities::text_only();
     match kind {
-        EngineKind::Eigna => parse_eigna_model_capabilities(model_id, None, None),
+        EngineKind::Eigna | EngineKind::EignaLocal => {
+            parse_eigna_model_capabilities(model_id, None, None)
+        }
         EngineKind::Codex => {
             caps.video_via_tools = true;
             caps.tools = true;
@@ -2678,6 +2723,7 @@ mod tests {
 
         for (wire, expected) in [
             ("eigna", EngineKind::Eigna),
+            ("eigna-local", EngineKind::EignaLocal),
             ("claude-code", EngineKind::ClaudeCode),
             ("codex", EngineKind::Codex),
             ("antigravity", EngineKind::Antigravity),
@@ -3195,7 +3241,7 @@ mod tests {
 
     #[test]
     fn openbot_provider_picker_shows_base_url_only_for_local_or_custom_providers() {
-        assert_eq!(EngineKind::CONNECT_PROVIDERS.len(), 8);
+        assert_eq!(EngineKind::CONNECT_PROVIDERS.len(), 9);
         for known in [
             EngineKind::Eigna,
             EngineKind::OpenAi,
@@ -3210,6 +3256,7 @@ mod tests {
             assert!(known.requires_api_key());
         }
         for url_provider in [
+            EngineKind::EignaLocal,
             EngineKind::Ollama,
             EngineKind::LmStudio,
             EngineKind::OpenAiCompatible,
@@ -3220,6 +3267,10 @@ mod tests {
             );
             assert!(!url_provider.requires_api_key());
         }
+        assert_eq!(
+            EngineKind::EignaLocal.default_endpoint(),
+            Some("http://127.0.0.1:8400/v1")
+        );
         assert_eq!(
             EngineKind::Ollama.default_endpoint(),
             Some("http://127.0.0.1:11434/v1")

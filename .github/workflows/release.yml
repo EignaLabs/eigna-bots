@@ -435,11 +435,18 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: bash desktop-gpui/scripts/package-linux-appimage.sh "$VERSION" x64 target/release/eigna-bots-desktop dist
 
-      - name: Upload Linux x64 AppImage artifact
+      - name: Package Linux x64 Debian package (.deb)
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: bash desktop-gpui/scripts/build-deb.sh "$VERSION" amd64 target/release/eigna-bots-desktop dist
+
+      - name: Upload Linux x64 artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-linux-x64
-          path: dist/Eigna-Bots-${{ needs.prepare.outputs.version }}-linux-x64.AppImage
+          path: |
+            dist/Eigna-Bots-${{ needs.prepare.outputs.version }}-linux-x64.AppImage
+            dist/Eigna-Bots-${{ needs.prepare.outputs.version }}-linux-amd64.deb
           if-no-files-found: error
 
   linux-arm64:
@@ -483,11 +490,18 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: bash desktop-gpui/scripts/package-linux-appimage.sh "$VERSION" arm64 target/release/eigna-bots-desktop dist
 
-      - name: Upload Linux ARM64 AppImage artifact
+      - name: Package Linux ARM64 Debian package (.deb)
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: bash desktop-gpui/scripts/build-deb.sh "$VERSION" arm64 target/release/eigna-bots-desktop dist
+
+      - name: Upload Linux ARM64 artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-linux-arm64
-          path: dist/Eigna-Bots-${{ needs.prepare.outputs.version }}-linux-arm64.AppImage
+          path: |
+            dist/Eigna-Bots-${{ needs.prepare.outputs.version }}-linux-arm64.AppImage
+            dist/Eigna-Bots-${{ needs.prepare.outputs.version }}-linux-arm64.deb
           if-no-files-found: error
 
   windows-x64:
@@ -496,6 +510,12 @@ jobs:
     if: needs.prepare.outputs.run_desktop == 'true'
     runs-on: windows-latest
     timeout-minutes: 60
+    environment: release
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -532,11 +552,45 @@ jobs:
         shell: bash
         run: cargo build --release -p eigna-bots-desktop
 
+      - name: Azure Login (OIDC for Artifact Signing)
+        if: env.AZURE_SIGNING_PROFILE != ''
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign Windows desktop binary (Azure Artifact Signing)
+        if: env.AZURE_SIGNING_PROFILE != ''
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          files-folder: target/release
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
       - name: Package Windows NSIS installer
         shell: pwsh
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: pwsh -File desktop-gpui/scripts/package-windows-nsis.ps1 -Version "$env:VERSION" -OutDir dist
+
+      - name: Sign Windows NSIS installer (Azure Artifact Signing)
+        if: env.AZURE_SIGNING_PROFILE != ''
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          trusted-signing-account-name: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          files-folder: dist
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
 
       - name: Upload Windows x64 installer artifact
         uses: actions/upload-artifact@v4
@@ -959,14 +1013,19 @@ jobs:
               })
               checksum_lines.append(f"{digest}  {filename}")
 
-          android_apk = f"Eigna-Bots-{version}-android.apk"
-          android_path = os.path.join(assets_dir, android_apk)
-          if os.path.isfile(android_path):
-              h = hashlib.sha256()
-              with open(android_path, "rb") as f:
-                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
-                      h.update(chunk)
-              checksum_lines.append(f"{h.hexdigest()}  {android_apk}")
+          extra_assets = [
+              f"Eigna-Bots-{version}-linux-amd64.deb",
+              f"Eigna-Bots-{version}-linux-arm64.deb",
+              f"Eigna-Bots-{version}-android.apk",
+          ]
+          for extra_name in extra_assets:
+              extra_path = os.path.join(assets_dir, extra_name)
+              if os.path.isfile(extra_path):
+                  h = hashlib.sha256()
+                  with open(extra_path, "rb") as f:
+                      for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                          h.update(chunk)
+                  checksum_lines.append(f"{h.hexdigest()}  {extra_name}")
 
           manifest = {
               "version": version,
@@ -1007,7 +1066,7 @@ jobs:
           ${EXTRACTED_NOTES}
 
           - Official Apple Developer ID signed, notarized, and stapled macOS Apple Silicon (.dmg)
-          - Native Windows x64 installer (.exe) and Linux x64 / ARM64 AppImages
+          - Native Windows x64 installer (.exe) plus Linux x64 / ARM64 Ubuntu .deb packages and AppImages
           - Native Kotlin Jetpack Compose Android APK (Eigna-Bots-${VERSION}-android.apk) and native SwiftUI iOS TestFlight pipeline
           - Verified SHA-256 checksums in \`SHA256SUMS.txt\` and auto-updater \`manifest.json\`
           EOF

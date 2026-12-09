@@ -2027,6 +2027,40 @@ impl AppState {
         // Hydrate any already-connected local CLI/HTTP accounts with freshly discovered models
         // so model pickers immediately list real selectable models instead of a flat harness row.
         for det in &engines {
+            // Auto-attach Eigna Local Node on startup when reachable on loopback so every Bot can
+            // pick locally hosted models in one click without manual configuration.
+            if det.kind == EngineKind::EignaLocal && det.installed {
+                let already_connected = self.engine_accounts.iter().any(|acc| {
+                    acc.kind == EngineKind::EignaLocal
+                        && acc.auth_mode == Some(AuthMode::LocalSubscription)
+                });
+                if !already_connected {
+                    let mut discovered = Vec::new();
+                    for m in &det.discovered_models {
+                        let clean = m.trim();
+                        if !clean.is_empty() && !discovered.iter().any(|x| x == clean) {
+                            discovered.push(clean.to_string());
+                        }
+                    }
+                    let default_model = discovered.first().cloned();
+                    self.upsert_engine_account(EngineAccount {
+                        id: "eng-eigna-local".to_string(),
+                        kind: EngineKind::EignaLocal,
+                        label: det.suggested_label.clone(),
+                        auth_mode: Some(AuthMode::LocalSubscription),
+                        endpoint: det
+                            .default_endpoint
+                            .clone()
+                            .or_else(|| det.kind.default_endpoint().map(str::to_string)),
+                        model_id: default_model,
+                        discovered_models: discovered,
+                        has_secret: false,
+                        created_at: "Just now".into(),
+                        updated_at: "Just now".into(),
+                    });
+                    continue;
+                }
+            }
             if det.discovered_models.is_empty() {
                 continue;
             }
@@ -2039,6 +2073,14 @@ impl AppState {
                 .map(|acc| acc.id.clone())
                 .collect();
             for acc_id in matching_ids {
+                if det.kind == EngineKind::EignaLocal {
+                    if let Some(ep) = det.default_endpoint.as_ref() {
+                        if let Some(acc) = self.engine_accounts.iter_mut().find(|a| a.id == acc_id)
+                        {
+                            acc.endpoint = Some(ep.clone());
+                        }
+                    }
+                }
                 self.update_account_discovered_models(&acc_id, det.discovered_models.clone());
             }
         }
@@ -2297,13 +2339,15 @@ impl AppState {
                 .or_else(|| self.models.first().map(|m| m.id.clone()))
                 .unwrap_or_else(|| DEFAULT_EIGNA_MODEL_ID.to_string())
         } else {
+            let resolved_acc = self.resolved_engine_account_for(cw_id);
             self.coworker_selected_model_id(cw_id)
-                .filter(|m| !m.starts_with("eigna-"))
-                .map(str::to_string)
-                .or_else(|| {
-                    self.resolved_engine_account_for(cw_id)
-                        .and_then(|a| a.model_id.clone())
+                .filter(|m| {
+                    resolved_acc
+                        .map(|a| a.accepts_explicit_model(m))
+                        .unwrap_or_else(|| !m.starts_with("eigna-"))
                 })
+                .map(str::to_string)
+                .or_else(|| resolved_acc.and_then(|a| a.model_id.clone()))
                 .unwrap_or_else(|| kind.default_model().to_string())
         };
         if kind == EngineKind::Eigna {
@@ -2625,7 +2669,7 @@ impl AppState {
             .and_then(|id| self.engine_accounts.iter().find(|a| a.id == id))
         {
             if acc.id != EIGNA_ACCOUNT_ENGINE_ID && acc.kind != EngineKind::Eigna {
-                if let Some(mid) = clean_model.filter(|m| !m.starts_with("eigna-")) {
+                if let Some(mid) = clean_model.filter(|m| acc.accepts_explicit_model(m)) {
                     return if acc.kind == EngineKind::Antigravity {
                         normalize_antigravity_base_model(mid)
                     } else {
@@ -2694,7 +2738,7 @@ impl AppState {
             .and_then(|id| self.engine_accounts.iter().find(|a| a.id == id))
         {
             let chosen_model = clean_model
-                .filter(|m| acc.kind == EngineKind::Eigna || !m.starts_with("eigna-"))
+                .filter(|m| acc.accepts_explicit_model(m))
                 .or_else(|| {
                     acc.model_id
                         .as_deref()
@@ -2785,11 +2829,13 @@ impl AppState {
             EngineKind::OpenRouter => "openrouter",
             EngineKind::Privatemode => "privatemode",
             EngineKind::Eigna => "eigna",
+            EngineKind::EignaLocal => "eigna-local",
             EngineKind::OpenAiCompatible => "openai-compatible",
             EngineKind::Custom => "custom",
         };
-        let id = if kind.is_local_cli() || matches!(kind, EngineKind::Ollama | EngineKind::LmStudio)
-        {
+        let id = if kind == EngineKind::EignaLocal {
+            "eng-eigna-local".to_string()
+        } else if kind.is_local_cli() || kind.is_local_http() {
             format!("eng-{slug}-local")
         } else {
             format!("eng-{slug}")
@@ -2822,14 +2868,11 @@ impl AppState {
             id,
             kind,
             label,
-            auth_mode: Some(
-                if kind.is_local_cli() || matches!(kind, EngineKind::Ollama | EngineKind::LmStudio)
-                {
-                    AuthMode::LocalSubscription
-                } else {
-                    AuthMode::ApiKey
-                },
-            ),
+            auth_mode: Some(if kind.is_local_cli() || kind.is_local_http() {
+                AuthMode::LocalSubscription
+            } else {
+                AuthMode::ApiKey
+            }),
             endpoint: detected
                 .as_ref()
                 .and_then(|d| d.default_endpoint.clone())
@@ -2850,7 +2893,7 @@ impl AppState {
             if acc.id != EIGNA_ACCOUNT_ENGINE_ID && acc.kind != EngineKind::Eigna {
                 let raw = self
                     .coworker_selected_model_id(agent_id)
-                    .filter(|m| !m.starts_with("eigna-"))
+                    .filter(|m| acc.accepts_explicit_model(m))
                     .or_else(|| {
                         acc.model_id
                             .as_deref()
@@ -2887,7 +2930,7 @@ impl AppState {
         {
             if acc.id != EIGNA_ACCOUNT_ENGINE_ID && acc.kind != EngineKind::Eigna {
                 let raw = clean_model
-                    .filter(|m| !m.starts_with("eigna-"))
+                    .filter(|m| acc.accepts_explicit_model(m))
                     .or_else(|| {
                         acc.model_id
                             .as_deref()
@@ -3121,7 +3164,7 @@ impl AppState {
             if acc.id != EIGNA_ACCOUNT_ENGINE_ID && acc.kind != EngineKind::Eigna {
                 if let Some(mid) = self
                     .coworker_selected_model_id(agent_id)
-                    .filter(|m| !m.starts_with("eigna-"))
+                    .filter(|m| acc.accepts_explicit_model(m))
                 {
                     return if acc.kind == EngineKind::Antigravity {
                         normalize_antigravity_base_model(mid)
@@ -3287,7 +3330,7 @@ impl AppState {
         if let Some(acc) = self.resolved_engine_account_for(agent_id) {
             let chosen_model = self
                 .coworker_selected_model_id(agent_id)
-                .filter(|m| acc.kind == EngineKind::Eigna || !m.starts_with("eigna-"))
+                .filter(|m| acc.accepts_explicit_model(m))
                 .or_else(|| {
                     acc.model_id
                         .as_deref()
@@ -3822,7 +3865,7 @@ impl AppState {
         if let Some(acc) = self.resolved_engine_account_for(agent_id) {
             let chosen_model = self
                 .coworker_selected_model_id(agent_id)
-                .filter(|m| acc.kind == EngineKind::Eigna || !m.starts_with("eigna-"))
+                .filter(|m| acc.accepts_explicit_model(m))
                 .or_else(|| {
                     acc.model_id
                         .as_deref()

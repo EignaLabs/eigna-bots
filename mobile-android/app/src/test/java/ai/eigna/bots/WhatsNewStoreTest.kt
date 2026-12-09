@@ -76,9 +76,12 @@ class WhatsNewStoreTest {
         val v018 = WhatsNewStore.activeSpotlightFor("0.18.0")
         assertNotNull(v018)
         assertEquals("0.18.0", v018!!.version)
+        assertEquals("0.18.1", WhatsNewStore.CURRENT_APP_VERSION)
+        assertEquals("0.18.0", WhatsNewStore.FEATURE_SPOTLIGHTS.first().version)
+        assertNull(WhatsNewStore.activeSpotlightFor("0.18.1"))
         assertNull(WhatsNewStore.activeSpotlightFor("0.17.1"))
 
         val versions = WhatsNewStore.RELEASE_CHANGELOG.map { it.version }
-        assertEquals(listOf("0.18.0", "0.17.1", "0.17.0", "0.16.1", "0.16.0"), versions)
+        assertEquals(listOf("0.18.1", "0.18.0", "0.17.1", "0.17.0", "0.16.1", "0.16.0"), versions)
     }
 }

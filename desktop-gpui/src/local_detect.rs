@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub const DEFAULT_EIGNA_LOCAL_NODE_URL: &str = "http://127.0.0.1:8400/v1";
+pub const EIGNA_LOCAL_NODE_ENV_VAR: &str = "EIGNA_LOCAL_NODE_URL";
+pub const EIGNA_LOCAL_NODE_PROBE_TIMEOUT_MS: u64 = 600;
+
 struct LocalEngineSpec {
     id: &'static str,
     kind: EngineKind,
@@ -15,7 +19,16 @@ struct LocalEngineSpec {
     suggested_label: &'static str,
 }
 
-const LOCAL_SPECS: [LocalEngineSpec; 8] = [
+const LOCAL_SPECS: [LocalEngineSpec; 9] = [
+    LocalEngineSpec {
+        id: "eigna-local",
+        kind: EngineKind::EignaLocal,
+        name: "Eigna Local Node",
+        commands: &[],
+        transport: "http",
+        default_endpoint: Some(DEFAULT_EIGNA_LOCAL_NODE_URL),
+        suggested_label: "Eigna Local Node",
+    },
     LocalEngineSpec {
         id: "claude-code",
         kind: EngineKind::ClaudeCode,
@@ -365,9 +378,101 @@ pub fn parse_openai_models_list(raw: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Resolves the normalized `/v1` base URL for `Eigna Local Node` using `env_override` when set,
+/// otherwise falling back to `http://127.0.0.1:8400/v1`.
+pub fn resolve_eigna_local_node_endpoint(env_override: Option<&str>) -> String {
+    let raw = env_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_EIGNA_LOCAL_NODE_URL);
+    let trimmed = raw.trim_end_matches('/');
+    let base = trimmed
+        .strip_suffix("/models")
+        .or_else(|| trimmed.strip_suffix("/chat/completions"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    if base.ends_with("/v1") || base.ends_with("/api/v1") {
+        base.to_string()
+    } else {
+        format!("{base}/v1")
+    }
+}
+
+/// Returns the active `Eigna Local Node` base URL from `EIGNA_LOCAL_NODE_URL` or the default loopback port.
+pub fn eigna_local_node_endpoint() -> String {
+    let env_val = std::env::var(EIGNA_LOCAL_NODE_ENV_VAR).ok();
+    resolve_eigna_local_node_endpoint(env_val.as_deref())
+}
+
+/// Probes an OpenAI-compatible `Eigna Local Node` `/v1/models` endpoint with a short timeout so
+/// hosts without a running local node incur zero noticeable startup latency.
+pub fn probe_eigna_local_node_models_at(base_url: &str, timeout: Duration) -> (bool, Vec<String>) {
+    let endpoint = resolve_eigna_local_node_endpoint(Some(base_url));
+    let models_url = format!("{endpoint}/models");
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .no_proxy()
+        .build()
+    else {
+        return (false, Vec::new());
+    };
+    match client.get(&models_url).send() {
+        Ok(resp) if resp.status().is_success() => {
+            let body = resp.text().unwrap_or_default();
+            (true, parse_openai_models_list(&body))
+        }
+        _ => (false, Vec::new()),
+    }
+}
+
+/// Probes only `Eigna Local Node` at `base_url` (or `EIGNA_LOCAL_NODE_URL` / default `127.0.0.1:8400`)
+/// and returns its [`DetectedLocalEngine`] descriptor.
+pub fn probe_eigna_local_node_engine_at(
+    base_url: Option<&str>,
+    timeout: Duration,
+) -> DetectedLocalEngine {
+    let endpoint = match base_url {
+        Some(raw) => resolve_eigna_local_node_endpoint(Some(raw)),
+        None => eigna_local_node_endpoint(),
+    };
+    let (http_running, discovered_models) = probe_eigna_local_node_models_at(&endpoint, timeout);
+    let version = if http_running {
+        if discovered_models.is_empty() {
+            Some("running".into())
+        } else {
+            Some(format!(
+                "running ({} {})",
+                discovered_models.len(),
+                if discovered_models.len() == 1 {
+                    "model"
+                } else {
+                    "models"
+                }
+            ))
+        }
+    } else {
+        None
+    };
+
+    DetectedLocalEngine {
+        id: "eigna-local".to_string(),
+        kind: EngineKind::EignaLocal,
+        name: "Eigna Local Node".to_string(),
+        command: "eigna-local".to_string(),
+        installed: http_running,
+        version,
+        transport: "http".to_string(),
+        default_endpoint: Some(endpoint),
+        suggested_label: "Eigna Local Node".to_string(),
+        discovered_models,
+        resolved_path: None,
+    }
+}
+
 fn probe_ollama_models() -> (bool, Vec<String>) {
     let Ok(client) = reqwest::blocking::Client::builder()
         .timeout(Duration::from_millis(1200))
+        .no_proxy()
         .build()
     else {
         return (false, Vec::new());
@@ -384,6 +489,7 @@ fn probe_ollama_models() -> (bool, Vec<String>) {
 fn probe_lmstudio_models() -> (bool, Vec<String>) {
     let Ok(client) = reqwest::blocking::Client::builder()
         .timeout(Duration::from_millis(1200))
+        .no_proxy()
         .build()
     else {
         return (false, Vec::new());
@@ -403,7 +509,14 @@ fn probe_spec(
     enriched_path: &str,
     home: &Path,
 ) -> DetectedLocalEngine {
-    let mut detected_cmd = spec.commands[0];
+    if spec.kind == EngineKind::EignaLocal {
+        return probe_eigna_local_node_engine_at(
+            None,
+            Duration::from_millis(EIGNA_LOCAL_NODE_PROBE_TIMEOUT_MS),
+        );
+    }
+
+    let mut detected_cmd = spec.commands.first().copied().unwrap_or(spec.id);
     let mut resolved: Option<PathBuf> = None;
 
     for candidate in spec.commands {
@@ -619,5 +732,264 @@ mod tests {
         let found = resolve_command_in_dirs_for_platform("codex", std::slice::from_ref(&dir), true);
         assert_eq!(found, Some(shim));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_eigna_local_node_endpoint_defaults_and_overrides() {
+        assert_eq!(
+            resolve_eigna_local_node_endpoint(None),
+            "http://127.0.0.1:8400/v1"
+        );
+        assert_eq!(
+            resolve_eigna_local_node_endpoint(Some("   ")),
+            "http://127.0.0.1:8400/v1"
+        );
+        assert_eq!(
+            resolve_eigna_local_node_endpoint(Some("http://127.0.0.1:8400")),
+            "http://127.0.0.1:8400/v1"
+        );
+        assert_eq!(
+            resolve_eigna_local_node_endpoint(Some("http://127.0.0.1:9400/v1/")),
+            "http://127.0.0.1:9400/v1"
+        );
+        assert_eq!(
+            resolve_eigna_local_node_endpoint(Some("http://127.0.0.1:9400/v1/models")),
+            "http://127.0.0.1:9400/v1"
+        );
+    }
+
+    #[test]
+    fn discovers_eigna_local_node_auto_attaches_and_routes_bot_turn_offline() {
+        use crate::api::ChatMessage;
+        use crate::engines::{AuthMode, ReasoningEffort, SpeedTier};
+        use crate::executor::{
+            execute_chat, openai_chat_completions_url, resolve_execution_target,
+            ChatExecutionRequest, ExecutionTarget,
+        };
+        use crate::router::{route_turn, RouteRequest};
+        use crate::state::{AppState, SandboxRuntimeMode};
+        use crate::storage::SecretStore;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+
+        let recorded_models_body = r#"{"object":"list","data":[
+            {"id":"eigna-pathology-v1","object":"model","owned_by":"eigna"},
+            {"id":"bobby-pathology-v1","object":"model","owned_by":"eigna"},
+            {"id":"cyber-christian-model","object":"model","owned_by":"eigna"},
+            {"id":"eigna-media-studio-video-v1","object":"model","owned_by":"eigna"},
+            {"id":"eigna-voice-studio-v1","object":"model","owned_by":"eigna"},
+            {"id":"kata-voice-duplex-v1","object":"model","owned_by":"eigna"},
+            {"id":"xray-demo","object":"model","owned_by":"eigna"},
+            {"id":"eigna-legal-v1","object":"model","owned_by":"eigna"},
+            {"id":"edel-finance-coding-canton-v1","object":"model","owned_by":"eigna"},
+            {"id":"edel-finance-support-flash-v1","object":"model","owned_by":"eigna"}
+        ]}"#;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock server");
+        let port = listener.local_addr().unwrap().port();
+        let captured_requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured_requests);
+        let models_payload = recorded_models_body.to_string();
+
+        let server_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                captured_clone.lock().unwrap().push(req.clone());
+
+                let (status, body) = if req.starts_with("GET /v1/models ") {
+                    ("200 OK", models_payload.clone())
+                } else if req.starts_with("POST /v1/chat/completions ") {
+                    (
+                        "200 OK",
+                        r#"{"id":"chatcmpl-local-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"Local pathology review complete."},"finish_reason":"stop"}]}"#.to_string(),
+                    )
+                } else {
+                    ("404 Not Found", r#"{"error":"not found"}"#.to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let base_url = format!("http://127.0.0.1:{port}/v1");
+        let detected = probe_eigna_local_node_engine_at(
+            Some(&base_url),
+            Duration::from_millis(EIGNA_LOCAL_NODE_PROBE_TIMEOUT_MS),
+        );
+        assert!(detected.installed);
+        assert_eq!(detected.id, "eigna-local");
+        assert_eq!(detected.kind, EngineKind::EignaLocal);
+        assert_eq!(detected.name, "Eigna Local Node");
+        assert_eq!(
+            detected.default_endpoint.as_deref(),
+            Some(base_url.as_str())
+        );
+        assert_eq!(detected.version.as_deref(), Some("running (10 models)"));
+        assert_eq!(detected.discovered_models.len(), 10);
+        assert_eq!(detected.discovered_models[0], "eigna-pathology-v1");
+        assert!(detected
+            .discovered_models
+            .iter()
+            .any(|m| m == "bobby-pathology-v1"));
+
+        // Auto-attach on startup detection without manual config.
+        let mut state = AppState::bootstrap();
+        state.apply_detected_local_engines(vec![detected]);
+        let attached = state
+            .engine_accounts
+            .iter()
+            .find(|a| a.id == "eng-eigna-local")
+            .expect("Eigna Local Node must auto-attach when running")
+            .clone();
+        assert_eq!(attached.kind, EngineKind::EignaLocal);
+        assert_eq!(attached.label, "Eigna Local Node");
+        assert_eq!(attached.auth_mode, Some(AuthMode::LocalSubscription));
+        assert_eq!(attached.endpoint.as_deref(), Some(base_url.as_str()));
+        assert_eq!(attached.discovered_models.len(), 10);
+
+        // Selecting an "eigna-*" local model resolves cleanly without being filtered out.
+        let target_eigna_prefix = resolve_execution_target(
+            Some(&attached),
+            "https://api.eigna.ai/v1",
+            Some("eigna-legal-v1"),
+            &SecretStore::default(),
+        );
+        match target_eigna_prefix {
+            ExecutionTarget::OpenAiCompat {
+                label,
+                endpoint,
+                api_key,
+                model_id,
+            } => {
+                assert_eq!(label, "Eigna Local Node");
+                assert_eq!(endpoint, base_url);
+                assert_eq!(api_key, None);
+                assert_eq!(model_id, "eigna-legal-v1");
+            }
+            other => panic!("expected OpenAiCompat target, got {other:?}"),
+        }
+
+        // Routing in strict Eigna-Only Mode allows Eigna Local Node loopback and executes a turn.
+        let secrets = SecretStore::default();
+        let route = route_turn(&RouteRequest {
+            prompt: "Summarize plain-text pathology workflow.",
+            auto_router_enabled: true,
+            eigna_only_mode: true,
+            active_coworker_id: "cw-general",
+            bound_account: Some(&attached),
+            all_accounts: std::slice::from_ref(&attached),
+            eigna_api_base: "https://api.eigna.ai/v1",
+            selected_model_id: Some("bobby-pathology-v1"),
+            org_slug: None,
+            secrets: &secrets,
+            markets_mcp_url: "http://127.0.0.1:8788",
+        });
+        match &route.target {
+            ExecutionTarget::OpenAiCompat {
+                label,
+                endpoint,
+                api_key,
+                model_id,
+            } => {
+                assert_eq!(label, "Eigna Local Node");
+                assert_eq!(endpoint, &base_url);
+                assert_eq!(*api_key, None);
+                assert_eq!(model_id, "bobby-pathology-v1");
+            }
+            other => panic!("expected OpenAiCompat route target, got {other:?}"),
+        }
+        assert_eq!(
+            openai_chat_completions_url(&base_url),
+            format!("http://127.0.0.1:{port}/v1/chat/completions")
+        );
+
+        let result = execute_chat(ChatExecutionRequest {
+            target: route.target,
+            system_prompt: Some("You are a local clinical assistant.".into()),
+            history: vec![ChatMessage {
+                id: "msg-local-1".into(),
+                role: "user".into(),
+                content: "Summarize plain-text pathology workflow.".into(),
+                timestamp: "Now".into(),
+                engine_label: None,
+                routing_receipt: None,
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
+                attached_image_paths: Vec::new(),
+                reply_to: None,
+            }],
+            cancel: Arc::new(AtomicBool::new(false)),
+            eigna_only_mode: true,
+            restore_token_map: Vec::new(),
+            routing_receipt: Some(route.receipt_pill),
+            reasoning_effort: ReasoningEffort::Medium,
+            speed_tier: SpeedTier::Standard,
+            coworker_id: Some("cw-general".into()),
+            workspace_cwd: None,
+            plugin_mcp_servers: Vec::new(),
+            sandbox_mode: SandboxRuntimeMode::LocalFree,
+            cloud_quota: None,
+            sandbox_endpoint: None,
+            cloud_vm_context: None,
+            plugin_runtime: None,
+            user_vault_secrets: std::collections::BTreeMap::new(),
+        })
+        .expect("local loopback chat turn must succeed");
+        assert_eq!(result.reply, "Local pathology review complete.");
+
+        server_thread.join().expect("mock server thread join");
+        let reqs = captured_requests.lock().unwrap();
+        assert!(reqs.iter().any(|r| r.starts_with("GET /v1/models ")));
+        assert!(reqs
+            .iter()
+            .any(|r| r.starts_with("POST /v1/chat/completions ")
+                && r.contains("\"model\":\"bobby-pathology-v1\"")));
+    }
+
+    #[test]
+    fn skips_eigna_local_node_gracefully_when_port_is_closed() {
+        use crate::state::AppState;
+        use std::net::TcpListener;
+
+        let closed_port = {
+            let tmp = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+            tmp.local_addr().unwrap().port()
+        };
+        let closed_url = format!("http://127.0.0.1:{closed_port}/v1");
+        let start = Instant::now();
+        let detected = probe_eigna_local_node_engine_at(
+            Some(&closed_url),
+            Duration::from_millis(EIGNA_LOCAL_NODE_PROBE_TIMEOUT_MS),
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "closed-port probe must return fast"
+        );
+        assert!(!detected.installed);
+        assert!(detected.discovered_models.is_empty());
+        assert!(detected.version.is_none());
+
+        let mut state = AppState::bootstrap();
+        state.apply_detected_local_engines(vec![detected]);
+        assert!(
+            !state
+                .engine_accounts
+                .iter()
+                .any(|a| a.kind == EngineKind::EignaLocal),
+            "closed local node must not auto-attach"
+        );
     }
 }

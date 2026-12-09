@@ -13,6 +13,37 @@ use gpui::{
 actions!(eigna_bots, [Quit]);
 
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("eigna-bots {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if args.iter().any(|a| a == "--probe-local-node") {
+        let detected = eigna_bots_desktop::local_detect::probe_eigna_local_node_engine_at(
+            None,
+            std::time::Duration::from_millis(
+                eigna_bots_desktop::local_detect::EIGNA_LOCAL_NODE_PROBE_TIMEOUT_MS,
+            ),
+        );
+        let mut state = eigna_bots_desktop::state::AppState::bootstrap();
+        state.apply_detected_local_engines(vec![detected.clone()]);
+        let attached = state
+            .engine_accounts
+            .iter()
+            .find(|a| a.kind == eigna_bots_desktop::engines::EngineKind::EignaLocal)
+            .cloned();
+        let report = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "detected": detected,
+            "autoAttachedAccount": attached,
+        });
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+        );
+        return;
+    }
+
     install_pq_tls_provider();
 
     Application::new()

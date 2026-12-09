@@ -43,7 +43,7 @@ data class SemverTriple(
 )
 
 object WhatsNewStore {
-    const val CURRENT_APP_VERSION: String = "0.18.0"
+    const val CURRENT_APP_VERSION: String = "0.18.1"
     const val PREF_KEY_LAST_SEEN: String = "last_seen_feature_modal_version"
 
     val FEATURE_SPOTLIGHTS: List<FeatureSpotlight> = listOf(
@@ -132,6 +132,17 @@ object WhatsNewStore {
     )
 
     val RELEASE_CHANGELOG: List<ReleaseChangelogEntry> = listOf(
+        ReleaseChangelogEntry(
+            version = "0.18.1",
+            date = "2026-12-09",
+            kind = ReleaseKind.FIX,
+            title = "Native Ubuntu .deb Packages, Eigna Local Node Auto-Detection & Windows Signing Readiness",
+            bullets = listOf(
+                "Added first-class Eigna Local Node (http://127.0.0.1:8400/v1, with EIGNA_LOCAL_NODE_URL override) auto-detection so local models auto-attach on startup and work in one click with any Bot.",
+                "Added native Ubuntu .deb desktop packages for linux-amd64 and linux-arm64 with eigna:// and eigna-bots:// desktop handlers and zero libfuse2 dependency.",
+                "Added conditional Azure Artifact Signing support to the Windows desktop release pipeline and lockstep v0.18.1 mobile builds across iOS and Android.",
+            ),
+        ),
         ReleaseChangelogEntry(
             version = "0.18.0",
             date = "2026-12-09",

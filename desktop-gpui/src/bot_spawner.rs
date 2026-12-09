@@ -1867,6 +1867,7 @@ fn extract_requested_model(lower: &str) -> Option<RequestedModelSpec> {
                 explicit_tier: extract_explicit_tier(&match_tokens),
                 match_tokens,
                 implied_kinds: vec![
+                    EngineKind::EignaLocal,
                     EngineKind::Ollama,
                     EngineKind::OpenCode,
                     EngineKind::OpenRouter,
@@ -1935,6 +1936,14 @@ fn extract_requested_harness_and_model(prompt: &str) -> Option<RequestedHarnessS
         (vec![EngineKind::OpenCode], Some("OpenCode".into()))
     } else if contains_word(&lower, "cursor") || lower.contains("cursor-agent") {
         (vec![EngineKind::Cursor], Some("Cursor".into()))
+    } else if lower.contains("eigna local")
+        || lower.contains("eigna-local")
+        || lower.contains("local node")
+    {
+        (
+            vec![EngineKind::EignaLocal],
+            Some("Eigna Local Node".into()),
+        )
     } else if contains_word(&lower, "ollama") {
         (vec![EngineKind::Ollama], Some("Ollama".into()))
     } else if lower.contains("lm studio")

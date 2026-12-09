@@ -101,6 +101,7 @@ fn build_local_account(
         Some(s) if matches!(detected.kind, EngineKind::Ollama | EngineKind::LmStudio) => {
             format!("eng-{}-{}", detected.id, s)
         }
+        _ if detected.kind == EngineKind::EignaLocal => "eng-eigna-local".to_string(),
         _ => format!("eng-{}-local", detected.id),
     };
     let discovered_models = if detected.discovered_models.is_empty() && detected.kind.is_local_cli()

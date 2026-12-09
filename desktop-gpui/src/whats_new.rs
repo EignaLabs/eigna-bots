@@ -146,6 +146,17 @@ pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
 
 pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
     ReleaseChangelogEntry {
+        version: "0.18.1",
+        date: "2026-12-09",
+        kind: ReleaseKind::Fix,
+        title: "Native Ubuntu .deb Packages, Eigna Local Node Auto-Detection & Windows Signing Readiness",
+        bullets: &[
+            "Added first-class Eigna Local Node (http://127.0.0.1:8400/v1, with EIGNA_LOCAL_NODE_URL override) auto-detection so local models auto-attach on startup and work in one click with any Bot.",
+            "Added native Ubuntu .deb desktop packages for linux-amd64 and linux-arm64 with eigna:// and eigna-bots:// desktop handlers and zero libfuse2 dependency.",
+            "Added conditional Azure Artifact Signing support to the Windows desktop release pipeline and lockstep v0.18.1 mobile builds across iOS and Android.",
+        ],
+    },
+    ReleaseChangelogEntry {
         version: "0.18.0",
         date: "2026-12-09",
         kind: ReleaseKind::Feature,
@@ -379,14 +390,18 @@ mod tests {
             true
         ));
         assert!(!should_show_feature_modal("0.13.2", None, true, true));
-        assert_eq!(RELEASE_CHANGELOG[0].version, "0.18.0");
-        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[1].version, "0.17.1");
-        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[2].version, "0.17.0");
-        assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[3].version, "0.16.1");
-        assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[0].version, "0.18.1");
+        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[1].version, "0.18.0");
+        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[2].version, "0.17.1");
+        assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[3].version, "0.17.0");
+        assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[4].version, "0.16.1");
+        assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Fix);
+        assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.18.0");
+        assert!(active_spotlight_for("0.18.1").is_none());
 
         // Already seen -> FALSE
         assert!(!should_show_feature_modal(

@@ -759,8 +759,8 @@ fn blend_theme_rgba(from: Rgba, to: Rgba, t: f32) -> Rgba {
 pub fn harness_effort_palette(kind: EngineKind, mode: ThemeMode) -> HarnessEffortPalette {
     let is_dark = mode == ThemeMode::Dark;
 
-    // Eigna: Pure Black & White (crisp white in Dark mode, pure ink black in Light mode).
-    if kind == EngineKind::Eigna {
+    // Eigna & Eigna Local Node: Pure Black & White (crisp white in Dark mode, pure ink black in Light mode).
+    if matches!(kind, EngineKind::Eigna | EngineKind::EignaLocal) {
         return if is_dark {
             HarnessEffortPalette {
                 primary: rgb(0xF4F5F7),
@@ -838,7 +838,7 @@ pub fn harness_effort_palette(kind: EngineKind, mode: ThemeMode) -> HarnessEffor
         | EngineKind::Privatemode
         | EngineKind::OpenAiCompatible
         | EngineKind::Custom => (0x38BDF8, 0x0284C7, 0x93DEFD),
-        EngineKind::Eigna | EngineKind::Cursor => unreachable!(),
+        EngineKind::Eigna | EngineKind::EignaLocal | EngineKind::Cursor => unreachable!(),
     };
 
     let primary = rgb(if is_dark { dark_hex } else { light_hex });
@@ -1111,7 +1111,7 @@ mod tests {
         }
 
         // Exact brand hex verification across all brand families.
-        let expected: [(EngineKind, u32, u32, u32, u32); 16] = [
+        let expected: [(EngineKind, u32, u32, u32, u32); 17] = [
             (
                 EngineKind::ClaudeCode,
                 0xD97757,
@@ -1150,6 +1150,13 @@ mod tests {
                 0x93C5FD,
             ),
             (EngineKind::Eigna, 0xF4F5F7, 0x0D0E10, 0xFFFFFF, 0x6B7280),
+            (
+                EngineKind::EignaLocal,
+                0xF4F5F7,
+                0x0D0E10,
+                0xFFFFFF,
+                0x6B7280,
+            ),
             (
                 EngineKind::OpenRouter,
                 0x7C5CFC,

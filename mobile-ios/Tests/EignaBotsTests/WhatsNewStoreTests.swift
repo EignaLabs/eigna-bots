@@ -63,11 +63,16 @@ final class WhatsNewStoreTests: XCTestCase {
 
     func testChangelogIncludesCurrentAndRecentVersions() {
         let versions = WhatsNewStore.releaseChangelog.map(\.version)
-        XCTAssertEqual(versions.first, "0.18.0")
+        XCTAssertEqual(versions.first, "0.18.1")
+        XCTAssertTrue(versions.contains("0.18.0"))
         XCTAssertTrue(versions.contains("0.17.1"))
         XCTAssertTrue(versions.contains("0.17.0"))
         XCTAssertTrue(versions.contains("0.16.1"))
         XCTAssertTrue(versions.contains("0.16.0"))
+
+        XCTAssertEqual(WhatsNewStore.currentAppVersion, "0.18.1")
+        XCTAssertEqual(WhatsNewStore.featureSpotlights.first?.version, "0.18.0")
+        XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.18.1"))
 
         let spotlight = WhatsNewStore.activeSpotlight(for: "0.18.0")
         XCTAssertEqual(spotlight?.heroAssetName, "WhatsNewV0180Hero")

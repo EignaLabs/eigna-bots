@@ -33,7 +33,19 @@ function mockJsonResponse(status, body) {
 }
 
 describe("Mobile TestFlight & Google Play release notes script", () => {
-  it("extracts exact 0.18.0 and 0.17.1 entries from desktop-gpui/src/whats_new.rs", () => {
+  it("extracts exact 0.18.1, 0.18.0, and 0.17.1 entries from desktop-gpui/src/whats_new.rs", () => {
+    const notes0181 = extractChangelogForVersion(WHATS_NEW_SOURCE, "v0.18.1");
+    assert.equal(notes0181, extractChangelogForVersion(WHATS_NEW_SOURCE, "0.18.1"));
+    assert.match(
+      notes0181,
+      /Eigna Bots v0\.18\.1 - Native Ubuntu \.deb Packages, Eigna Local Node Auto-Detection & Windows Signing Readiness/
+    );
+    assert.ok(notes0181.includes("• Added first-class Eigna Local Node"));
+    assert.ok(notes0181.includes("• Added native Ubuntu .deb desktop packages"));
+    assert.ok(notes0181.length <= 4000);
+    assert.ok(!notes0181.includes("--"));
+    assert.ok(!notes0181.includes("\u2014"));
+
     const notes0180 = extractChangelogForVersion(WHATS_NEW_SOURCE, "v0.18.0");
     assert.equal(notes0180, extractChangelogForVersion(WHATS_NEW_SOURCE, "0.18.0"));
     assert.match(

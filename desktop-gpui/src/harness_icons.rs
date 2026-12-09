@@ -105,7 +105,8 @@ pub fn canonical_harness_icon_key(kind_or_name: &str) -> &'static str {
         .to_ascii_lowercase()
         .replace(['_', ' '], "-");
     match clean.as_str() {
-        "eigna" | "eigna-api" | "eigna-gateway" | "markets" | "markets-mcp" => "eigna",
+        "eigna" | "eigna-local" | "eigna-local-node" | "local-node" | "eigna-api"
+        | "eigna-gateway" | "markets" | "markets-mcp" => "eigna",
         "claude" | "claude-code" | "anthropic" | "local-claude-code" => "claude",
         "codex" | "openai" | "openai-compatible" | "local-codex" => "codex",
         "agy" | "antigravity" | "agy-(antigravity)" | "local-antigravity" => "antigravity",
@@ -123,7 +124,7 @@ pub fn canonical_harness_icon_key(kind_or_name: &str) -> &'static str {
 /// Maps a typed [`EngineKind`] directly to its canonical embedded brand icon key.
 pub fn harness_icon_key_for_kind(kind: EngineKind) -> &'static str {
     match kind {
-        EngineKind::Eigna => "eigna",
+        EngineKind::Eigna | EngineKind::EignaLocal => "eigna",
         EngineKind::ClaudeCode | EngineKind::Anthropic => "claude",
         EngineKind::Codex | EngineKind::OpenAi | EngineKind::OpenAiCompatible => "codex",
         EngineKind::Antigravity => "antigravity",
@@ -168,7 +169,7 @@ pub fn render_harness_logo_tile(
     mode: ThemeMode,
 ) -> AnyElement {
     let icon = harness_icon_for_kind(kind, mode);
-    if kind == EngineKind::Eigna {
+    if matches!(kind, EngineKind::Eigna | EngineKind::EignaLocal) {
         return div()
             .size(px(34.0))
             .flex_shrink_0()
@@ -203,7 +204,7 @@ pub fn render_harness_logo_tile(
 pub fn render_harness_inline_icon(kind: EngineKind, mode: ThemeMode, size_px: f32) -> AnyElement {
     let icon = harness_icon_for_kind(kind, mode);
     let mut el = img(icon).size(px(size_px));
-    if kind == EngineKind::Eigna {
+    if matches!(kind, EngineKind::Eigna | EngineKind::EignaLocal) {
         el = el.rounded(px((size_px * 0.25).max(3.0)));
         el.object_fit(ObjectFit::Cover).into_any_element()
     } else {
@@ -234,7 +235,7 @@ pub fn render_harness_avatar_badge(
         .items_center()
         .justify_center();
 
-    if kind == EngineKind::Eigna {
+    if matches!(kind, EngineKind::Eigna | EngineKind::EignaLocal) {
         base.child(
             img(icon)
                 .size_full()

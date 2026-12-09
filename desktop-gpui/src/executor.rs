@@ -876,9 +876,9 @@ pub fn resolve_execution_target_with_org(
             }
         }
         Some(acc) => {
-            let explicit_non_eigna = selected_model_id
+            let explicit_model = selected_model_id
                 .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.starts_with("eigna-"));
+                .filter(|s| acc.accepts_explicit_model(s));
             let model = if acc.kind == EngineKind::Eigna {
                 acc.model_id
                     .as_deref()
@@ -888,7 +888,7 @@ pub fn resolve_execution_target_with_org(
                     .unwrap_or_else(|| acc.kind.default_model())
                     .to_string()
             } else {
-                explicit_non_eigna
+                explicit_model
                     .or_else(|| {
                         acc.model_id
                             .as_deref()
@@ -4366,17 +4366,20 @@ fn post_openai_compat(
     session_cookie: Option<&str>,
     payload: &Value,
 ) -> Result<ParsedChatReply, String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(90))
+    let mut builder = reqwest::blocking::Client::builder().timeout(Duration::from_secs(90));
+    if is_local_loopback_endpoint(url) {
+        builder = builder.no_proxy();
+    }
+    let client = builder
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
-    let mut builder = client.post(url).json(payload);
+    let mut req = client.post(url).json(payload);
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-        builder = builder.header("Authorization", format!("Bearer {key}"));
+        req = req.header("Authorization", format!("Bearer {key}"));
     } else if let Some(cookie) = session_cookie.map(str::trim).filter(|c| !c.is_empty()) {
-        builder = builder.header("Cookie", cookie);
+        req = req.header("Cookie", cookie);
     }
-    let resp = builder
+    let resp = req
         .send()
         .map_err(|e| format!("Request to {url} failed: {e}"))?;
     let status = resp.status();
@@ -4585,8 +4588,12 @@ pub fn test_engine_target(target: &ExecutionTarget) -> Result<String, String> {
             } else {
                 format!("{clean}/v1/models")
             };
-            let client = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(10))
+            let mut client_builder =
+                reqwest::blocking::Client::builder().timeout(Duration::from_secs(10));
+            if is_local_loopback_endpoint(&url) {
+                client_builder = client_builder.no_proxy();
+            }
+            let client = client_builder
                 .build()
                 .map_err(|e| format!("HTTP client error: {e}"))?;
             let mut req = client.get(&url);
@@ -4617,8 +4624,12 @@ pub fn test_engine_target(target: &ExecutionTarget) -> Result<String, String> {
             } else {
                 format!("{clean}/v1/models")
             };
-            let client = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(10))
+            let mut client_builder =
+                reqwest::blocking::Client::builder().timeout(Duration::from_secs(10));
+            if is_local_loopback_endpoint(&url) {
+                client_builder = client_builder.no_proxy();
+            }
+            let client = client_builder
                 .build()
                 .map_err(|e| format!("HTTP client error: {e}"))?;
             let resp = client
@@ -4645,8 +4656,12 @@ pub fn test_engine_target(target: &ExecutionTarget) -> Result<String, String> {
             } else {
                 format!("{clean}/v1beta/models")
             };
-            let client = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(10))
+            let mut client_builder =
+                reqwest::blocking::Client::builder().timeout(Duration::from_secs(10));
+            if is_local_loopback_endpoint(&url) {
+                client_builder = client_builder.no_proxy();
+            }
+            let client = client_builder
                 .build()
                 .map_err(|e| format!("HTTP client error: {e}"))?;
             let resp = client

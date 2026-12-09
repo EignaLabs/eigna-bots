@@ -57,7 +57,7 @@ pub fn is_local_loopback_endpoint(endpoint: &str) -> bool {
 pub fn is_third_party_account(acc: &EngineAccount) -> bool {
     match acc.kind {
         EngineKind::Eigna => false,
-        EngineKind::Ollama | EngineKind::LmStudio => acc
+        EngineKind::EignaLocal | EngineKind::Ollama | EngineKind::LmStudio => acc
             .endpoint
             .as_deref()
             .map(|ep| !is_local_loopback_endpoint(ep))
@@ -227,10 +227,10 @@ fn find_local_or_eigna_target(req: &RouteRequest<'_>) -> Option<(ExecutionTarget
                 req.secrets,
             );
             if !matches!(target, ExecutionTarget::Unconfigured) {
-                let tag = if acc.kind == EngineKind::Eigna {
-                    "Eigna API"
-                } else {
-                    "Local Model"
+                let tag = match acc.kind {
+                    EngineKind::Eigna => "Eigna API",
+                    EngineKind::EignaLocal => "Eigna Local Node",
+                    _ => "Local Model",
                 };
                 return Some((target, tag));
             }
@@ -251,8 +251,13 @@ fn find_local_or_eigna_target(req: &RouteRequest<'_>) -> Option<(ExecutionTarget
         }
     }
 
-    // 3. Any connected local loopback Ollama / LM Studio account.
-    if let Some(local_acc) = req.all_accounts.iter().find(|a| !is_third_party_account(a)) {
+    // 3. Any connected local loopback Eigna Local Node / Ollama / LM Studio account.
+    if let Some(local_acc) = req
+        .all_accounts
+        .iter()
+        .find(|a| a.kind == EngineKind::EignaLocal && !is_third_party_account(a))
+        .or_else(|| req.all_accounts.iter().find(|a| !is_third_party_account(a)))
+    {
         let target = resolve_execution_target_with_org(
             Some(local_acc),
             req.eigna_api_base,
@@ -261,7 +266,12 @@ fn find_local_or_eigna_target(req: &RouteRequest<'_>) -> Option<(ExecutionTarget
             req.secrets,
         );
         if !matches!(target, ExecutionTarget::Unconfigured) {
-            return Some((target, "Local Model"));
+            let tag = if local_acc.kind == EngineKind::EignaLocal {
+                "Eigna Local Node"
+            } else {
+                "Local Model"
+            };
+            return Some((target, tag));
         }
     }
 
