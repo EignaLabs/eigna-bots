@@ -64,7 +64,8 @@ final class WhatsNewStoreTests: XCTestCase {
 
     func testChangelogIncludesCurrentAndRecentVersions() {
         let versions = WhatsNewStore.releaseChangelog.map(\.version)
-        XCTAssertEqual(versions.first, "0.20.0")
+        XCTAssertEqual(versions.first, "0.20.1")
+        XCTAssertTrue(versions.contains("0.20.0"))
         XCTAssertTrue(versions.contains("0.19.0"))
         XCTAssertTrue(versions.contains("0.18.1"))
         XCTAssertTrue(versions.contains("0.18.0"))
@@ -73,8 +74,10 @@ final class WhatsNewStoreTests: XCTestCase {
         XCTAssertTrue(versions.contains("0.16.1"))
         XCTAssertTrue(versions.contains("0.16.0"))
 
+        // Spotlight version stays at Minor 0.20.0 (Patch 0.20.1 never shows a modal)
         XCTAssertEqual(WhatsNewStore.currentAppVersion, "0.20.0")
         XCTAssertEqual(WhatsNewStore.featureSpotlights.first?.version, "0.20.0")
+        XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.20.1"))
         XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.19.1"))
         XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.18.1"))
 

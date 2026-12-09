@@ -2,9 +2,7 @@ use crate::avatar::image_for_coworker;
 use crate::state::{AppState, CloudVmPowerState, SandboxRuntimeMode};
 use crate::theme::EignaBotsTheme;
 use crate::views::shell::EignaBotsShell;
-use crate::vm_runtime::{
-    coworker_workspace_path, VmPowerState, SHARED_VM_CONTAINER_NAME, SHARED_VM_URI,
-};
+use crate::vm_runtime::{VmPowerState, SHARED_VM_CONTAINER_NAME, SHARED_VM_URI};
 use gpui::{div, img, prelude::*, px, AnyElement, Context, FontWeight, ObjectFit, Rgba};
 
 pub fn computer_status_label(status: &str) -> &'static str {
@@ -99,12 +97,24 @@ pub fn render_computer(
     };
 
     let coworker_rows: Vec<_> = state
-        .coworkers
-        .iter()
+        .top_level_coworkers()
+        .into_iter()
         .map(|cw| {
             let bot_img = image_for_coworker(&state.company, cw);
-            let ws_path =
-                coworker_workspace_path(&cw.id).unwrap_or_else(|_| format!("/workspace/{}", cw.id));
+            let sub_count = state.sub_bots_for(&cw.id).len();
+            let role_line = if sub_count > 0 {
+                format!(
+                    "{} · {} sub-{} sharing VM",
+                    cw.role,
+                    sub_count,
+                    if sub_count == 1 { "bot" } else { "bots" }
+                )
+            } else {
+                cw.role.clone()
+            };
+            let ws_path = state
+                .coworker_workspace_path(&cw.id)
+                .unwrap_or_else(|_| format!("/workspace/{}", cw.id));
             div()
                 .flex()
                 .items_center()
@@ -147,12 +157,7 @@ pub fn render_computer(
                                         .text_color(theme.ink)
                                         .child(cw.name.clone()),
                                 )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted)
-                                        .child(cw.role.clone()),
-                                ),
+                                .child(div().text_xs().text_color(theme.muted).child(role_line)),
                         ),
                 )
                 .child(
@@ -172,8 +177,8 @@ pub fn render_computer(
         .collect();
 
     let cloud_vm_rows: Vec<_> = state
-        .coworkers
-        .iter()
+        .top_level_coworkers()
+        .into_iter()
         .filter(|cw| cw.runtime_mode == SandboxRuntimeMode::EignaCloud)
         .map(|cw| {
             let bot_img = image_for_coworker(&state.company, cw);

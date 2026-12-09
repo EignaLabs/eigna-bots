@@ -52,11 +52,11 @@ pub fn render_coworkers(
     cx: &mut Context<EignaBotsShell>,
 ) -> AnyElement {
     let state = &shell.state;
-    let can_delete = state.coworkers.len() > 1;
+    let top_level = state.top_level_coworkers();
+    let can_delete = top_level.len() > 1;
 
-    let rows: Vec<_> = state
-        .coworkers
-        .iter()
+    let rows: Vec<_> = top_level
+        .into_iter()
         .map(|cw| {
             let bot_img = image_for_coworker(&state.company, cw);
             let cw_id_open = cw.id.clone();

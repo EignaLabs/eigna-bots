@@ -557,12 +557,13 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                     .onSuccess { vms ->
                         val byBot = vms.associateBy { it.botId }
                         _state.update { st ->
-                            st.copy(
-                                bots = st.bots.map { bot ->
-                                    val vm = byBot[bot.id]
+                            val updated = BotTopology.normalizeVmTopology(
+                                st.bots.map { bot ->
+                                    val vm = if (bot.isGroup || bot.isSubBot) null else byBot[bot.id]
                                     if (vm != null) bot.copy(cloudPowerState = vm.powerState) else bot
                                 },
                             )
+                            st.copy(bots = updated)
                         }
                     }
             }
@@ -800,7 +801,8 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }.onSuccess { result ->
                 val scrubbedReply = OnePasswordRef.redactSecrets(result.reply, knownSecrets)
-                finalizeAssistantMessage(botId, assistantMsgId, scrubbedReply, result.reasoningContent, null)
+                val sanitized = AssistantTurnSanitizer.sanitize(scrubbedReply, result.reasoningContent)
+                finalizeAssistantMessage(botId, assistantMsgId, sanitized.content, sanitized.reasoningContent, null)
             }.onFailure { err ->
                 finalizeAssistantMessage(
                     botId,
@@ -869,13 +871,19 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
     // ========================================================================
 
     fun wakeCloudVm(botId: String) {
+        val currentBots = _state.value.bots
+        if (currentBots.any { it.id == botId && it.isGroup }) return
+        val ownerId = BotTopology.vmOwnerBotId(currentBots, botId)
         viewModelScope.launch {
-            _state.update { it.copy(vmInspector = it.vmInspector.copy(botId = botId, isLoading = true, statusBanner = "Waking Eigna Cloud microVM...")) }
-            runCatching { api.wakeCloudVm(secureStore.sessionCookie, secureStore.apiKey, botId) }
+            _state.update { it.copy(vmInspector = it.vmInspector.copy(botId = ownerId, isLoading = true, statusBanner = "Waking Eigna Cloud microVM...")) }
+            runCatching { api.wakeCloudVm(secureStore.sessionCookie, secureStore.apiKey, ownerId) }
                 .onSuccess { vm ->
                     _state.update { st ->
+                        val updatedBots = BotTopology.normalizeVmTopology(
+                            st.bots.map { if (it.id == ownerId) it.copy(cloudPowerState = vm.powerState) else it },
+                        )
                         st.copy(
-                            bots = st.bots.map { if (it.id == botId) it.copy(cloudPowerState = vm.powerState) else it },
+                            bots = updatedBots,
                             vmInspector = st.vmInspector.copy(
                                 powerState = vm.powerState,
                                 isLoading = false,
@@ -883,7 +891,7 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                             ),
                         )
                     }
-                    refreshCloudVmScreen(botId)
+                    refreshCloudVmScreen(ownerId)
                 }
                 .onFailure { err ->
                     _state.update { it.copy(vmInspector = it.vmInspector.copy(isLoading = false, statusBanner = err.message)) }
@@ -892,13 +900,19 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun pauseCloudVm(botId: String) {
+        val currentBots = _state.value.bots
+        if (currentBots.any { it.id == botId && it.isGroup }) return
+        val ownerId = BotTopology.vmOwnerBotId(currentBots, botId)
         viewModelScope.launch {
-            _state.update { it.copy(vmInspector = it.vmInspector.copy(botId = botId, isLoading = true, statusBanner = "Pausing Cloud VM...")) }
-            runCatching { api.pauseCloudVm(secureStore.sessionCookie, secureStore.apiKey, botId) }
+            _state.update { it.copy(vmInspector = it.vmInspector.copy(botId = ownerId, isLoading = true, statusBanner = "Pausing Cloud VM...")) }
+            runCatching { api.pauseCloudVm(secureStore.sessionCookie, secureStore.apiKey, ownerId) }
                 .onSuccess { vm ->
                     _state.update { st ->
+                        val updatedBots = BotTopology.normalizeVmTopology(
+                            st.bots.map { if (it.id == ownerId) it.copy(cloudPowerState = vm.powerState) else it },
+                        )
                         st.copy(
-                            bots = st.bots.map { if (it.id == botId) it.copy(cloudPowerState = vm.powerState) else it },
+                            bots = updatedBots,
                             vmInspector = st.vmInspector.copy(
                                 powerState = vm.powerState,
                                 takenOver = false,
@@ -915,11 +929,14 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun refreshCloudVmScreen(botId: String) {
+        val currentBots = _state.value.bots
+        if (currentBots.any { it.id == botId && it.isGroup }) return
+        val ownerId = BotTopology.vmOwnerBotId(currentBots, botId)
         val reqSeq = _state.value.vmInspector.screenSeq
         if (_state.value.vmInspector.sendingInput) return
         viewModelScope.launch {
-            _state.update { it.copy(vmInspector = it.vmInspector.copy(botId = botId, isLoading = true)) }
-            runCatching { api.fetchCloudVmScreen(secureStore.sessionCookie, secureStore.apiKey, botId) }
+            _state.update { it.copy(vmInspector = it.vmInspector.copy(botId = ownerId, isLoading = true)) }
+            runCatching { api.fetchCloudVmScreen(secureStore.sessionCookie, secureStore.apiKey, ownerId) }
                 .onSuccess { snap ->
                     _state.update { st ->
                         if (st.vmInspector.sendingInput || st.vmInspector.screenSeq != reqSeq) {
@@ -927,7 +944,7 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                         } else {
                             st.copy(
                                 vmInspector = st.vmInspector.copy(
-                                    botId = botId,
+                                    botId = ownerId,
                                     powerState = snap.vm.powerState,
                                     snapshot = snap,
                                     cwd = snap.cwd,
@@ -959,6 +976,9 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
         viewportWidth: Float,
         viewportHeight: Float,
     ) {
+        val currentBots = _state.value.bots
+        if (currentBots.any { it.id == botId && it.isGroup }) return
+        val ownerId = BotTopology.vmOwnerBotId(currentBots, botId)
         val snap = _state.value.vmInspector.snapshot
         val vmW = snap?.width ?: CloudVmPointerMath.DEFAULT_SCREEN_WIDTH
         val vmH = snap?.height ?: CloudVmPointerMath.DEFAULT_SCREEN_HEIGHT
@@ -975,6 +995,7 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
         _state.update {
             it.copy(
                 vmInspector = it.vmInspector.copy(
+                    botId = ownerId,
                     takenOver = true,
                     sendingInput = true,
                     screenSeq = nextSeq,
@@ -988,7 +1009,7 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                 api.sendCloudVmInput(
                     sessionCookie = secureStore.sessionCookie,
                     apiKey = secureStore.apiKey,
-                    botId = botId,
+                    botId = ownerId,
                     input = CloudVmInputRequest(action = "click", x = mapped.x, y = mapped.y, button = 1),
                 )
             }.onSuccess { updated ->
@@ -1011,6 +1032,9 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun sendCloudVmTextOrKey(botId: String, text: String? = null, key: String? = null, url: String? = null) {
+        val currentBots = _state.value.bots
+        if (currentBots.any { it.id == botId && it.isGroup }) return
+        val ownerId = BotTopology.vmOwnerBotId(currentBots, botId)
         val input = when {
             !url.isNullOrBlank() -> CloudVmInputRequest(action = "navigate", url = url.trim())
             !text.isNullOrBlank() -> CloudVmInputRequest(action = "type", text = text)
@@ -1018,7 +1042,7 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
             else -> return
         }
         viewModelScope.launch {
-            runCatching { api.sendCloudVmInput(secureStore.sessionCookie, secureStore.apiKey, botId, input) }
+            runCatching { api.sendCloudVmInput(secureStore.sessionCookie, secureStore.apiKey, ownerId, input) }
                 .onSuccess { updated ->
                     _state.update { it.copy(vmInspector = it.vmInspector.copy(snapshot = updated, powerState = updated.vm.powerState)) }
                 }
@@ -1027,9 +1051,12 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openZedInCloudVm(botId: String) {
+        val currentBots = _state.value.bots
+        if (currentBots.any { it.id == botId && it.isGroup }) return
+        val ownerId = BotTopology.vmOwnerBotId(currentBots, botId)
         viewModelScope.launch {
             _state.update { it.copy(vmInspector = it.vmInspector.copy(isLoading = true, statusBanner = "Opening Zed editor...")) }
-            runCatching { api.openZedInCloudVm(secureStore.sessionCookie, secureStore.apiKey, botId) }
+            runCatching { api.openZedInCloudVm(secureStore.sessionCookie, secureStore.apiKey, ownerId) }
                 .onSuccess { res ->
                     _state.update {
                         it.copy(
@@ -1039,7 +1066,7 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                             ),
                         )
                     }
-                    refreshCloudVmScreen(botId)
+                    refreshCloudVmScreen(ownerId)
                 }
                 .onFailure { err ->
                     _state.update { it.copy(vmInspector = it.vmInspector.copy(isLoading = false, statusBanner = err.message)) }
@@ -1048,12 +1075,15 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun runCloudVmTerminal(botId: String, command: String) {
+        val currentBots = _state.value.bots
+        if (currentBots.any { it.id == botId && it.isGroup }) return
+        val ownerId = BotTopology.vmOwnerBotId(currentBots, botId)
         val clean = command.trim()
         if (clean.isEmpty()) return
         val knownSecrets = _state.value.vaultSecrets.map { it.value }
         viewModelScope.launch {
             _state.update { it.copy(vmInspector = it.vmInspector.copy(isLoading = true)) }
-            runCatching { api.runCloudVmTerminal(secureStore.sessionCookie, secureStore.apiKey, botId, clean) }
+            runCatching { api.runCloudVmTerminal(secureStore.sessionCookie, secureStore.apiKey, ownerId, clean) }
                 .onSuccess { res ->
                     val chunk = buildString {
                         append("$ ").append(clean).append('\n')
@@ -1077,9 +1107,12 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun listCloudVmFiles(botId: String, subpath: String = "") {
+        val currentBots = _state.value.bots
+        if (currentBots.any { it.id == botId && it.isGroup }) return
+        val ownerId = BotTopology.vmOwnerBotId(currentBots, botId)
         viewModelScope.launch {
             _state.update { it.copy(vmInspector = it.vmInspector.copy(isLoading = true)) }
-            runCatching { api.listCloudVmFiles(secureStore.sessionCookie, secureStore.apiKey, botId, subpath) }
+            runCatching { api.listCloudVmFiles(secureStore.sessionCookie, secureStore.apiKey, ownerId, subpath) }
                 .onSuccess { res ->
                     _state.update {
                         it.copy(
@@ -1101,11 +1134,14 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun readCloudVmFile(botId: String, name: String) {
+        val currentBots = _state.value.bots
+        if (currentBots.any { it.id == botId && it.isGroup }) return
+        val ownerId = BotTopology.vmOwnerBotId(currentBots, botId)
         val prefix = _state.value.vmInspector.currentPath.trim('/')
         val full = if (prefix.isEmpty()) "/workspace/$name" else "/workspace/$prefix/$name"
         val knownSecrets = _state.value.vaultSecrets.map { it.value }
         viewModelScope.launch {
-            runCatching { api.readCloudVmFilePreview(secureStore.sessionCookie, secureStore.apiKey, botId, full) }
+            runCatching { api.readCloudVmFilePreview(secureStore.sessionCookie, secureStore.apiKey, ownerId, full) }
                 .onSuccess { content ->
                     _state.update {
                         it.copy(
@@ -1121,8 +1157,11 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun wipeCloudVmFiles(botId: String) {
+        val currentBots = _state.value.bots
+        if (currentBots.any { it.id == botId && it.isGroup }) return
+        val ownerId = BotTopology.vmOwnerBotId(currentBots, botId)
         viewModelScope.launch {
-            runCatching { api.wipeCloudVmFiles(secureStore.sessionCookie, secureStore.apiKey, botId) }
+            runCatching { api.wipeCloudVmFiles(secureStore.sessionCookie, secureStore.apiKey, ownerId) }
                 .onSuccess {
                     _state.update {
                         it.copy(
@@ -1438,19 +1477,26 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun defaultChannelPairingBotId(): String {
+        val bots = _state.value.bots
+        val topLevel = BotTopology.topLevelBots(bots).filterNot { it.isGroup }
         val selected = _state.value.selectedBotId
-        if (!selected.isNullOrBlank()) {
-            val bot = _state.value.bots.firstOrNull { it.id == selected }
+        if (!selected.isNullOrBlank() && bots.none { it.id == selected && it.isGroup }) {
+            val ownerId = BotTopology.vmOwnerBotId(bots, selected)
+            val bot = topLevel.firstOrNull { it.id == ownerId }
             if (bot?.cloudEnabled == true) return bot.id
         }
-        return _state.value.bots.firstOrNull { it.cloudEnabled && !it.isOrchestrator }?.id
-            ?: _state.value.bots.firstOrNull { it.cloudEnabled }?.id
-            ?: selected
+        return topLevel.firstOrNull { it.cloudEnabled && !it.isOrchestrator }?.id
+            ?: topLevel.firstOrNull { it.cloudEnabled }?.id
+            ?: topLevel.firstOrNull()?.id
             ?: "cw-general"
     }
 
     fun openChannelPairing(botId: String? = null, channel: String = "whatsapp") {
-        val targetBot = botId?.takeIf { it.isNotBlank() } ?: defaultChannelPairingBotId()
+        val bots = _state.value.bots
+        val targetBot = botId
+            ?.takeIf { it.isNotBlank() && bots.none { b -> b.id == it && b.isGroup } }
+            ?.let { BotTopology.vmOwnerBotId(bots, it) }
+            ?: defaultChannelPairingBotId()
         val norm = channel.trim().lowercase().let { if (it == "signal" || it == "telegram") it else "whatsapp" }
         _state.update {
             it.copy(
@@ -1716,9 +1762,12 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun syncVaultToVm(botId: String) {
+        val currentBots = _state.value.bots
+        if (currentBots.any { it.id == botId && it.isGroup }) return
+        val ownerId = BotTopology.vmOwnerBotId(currentBots, botId)
         val map = _state.value.vaultSecrets.associate { it.key to it.value }
         viewModelScope.launch {
-            runCatching { api.syncCloudVmVault(secureStore.sessionCookie, secureStore.apiKey, botId, map) }
+            runCatching { api.syncCloudVmVault(secureStore.sessionCookie, secureStore.apiKey, ownerId, map) }
                 .onSuccess { res -> showToast("Synced ${res.count} Vault secret(s) to Cloud VM.") }
                 .onFailure { err -> showToast(err.message ?: "Vault sync failed.") }
         }

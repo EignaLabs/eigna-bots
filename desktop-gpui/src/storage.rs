@@ -1045,6 +1045,7 @@ mod tests {
                 pinned: true,
                 voice_id: None,
                 inherit_host_skills: true,
+                parent_bot_id: None,
             }],
             conversations: vec![ConversationSummary {
                 id: "conv-1".into(),

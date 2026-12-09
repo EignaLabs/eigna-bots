@@ -1606,6 +1606,7 @@ fn render_handoff_cards(
             let open_group = ev.target_group_id.clone();
             let open_conv = ev.target_conversation_id.clone();
             let open_bot = ev.to_bot_id.clone();
+            let target_is_sub_bot = to_bot.is_some_and(crate::api::CoWorker::is_sub_bot);
             let can_open = open_group.is_some() || open_conv.is_some() || open_bot.is_some();
 
             div()
@@ -1784,6 +1785,16 @@ fn render_handoff_cards(
                                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                                         if let Some(ref gid) = open_group {
                                             this.open_bot_group(gid, cx);
+                                        } else if target_is_sub_bot {
+                                            if let Some(ref bid) = open_bot {
+                                                let owner_id = this.state.vm_owner_bot_id(bid);
+                                                this.state.expanded_sub_bot_ids.insert(bid.clone());
+                                                this.state.open_bot_workspace(&owner_id);
+                                                this.state.open_right_panel(BotPanelTab::SubBots);
+                                                this.update_composer_placeholder(cx);
+                                                this.persist_state();
+                                                cx.notify();
+                                            }
                                         } else if let Some(ref cid) = open_conv {
                                             select_conversation(&mut this.state, cid);
                                             this.state.route = crate::state::Route::Chat;
@@ -1794,7 +1805,7 @@ fn render_handoff_cards(
                                             this.open_bot_workspace(bid, cx);
                                         }
                                     }))
-                                    .child("Open")
+                                    .child(if target_is_sub_bot { "Inspect" } else { "Open" })
                                     .child(
                                         svg()
                                             .path("icons/arrow-right.svg")
@@ -3865,10 +3876,14 @@ pub fn render_chat(
     let thread_copy_messages: Vec<(String, String)> = messages
         .iter()
         .map(|msg| {
-            let safe = sanitize_markdown_links(&msg.content);
             if msg.role == "user" {
-                ("You".to_string(), safe)
+                ("You".to_string(), sanitize_markdown_links(&msg.content))
             } else {
+                let (clean_content, _) = crate::bot_spawner::sanitize_assistant_turn_output(
+                    &msg.content,
+                    msg.reasoning_content.clone(),
+                );
+                let safe = sanitize_markdown_links(&clean_content);
                 let speaker = msg
                     .sender_bot_id
                     .as_deref()
@@ -3889,8 +3904,16 @@ pub fn render_chat(
         .enumerate()
         .map(|(idx, msg)| {
             let is_user = msg.role == "user";
-            let safe_text = sanitize_markdown_links(&msg.content);
-            let sent_files = extract_sent_files(&msg.content);
+            let (cleaned_body, merged_reasoning) = if is_user {
+                (msg.content.clone(), msg.reasoning_content.clone())
+            } else {
+                crate::bot_spawner::sanitize_assistant_turn_output(
+                    &msg.content,
+                    msg.reasoning_content.clone(),
+                )
+            };
+            let safe_text = sanitize_markdown_links(&cleaned_body);
+            let sent_files = extract_sent_files(&cleaned_body);
 
             let file_chips: Vec<_> = sent_files
                 .into_iter()
@@ -4165,7 +4188,7 @@ pub fn render_chat(
                     })
                     .into_any_element()
             } else {
-                let copy_text = msg.content.clone();
+                let copy_text = cleaned_body.clone();
                 let msg_id_copy = msg.id.clone();
                 let is_copied = state.copied_message_id.as_deref() == Some(msg.id.as_str());
                 let msg_id_helpful = msg.id.clone();
@@ -4175,11 +4198,13 @@ pub fn render_chat(
                     .as_deref()
                     .and_then(|sid| state.coworker_by_id(sid).map(|b| b.name.as_str()))
                     .unwrap_or(cw_name);
-                let bot_reply_quote = build_reply_quote(msg, reply_bot_name);
-                let bot_shows_text = msg.generated_media.is_none()
-                    || (!safe_text.trim().is_empty()
-                        && !safe_text.contains("/Users/")
-                        && !safe_text.contains(".config/eigna"));
+                let mut clean_msg_for_quote = msg.clone();
+                clean_msg_for_quote.content = cleaned_body.clone();
+                let bot_reply_quote = build_reply_quote(&clean_msg_for_quote, reply_bot_name);
+                let bot_shows_text = !safe_text.trim().is_empty()
+                    && (msg.generated_media.is_none()
+                        || (!safe_text.contains("/Users/")
+                            && !safe_text.contains(".config/eigna")));
                 let bot_has_copyable_text = bot_shows_text && !safe_text.trim().is_empty();
                 let prev_prompt = messages[..idx]
                     .iter()
@@ -4187,7 +4212,7 @@ pub fn render_chat(
                     .find(|m| m.role == "user")
                     .map(|m| m.content.clone())
                     .unwrap_or_else(|| "Conversation prompt".into());
-                let learn_reply = msg.content.clone();
+                let learn_reply = cleaned_body.clone();
                 let learn_cw_id = msg
                     .sender_bot_id
                     .clone()
@@ -4202,8 +4227,7 @@ pub fn render_chat(
                 };
                 let engine_badge = msg.engine_label.clone();
                 let routing_receipt = msg.routing_receipt.clone();
-                let thinking_trace = msg
-                    .reasoning_content
+                let thinking_trace = merged_reasoning
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())

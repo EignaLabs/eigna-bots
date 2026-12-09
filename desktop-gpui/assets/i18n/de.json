@@ -122,7 +122,8 @@
       "point2Title": "Arbeitet, während du im Fokus bleibst",
       "point2Body": "Übergib Entwürfe, Design-Reviews, 3D-Prüfungen und geplante Routinen ohne deinen Flow zu unterbrechen.",
       "point3Title": "Lernt deinen Stil privat",
-      "point3Body": "Private Arbeit bleibt in deinem eigenen Eigna-Modell und verschlüsselten Tresor, niemals zwischen Firmen geteilt."
+      "point3Body": "Private Arbeit bleibt in deinem eigenen Eigna-Modell und verschlüsselten Tresor, niemals zwischen Firmen geteilt.",
+      "vmTopologyNote": "Jeder Bot hat 1 VM, seine Sub-Bots teilen dieselbe VM und Gruppen haben keine VM."
     },
     "step3": {
       "badge": "Braucht dich",
@@ -174,5 +175,30 @@
     "h3Detail": "Die Bots-Seitenleiste bleibt beim ersten Start ausgeblendet und lässt sich jederzeit oben links oder mit Cmd/Ctrl+B öffnen.",
     "h4Title": "Mehrsprachiges i18n (EN · ES · DE)",
     "h4Detail": "Wechsle in den Einstellungen sofort zwischen English, Español und Deutsch mit je einer JSON-Datei pro Sprache auf Desktop, iOS und Android."
+  },
+  "botPanel": {
+    "tabs": {
+      "screen": "Screen",
+      "terminal": "Terminal",
+      "files": "Dateien",
+      "subBots": "Sub-Bots",
+      "vault": "Tresor",
+      "routines": "Routinen",
+      "chats": "Chats"
+    },
+    "subBots": {
+      "title": "Sub-Bots",
+      "sharedVmChip": "Geteilte VM",
+      "sharedVmBanner": "Teilt die eine VM von {bot} ({vm}). Gruppen besitzen nie eine VM.",
+      "emptyTitle": "Noch keine Sub-Bots",
+      "emptyBody": "Sub-Bots, die dieser Bot für parallele Recherche, Code-Reviews oder Audits startet, erscheinen hier und teilen sich dieselbe VM dieses Bots.",
+      "working": "Arbeitet…",
+      "idle": "Bereit",
+      "error": "Fehler",
+      "inspect": "Ansehen",
+      "hideTranscript": "Ausblenden",
+      "noMessagesYet": "Aufgabe startet auf der geteilten VM…",
+      "groupNoVmNote": "Gruppen haben keine VM. Jeder beteiligte Bot nutzt seine eigene VM."
+    }
   }
 }

@@ -122,7 +122,8 @@
       "point2Title": "Works while you focus",
       "point2Body": "Hand off drafts, design reviews, 3D checks, and scheduled routines while you stay in flow.",
       "point3Title": "Learns your style privately",
-      "point3Body": "Private work stays inside your own Eigna model and encrypted vault, never shared across companies."
+      "point3Body": "Private work stays inside your own Eigna model and encrypted vault, never shared across companies.",
+      "vmTopologyNote": "Each Bot has 1 VM, its Sub-Bots share that same VM, and Groups have no VM."
     },
     "step3": {
       "badge": "Needs you",
@@ -174,5 +175,30 @@
     "h3Detail": "The Bots sidebar starts hidden on first visit to reduce visual noise and opens anytime from the top-left button or Cmd/Ctrl+B.",
     "h4Title": "Multi-Language i18n (EN · ES · DE)",
     "h4Detail": "Switch instantly between English, Español, and Deutsch in Settings using clean 1-JSON-per-language packs across Desktop, iOS, and Android."
+  },
+  "botPanel": {
+    "tabs": {
+      "screen": "Screen",
+      "terminal": "Terminal",
+      "files": "Files",
+      "subBots": "Sub-Bots",
+      "vault": "Vault",
+      "routines": "Routines",
+      "chats": "Chats"
+    },
+    "subBots": {
+      "title": "Sub-Bots",
+      "sharedVmChip": "Shared VM",
+      "sharedVmBanner": "Shares {bot}'s single VM ({vm}). Groups never own a VM.",
+      "emptyTitle": "No Sub-Bots yet",
+      "emptyBody": "Sub-Bots created by this Bot for parallel research, code review, or audits appear here and share this Bot's single VM.",
+      "working": "Working…",
+      "idle": "Done",
+      "error": "Error",
+      "inspect": "Inspect",
+      "hideTranscript": "Hide",
+      "noMessagesYet": "Starting task on shared VM…",
+      "groupNoVmNote": "Groups have no VM. Each member Bot uses its own VM."
+    }
   }
 }

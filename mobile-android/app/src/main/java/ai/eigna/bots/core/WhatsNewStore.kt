@@ -191,6 +191,18 @@ object WhatsNewStore {
 
     val RELEASE_CHANGELOG: List<ReleaseChangelogEntry> = listOf(
         ReleaseChangelogEntry(
+            version = "0.20.1",
+            date = "2026-12-09",
+            kind = ReleaseKind.FIX,
+            title = "Auto-Running Sub-Bots, Shared Parent VM, Clean Chat Output & Official Edel Logo",
+            bullets = listOf(
+                "Autonomous spawned agents now create Sub-Bots under their parent Bot instead of cluttering the top-level Bots list, auto-dispatch immediately in parallel, and appear in the Bot Inspector Sub-Bots tab.",
+                "Enforced strict VM ownership across Desktop, iOS, and Android: Groups never own a VM, top-level Bots own 1 VM, and Sub-Bots always share their parent Bot's exact VM.",
+                "Extracted inline <think> tags into the collapsible Thinking drawer, stripped raw control directives from visible chat, and added anti-hallucination guardrails before Sub-Bot results arrive.",
+                "Updated Edel Markets in Plugins with the official Edel logo.",
+            ),
+        ),
+        ReleaseChangelogEntry(
             version = "0.20.0",
             date = "2026-12-09",
             kind = ReleaseKind.FEATURE,

@@ -108,7 +108,7 @@ pub struct PlannedBotAcpDelegation {
 pub fn directives_require_bots_sync(events: &[BotHandoffEvent]) -> bool {
     events.iter().any(|ev| {
         matches!(ev.kind, HandoffKind::BotSpawned | HandoffKind::GroupCreated)
-            && ev.status == HandoffStatus::Completed
+            && matches!(ev.status, HandoffStatus::Completed | HandoffStatus::Running)
     })
 }
 
@@ -336,16 +336,18 @@ pub enum BotPanelTab {
     Screen,
     Terminal,
     Files,
+    SubBots,
     Vault,
     Routines,
     Conversations,
 }
 
 impl BotPanelTab {
-    pub const ALL: [BotPanelTab; 6] = [
+    pub const ALL: [BotPanelTab; 7] = [
         Self::Screen,
         Self::Terminal,
         Self::Files,
+        Self::SubBots,
         Self::Vault,
         Self::Routines,
         Self::Conversations,
@@ -361,10 +363,24 @@ impl BotPanelTab {
             Self::Screen => "Screen",
             Self::Terminal => "Terminal",
             Self::Files => "Files",
+            Self::SubBots => "Sub-Bots",
             Self::Vault => "Vault",
             Self::Routines => "Routines",
             Self::Conversations => "Chats",
         }
+    }
+
+    pub fn localized_label(self, lang: AppLanguage) -> &'static str {
+        let key = match self {
+            Self::Screen => "botPanel.tabs.screen",
+            Self::Terminal => "botPanel.tabs.terminal",
+            Self::Files => "botPanel.tabs.files",
+            Self::SubBots => "botPanel.tabs.subBots",
+            Self::Vault => "botPanel.tabs.vault",
+            Self::Routines => "botPanel.tabs.routines",
+            Self::Conversations => "botPanel.tabs.chats",
+        };
+        crate::i18n::t(lang, key)
     }
 
     pub fn icon_path(self) -> &'static str {
@@ -372,6 +388,7 @@ impl BotPanelTab {
             Self::Screen => "icons/monitor.svg",
             Self::Terminal => "icons/terminal.svg",
             Self::Files => "icons/folder.svg",
+            Self::SubBots => "icons/bot.svg",
             Self::Vault => "icons/key-round.svg",
             Self::Routines => "icons/refresh-cw.svg",
             Self::Conversations => "icons/message-square.svg",
@@ -857,6 +874,7 @@ pub struct AppState {
     pub right_panel_open: bool,
     pub right_panel_tab: BotPanelTab,
     pub right_panel_takeover: bool,
+    pub expanded_sub_bot_ids: HashSet<String>,
     pub sidebar_create_menu_open: bool,
     pub create_group_modal_open: bool,
     pub create_group_selected_bot_ids: Vec<String>,
@@ -1047,7 +1065,7 @@ impl AppState {
         let mut messages_by_conversation = HashMap::new();
         messages_by_conversation.insert(initial_conv.id.clone(), Vec::new());
 
-        Self {
+        let mut state = Self {
             user_name,
             company,
             eigna_api_base: resolve_eigna_gateway_url(None),
@@ -1198,6 +1216,7 @@ impl AppState {
             right_panel_open: true,
             right_panel_tab: BotPanelTab::Screen,
             right_panel_takeover: false,
+            expanded_sub_bot_ids: HashSet::new(),
             sidebar_create_menu_open: false,
             create_group_modal_open: false,
             create_group_selected_bot_ids: Vec::new(),
@@ -1291,7 +1310,9 @@ impl AppState {
             onboarding_focus: None,
             onboarding_skipped_harnesses: HashSet::new(),
             onboarding_pending_plugin_slug: None,
-        }
+        };
+        state.normalize_vm_topology();
+        state
     }
 
     /// Returns the active organization brand theme when enabled (`use_org_brand_theme == true`).
@@ -1878,6 +1899,16 @@ impl AppState {
             self.theming_draft = palette.clone();
         }
         self.ensure_orchestrator_bot();
+        self.normalize_vm_topology();
+        if self
+            .coworker_by_id(&self.selected_coworker_id)
+            .is_none_or(CoWorker::is_sub_bot)
+        {
+            self.selected_coworker_id = self.vm_owner_bot_id(&self.selected_coworker_id);
+            if self.coworker_by_id(&self.selected_coworker_id).is_none() {
+                self.selected_coworker_id = ORCHESTRATOR_BOT_ID.to_string();
+            }
+        }
         if let Some(cw) = self.coworker_by_id(&self.selected_coworker_id) {
             self.computer.active_coworker = cw.name.clone();
         }
@@ -4021,9 +4052,188 @@ impl AppState {
         self.permissions = PermissionsSnapshot::check_live();
     }
 
-    /// Returns the persisted execution runtime mode (`LocalFree` or `EignaCloud`) for `coworker_id`.
+    /// Returns all top-level Bots (`parent_bot_id.is_none()`), excluding Sub-Bots.
+    pub fn top_level_coworkers(&self) -> Vec<&CoWorker> {
+        self.coworkers.iter().filter(|c| !c.is_sub_bot()).collect()
+    }
+
+    /// Returns all Sub-Bots owned by `parent_bot_id` (resolved to its root top-level Bot).
+    pub fn sub_bots_for(&self, parent_bot_id: &str) -> Vec<&CoWorker> {
+        let root_parent_id = self.vm_owner_bot_id(parent_bot_id);
+        self.coworkers
+            .iter()
+            .filter(|c| c.parent_bot_id.as_deref() == Some(root_parent_id.as_str()))
+            .collect()
+    }
+
+    /// Resolves the single root top-level Bot ID that owns the VM for `bot_id`.
+    /// Follows `parent_bot_id` links up to 8 hops (cycle-safe) so Sub-Bots always share
+    /// their root parent Bot's exact VM.
+    pub fn vm_owner_bot_id(&self, bot_id: &str) -> String {
+        let mut current = bot_id.trim().to_string();
+        if current.is_empty() {
+            return ORCHESTRATOR_BOT_ID.to_string();
+        }
+        let mut visited = HashSet::new();
+        for _ in 0..8 {
+            if !visited.insert(current.clone()) {
+                break;
+            }
+            let Some(cw) = self.coworker_by_id(&current) else {
+                break;
+            };
+            let Some(parent) = cw
+                .parent_bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && *p != cw.id.as_str())
+            else {
+                break;
+            };
+            if self.coworker_by_id(parent).is_none() {
+                break;
+            }
+            current = parent.to_string();
+        }
+        current
+    }
+
+    /// Resolves the shared workspace path (`/workspace/<vm_owner_bot_id>`) so Sub-Bots
+    /// always share their root parent Bot's exact workspace and VM.
+    pub fn coworker_workspace_path(&self, coworker_id: &str) -> Result<String, String> {
+        let owner_id = self.vm_owner_bot_id(coworker_id);
+        crate::vm_runtime::coworker_workspace_path(&owner_id)
+    }
+
+    /// Toggles inline transcript expansion for a Sub-Bot inside the right-hand `Sub-Bots` panel.
+    pub fn toggle_sub_bot_expanded(&mut self, sub_bot_id: &str) {
+        if !self.expanded_sub_bot_ids.remove(sub_bot_id) {
+            self.expanded_sub_bot_ids.insert(sub_bot_id.to_string());
+        }
+    }
+
+    /// Enforces the strict Eigna VM Ownership Canon across all persisted/synced Bots:
+    /// - Only top-level Bots (`parent_bot_id = None`) own a VM (`1` VM per Bot).
+    /// - Nested Sub-Bots flatten directly onto their root top-level parent Bot.
+    /// - Sub-Bots always have `pinned = false`, `is_orchestrator = false`, and mirror their
+    ///   root parent Bot's exact `runtime_mode`, `cloud_vm_state`, and `host_device_id`.
+    /// - Orphaned Sub-Bots whose parent no longer exists are cleaned up.
+    /// - Cloud VM quotas and local device hosted counts strictly count top-level Bots only.
+    pub fn normalize_vm_topology(&mut self) {
+        for cw in &mut self.coworkers {
+            if is_immutable_orchestrator_bot(cw) {
+                cw.parent_bot_id = None;
+            } else if let Some(ref p) = cw.parent_bot_id {
+                let trimmed = p.trim();
+                if trimmed.is_empty() || trimmed == cw.id.as_str() {
+                    cw.parent_bot_id = None;
+                } else if trimmed != p.as_str() {
+                    cw.parent_bot_id = Some(trimmed.to_string());
+                }
+            }
+        }
+
+        let parent_lookup: HashMap<String, Option<String>> = self
+            .coworkers
+            .iter()
+            .map(|c| (c.id.clone(), c.parent_bot_id.clone()))
+            .collect();
+
+        let mut orphaned_sub_bot_ids: HashSet<String> = HashSet::new();
+        let mut resolved_roots: HashMap<String, String> = HashMap::new();
+        for cw in &self.coworkers {
+            let Some(initial_parent) = cw.parent_bot_id.as_deref() else {
+                continue;
+            };
+            let mut cursor = initial_parent.to_string();
+            let mut visited: HashSet<String> = HashSet::from([cw.id.clone()]);
+            let mut found_root: Option<String> = None;
+            for _ in 0..8 {
+                if !visited.insert(cursor.clone()) {
+                    break;
+                }
+                match parent_lookup.get(&cursor) {
+                    Some(Some(next_parent))
+                        if !next_parent.trim().is_empty() && next_parent != &cursor =>
+                    {
+                        cursor = next_parent.clone();
+                    }
+                    Some(_) => {
+                        found_root = Some(cursor.clone());
+                        break;
+                    }
+                    None => {
+                        break;
+                    }
+                }
+            }
+            if let Some(root_id) = found_root {
+                resolved_roots.insert(cw.id.clone(), root_id);
+            } else {
+                orphaned_sub_bot_ids.insert(cw.id.clone());
+            }
+        }
+
+        if !orphaned_sub_bot_ids.is_empty() {
+            self.coworkers.retain(|c| {
+                is_immutable_orchestrator_bot(c) || !orphaned_sub_bot_ids.contains(&c.id)
+            });
+            let removed_convs: HashSet<String> = self
+                .conversations
+                .iter()
+                .filter(|c| c.group_id.is_none() && orphaned_sub_bot_ids.contains(&c.coworker_id))
+                .map(|c| c.id.clone())
+                .collect();
+            self.conversations
+                .retain(|c| !removed_convs.contains(&c.id));
+            self.messages_by_conversation
+                .retain(|cid, _| !removed_convs.contains(cid));
+            self.coworker_engine_bindings
+                .retain(|b| !orphaned_sub_bot_ids.contains(&b.agent_id));
+        }
+
+        for cw in &mut self.coworkers {
+            if let Some(root_id) = resolved_roots.get(&cw.id) {
+                cw.parent_bot_id = Some(root_id.clone());
+            }
+        }
+
+        let parent_vm_states: HashMap<
+            String,
+            (SandboxRuntimeMode, CloudVmPowerState, Option<String>),
+        > = self
+            .coworkers
+            .iter()
+            .filter(|c| !c.is_sub_bot())
+            .map(|c| {
+                (
+                    c.id.clone(),
+                    (c.runtime_mode, c.cloud_vm_state, c.host_device_id.clone()),
+                )
+            })
+            .collect();
+
+        for cw in &mut self.coworkers {
+            if let Some(ref root_id) = cw.parent_bot_id {
+                cw.pinned = false;
+                cw.is_orchestrator = false;
+                if let Some((mode, power, host_dev)) = parent_vm_states.get(root_id) {
+                    cw.runtime_mode = *mode;
+                    cw.cloud_vm_state = *power;
+                    cw.host_device_id = host_dev.clone();
+                }
+            }
+        }
+
+        self.sync_cloud_quota_counts();
+        self.refresh_local_device_hosted_bots();
+    }
+
+    /// Returns the persisted execution runtime mode (`LocalFree` or `EignaCloud`) for `coworker_id`
+    /// (resolved through its VM owner Bot when `coworker_id` is a Sub-Bot).
     pub fn coworker_runtime_mode(&self, coworker_id: &str) -> SandboxRuntimeMode {
-        self.coworker_by_id(coworker_id)
+        let owner_id = self.vm_owner_bot_id(coworker_id);
+        self.coworker_by_id(&owner_id)
             .map(|cw| cw.runtime_mode)
             .unwrap_or(SandboxRuntimeMode::LocalFree)
     }
@@ -4031,7 +4241,8 @@ impl AppState {
     /// Returns the live UI status chip for `coworker_id`, surfacing `UpgradeRequired`
     /// whenever a workspace is on `FreeLocal` and cloud mode is requested.
     pub fn coworker_cloud_status(&self, coworker_id: &str) -> CloudVmPowerState {
-        let Some(cw) = self.coworker_by_id(coworker_id) else {
+        let owner_id = self.vm_owner_bot_id(coworker_id);
+        let Some(cw) = self.coworker_by_id(&owner_id) else {
             return CloudVmPowerState::LocalOnly;
         };
         match cw.runtime_mode {
@@ -4049,18 +4260,20 @@ impl AppState {
         }
     }
 
-    /// Synchronizes saved and active cloud VM counters from persisted Bots.
+    /// Synchronizes saved and active cloud VM counters strictly from top-level Bots
+    /// (`parent_bot_id.is_none()`), because Sub-Bots share their parent Bot's single VM.
     pub fn sync_cloud_quota_counts(&mut self) {
         let saved = self
             .coworkers
             .iter()
-            .filter(|cw| cw.runtime_mode == SandboxRuntimeMode::EignaCloud)
+            .filter(|cw| !cw.is_sub_bot() && cw.runtime_mode == SandboxRuntimeMode::EignaCloud)
             .count() as u32;
         let active = self
             .coworkers
             .iter()
             .filter(|cw| {
-                cw.runtime_mode == SandboxRuntimeMode::EignaCloud
+                !cw.is_sub_bot()
+                    && cw.runtime_mode == SandboxRuntimeMode::EignaCloud
                     && cw.cloud_vm_state == CloudVmPowerState::Awake
             })
             .count() as u32;
@@ -4170,7 +4383,7 @@ impl AppState {
             by_bot.insert(vm.bot_id.clone(), vm);
         }
         for cw in &mut self.coworkers {
-            if cw.runtime_mode == SandboxRuntimeMode::EignaCloud {
+            if !cw.is_sub_bot() && cw.runtime_mode == SandboxRuntimeMode::EignaCloud {
                 let next_state = by_bot
                     .get(&cw.id)
                     .map(|vm| vm.power_state.to_local_power_state())
@@ -4185,18 +4398,19 @@ impl AppState {
             self.cloud_vm_records = by_bot;
             changed = true;
         }
-        self.sync_cloud_quota_counts();
+        self.normalize_vm_topology();
         changed
     }
 
     /// Applies one newly provisioned/woken/paused Cloud microVM record to local state.
     pub fn apply_single_cloud_vm(&mut self, vm: CloudVmView) {
+        let owner_id = self.vm_owner_bot_id(&vm.bot_id);
         let next_state = vm.power_state.to_local_power_state();
-        if let Some(cw) = self.coworkers.iter_mut().find(|c| c.id == vm.bot_id) {
+        if let Some(cw) = self.coworkers.iter_mut().find(|c| c.id == owner_id) {
             cw.cloud_vm_state = next_state;
         }
-        self.cloud_vm_records.insert(vm.bot_id.clone(), vm);
-        self.sync_cloud_quota_counts();
+        self.cloud_vm_records.insert(owner_id, vm);
+        self.normalize_vm_topology();
     }
 
     /// Guarantees the mandatory built-in `Orchestrator Bot` (`cw-general`, `is_orchestrator: true`)
@@ -4800,6 +5014,8 @@ impl AppState {
     }
 
     /// Strictly refuses deleting `Orchestrator Bot` (`is_orchestrator` or `cw-general`).
+    /// Deleting a top-level Bot also cleans up all Sub-Bots it owns; deleting a Sub-Bot leaves
+    /// its parent Bot's shared VM untouched.
     pub fn delete_coworker(&mut self, coworker_id: &str) -> bool {
         if coworker_id == ORCHESTRATOR_BOT_ID
             || self
@@ -4808,21 +5024,41 @@ impl AppState {
         {
             return false;
         }
+        let target_is_sub_bot = self
+            .coworker_by_id(coworker_id)
+            .is_some_and(CoWorker::is_sub_bot);
+
+        // If deleting a top-level parent Bot, cascade deletion to all its Sub-Bots as well.
+        let mut ids_to_remove: Vec<String> = vec![coworker_id.to_string()];
+        if !target_is_sub_bot {
+            for cw in &self.coworkers {
+                if cw.parent_bot_id.as_deref() == Some(coworker_id)
+                    && !is_immutable_orchestrator_bot(cw)
+                {
+                    ids_to_remove.push(cw.id.clone());
+                }
+            }
+        }
+        let remove_set: HashSet<String> = ids_to_remove.iter().cloned().collect();
+
         let before = self.coworkers.len();
-        self.coworkers.retain(|c| c.id != coworker_id);
+        self.coworkers.retain(|c| !remove_set.contains(&c.id));
         if self.coworkers.len() == before {
             return false;
         }
-        if !self.deleted_bot_ids.iter().any(|id| id == coworker_id) {
-            self.deleted_bot_ids.push(coworker_id.to_string());
+        for removed_id in &ids_to_remove {
+            if !self.deleted_bot_ids.iter().any(|id| id == removed_id) {
+                self.deleted_bot_ids.push(removed_id.clone());
+            }
+            self.expanded_sub_bot_ids.remove(removed_id);
         }
         cap_deleted_bot_tombstones(&mut self.deleted_bot_ids);
 
-        // Remove all direct conversations & message histories belonging to the deleted Bot.
+        // Remove all direct conversations & message histories belonging to deleted Bot(s).
         let removed_conv_ids: HashSet<String> = self
             .conversations
             .iter()
-            .filter(|c| c.coworker_id == coworker_id && c.group_id.is_none())
+            .filter(|c| remove_set.contains(&c.coworker_id) && c.group_id.is_none())
             .map(|c| c.id.clone())
             .collect();
         self.conversations
@@ -4830,33 +5066,43 @@ impl AppState {
         self.messages_by_conversation
             .retain(|cid, _| !removed_conv_ids.contains(cid));
 
-        // Remove engine bindings and Group membership references for the deleted Bot.
+        // Remove engine bindings and Group membership references for deleted Bot(s).
         self.coworker_engine_bindings
-            .retain(|b| b.agent_id != coworker_id);
+            .retain(|b| !remove_set.contains(&b.agent_id));
         for group in &mut self.groups {
-            group.member_bot_ids.retain(|id| id != coworker_id);
+            group.member_bot_ids.retain(|id| !remove_set.contains(id));
         }
 
-        // Clear all Cloud microVM state caches for the deleted Bot.
-        self.cloud_vm_records.remove(coworker_id);
-        self.cloud_vm_last_output_by_bot.remove(coworker_id);
-        self.cloud_vm_terminals.remove(coworker_id);
-        if self
-            .cloud_vm_busy_action
-            .as_ref()
-            .is_some_and(|(id, _)| id == coworker_id)
-        {
-            self.cloud_vm_busy_action = None;
+        // Only clear VM caches for top-level Bots (Sub-Bots share their parent Bot's VM).
+        if !target_is_sub_bot {
+            self.cloud_vm_records.remove(coworker_id);
+            self.cloud_vm_last_output_by_bot.remove(coworker_id);
+            self.cloud_vm_terminals.remove(coworker_id);
+            if self
+                .cloud_vm_busy_action
+                .as_ref()
+                .is_some_and(|(id, _)| id == coworker_id)
+            {
+                self.cloud_vm_busy_action = None;
+            }
         }
-        if self.inspected_coworker_id.as_deref() == Some(coworker_id) {
+        if self
+            .inspected_coworker_id
+            .as_deref()
+            .is_some_and(|id| remove_set.contains(id))
+        {
             self.inspected_coworker_id = None;
         }
-        if self.confirm_delete_bot_id.as_deref() == Some(coworker_id) {
+        if self
+            .confirm_delete_bot_id
+            .as_deref()
+            .is_some_and(|id| remove_set.contains(id))
+        {
             self.confirm_delete_bot_id = None;
         }
 
         self.ensure_orchestrator_bot();
-        if self.selected_coworker_id == coworker_id {
+        if remove_set.contains(&self.selected_coworker_id) {
             self.selected_coworker_id = ORCHESTRATOR_BOT_ID.to_string();
             self.computer.active_coworker = ORCHESTRATOR_BOT_NAME.to_string();
         }
@@ -4879,22 +5125,23 @@ impl AppState {
                 self.selected_conversation_id = fresh_id;
             }
         }
-        self.sync_cloud_quota_counts();
-        self.refresh_local_device_hosted_bots();
+        self.normalize_vm_topology();
         true
     }
 
-    /// Switches a Bot between `LocalFree` (`$0`) and `EignaCloud` with fail-closed quota checks.
+    /// Switches a Bot (resolved to its root top-level VM owner Bot) between `LocalFree` (`$0`)
+    /// and `EignaCloud` with fail-closed quota checks, propagating the change to all its Sub-Bots.
     pub fn set_coworker_runtime_mode(
         &mut self,
         coworker_id: &str,
         mode: SandboxRuntimeMode,
     ) -> Result<(), QuotaError> {
-        let Some(current) = self.coworker_by_id(coworker_id).map(|c| c.runtime_mode) else {
+        let owner_id = self.vm_owner_bot_id(coworker_id);
+        let Some(current) = self.coworker_by_id(&owner_id).map(|c| c.runtime_mode) else {
             return Ok(());
         };
         if mode == SandboxRuntimeMode::EignaCloud
-            && coworker_uses_cybersecurity_model(self, coworker_id)
+            && coworker_uses_cybersecurity_model(self, &owner_id)
         {
             self.cloud_upgrade_notice = None;
             return Err(QuotaError::ModelKindLocalOnly {
@@ -4905,6 +5152,7 @@ impl AppState {
             if mode == SandboxRuntimeMode::LocalFree {
                 self.cloud_upgrade_notice = None;
             }
+            self.normalize_vm_topology();
             return Ok(());
         }
         if mode == SandboxRuntimeMode::EignaCloud {
@@ -4914,7 +5162,7 @@ impl AppState {
                 return Err(err);
             }
         }
-        if let Some(cw) = self.coworkers.iter_mut().find(|c| c.id == coworker_id) {
+        if let Some(cw) = self.coworkers.iter_mut().find(|c| c.id == owner_id) {
             cw.runtime_mode = mode;
             cw.cloud_vm_state = match mode {
                 SandboxRuntimeMode::LocalFree => CloudVmPowerState::LocalOnly,
@@ -4922,19 +5170,20 @@ impl AppState {
             };
         }
         self.cloud_upgrade_notice = None;
-        self.sync_cloud_quota_counts();
-        self.refresh_local_device_hosted_bots();
+        self.normalize_vm_topology();
         Ok(())
     }
 
-    /// Resolves the outbound ACP [`SandboxEndpoint`] for `coworker_id`, enforcing cloud quota
+    /// Resolves the outbound ACP [`SandboxEndpoint`] for `coworker_id` (always addressing the root
+    /// top-level VM owner Bot so Sub-Bots share their parent Bot's exact VM), enforcing cloud quota
     /// fail-closed before dispatching any cloud turn.
     pub fn resolve_coworker_sandbox_endpoint(
         &self,
         coworker_id: &str,
         workspace_root: &str,
     ) -> Result<SandboxEndpoint, QuotaError> {
-        let mode = self.coworker_runtime_mode(coworker_id);
+        let owner_id = self.vm_owner_bot_id(coworker_id);
+        let mode = self.coworker_runtime_mode(&owner_id);
         if mode == SandboxRuntimeMode::LocalFree {
             return Ok(SandboxEndpoint::LocalNative {
                 workspace_root: if workspace_root.trim().is_empty() {
@@ -4945,7 +5194,7 @@ impl AppState {
             });
         }
         let already_awake = self
-            .coworker_by_id(coworker_id)
+            .coworker_by_id(&owner_id)
             .is_some_and(|cw| cw.cloud_vm_state == CloudVmPowerState::Awake);
         if already_awake {
             if let QuotaDecision::PauseRequired { .. } =
@@ -4978,8 +5227,8 @@ impl AppState {
         } else {
             self.pq_vault_status.full_fingerprint.as_str()
         };
-        let node_id = derive_iroh_node_id(org_id, coworker_id, pq_fp);
-        let pq_uri = crate::api::eigna_bot_uri(coworker_id)
+        let node_id = derive_iroh_node_id(org_id, &owner_id, pq_fp);
+        let pq_uri = crate::api::eigna_bot_uri(&owner_id)
             .map(|u| u.canonical())
             .unwrap_or_else(|| "eigna://bot/cw-general".into());
         Ok(SandboxEndpoint::CloudIrohP2p {
@@ -5125,7 +5374,21 @@ impl AppState {
 
     /// Opens `bot_id`'s current active non-group conversation in Chat (reusing an existing
     /// conversation for that Bot rather than creating duplicate empty threads).
+    /// When `bot_id` is a Sub-Bot, opens its parent Bot's workspace and reveals the Sub-Bot
+    /// expanded inside the right-hand `Sub-Bots` tab instead of promoting it to top-level.
     pub fn open_bot_workspace(&mut self, bot_id: &str) -> String {
+        let is_sub = self
+            .coworker_by_id(bot_id)
+            .is_some_and(CoWorker::is_sub_bot);
+        let effective_bot_id = if is_sub {
+            self.expanded_sub_bot_ids.insert(bot_id.to_string());
+            self.right_panel_open = true;
+            self.right_panel_tab = BotPanelTab::SubBots;
+            self.vm_owner_bot_id(bot_id)
+        } else {
+            bot_id.to_string()
+        };
+        let bot_id = effective_bot_id.as_str();
         let target_id = if self
             .conversation_by_id(&self.selected_conversation_id)
             .is_some_and(|c| c.coworker_id == bot_id && c.group_id.is_none())
@@ -5272,6 +5535,16 @@ impl AppState {
         new_id
     }
 
+    fn next_sub_bot_id(&self) -> String {
+        let mut num = self.coworkers.iter().filter(|c| c.is_sub_bot()).count() + 1;
+        let mut new_id = format!("subbot-{num}");
+        while self.coworkers.iter().any(|c| c.id == new_id) {
+            num += 1;
+            new_id = format!("subbot-{num}");
+        }
+        new_id
+    }
+
     /// Attaches a `BotHandoffEvent` to the most recent message in `conv_id`, or creates a compact
     /// assistant handoff message if the conversation has no messages yet.
     pub fn attach_handoff_to_conversation(&mut self, conv_id: &str, event: BotHandoffEvent) {
@@ -5336,13 +5609,16 @@ impl AppState {
         event
     }
 
-    /// Strict orchestrator-only Bot creation from a structured `[SPAWN_BOT: ...]` directive.
+    /// Spawns (or reuses by name) an autonomous Sub-Bot from a structured `[SPAWN_BOT: ...]`
+    /// directive emitted by an orchestrator Bot.
     ///
     /// - Refuses with `Err(BotActionRefusal::OrchestratorOnly)` and emits a `PolicyRefused`
     ///   handoff whenever `caller_bot_id` is NOT an orchestrator Bot.
-    /// - When `caller.is_orchestrator == true`, creates the new Bot (`is_orchestrator: false`,
-    ///   `pinned: true`), prepares its initial conversation, and emits a `BotSpawned` handoff
-    ///   event on `conversation_id`.
+    /// - When `caller.is_orchestrator == true`, creates/reuses a Sub-Bot (`parent_bot_id =
+    ///   Some(root_parent_id)`, `is_orchestrator: false`, `pinned: false`, `id: subbot-N`) that
+    ///   strictly inherits and shares its parent Bot's exact VM (`runtime_mode`, `cloud_vm_state`,
+    ///   `host_device_id`), marks it `working`, prepares its thread, and emits a `BotSpawned`
+    ///   (`Running`) handoff event on `conversation_id`.
     pub fn spawn_bot_from_directive(
         &mut self,
         caller_bot_id: &str,
@@ -5353,7 +5629,7 @@ impl AppState {
             Ok(c) => c.clone(),
             Err(refusal) => {
                 let target = if directive.name.trim().is_empty() {
-                    "New Bot"
+                    "New Sub-Bot"
                 } else {
                     directive.name.trim()
                 };
@@ -5366,6 +5642,12 @@ impl AppState {
                 return Err(refusal);
             }
         };
+
+        let root_parent_id = self.vm_owner_bot_id(&caller.id);
+        let root_parent = self
+            .coworker_by_id(&root_parent_id)
+            .cloned()
+            .unwrap_or_else(|| caller.clone());
 
         let combined_hint = [
             directive.name.as_str(),
@@ -5408,7 +5690,7 @@ impl AppState {
             .filter(|o| !o.is_empty())
             .unwrap_or(profile.outfit_id);
 
-        let (bound_acc_id, bound_model_id) = match spawn_decision {
+        let (mut bound_acc_id, mut bound_model_id) = match spawn_decision {
             SpawnDecision::UseHarnessModel {
                 engine_account_id,
                 model_id,
@@ -5428,69 +5710,157 @@ impl AppState {
             }
             _ => (None, None),
         };
-
-        let new_id = self.next_spawned_bot_id();
-        let coworker = CoWorker {
-            id: new_id.clone(),
-            name: clean_name.clone(),
-            role: clean_role.clone(),
-            status: "idle".into(),
-            responsibilities: vec![clean_instructions.clone()],
-            ownerless: false,
-            outfit_id: Some(outfit_id),
-            custom_avatar_b64: None,
-            system_prompt: Some(clean_instructions),
-            model_id: bound_model_id.clone(),
-            harness_id: bound_acc_id.clone(),
-            reasoning_effort: ReasoningEffort::default(),
-            speed_tier: SpeedTier::default(),
-            runtime_mode: SandboxRuntimeMode::LocalFree,
-            cloud_vm_state: CloudVmPowerState::LocalOnly,
-            host_device_id: Some(self.current_device.device_id.clone()),
-            is_orchestrator: false,
-            pinned: true,
-            voice_id: None,
-            inherit_host_skills: true,
-        };
-        self.coworkers.push(coworker.clone());
-        self.refresh_local_device_hosted_bots();
-        if bound_acc_id.is_some() || bound_model_id.is_some() {
-            self.set_coworker_engine(&new_id, bound_acc_id, bound_model_id);
+        // If the directive did not explicitly target another harness/model, inherit the parent
+        // Bot's active engine binding so the Sub-Bot runs on the user's configured model.
+        if bound_acc_id.is_none() && bound_model_id.is_none() {
+            if let Some(parent_binding) = self.engine_binding_for(&root_parent.id).cloned() {
+                bound_acc_id = parent_binding.engine_account_id;
+                bound_model_id = parent_binding.model_override;
+            } else {
+                bound_acc_id = root_parent.harness_id.clone();
+                bound_model_id = root_parent.model_id.clone();
+            }
         }
 
-        let new_conv_id = self.next_conversation_id();
-        let new_conv = ConversationSummary {
-            id: new_conv_id.clone(),
-            title: clean_name.clone(),
-            coworker_id: new_id.clone(),
-            preview: "Ready when you are.".into(),
-            updated_at: "Now".into(),
-            has_unread: false,
-            engine_account_id: None,
-            model_override: None,
-            group_id: None,
+        let transport_label = if root_parent.runtime_mode == SandboxRuntimeMode::EignaCloud {
+            "Sub-Bot · Shared Cloud VM".to_string()
+        } else {
+            "Sub-Bot · Shared VM".to_string()
         };
-        self.conversations.insert(0, new_conv.clone());
-        self.messages_by_conversation
-            .insert(new_conv_id.clone(), Vec::new());
 
+        // Reuse an existing Sub-Bot with the exact same name under this parent Bot to prevent duplicates.
+        let existing_sub_id = self
+            .coworkers
+            .iter()
+            .find(|c| {
+                c.parent_bot_id.as_deref() == Some(root_parent_id.as_str())
+                    && c.name.eq_ignore_ascii_case(&clean_name)
+            })
+            .map(|c| c.id.clone());
+
+        let (coworker, sub_conv) = if let Some(reuse_id) = existing_sub_id {
+            if let Some(existing) = self.coworkers.iter_mut().find(|c| c.id == reuse_id) {
+                if !clean_role.trim().is_empty() {
+                    existing.role = clean_role.clone();
+                }
+                if !clean_instructions.trim().is_empty() {
+                    existing.system_prompt = Some(clean_instructions.clone());
+                    existing.responsibilities = vec![clean_instructions.clone()];
+                }
+                existing.status = "working".into();
+                existing.pinned = false;
+                existing.is_orchestrator = false;
+                existing.runtime_mode = root_parent.runtime_mode;
+                existing.cloud_vm_state = root_parent.cloud_vm_state;
+                existing.host_device_id = root_parent.host_device_id.clone();
+            }
+            if bound_acc_id.is_some() || bound_model_id.is_some() {
+                self.set_coworker_engine(&reuse_id, bound_acc_id, bound_model_id);
+            }
+            let updated_cw = self.coworker_by_id(&reuse_id).cloned().unwrap();
+            let existing_conv = self
+                .conversations
+                .iter()
+                .find(|c| c.coworker_id == reuse_id && c.group_id.is_none())
+                .cloned()
+                .unwrap_or_else(|| {
+                    let cid = self.next_conversation_id();
+                    let conv = ConversationSummary {
+                        id: cid.clone(),
+                        title: clean_name.clone(),
+                        coworker_id: reuse_id.clone(),
+                        preview: clean_instructions.chars().take(100).collect(),
+                        updated_at: "Now".into(),
+                        has_unread: false,
+                        engine_account_id: None,
+                        model_override: None,
+                        group_id: None,
+                    };
+                    self.conversations.insert(0, conv.clone());
+                    self.messages_by_conversation.entry(cid).or_default();
+                    conv
+                });
+            (updated_cw, existing_conv)
+        } else {
+            let new_id = self.next_sub_bot_id();
+            let coworker = CoWorker {
+                id: new_id.clone(),
+                name: clean_name.clone(),
+                role: clean_role.clone(),
+                status: "working".into(),
+                responsibilities: vec![clean_instructions.clone()],
+                ownerless: false,
+                outfit_id: Some(outfit_id),
+                custom_avatar_b64: None,
+                system_prompt: Some(clean_instructions.clone()),
+                model_id: bound_model_id.clone(),
+                harness_id: bound_acc_id.clone(),
+                reasoning_effort: root_parent.reasoning_effort,
+                speed_tier: root_parent.speed_tier,
+                runtime_mode: root_parent.runtime_mode,
+                cloud_vm_state: root_parent.cloud_vm_state,
+                host_device_id: root_parent.host_device_id.clone(),
+                is_orchestrator: false,
+                pinned: false,
+                voice_id: None,
+                inherit_host_skills: true,
+                parent_bot_id: Some(root_parent_id.clone()),
+            };
+            self.coworkers.push(coworker.clone());
+            if bound_acc_id.is_some() || bound_model_id.is_some() {
+                self.set_coworker_engine(&new_id, bound_acc_id, bound_model_id);
+            }
+
+            let new_conv_id = self.next_conversation_id();
+            let new_conv = ConversationSummary {
+                id: new_conv_id.clone(),
+                title: clean_name.clone(),
+                coworker_id: new_id.clone(),
+                preview: clean_instructions.chars().take(100).collect(),
+                updated_at: "Now".into(),
+                has_unread: false,
+                engine_account_id: None,
+                model_override: None,
+                group_id: None,
+            };
+            self.conversations.insert(0, new_conv.clone());
+            self.messages_by_conversation
+                .insert(new_conv_id, Vec::new());
+            (coworker, new_conv)
+        };
+
+        self.normalize_vm_topology();
+
+        let msg_seq = self.messages_for(conversation_id).len() + 1;
+        let short_task: String = clean_instructions
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(100)
+            .collect();
+        let summary = if short_task.is_empty() {
+            format!("Launched Sub-Bot {clean_name} ({clean_role}) on shared VM.")
+        } else {
+            format!("Launched Sub-Bot {clean_name} ({clean_role}): {short_task}")
+        };
         let handoff = BotHandoffEvent {
-            id: format!("handoff-spawn-{new_id}"),
+            id: format!("handoff-spawn-{}-{msg_seq}", coworker.id),
             from_bot_id: caller.id,
             from_bot_name: caller.name,
-            to_bot_id: Some(new_id),
+            to_bot_id: Some(coworker.id.clone()),
             to_name: clean_name.clone(),
             kind: HandoffKind::BotSpawned,
-            status: HandoffStatus::Completed,
-            summary: format!("Spawned {clean_name} ({clean_role})."),
-            target_conversation_id: Some(new_conv_id),
+            status: HandoffStatus::Running,
+            summary,
+            target_conversation_id: Some(sub_conv.id.clone()),
             target_group_id: None,
-            transport_label: None,
+            transport_label: Some(transport_label),
             elapsed_ms: None,
         };
         self.attach_handoff_to_conversation(conversation_id, handoff.clone());
-        self.status_banner = Some(format!("Spawned {clean_name}."));
-        Ok((coworker, new_conv, handoff))
+        self.status_banner = Some(format!("Launched Sub-Bot {clean_name} on shared VM."));
+        Ok((coworker, sub_conv, handoff))
     }
 
     /// Creates a first-class Bot Group composed strictly of existing created Bots.
@@ -5779,9 +6149,14 @@ impl AppState {
                 )
             };
             parts.push(format!(
-                "Bot creation capability: You CAN create new Bots backed either by Eigna own-weight models OR by connected local/external harnesses routed behind the Eigna Privacy Firewall. {harness_clause} NEVER tell the user that you cannot create Bots backed by connected local harnesses or external models. When spawning a Bot directly, emit [SPAWN_BOT: {{\"name\": \"...\", \"role\": \"...\", \"instructions\": \"...\", \"harness\": \"optional harness\", \"model\": \"optional model\"}}]."
+                "Sub-Bot & Bot creation capability: You CAN create Sub-Bots backed either by Eigna own-weight models OR by connected local/external harnesses routed behind the Eigna Privacy Firewall. {harness_clause} NEVER tell the user that you cannot create Bots or Sub-Bots backed by connected local harnesses or external models. When spawning a Sub-Bot directly to work on a subtask, emit [SPAWN_BOT: {{\"name\": \"...\", \"role\": \"...\", \"instructions\": \"...\", \"harness\": \"optional harness\", \"model\": \"optional model\"}}]. Each [SPAWN_BOT: ...] creates a Sub-Bot owned by you (shown inside your right-hand Sub-Bots panel, never as a top-level user Bot), inherits and shares your single VM, and immediately starts executing its assigned instructions in parallel. VM topology: Groups never have a VM; only top-level Bots have 1 VM; Sub-Bots always share their parent Bot's VM."
             ));
         }
+
+        parts.push(
+            "Anti-hallucination rule: NEVER fabricate, guess, or invent preliminary findings, contract names, function names, vulnerabilities, audit histories, or tool outputs before tools or Sub-Bots actually run and return real results. When spawning Sub-Bots, briefly state which Sub-Bots you launched and what each is checking, then wait for their real output."
+                .to_string(),
+        );
 
         if include_delegation_hint {
             if let Some(gid) = active_group_id {
@@ -5809,11 +6184,14 @@ impl AppState {
                     }
                 }
             } else {
+                let root_owner = self.vm_owner_bot_id(bot_id);
                 let teammates: Vec<String> = self
                     .coworkers
                     .iter()
                     .filter(|c| {
                         c.id != bot_id
+                            && (!c.is_sub_bot()
+                                || c.parent_bot_id.as_deref() == Some(root_owner.as_str()))
                             && !excluded_bot_ids
                                 .iter()
                                 .any(|ex| ex.eq_ignore_ascii_case(&c.id))
@@ -5823,7 +6201,7 @@ impl AppState {
                     .collect();
                 if !teammates.is_empty() {
                     parts.push(format!(
-                        "Available workspace specialist Bots: {}. When a request benefits from another Bot's expertise, delegate live over ACP by including [ASK_BOT: {{\"to\": \"Bot Name\", \"message\": \"...\"}}].",
+                        "Available workspace specialist Bots and Sub-Bots: {}. When a request benefits from another Bot's expertise, delegate live over ACP by including [ASK_BOT: {{\"to\": \"Bot Name\", \"message\": \"...\"}}].",
                         teammates.join(", ")
                     ));
                 }
@@ -5918,10 +6296,42 @@ impl AppState {
     ) -> (Vec<BotHandoffEvent>, Vec<PlannedBotAcpDelegation>) {
         let mut events = Vec::new();
         let mut delegations = Vec::new();
+        let mut auto_dispatched_sub_bot_ids: HashSet<String> = HashSet::new();
 
         for spawn_dir in parse_spawn_bot_directives(response_text) {
+            let assigned_instructions = spawn_dir.instructions.trim().to_string();
             match self.spawn_bot_from_directive(caller_bot_id, conversation_id, spawn_dir) {
-                Ok((_, _, handoff)) => events.push(handoff),
+                Ok((sub_bot, _, handoff)) => {
+                    if let Some(slot) = self.coworkers.iter_mut().find(|c| c.id == sub_bot.id) {
+                        slot.status = "working".into();
+                    }
+                    let task_msg = if !assigned_instructions.is_empty() {
+                        assigned_instructions
+                    } else if let Some(prompt) = sub_bot
+                        .system_prompt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        prompt.to_string()
+                    } else {
+                        format!(
+                            "Execute your assigned task as {} ({}).",
+                            sub_bot.name, sub_bot.role
+                        )
+                    };
+                    if auto_dispatched_sub_bot_ids.insert(sub_bot.id.clone()) {
+                        delegations.push(PlannedBotAcpDelegation {
+                            handoff_id: handoff.id.clone(),
+                            from_bot_id: caller_bot_id.to_string(),
+                            to_bot_id: sub_bot.id.clone(),
+                            to_bot_name: sub_bot.name.clone(),
+                            message: task_msg,
+                            policy: policy.clone(),
+                        });
+                    }
+                    events.push(handoff);
+                }
                 Err(_) => {
                     if let Some(last) = self
                         .messages_for(conversation_id)
@@ -5963,6 +6373,10 @@ impl AppState {
                 else {
                     continue;
                 };
+                // Avoid double-dispatching a Sub-Bot that was just spawned and auto-dispatched in this same turn.
+                if auto_dispatched_sub_bot_ids.contains(&target.id) {
+                    continue;
+                }
                 let handoff_id = format!("{id_prefix}-b2b-{}", idx + 1);
                 let direct_conv_id = self
                     .conversations
@@ -6269,6 +6683,7 @@ impl AppState {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            parent_bot_id: None,
         };
         self.coworkers.push(coworker.clone());
         self.refresh_local_device_hosted_bots();
@@ -6391,9 +6806,10 @@ impl AppState {
         format!("Devices · {} online", self.online_device_count())
     }
 
-    /// Resolves which Device (or Cloud VM) hosts `coworker_id`.
+    /// Resolves which Device (or Cloud VM) hosts `coworker_id` (always via its root VM owner Bot).
     pub fn bot_device_placement(&self, coworker_id: &str) -> BotDevicePlacement {
-        if let Some(cw) = self.coworker_by_id(coworker_id) {
+        let owner_id = self.vm_owner_bot_id(coworker_id);
+        if let Some(cw) = self.coworker_by_id(&owner_id) {
             resolve_bot_host_device(cw, &self.current_device, &self.workspace_devices)
         } else {
             BotDevicePlacement {
@@ -6439,13 +6855,14 @@ impl AppState {
             && !matches!(readiness.as_str(), "warming" | "not_ready")
     }
 
-    /// Lists all local Bots hosted on `device_id` (Bots with `host_device_id: None` belong to `current_device`).
+    /// Lists all local top-level Bots hosted on `device_id` (Bots with `host_device_id: None`
+    /// belong to `current_device`; Sub-Bots share their parent Bot's VM and are excluded).
     pub fn bots_hosted_on_device(&self, device_id: &str) -> Vec<&CoWorker> {
         let is_local = device_id == self.current_device.device_id;
         self.coworkers
             .iter()
             .filter(|cw| {
-                if cw.runtime_mode != SandboxRuntimeMode::LocalFree {
+                if cw.is_sub_bot() || cw.runtime_mode != SandboxRuntimeMode::LocalFree {
                     return false;
                 }
                 match cw
@@ -6521,14 +6938,14 @@ impl AppState {
                 .map(WorkspaceDevice::effective_name)
                 .ok_or_else(|| "Selected device was not found in this workspace.".to_string())?,
         };
-        let Some(cw) = self.coworkers.iter_mut().find(|c| c.id == coworker_id) else {
+        let owner_id = self.vm_owner_bot_id(coworker_id);
+        let Some(cw) = self.coworkers.iter_mut().find(|c| c.id == owner_id) else {
             return Err("Bot not found.".to_string());
         };
         cw.runtime_mode = SandboxRuntimeMode::LocalFree;
         cw.cloud_vm_state = CloudVmPowerState::LocalOnly;
         cw.host_device_id = normalized.or_else(|| Some(self.current_device.device_id.clone()));
-        self.sync_cloud_quota_counts();
-        self.refresh_local_device_hosted_bots();
+        self.normalize_vm_topology();
         Ok(target_label)
     }
 }
@@ -6669,6 +7086,7 @@ fn default_coworkers() -> Vec<CoWorker> {
         pinned: true,
         voice_id: None,
         inherit_host_skills: true,
+        parent_bot_id: None,
     }]
 }
 
@@ -6836,7 +7254,7 @@ mod tests {
             .collect();
         assert_eq!(
             panel_labels,
-            vec!["Screen", "Terminal", "Files", "Vault", "Routines", "Chats"]
+            vec!["Screen", "Terminal", "Files", "Sub-Bots", "Vault", "Routines", "Chats"]
         );
         let group_panel_labels: Vec<&str> = BotPanelTab::GROUP_TABS
             .into_iter()
@@ -7498,6 +7916,7 @@ mod tests {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            parent_bot_id: None,
         });
         persisted.conversations.push(ConversationSummary {
             id: "conv-legacy-coding".into(),
@@ -8073,6 +8492,7 @@ mod tests {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            parent_bot_id: None,
         };
 
         let mut persisted = AppState::bootstrap().to_persisted();
@@ -8222,8 +8642,9 @@ mod tests {
         let initial_count = state.coworkers.len();
         assert_eq!(initial_count, 1);
 
-        // Orchestrator (`cw-general`) creates the Bot (`is_orchestrator: false`, `pinned: true`),
-        // prepares its conversation, and emits a `BotSpawned` handoff event.
+        // Orchestrator (`cw-general`) creates a Sub-Bot (`parent_bot_id: Some("cw-general")`,
+        // `is_orchestrator: false`, `pinned: false`, `id: subbot-N`), prepares its conversation,
+        // and emits a `BotSpawned` (`Running`) handoff event.
         let (created_bot, created_conv, handoff) = state
             .spawn_bot_from_directive(
                 "cw-general",
@@ -8239,11 +8660,16 @@ mod tests {
             )
             .expect("orchestrator should be allowed to spawn");
         assert_eq!(state.coworkers.len(), initial_count + 1);
+        assert_eq!(state.top_level_coworkers().len(), initial_count);
+        assert!(created_bot.id.starts_with("subbot-"));
+        assert_eq!(created_bot.parent_bot_id.as_deref(), Some("cw-general"));
+        assert!(created_bot.is_sub_bot());
         assert!(!created_bot.is_orchestrator);
-        assert!(created_bot.pinned);
+        assert!(!created_bot.pinned);
+        assert_eq!(created_bot.status, "working");
         assert_eq!(created_conv.coworker_id, created_bot.id);
         assert_eq!(handoff.kind, HandoffKind::BotSpawned);
-        assert_eq!(handoff.status, HandoffStatus::Completed);
+        assert_eq!(handoff.status, HandoffStatus::Running);
         assert_eq!(handoff.from_bot_id, "cw-general");
         assert_eq!(handoff.to_bot_id.as_deref(), Some(created_bot.id.as_str()));
         assert_eq!(
@@ -8280,9 +8706,10 @@ mod tests {
         assert_eq!(refusal_handoffs[0].kind, HandoffKind::PolicyRefused);
         assert_eq!(refusal_handoffs[0].status, HandoffStatus::Refused);
 
-        // Pin toggling works cleanly.
-        assert_eq!(state.toggle_bot_pin(&created_bot.id), Some(false));
+        // Pin toggling on top-level orchestrator works cleanly (Sub-Bots stay unpinned).
         assert_eq!(state.toggle_bot_pin(&created_bot.id), Some(true));
+        state.normalize_vm_topology();
+        assert!(!state.coworker_by_id(&created_bot.id).unwrap().pinned);
     }
 
     #[test]
@@ -8433,7 +8860,7 @@ mod tests {
                 .into_iter()
                 .map(BotPanelTab::label)
                 .collect::<Vec<_>>(),
-            vec!["Screen", "Terminal", "Files", "Vault", "Routines", "Chats"]
+            vec!["Screen", "Terminal", "Files", "Sub-Bots", "Vault", "Routines", "Chats"]
         );
         assert_eq!(
             BotPanelTab::MODAL_TABS
@@ -9604,6 +10031,7 @@ mod tests {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            parent_bot_id: None,
         });
 
         let account = EignaAccount {
@@ -9729,11 +10157,13 @@ mod tests {
                 r#"Spawning a specialist now. [SPAWN_BOT: {"name": "Security Scout", "role": "Defensive Security", "instructions": "Audit TLS and headers."}]"#,
                 &root_policy,
             );
-        assert!(spawn_delegations.is_empty());
+        assert_eq!(spawn_delegations.len(), 1);
+        assert_eq!(spawn_delegations[0].to_bot_name, "Security Scout");
+        assert_eq!(spawn_delegations[0].message, "Audit TLS and headers.");
         assert!(directives_require_bots_sync(&spawn_events));
         assert!(spawn_events
             .iter()
-            .any(|ev| ev.kind == HandoffKind::BotSpawned && ev.status == HandoffStatus::Completed));
+            .any(|ev| ev.kind == HandoffKind::BotSpawned && ev.status == HandoffStatus::Running));
 
         let scout_id = state
             .coworkers
@@ -9975,6 +10405,7 @@ mod tests {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            parent_bot_id: None,
         };
         state.coworkers.push(bot);
         state.set_coworker_engine(
@@ -10124,6 +10555,7 @@ mod tests {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            parent_bot_id: None,
         });
         state.set_coworker_engine(
             "cw-video-maker",
@@ -10199,6 +10631,7 @@ mod tests {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            parent_bot_id: None,
         });
         state.route = Route::Chat;
         state.selected_coworker_id = ORCHESTRATOR_BOT_ID.into();
@@ -10315,6 +10748,7 @@ mod tests {
             pinned: true,
             voice_id: Some("eigna-aria".into()),
             inherit_host_skills: true,
+            parent_bot_id: None,
         });
 
         // Edit Cloud Bot identity, outfit/custom avatar, voice, and host skills inheritance.
@@ -10522,9 +10956,19 @@ mod tests {
         // Spotlight does NOT collide right after fresh onboarding completes.
         assert!(!state.should_show_whats_new_modal());
 
-        // Returning user upgrading from v0.19.0 who already completed onboarding DOES see Spotlight.
+        // Returning user upgrading from v0.19.0 who already completed onboarding sees Spotlight
+        // strictly on Minor/Major releases (never on Patch releases such as v0.20.1).
         state.last_seen_feature_modal_version = Some("0.19.0".into());
-        assert!(state.should_show_whats_new_modal());
+        assert_eq!(
+            state.should_show_whats_new_modal(),
+            crate::whats_new::is_feature_release(crate::updater::CURRENT_APP_VERSION)
+        );
+        assert!(crate::whats_new::should_show_feature_modal(
+            "0.20.0",
+            Some("0.19.0"),
+            true,
+            true
+        ));
 
         // Settings "Replay onboarding" reopens at Step 1 and hides Spotlight cleanly.
         state.whats_new_modal_open = true;
@@ -10532,5 +10976,119 @@ mod tests {
         assert!(state.onboarding_modal_open);
         assert!(!state.whats_new_modal_open);
         assert_eq!(state.onboarding_step, 0);
+    }
+
+    #[test]
+    fn sub_bots_share_parent_vm_auto_dispatch_hide_from_top_level_and_never_inflate_vm_quota() {
+        let mut state = AppState::bootstrap();
+        state.cloud_quota.plan = CloudPlanTier::ProCloud;
+        state.cloud_quota.credit_balance_cents = 5000;
+        state
+            .set_coworker_runtime_mode(ORCHESTRATOR_BOT_ID, SandboxRuntimeMode::EignaCloud)
+            .expect("switch orchestrator to Cloud VM");
+        if let Some(orch) = state
+            .coworkers
+            .iter_mut()
+            .find(|c| c.id == ORCHESTRATOR_BOT_ID)
+        {
+            orch.cloud_vm_state = CloudVmPowerState::Awake;
+        }
+        state.normalize_vm_topology();
+        assert_eq!(state.cloud_quota.saved_cloud_bots, 1);
+        assert_eq!(state.cloud_quota.active_cloud_vms, 1);
+
+        let conv_id = state.selected_conversation_id.clone();
+        let policy = BotAcpDelegationPolicy::root(ORCHESTRATOR_BOT_ID);
+        let raw_response = r#"<think>Split work into 3 Sub-Bots.</think>
+Launching 3 Sub-Bots on our shared VM.
+[SPAWN_BOT: {"name": "ContratoAnalista", "role": "Smart Contract Auditor", "instructions": "Inspect verified contracts."}]
+[SPAWN_BOT: {"name": "AuditorHistorico", "role": "Audit Researcher", "instructions": "Check public audit reports."}]
+[SPAWN_BOT: {"name": "XSSHunter", "role": "Web Security", "instructions": "Inspect CSP and headers."}]"#;
+
+        let (events, delegations) = state.process_bot_response_directives_with_delegations(
+            ORCHESTRATOR_BOT_ID,
+            &conv_id,
+            raw_response,
+            &policy,
+        );
+
+        // 1. All 3 Sub-Bots are created as Sub-Bots, hidden from top-level sidebar, and auto-dispatched!
+        assert_eq!(events.len(), 3);
+        assert_eq!(delegations.len(), 3);
+        assert_eq!(state.top_level_coworkers().len(), 1);
+        let subs: Vec<CoWorker> = state
+            .sub_bots_for(ORCHESTRATOR_BOT_ID)
+            .into_iter()
+            .cloned()
+            .collect();
+        assert_eq!(subs.len(), 3);
+        for sub in &subs {
+            assert!(sub.id.starts_with("subbot-"));
+            assert_eq!(sub.parent_bot_id.as_deref(), Some(ORCHESTRATOR_BOT_ID));
+            assert!(!sub.pinned);
+            assert!(!sub.is_orchestrator);
+            assert_eq!(sub.status, "working");
+            assert_eq!(sub.runtime_mode, SandboxRuntimeMode::EignaCloud);
+            assert_eq!(sub.cloud_vm_state, CloudVmPowerState::Awake);
+            assert_eq!(state.vm_owner_bot_id(&sub.id), ORCHESTRATOR_BOT_ID);
+            assert_eq!(
+                state.coworker_workspace_path(&sub.id).unwrap(),
+                state.coworker_workspace_path(ORCHESTRATOR_BOT_ID).unwrap()
+            );
+            let parent_ep = state
+                .resolve_coworker_sandbox_endpoint(ORCHESTRATOR_BOT_ID, "/tmp/work")
+                .unwrap();
+            let sub_ep = state
+                .resolve_coworker_sandbox_endpoint(&sub.id, "/tmp/work")
+                .unwrap();
+            assert_eq!(sub_ep, parent_ep);
+        }
+
+        // 2. Cloud VM quota MUST STILL count ONLY the 1 top-level parent Bot!
+        assert_eq!(state.cloud_quota.saved_cloud_bots, 1);
+        assert_eq!(state.cloud_quota.active_cloud_vms, 1);
+
+        // 3. Re-spawning same Sub-Bot name under same parent reuses it without duplicating!
+        let (_re_events, re_delegations) = state.process_bot_response_directives_with_delegations(
+            ORCHESTRATOR_BOT_ID,
+            &conv_id,
+            r#"[SPAWN_BOT: {"name": "ContratoAnalista", "role": "Smart Contract Auditor", "instructions": "Re-check router."}]"#,
+            &policy,
+        );
+        assert_eq!(state.sub_bots_for(ORCHESTRATOR_BOT_ID).len(), 3);
+        assert_eq!(re_delegations.len(), 1);
+        assert_eq!(re_delegations[0].message, "Re-check router.");
+
+        // 4. Groups NEVER have VM tabs (`Screen`, `Terminal`, `Files`, `SubBots`, `Vault`).
+        for forbidden_group_tab in [
+            BotPanelTab::Screen,
+            BotPanelTab::Terminal,
+            BotPanelTab::Files,
+            BotPanelTab::SubBots,
+            BotPanelTab::Vault,
+        ] {
+            assert!(!BotPanelTab::GROUP_TABS.contains(&forbidden_group_tab));
+        }
+
+        // 5. Persisted round-trip preserves parent_bot_id and enforces shared VM topology.
+        let persisted = state.to_persisted();
+        let mut restored = AppState::bootstrap();
+        restored.apply_persisted(persisted);
+        assert_eq!(restored.top_level_coworkers().len(), 1);
+        assert_eq!(restored.sub_bots_for(ORCHESTRATOR_BOT_ID).len(), 3);
+        assert_eq!(restored.cloud_quota.active_cloud_vms, 1);
+
+        // 6. Deleting one Sub-Bot leaves parent Bot & its other Sub-Bots untouched.
+        let victim_id = subs[0].id.clone();
+        assert!(state.delete_coworker(&victim_id));
+        assert_eq!(state.sub_bots_for(ORCHESTRATOR_BOT_ID).len(), 2);
+        assert_eq!(state.cloud_quota.active_cloud_vms, 1);
+
+        // 7. System prompt includes anti-hallucination and Sub-Bot shared-VM rules.
+        let sys_prompt = state
+            .build_bot_system_prompt(ORCHESTRATOR_BOT_ID, None, &[], true, true)
+            .unwrap();
+        assert!(sys_prompt.contains("Anti-hallucination rule"));
+        assert!(sys_prompt.contains("Groups never have a VM"));
     }
 }

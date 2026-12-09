@@ -1150,6 +1150,7 @@ impl EignaBotsShell {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            parent_bot_id: None,
         });
         state.coworkers.push(CoWorker {
             id: "cw-cloud-fixture".into(),
@@ -1172,6 +1173,7 @@ impl EignaBotsShell {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            parent_bot_id: None,
         });
 
         let mut vm_screens: HashMap<String, CloudVmLiveScreenState> = HashMap::new();
@@ -1308,6 +1310,7 @@ impl EignaBotsShell {
             || scenario == "clear-vm-files-modal"
             || scenario == "user-vault-tab"
             || scenario == "hover-unlimited"
+            || scenario == "subbots-panel"
         {
             if scenario == "cloud-screen"
                 || scenario == "cloud-terminal"
@@ -2406,6 +2409,145 @@ impl EignaBotsShell {
                 state.create_conversation("cw-cloud-fixture", Some("Cloud Runner".into()));
             state.selected_conversation_id = compact_conv;
             fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+        } else if scenario == "subbots-panel" {
+            state.route = Route::Chat;
+            state.sidebar_open = true;
+            state.right_panel_open = true;
+            state.right_panel_tab = BotPanelTab::SubBots;
+            state.selected_coworker_id = lead_id.clone();
+            state.selected_conversation_id = conv_id.clone();
+            state.active_group_id = None;
+            state.status_banner = None;
+            state.coworkers.push(CoWorker {
+                id: "subbot-1".into(),
+                name: "ContratoAnalista".into(),
+                role: "Smart Contract Auditor".into(),
+                status: "working".into(),
+                responsibilities: vec![
+                    "Inspect verified swaps.edel.finance contracts and router invariants.".into(),
+                ],
+                ownerless: false,
+                outfit_id: Some("security".into()),
+                custom_avatar_b64: None,
+                system_prompt: Some(
+                    "Inspect verified swaps.edel.finance contracts and router invariants.".into(),
+                ),
+                model_id: Some("eigna-base".into()),
+                harness_id: None,
+                reasoning_effort: ReasoningEffort::High,
+                speed_tier: SpeedTier::Standard,
+                runtime_mode: SandboxRuntimeMode::LocalFree,
+                cloud_vm_state: CloudVmPowerState::LocalOnly,
+                host_device_id: None,
+                is_orchestrator: false,
+                pinned: false,
+                voice_id: None,
+                inherit_host_skills: true,
+                parent_bot_id: Some(lead_id.clone()),
+            });
+            state.coworkers.push(CoWorker {
+                id: "subbot-2".into(),
+                name: "AuditorHistorico".into(),
+                role: "Audit Researcher".into(),
+                status: "idle".into(),
+                responsibilities: vec![
+                    "Check public security disclosures and audit reports for Edel.".into(),
+                ],
+                ownerless: false,
+                outfit_id: Some("b06".into()),
+                custom_avatar_b64: None,
+                system_prompt: Some(
+                    "Check public security disclosures and audit reports for Edel.".into(),
+                ),
+                model_id: Some("eigna-base".into()),
+                harness_id: None,
+                reasoning_effort: ReasoningEffort::Medium,
+                speed_tier: SpeedTier::Standard,
+                runtime_mode: SandboxRuntimeMode::LocalFree,
+                cloud_vm_state: CloudVmPowerState::LocalOnly,
+                host_device_id: None,
+                is_orchestrator: false,
+                pinned: false,
+                voice_id: None,
+                inherit_host_skills: true,
+                parent_bot_id: Some(lead_id.clone()),
+            });
+            state.coworkers.push(CoWorker {
+                id: "subbot-3".into(),
+                name: "XSSHunter".into(),
+                role: "Web App Security".into(),
+                status: "working".into(),
+                responsibilities: vec![
+                    "Inspect swaps.edel.finance CSP headers, CORS, and frontend bundle.".into(),
+                ],
+                ownerless: false,
+                outfit_id: Some("b07".into()),
+                custom_avatar_b64: None,
+                system_prompt: Some(
+                    "Inspect swaps.edel.finance CSP headers, CORS, and frontend bundle.".into(),
+                ),
+                model_id: Some("eigna-base".into()),
+                harness_id: None,
+                reasoning_effort: ReasoningEffort::Medium,
+                speed_tier: SpeedTier::Standard,
+                runtime_mode: SandboxRuntimeMode::LocalFree,
+                cloud_vm_state: CloudVmPowerState::LocalOnly,
+                host_device_id: None,
+                is_orchestrator: false,
+                pinned: false,
+                voice_id: None,
+                inherit_host_skills: true,
+                parent_bot_id: Some(lead_id.clone()),
+            });
+            state.conversations.push(crate::api::ConversationSummary {
+                id: "conv-subbot-2".into(),
+                title: "AuditorHistorico".into(),
+                coworker_id: "subbot-2".into(),
+                preview: "Checked public repository docs and security.txt.".into(),
+                updated_at: "Now".into(),
+                has_unread: false,
+                engine_account_id: None,
+                model_override: None,
+                group_id: None,
+            });
+            state.messages_by_conversation.insert(
+                "conv-subbot-2".into(),
+                vec![
+                    ChatMessage {
+                        id: "sub-m-1".into(),
+                        role: "user".into(),
+                        content: "Check public security disclosures and audit reports for Edel."
+                            .into(),
+                        timestamp: "21:10".into(),
+                        engine_label: None,
+                        routing_receipt: None,
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: Some(lead_id.clone()),
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                    ChatMessage {
+                        id: "sub-m-2".into(),
+                        role: "assistant".into(),
+                        content: "Checked public docs and security headers on swaps.edel.finance. No unverified claims; waiting for contract source verification."
+                            .into(),
+                        timestamp: "21:11".into(),
+                        engine_label: Some("Eigna API · eigna-base".into()),
+                        routing_receipt: Some("Sub-Bot · Shared VM".into()),
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: Some("subbot-2".into()),
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                ],
+            );
+            state.expanded_sub_bot_ids.insert("subbot-2".into());
+            state.normalize_vm_topology();
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
         } else if scenario == "badges-showcase" || scenario == "settings-security" {
             state.route = Route::Settings;
             state.settings_tab = SettingsTab::General;
@@ -2527,6 +2669,83 @@ impl EignaBotsShell {
                         routing_receipt: Some("ACP · eigna://".into()),
                         reasoning_content: None,
                         handoffs: Vec::new(),
+                        sender_bot_id: Some(lead_id),
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                ],
+            );
+        } else if scenario == "subbots-panel" {
+            state.messages_by_conversation.insert(
+                conv_id.clone(),
+                vec![
+                    ChatMessage {
+                        id: "fx-sb-1".into(),
+                        role: "user".into(),
+                        content: "Puedes hacer review de swaps.edel.finance y ver si consigues algun finding de csecurity o crypto ?".into(),
+                        timestamp: "21:10".into(),
+                        engine_label: None,
+                        routing_receipt: None,
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: None,
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                    ChatMessage {
+                        id: "fx-sb-2".into(),
+                        role: "assistant".into(),
+                        content: "<think>Break this security review into 3 parallel Sub-Bots sharing our VM without inventing any findings beforehand.</think>\nLaunching 3 parallel Sub-Bots on our shared VM (`ContratoAnalista`, `AuditorHistorico`, `XSSHunter`) to inspect `swaps.edel.finance`. Waiting for their real outputs before reporting findings.\n[SPAWN_BOT: {\"name\": \"ContratoAnalista\", \"role\": \"Smart Contract Auditor\", \"instructions\": \"Inspect verified contracts\"}]\n[SPAWN_BOT: {\"name\": \"AuditorHistorico\", \"role\": \"Audit Researcher\", \"instructions\": \"Check public audits\"}]".into(),
+                        timestamp: "21:10".into(),
+                        engine_label: Some("Eigna API · eigna-base".into()),
+                        routing_receipt: Some("ACP · eigna://".into()),
+                        reasoning_content: None,
+                        handoffs: vec![
+                            BotHandoffEvent {
+                                id: "fx-sb-h1".into(),
+                                from_bot_id: lead_id.clone(),
+                                from_bot_name: lead_name.clone(),
+                                to_bot_id: Some("subbot-1".into()),
+                                to_name: "ContratoAnalista".into(),
+                                kind: HandoffKind::BotSpawned,
+                                status: HandoffStatus::Running,
+                                summary: "Inspect verified swaps.edel.finance contracts and router invariants.".into(),
+                                target_conversation_id: None,
+                                target_group_id: None,
+                                transport_label: Some("Sub-Bot · Shared VM".into()),
+                                elapsed_ms: None,
+                            },
+                            BotHandoffEvent {
+                                id: "fx-sb-h2".into(),
+                                from_bot_id: lead_id.clone(),
+                                from_bot_name: lead_name.clone(),
+                                to_bot_id: Some("subbot-2".into()),
+                                to_name: "AuditorHistorico".into(),
+                                kind: HandoffKind::BotSpawned,
+                                status: HandoffStatus::Completed,
+                                summary: "Checked public docs and security headers on swaps.edel.finance.".into(),
+                                target_conversation_id: Some("conv-subbot-2".into()),
+                                target_group_id: None,
+                                transport_label: Some("Sub-Bot · Shared VM".into()),
+                                elapsed_ms: Some(420),
+                            },
+                            BotHandoffEvent {
+                                id: "fx-sb-h3".into(),
+                                from_bot_id: lead_id.clone(),
+                                from_bot_name: lead_name.clone(),
+                                to_bot_id: Some("subbot-3".into()),
+                                to_name: "XSSHunter".into(),
+                                kind: HandoffKind::BotSpawned,
+                                status: HandoffStatus::Running,
+                                summary: "Inspect swaps.edel.finance CSP headers, CORS, and frontend bundle.".into(),
+                                target_conversation_id: None,
+                                target_group_id: None,
+                                transport_label: Some("Sub-Bot · Shared VM".into()),
+                                elapsed_ms: None,
+                            },
+                        ],
                         sender_bot_id: Some(lead_id),
                         generated_media: None,
                         attached_image_paths: Vec::new(),
@@ -3650,7 +3869,12 @@ impl EignaBotsShell {
 
     pub fn trigger_wake_shared_vm(&mut self, cx: &mut Context<Self>) {
         let cfg = self.state.shared_vm_config.clone();
-        let cw_ids: Vec<String> = self.state.coworkers.iter().map(|c| c.id.clone()).collect();
+        let cw_ids: Vec<String> = self
+            .state
+            .top_level_coworkers()
+            .into_iter()
+            .map(|c| c.id.clone())
+            .collect();
         self.state.shared_vm_busy = true;
         self.state.status_banner = Some("Waking shared VM…".into());
         cx.notify();
@@ -3745,8 +3969,13 @@ impl EignaBotsShell {
 
     pub fn trigger_shared_vm_check(&mut self, cx: &mut Context<Self>) {
         let cfg = self.state.shared_vm_config.clone();
-        let cw_id = self.state.selected_coworker_id.clone();
-        let cw_ids: Vec<String> = self.state.coworkers.iter().map(|c| c.id.clone()).collect();
+        let cw_id = self.state.vm_owner_bot_id(&self.state.selected_coworker_id);
+        let cw_ids: Vec<String> = self
+            .state
+            .top_level_coworkers()
+            .into_iter()
+            .map(|c| c.id.clone())
+            .collect();
         let vault_env = self.secrets.user_vault_secrets().clone();
         self.state.shared_vm_busy = true;
         self.state.status_banner = Some("Running shared VM check…".into());
@@ -3863,8 +4092,13 @@ impl EignaBotsShell {
         .detach();
     }
 
-    /// Provisions (idempotently) and wakes the isolated Eigna Cloud microVM for `coworker_id`.
+    /// Provisions (idempotently) and wakes the isolated Eigna Cloud microVM for `coworker_id`
+    /// (resolved to its root top-level VM owner Bot; Groups never own a VM).
     pub fn trigger_wake_cloud_vm(&mut self, coworker_id: String, cx: &mut Context<Self>) {
+        if self.state.group_by_id(&coworker_id).is_some() {
+            return;
+        }
+        let coworker_id = self.state.vm_owner_bot_id(&coworker_id);
         if coworker_uses_cybersecurity_model(&self.state, &coworker_id) {
             self.state.status_banner = Some(CYBERSECURITY_CLOUD_BLOCKED_MSG.into());
             cx.notify();
@@ -3986,6 +4220,10 @@ impl EignaBotsShell {
 
     /// Pauses an awake Eigna Cloud microVM so it scales to zero (`$0/sec`, `Asleep`).
     pub fn trigger_pause_cloud_vm(&mut self, coworker_id: String, cx: &mut Context<Self>) {
+        if self.state.group_by_id(&coworker_id).is_some() {
+            return;
+        }
+        let coworker_id = self.state.vm_owner_bot_id(&coworker_id);
         let auth = self.cloud_gateway_auth();
         if !auth.has_credentials() {
             self.state.status_banner =
@@ -4055,6 +4293,10 @@ impl EignaBotsShell {
     /// Runs a live bounded check command (`uname -a && id && hostname && ls -la /workspace ...`)
     /// inside `coworker_id`'s isolated Eigna Cloud microVM (auto-provisioning/waking if needed).
     pub fn trigger_exec_cloud_vm_test(&mut self, coworker_id: String, cx: &mut Context<Self>) {
+        if self.state.group_by_id(&coworker_id).is_some() {
+            return;
+        }
+        let coworker_id = self.state.vm_owner_bot_id(&coworker_id);
         if coworker_uses_cybersecurity_model(&self.state, &coworker_id) {
             self.state.status_banner = Some(CYBERSECURITY_CLOUD_BLOCKED_MSG.into());
             cx.notify();
@@ -4535,32 +4777,43 @@ impl EignaBotsShell {
 
         let bot_id = cw.id.clone();
         let bot_name = cw.name.clone();
-        let had_cloud_vm = cw.runtime_mode == SandboxRuntimeMode::EignaCloud
-            || cw.cloud_vm_state != CloudVmPowerState::LocalOnly
-            || self.state.cloud_vm_records.contains_key(&bot_id)
-            || self.vm_screens.contains_key(&bot_id)
-            || self.vm_files.contains_key(&bot_id);
+        let is_sub_bot = cw.is_sub_bot();
+        let had_cloud_vm = !is_sub_bot
+            && (cw.runtime_mode == SandboxRuntimeMode::EignaCloud
+                || cw.cloud_vm_state != CloudVmPowerState::LocalOnly
+                || self.state.cloud_vm_records.contains_key(&bot_id)
+                || self.vm_screens.contains_key(&bot_id)
+                || self.vm_files.contains_key(&bot_id));
         let auth = self.cloud_gateway_auth();
-        let should_destroy_cloud_vm = auth.has_credentials()
+        let should_destroy_cloud_vm = !is_sub_bot
+            && auth.has_credentials()
             && valid_cloud_bot_id(&bot_id)
             && (had_cloud_vm || self.state.cloud_quota.plan != CloudPlanTier::FreeLocal);
         let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
 
-        // Clear Shell-level Cloud VM live screen/files caches before removing state.
-        self.vm_screens.remove(&bot_id);
-        self.vm_files.remove(&bot_id);
+        // Clear Shell-level Cloud VM live screen/files caches ONLY for top-level Bots.
+        if !is_sub_bot {
+            self.vm_screens.remove(&bot_id);
+            self.vm_files.remove(&bot_id);
+        }
 
         if !self.state.delete_coworker(&bot_id) {
             return false;
         }
         self.persist_state();
         self.trigger_push_bots_sync(cx);
-        self.state.status_banner = Some(if had_cloud_vm {
+        self.state.status_banner = Some(if is_sub_bot {
+            format!("Removed Sub-Bot {bot_name}.")
+        } else if had_cloud_vm {
             format!("Deleted {bot_name} · cleaning up Cloud microVM…")
         } else {
             format!("Deleted {bot_name}.")
         });
         cx.notify();
+
+        if is_sub_bot {
+            return true;
+        }
 
         let bot_id_bg = bot_id.clone();
         let bot_name_bg = bot_name.clone();
@@ -5662,6 +5915,10 @@ impl EignaBotsShell {
         sync_url_input: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.state.group_by_id(&bot_id).is_some() {
+            return;
+        }
+        let bot_id = self.state.vm_owner_bot_id(&bot_id);
         let auth = self.cloud_gateway_auth();
         if !auth.has_credentials() {
             return;
@@ -5774,6 +6031,10 @@ impl EignaBotsShell {
         payload: CloudVmInputPayload,
         cx: &mut Context<Self>,
     ) {
+        if self.state.group_by_id(&bot_id).is_some() {
+            return;
+        }
+        let bot_id = self.state.vm_owner_bot_id(&bot_id);
         let auth = self.cloud_gateway_auth();
         if !auth.has_credentials() {
             self.state.status_banner =
@@ -5841,6 +6102,10 @@ impl EignaBotsShell {
     /// Destroys and freshly re-provisions a Bot's isolated Cloud microVM so older VMs can
     /// upgrade to the fast 4GB performance profile in one click.
     pub fn trigger_rebuild_cloud_vm(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        if self.state.group_by_id(&bot_id).is_some() {
+            return;
+        }
+        let bot_id = self.state.vm_owner_bot_id(&bot_id);
         if self.state.rebuilding_vm_bot_id.is_some() {
             return;
         }
@@ -6219,6 +6484,10 @@ impl EignaBotsShell {
         command: String,
         cx: &mut Context<Self>,
     ) {
+        if self.state.group_by_id(&bot_id).is_some() {
+            return;
+        }
+        let bot_id = self.state.vm_owner_bot_id(&bot_id);
         let trimmed = command.trim().to_string();
         if trimmed.is_empty() {
             return;
@@ -6348,6 +6617,10 @@ impl EignaBotsShell {
         path: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if self.state.group_by_id(&bot_id).is_some() {
+            return;
+        }
+        let bot_id = self.state.vm_owner_bot_id(&bot_id);
         let auth = self.cloud_gateway_auth();
         if !auth.has_credentials() {
             return;
@@ -7312,6 +7585,10 @@ impl EignaBotsShell {
     }
 
     pub fn trigger_open_zed_in_cloud_vm(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        if self.state.group_by_id(&bot_id).is_some() {
+            return;
+        }
+        let bot_id = self.state.vm_owner_bot_id(&bot_id);
         if coworker_uses_cybersecurity_model(&self.state, &bot_id) {
             self.state.status_banner = Some(CYBERSECURITY_CLOUD_BLOCKED_MSG.into());
             cx.notify();
@@ -8720,22 +8997,86 @@ impl EignaBotsShell {
                         Some(format!("{card_title} needs approval in this chat."));
                 }
 
+                let raw_content = content;
+                let (mut clean_content, clean_reasoning) = if succeeded {
+                    crate::bot_spawner::sanitize_assistant_turn_output(
+                        &raw_content,
+                        reasoning_content,
+                    )
+                } else {
+                    (raw_content.clone(), reasoning_content)
+                };
+
                 let next_num = shell.state.messages_for(&conv_id).len() + 1;
                 let assistant_msg_id = format!("m-{next_num}");
                 let assistant_msg = ChatMessage {
                     id: assistant_msg_id.clone(),
                     role: "assistant".into(),
-                    content: content.clone(),
+                    content: clean_content.clone(),
                     timestamp: "Just now".into(),
                     engine_label,
                     routing_receipt,
-                    reasoning_content,
+                    reasoning_content: clean_reasoning,
                     handoffs: turn_handoffs,
                     sender_bot_id: Some(active_bot_id_for_handoffs.clone()),
                     generated_media: None,
                     attached_image_paths: Vec::new(),
                     reply_to: None,
                 };
+                if let Some(note) = warming_fallback_note {
+                    shell
+                        .state
+                        .warming_fallback_notes
+                        .insert(assistant_msg_id.clone(), note);
+                }
+                shell.state.push_message(&conv_id, assistant_msg);
+                if succeeded {
+                    let root_policy = BotAcpDelegationPolicy::root(&active_bot_id_for_handoffs);
+                    let (directive_events, planned_delegations) = shell
+                        .state
+                        .process_bot_response_directives_with_delegations(
+                            &active_bot_id_for_handoffs,
+                            &conv_id,
+                            &raw_content,
+                            &root_policy,
+                        );
+                    let _ = directives_require_bots_sync(&directive_events);
+                    if clean_content.trim().is_empty() && !directive_events.is_empty() {
+                        let spawned_names: Vec<String> = directive_events
+                            .iter()
+                            .filter(|ev| ev.kind == crate::api::HandoffKind::BotSpawned)
+                            .map(|ev| ev.to_name.clone())
+                            .collect();
+                        let fallback_line = if !spawned_names.is_empty() {
+                            format!(
+                                "Launched Sub-Bots on shared VM: {}. Waiting for their results.",
+                                spawned_names.join(", ")
+                            )
+                        } else {
+                            directive_events[0].summary.clone()
+                        };
+                        clean_content = fallback_line.clone();
+                        if let Some(last_msg) = shell
+                            .state
+                            .messages_by_conversation
+                            .get_mut(&conv_id)
+                            .and_then(|v| v.last_mut())
+                        {
+                            last_msg.content = fallback_line;
+                        }
+                    }
+                    for ev in directive_events {
+                        shell.state.attach_handoff_to_conversation(&conv_id, ev);
+                    }
+                    for plan in planned_delegations {
+                        shell.dispatch_bot_to_bot_acp_delegation(
+                            conv_id.clone(),
+                            raw_prompt_for_learning.clone(),
+                            plan,
+                            cx,
+                        );
+                    }
+                }
                 if succeeded
                     && target_is_external_harness
                     && shell.state.learn_from_external_harnesses
@@ -8755,7 +9096,7 @@ impl EignaBotsShell {
                             target_eigna_model_id: &target_eigna_model_id,
                             source_harness: &source_harness_label,
                             raw_prompt: &raw_prompt_for_learning,
-                            raw_response: &content,
+                            raw_response: &clean_content,
                             message_id: Some(&composite_msg_id),
                         },
                     ) {
@@ -8772,48 +9113,26 @@ impl EignaBotsShell {
                         }
                     }
                 }
-                if let Ok(payload) = serde_json::to_vec(&serde_json::json!({
-                    "conversation_id": conv_id,
-                    "message": &assistant_msg,
-                })) {
-                    let rec_id = sanitize_vault_record_id(
-                        "chat",
-                        &format!("{conv_id}-{}", assistant_msg.id),
-                    );
-                    shell.trigger_seal_and_sync_record(
-                        rec_id,
-                        ZkRecordKind::ChatText,
-                        "application/json",
-                        payload,
-                        cx,
-                    );
-                }
-                if let Some(note) = warming_fallback_note {
-                    shell
-                        .state
-                        .warming_fallback_notes
-                        .insert(assistant_msg_id.clone(), note);
-                }
-                shell.state.push_message(&conv_id, assistant_msg);
-                if succeeded {
-                    let root_policy = BotAcpDelegationPolicy::root(&active_bot_id_for_handoffs);
-                    let (directive_events, planned_delegations) = shell
-                        .state
-                        .process_bot_response_directives_with_delegations(
-                            &active_bot_id_for_handoffs,
-                            &conv_id,
-                            &content,
-                            &root_policy,
+                if let Some(final_msg) = shell
+                    .state
+                    .messages_for(&conv_id)
+                    .last()
+                    .filter(|m| m.id == assistant_msg_id)
+                    .cloned()
+                {
+                    if let Ok(payload) = serde_json::to_vec(&serde_json::json!({
+                        "conversation_id": conv_id,
+                        "message": &final_msg,
+                    })) {
+                        let rec_id = sanitize_vault_record_id(
+                            "chat",
+                            &format!("{conv_id}-{}", final_msg.id),
                         );
-                    let _ = directives_require_bots_sync(&directive_events);
-                    for ev in directive_events {
-                        shell.state.attach_handoff_to_conversation(&conv_id, ev);
-                    }
-                    for plan in planned_delegations {
-                        shell.dispatch_bot_to_bot_acp_delegation(
-                            conv_id.clone(),
-                            raw_prompt_for_learning.clone(),
-                            plan,
+                        shell.trigger_seal_and_sync_record(
+                            rec_id,
+                            ZkRecordKind::ChatText,
+                            "application/json",
+                            payload,
                             cx,
                         );
                     }
@@ -8828,7 +9147,10 @@ impl EignaBotsShell {
                     .iter_mut()
                     .find(|c| c.id == conv_id)
                 {
-                    let preview: String = content.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let preview: String = clean_content
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
                     conv.preview = preview.chars().take(110).collect();
                     conv.updated_at = "Now".into();
                     if !viewing_this_conv || has_pending_card {
@@ -8853,10 +9175,11 @@ impl EignaBotsShell {
         if !auth.has_credentials() {
             return None;
         }
-        let cw = self.state.coworker_by_id(bot_id);
+        let vm_owner_id = self.state.vm_owner_bot_id(bot_id);
+        let cw = self.state.coworker_by_id(&vm_owner_id);
         let bot_name = cw
             .map(|c| c.name.clone())
-            .unwrap_or_else(|| bot_id.to_string());
+            .unwrap_or_else(|| vm_owner_id.clone());
         let resolved_model_id = selected_model_id
             .map(str::to_string)
             .or_else(|| cw.and_then(|c| c.model_id.clone()));
@@ -8873,7 +9196,7 @@ impl EignaBotsShell {
         Some(CloudVmAcpContext {
             gateway_url: resolve_eigna_gateway_url(Some(&self.state.eigna_api_base)),
             auth,
-            bot_id: bot_id.to_string(),
+            bot_id: vm_owner_id,
             bot_name,
             model_kind,
             model_id: resolved_model_id,
@@ -8895,6 +9218,42 @@ impl EignaBotsShell {
         let Some(target_bot) = self.state.coworker_by_id(&plan.to_bot_id).cloned() else {
             return;
         };
+        if let Some(slot) = self
+            .state
+            .coworkers
+            .iter_mut()
+            .find(|c| c.id == target_bot.id)
+        {
+            slot.status = "working".into();
+        }
+        let target_direct_conv_id = self
+            .state
+            .conversations
+            .iter()
+            .find(|c| c.coworker_id == target_bot.id && c.group_id.is_none())
+            .map(|c| c.id.clone());
+        if let Some(ref sub_cid) = target_direct_conv_id {
+            if sub_cid != &conv_id {
+                let sub_next = self.state.messages_for(sub_cid).len() + 1;
+                self.state.push_message(
+                    sub_cid,
+                    ChatMessage {
+                        id: format!("m-sub-task-{sub_next}"),
+                        role: "user".into(),
+                        content: plan.message.clone(),
+                        timestamp: "Just now".into(),
+                        engine_label: None,
+                        routing_receipt: None,
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: Some(plan.from_bot_id.clone()),
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                );
+            }
+        }
         let caller_bot = self.state.coworker_by_id(&plan.from_bot_id).cloned();
         let from_bot_name = caller_bot
             .as_ref()
@@ -8916,6 +9275,14 @@ impl EignaBotsShell {
         ) {
             Ok(ep) => ep,
             Err(err) => {
+                if let Some(slot) = self
+                    .state
+                    .coworkers
+                    .iter_mut()
+                    .find(|c| c.id == target_bot.id)
+                {
+                    slot.status = "error".into();
+                }
                 self.state.update_handoff_in_conversation(
                     &conv_id,
                     &plan.handoff_id,
@@ -9116,6 +9483,8 @@ impl EignaBotsShell {
         let handoff_id_bg = plan.handoff_id.clone();
         let to_bot_id_bg = target_bot.id.clone();
         let to_bot_name_bg = target_bot.name.clone();
+        let target_is_sub_bot_bg = target_bot.is_sub_bot();
+        let target_direct_conv_bg = target_direct_conv_id;
         let delegated_msg_bg = plan.message.clone();
         let conv_id_bg = conv_id.clone();
         let intent_bg = original_user_intent;
@@ -9227,8 +9596,25 @@ impl EignaBotsShell {
                     .retain(|c| !Arc::ptr_eq(c, &cancel));
 
                 match outcome {
-                    BotAcpDelegationOutcome::Ignored => {}
+                    BotAcpDelegationOutcome::Ignored => {
+                        if let Some(slot) = shell
+                            .state
+                            .coworkers
+                            .iter_mut()
+                            .find(|c| c.id == to_bot_id_bg)
+                        {
+                            slot.status = "idle".into();
+                        }
+                    }
                     BotAcpDelegationOutcome::Refused { handoff } => {
+                        if let Some(slot) = shell
+                            .state
+                            .coworkers
+                            .iter_mut()
+                            .find(|c| c.id == to_bot_id_bg)
+                        {
+                            slot.status = "idle".into();
+                        }
                         shell.state.update_handoff_in_conversation(
                             &conv_id_bg,
                             &handoff_id_bg,
@@ -9243,6 +9629,14 @@ impl EignaBotsShell {
                         elapsed_ms,
                         transport_label,
                     } => {
+                        if let Some(slot) = shell
+                            .state
+                            .coworkers
+                            .iter_mut()
+                            .find(|c| c.id == to_bot_id_bg)
+                        {
+                            slot.status = "error".into();
+                        }
                         let clean_err = humanize_acp_turn_error(&error);
                         if is_eigna_session_expired_error(&error)
                             || is_eigna_session_expired_error(&clean_err)
@@ -9257,6 +9651,28 @@ impl EignaBotsShell {
                             Some(transport_label),
                             Some(elapsed_ms),
                         );
+                        if let Some(ref sub_cid) = target_direct_conv_bg {
+                            if sub_cid != &conv_id_bg {
+                                let sub_next = shell.state.messages_for(sub_cid).len() + 1;
+                                shell.state.push_message(
+                                    sub_cid,
+                                    ChatMessage {
+                                        id: format!("m-sub-err-{sub_next}"),
+                                        role: "assistant".into(),
+                                        content: format!("Error: {clean_err}"),
+                                        timestamp: "Just now".into(),
+                                        engine_label: Some("Error".into()),
+                                        routing_receipt: None,
+                                        reasoning_content: None,
+                                        handoffs: Vec::new(),
+                                        sender_bot_id: Some(to_bot_id_bg.clone()),
+                                        generated_media: None,
+                                        attached_image_paths: Vec::new(),
+                                        reply_to: None,
+                                    },
+                                );
+                            }
+                        }
                         shell.state.status_banner = Some(format!(
                             "{to_bot_name_bg} ACP delegation failed: {clean_err}"
                         ));
@@ -9267,25 +9683,43 @@ impl EignaBotsShell {
                         elapsed_ms,
                         transport_label,
                     } => {
+                        if let Some(slot) = shell
+                            .state
+                            .coworkers
+                            .iter_mut()
+                            .find(|c| c.id == to_bot_id_bg)
+                        {
+                            slot.status = "idle".into();
+                        }
                         if result.clear_stale_delegation {
                             shell.secrets.set_eigna_delegation_token(None);
                             shell.persist_secrets();
                         }
-                        let compact_summary: String = result
-                            .reply
+                        let raw_reply = result.reply;
+                        let (clean_reply, clean_reasoning) =
+                            crate::bot_spawner::sanitize_assistant_turn_output(
+                                &raw_reply,
+                                result.reasoning_content,
+                            );
+                        let compact_summary: String = clean_reply
                             .lines()
                             .find(|l| !l.trim().is_empty())
-                            .unwrap_or("Completed ACP delegation.")
+                            .unwrap_or("Completed task.")
                             .trim()
                             .chars()
                             .take(120)
                             .collect();
+                        let effective_transport = if target_is_sub_bot_bg {
+                            format!("Sub-Bot · Shared VM · {elapsed_ms} ms")
+                        } else {
+                            transport_label.clone()
+                        };
                         shell.state.update_handoff_in_conversation(
                             &conv_id_bg,
                             &handoff_id_bg,
                             HandoffStatus::Completed,
-                            Some(compact_summary),
-                            Some(transport_label.clone()),
+                            Some(compact_summary.clone()),
+                            Some(effective_transport.clone()),
                             Some(elapsed_ms),
                         );
 
@@ -9297,8 +9731,8 @@ impl EignaBotsShell {
 
                         let next_num = shell.state.messages_for(&conv_id_bg).len() + 1;
                         let reply_msg_id = format!("m-{next_num}-acp");
-                        let reply_receipt = format!("{transport_label} · {elapsed_ms} ms");
-                        let reply_text = result.reply.clone();
+                        let reply_receipt = format!("{effective_transport} · {elapsed_ms} ms");
+                        let reply_text = clean_reply;
                         let reply_msg = ChatMessage {
                             id: reply_msg_id.clone(),
                             role: "assistant".into(),
@@ -9306,13 +9740,33 @@ impl EignaBotsShell {
                             timestamp: "Just now".into(),
                             engine_label: Some(result.engine_label),
                             routing_receipt: Some(reply_receipt),
-                            reasoning_content: result.reasoning_content,
+                            reasoning_content: clean_reasoning,
                             handoffs: reply_handoffs,
                             sender_bot_id: Some(to_bot_id_bg.clone()),
                             generated_media: result.generated_media,
                             attached_image_paths: Vec::new(),
                             reply_to: None,
                         };
+
+                        if let Some(ref sub_cid) = target_direct_conv_bg {
+                            if sub_cid != &conv_id_bg {
+                                let mut sub_reply = reply_msg.clone();
+                                sub_reply.id = format!(
+                                    "m-sub-{}",
+                                    shell.state.messages_for(sub_cid).len() + 1
+                                );
+                                shell.state.push_message(sub_cid, sub_reply);
+                                if let Some(sub_conv) = shell
+                                    .state
+                                    .conversations
+                                    .iter_mut()
+                                    .find(|c| &c.id == sub_cid)
+                                {
+                                    sub_conv.preview = compact_summary.clone();
+                                    sub_conv.updated_at = "Now".into();
+                                }
+                            }
+                        }
 
                         if target_is_external && shell.state.learn_from_external_harnesses {
                             let org_id = shell
@@ -9372,7 +9826,7 @@ impl EignaBotsShell {
                             .process_bot_response_directives_with_delegations(
                                 &to_bot_id_bg,
                                 &conv_id_bg,
-                                &reply_text,
+                                &raw_reply,
                                 &next_policy,
                             );
                         let _ = directives_require_bots_sync(&next_events);
@@ -9416,6 +9870,11 @@ impl EignaBotsShell {
         }
         for cancel in self.active_delegation_cancels.drain(..) {
             cancel.store(true, Ordering::Relaxed);
+        }
+        for cw in &mut self.state.coworkers {
+            if cw.is_sub_bot() && cw.status == "working" {
+                cw.status = "idle".into();
+            }
         }
         self.active_run_id = self.active_run_id.wrapping_add(1);
         self.state.clear_media_gen_progress();
@@ -12091,8 +12550,12 @@ impl EignaBotsShell {
                                 shell.state.approvals.insert(0, card);
                             }
                         }
-                        let summary: String = res
-                            .reply
+                        let (clean_reply, clean_reasoning) =
+                            crate::bot_spawner::sanitize_assistant_turn_output(
+                                &res.reply,
+                                res.reasoning_content,
+                            );
+                        let summary: String = clean_reply
                             .split_whitespace()
                             .collect::<Vec<_>>()
                             .join(" ")
@@ -12115,11 +12578,11 @@ impl EignaBotsShell {
                             ChatMessage {
                                 id: format!("m-{next_num}"),
                                 role: "assistant".into(),
-                                content: res.reply,
+                                content: clean_reply,
                                 timestamp: done_clock.format_hhmm(),
                                 engine_label: Some(res.engine_label),
                                 routing_receipt: res.routing_receipt,
-                                reasoning_content: res.reasoning_content,
+                                reasoning_content: clean_reasoning,
                                 handoffs: res.handoffs,
                                 sender_bot_id: Some(target_bot_id.clone()),
                                 generated_media: None,
@@ -12924,10 +13387,14 @@ impl Render for EignaBotsShell {
                 .unwrap_or(role_fallback);
 
             let bot_id_open = cw.id.clone();
+            let bot_id_subbots = cw.id.clone();
             let inspect_cw_id = cw.id.clone();
             let bot_id_pin = cw.id.clone();
             let is_pinned = cw.pinned;
             let is_orchestrator = cw.is_orchestrator;
+            let owned_sub_bots = self.state.sub_bots_for(&cw.id);
+            let sub_bots_count = owned_sub_bots.len();
+            let any_sub_bot_working = owned_sub_bots.iter().any(|s| s.status == "working");
 
             div()
                 .id(SharedString::from(format!("rail-bot-{}", cw.id)))
@@ -13119,6 +13586,47 @@ impl Render for EignaBotsShell {
                                         .text_color(theme.muted)
                                         .child(active_model_label),
                                 )
+                                .when(sub_bots_count > 0, |el| {
+                                    let (sb_bg, sb_ink) = if any_sub_bot_working {
+                                        (theme.warn_bg, theme.warn_ink)
+                                    } else {
+                                        (theme.info_bg, theme.info_ink)
+                                    };
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "rail-bot-subbots-{}",
+                                                cw.id
+                                            )))
+                                            .flex_shrink_0()
+                                            .px_1p5()
+                                            .py(px(0.5))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(sb_bg)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(sb_ink)
+                                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                                cx.stop_propagation();
+                                                this.open_bot_workspace(&bot_id_subbots, cx);
+                                                this.state.open_right_panel(BotPanelTab::SubBots);
+                                                cx.notify();
+                                            }))
+                                            .when(any_sub_bot_working, |pill| {
+                                                pill.child(
+                                                    div().size(px(4.5)).rounded_full().bg(sb_ink),
+                                                )
+                                            })
+                                            .child(format!(
+                                                "{sub_bots_count} sub-{}",
+                                                if sub_bots_count == 1 { "bot" } else { "bots" }
+                                            )),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .flex_shrink_0()
@@ -13214,12 +13722,19 @@ impl Render for EignaBotsShell {
         }
 
         for cw in &self.state.coworkers {
+            if cw.is_sub_bot() {
+                continue;
+            }
             if self.state.hide_orchestrator_bot && is_immutable_orchestrator_bot(cw) {
                 continue;
             }
             let matches = query.is_empty()
                 || cw.name.to_ascii_lowercase().contains(&query)
                 || cw.role.to_ascii_lowercase().contains(&query)
+                || self.state.sub_bots_for(&cw.id).iter().any(|sb| {
+                    sb.name.to_ascii_lowercase().contains(&query)
+                        || sb.role.to_ascii_lowercase().contains(&query)
+                })
                 || self.state.conversations_for_bot(&cw.id).iter().any(|c| {
                     c.title.to_ascii_lowercase().contains(&query)
                         || c.preview.to_ascii_lowercase().contains(&query)
@@ -15913,8 +16428,8 @@ impl Render for EignaBotsShell {
                 let group_error = self.state.create_group_error.clone();
                 let bot_choices: Vec<_> = self
                     .state
-                    .coworkers
-                    .iter()
+                    .top_level_coworkers()
+                    .into_iter()
                     .map(|cw| {
                         let is_checked = selected_ids.iter().any(|id| id == &cw.id);
                         let member_img = image_for_coworker(&self.state.company, cw);

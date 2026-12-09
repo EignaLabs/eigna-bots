@@ -38,7 +38,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import ai.eigna.bots.core.AssistantTurnSanitizer
 import ai.eigna.bots.core.BotProfile
+import ai.eigna.bots.core.BotTopology
 import ai.eigna.bots.core.EignaUiState
 import ai.eigna.bots.ui.components.BotAvatarBadge
 import ai.eigna.bots.ui.components.StatusPill
@@ -56,7 +58,7 @@ fun ChatsScreen(
     val colors = LocalEignaColors.current
     var orgMenuExpanded by remember { mutableStateOf(false) }
 
-    val visibleBots = state.bots.filter { bot ->
+    val visibleBots = BotTopology.topLevelBots(state.bots).filter { bot ->
         !(state.hideOrchestratorBot && bot.isOrchestrator)
     }
     val pinned = visibleBots.filter { it.pinned }
@@ -176,6 +178,7 @@ fun ChatsScreen(
                 items(pinned, key = { "pin-${it.id}" }) { bot ->
                     BotConversationRow(
                         bot = bot,
+                        subBotCount = BotTopology.subBotsFor(state.bots, bot.id).size,
                         onClick = { onSelectBot(bot.id) },
                         onTogglePin = { onTogglePin(bot.id) },
                     )
@@ -194,6 +197,7 @@ fun ChatsScreen(
             items(unpinned, key = { it.id }) { bot ->
                 BotConversationRow(
                     bot = bot,
+                    subBotCount = BotTopology.subBotsFor(state.bots, bot.id).size,
                     onClick = { onSelectBot(bot.id) },
                     onTogglePin = { onTogglePin(bot.id) },
                 )
@@ -216,6 +220,7 @@ fun ChatsScreen(
 @Composable
 private fun BotConversationRow(
     bot: BotProfile,
+    subBotCount: Int,
     onClick: () -> Unit,
     onTogglePin: () -> Unit,
 ) {
@@ -256,22 +261,35 @@ private fun BotConversationRow(
                 )
                 if (bot.isGroup) {
                     StatusPill(
-                        text = "Group",
+                        text = "Group · No VM",
                         background = colors.infoBg,
                         foreground = colors.infoInk,
                     )
-                }
-                if (bot.cloudEnabled) {
-                    val awake = bot.cloudPowerState == "awake"
-                    StatusPill(
-                        text = if (awake) "Cloud Awake" else "Cloud",
-                        background = if (awake) colors.okBg else colors.surface2,
-                        foreground = if (awake) colors.okInk else colors.muted,
-                    )
+                } else {
+                    if (subBotCount > 0) {
+                        StatusPill(
+                            text = "$subBotCount sub-${if (subBotCount == 1) "bot" else "bots"}",
+                            background = colors.infoBg,
+                            foreground = colors.infoInk,
+                        )
+                    }
+                    if (bot.cloudEnabled) {
+                        val awake = bot.cloudPowerState == "awake"
+                        StatusPill(
+                            text = if (awake) "Cloud Awake" else "Cloud",
+                            background = if (awake) colors.okBg else colors.surface2,
+                            foreground = if (awake) colors.okInk else colors.muted,
+                        )
+                    }
                 }
             }
+            val cleanPreview = remember(bot.lastPreview) {
+                AssistantTurnSanitizer.sanitize(bot.lastPreview).content
+                    .replace('\n', ' ')
+                    .trim()
+            }
             Text(
-                text = bot.lastPreview.ifBlank { bot.role },
+                text = cleanPreview.ifBlank { bot.role },
                 style = MaterialTheme.typography.bodySmall,
                 color = colors.muted,
                 maxLines = 1,

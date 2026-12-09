@@ -211,6 +211,19 @@ pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
 
 pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
     ReleaseChangelogEntry {
+        version: "0.20.1",
+        date: "2026-12-09",
+        kind: ReleaseKind::Fix,
+        title: "Sub-Bots Hierarchy, Shared Parent VM, Auto-Dispatch, Clean Chat & Edel Logo",
+        bullets: &[
+            "Changed autonomous spawned agents into Sub-Bots owned by their parent Bot (hidden from the top-level sidebar, displayed in the new right-hand Sub-Bots tab with live status, inline transcript Inspect, and Remove controls).",
+            "Enforced the strict VM topology across Desktop, iOS, and Android: Groups have no VM, only top-level Bots own 1 VM, and every Sub-Bot inherits and shares its parent Bot's exact VM without counting against VM quotas.",
+            "Auto-dispatched every spawned Sub-Bot immediately in parallel with its assigned instructions so Sub-Bots begin working right away instead of sitting idle.",
+            "Extracted raw <think> blocks into the collapsible Thinking drawer, stripped control directives from visible chat across Desktop and Mobile, and added strict anti-hallucination prompt rules so Bots wait for real tool and Sub-Bot results.",
+            "Replaced the Edel Markets plugin tile with the official Edel brand logo.",
+        ],
+    },
+    ReleaseChangelogEntry {
         version: "0.20.0",
         date: "2026-12-09",
         kind: ReleaseKind::Feature,
@@ -480,20 +493,30 @@ mod tests {
             true
         ));
         assert!(!should_show_feature_modal("0.13.2", None, true, true));
-        assert_eq!(RELEASE_CHANGELOG[0].version, "0.20.0");
-        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[1].version, "0.19.0");
+        assert!(!should_show_feature_modal("0.20.1", None, true, true));
+        assert!(!should_show_feature_modal(
+            "0.20.1",
+            Some("0.20.0"),
+            true,
+            true
+        ));
+        assert!(active_spotlight_for("0.20.1").is_none());
+        assert_eq!(RELEASE_CHANGELOG[0].version, "0.20.1");
+        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[1].version, "0.20.0");
         assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[2].version, "0.18.1");
-        assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[3].version, "0.18.0");
-        assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[4].version, "0.17.1");
-        assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[5].version, "0.17.0");
-        assert_eq!(RELEASE_CHANGELOG[5].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[6].version, "0.16.1");
-        assert_eq!(RELEASE_CHANGELOG[6].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[2].version, "0.19.0");
+        assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[3].version, "0.18.1");
+        assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[4].version, "0.18.0");
+        assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[5].version, "0.17.1");
+        assert_eq!(RELEASE_CHANGELOG[5].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[6].version, "0.17.0");
+        assert_eq!(RELEASE_CHANGELOG[6].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[7].version, "0.16.1");
+        assert_eq!(RELEASE_CHANGELOG[7].kind, ReleaseKind::Fix);
         assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.20.0");
         assert!(active_spotlight_for("0.19.1").is_none());
         assert!(active_spotlight_for("0.18.1").is_none());

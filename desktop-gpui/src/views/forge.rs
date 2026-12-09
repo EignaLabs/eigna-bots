@@ -814,6 +814,7 @@ pub fn forge_coworker_with_binding(
             .clone()
             .filter(|v| !v.trim().is_empty()),
         inherit_host_skills: true,
+        parent_bot_id: None,
     };
     let _ = crate::bot_skills::ensure_bot_capability_dirs_for_bot(&new_id);
     state.forge_voice_id = Some(crate::bot_voice::DEFAULT_BOT_VOICE_ID.into());

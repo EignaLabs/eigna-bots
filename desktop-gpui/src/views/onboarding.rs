@@ -848,6 +848,34 @@ pub fn render_interactive_onboarding_modal(
                         .child(t(lang, "onboarding.step2.subtitle")),
                 )
                 .child(div().flex().flex_col().gap_2p5().children(point_cards))
+                .child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(theme.surface_2)
+                        .border_1()
+                        .border_color(theme.hairline_subtle)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            svg()
+                                .path("icons/bot.svg")
+                                .size(px(13.0))
+                                .flex_shrink_0()
+                                .text_color(theme.info_ink),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .line_height(px(17.0))
+                                .text_color(theme.soft)
+                                .child(t(lang, "onboarding.step2.vmTopologyNote")),
+                        ),
+                )
                 .into_any_element()
         }
 

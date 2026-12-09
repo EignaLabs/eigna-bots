@@ -230,6 +230,19 @@ public struct OnboardingSheetView: View {
                 )
             }
             .padding(.top, 4)
+
+            HStack(spacing: 8) {
+                Image(systemName: "cpu.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.infoInk.swiftUIColor)
+                Text(store.t("onboarding.step2.vmTopologyNote"))
+                    .font(.caption)
+                    .foregroundStyle(palette.muted.swiftUIColor)
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.border.swiftUIColor, lineWidth: 1))
         }
     }
 

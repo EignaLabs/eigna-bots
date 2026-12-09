@@ -1,7 +1,10 @@
 package ai.eigna.bots
 
+import ai.eigna.bots.core.AssistantTurnSanitizer
 import ai.eigna.bots.core.AuthDeepLinkCallback
 import ai.eigna.bots.core.BillingPortalResponse
+import ai.eigna.bots.core.BotProfile
+import ai.eigna.bots.core.BotTopology
 import ai.eigna.bots.core.ChannelActionRequest
 import ai.eigna.bots.core.CloudVmChannelsResponse
 import ai.eigna.bots.core.EignaApiClient
@@ -320,5 +323,71 @@ class EignaApiSerializationTest {
             assertFalse(preset.description.lowercase().contains("testnet"))
             assertFalse(preset.defaultUrl.lowercase().contains("testnet"))
         }
+    }
+
+    @Test
+    fun subBotsTopologyAndAssistantTurnSanitizer_enforceSharedVmAndCleanChat() {
+        val subJson = """
+            {
+              "id": "subbot-1",
+              "name": "ContratoAnalista",
+              "role": "Smart Contract Auditor",
+              "modelId": "eigna-base",
+              "parent_bot_id": "cw-general",
+              "status": "working"
+            }
+        """.trimIndent()
+        val decodedSub = EignaApiClient.EignaJson.decodeFromString<BotProfile>(subJson)
+        assertEquals("cw-general", decodedSub.parentBotId)
+        assertTrue(decodedSub.isSubBot)
+        assertEquals("working", decodedSub.status)
+
+        val group = BotProfile(
+            id = "grp-sec",
+            name = "Security Group",
+            role = "Group",
+            modelId = "eigna-base",
+            isGroup = true,
+            cloudEnabled = true,
+            cloudPowerState = "awake",
+        )
+        val parent = BotProfile(
+            id = "cw-general",
+            name = "Orchestrator Bot",
+            role = "Orchestrator",
+            modelId = "eigna-base",
+            isOrchestrator = true,
+            cloudEnabled = true,
+            cloudPowerState = "awake",
+        )
+
+        val normalized = BotTopology.normalizeVmTopology(listOf(parent, decodedSub, group))
+        val topLevel = BotTopology.topLevelBots(normalized)
+        assertEquals(listOf("cw-general", "grp-sec"), topLevel.map { it.id })
+        assertEquals(listOf("subbot-1"), BotTopology.subBotsFor(normalized, "cw-general").map { it.id })
+        assertEquals("cw-general", BotTopology.vmOwnerBotId(normalized, "subbot-1"))
+
+        val normSub = normalized.first { it.id == "subbot-1" }
+        assertTrue(normSub.cloudEnabled)
+        assertEquals("awake", normSub.cloudPowerState)
+        assertFalse(normSub.isOrchestrator)
+
+        val normGroup = normalized.first { it.id == "grp-sec" }
+        assertFalse(normGroup.cloudEnabled)
+        assertEquals("none", normGroup.cloudPowerState)
+
+        val raw = """
+            <think>Plan parallel Sub-Bots without inventing findings.</think>
+            Launching Sub-Bots on shared VM.
+            [SPAWN_BOT: {"name": "ContratoAnalista", "role": "Audit", "instructions": "Inspect [ABI]"}]
+            [ASK_BOT: {"to": "AuditorHistorico", "message": "Check audits"}]
+            Waiting for real output.<think>Trailing thought
+        """.trimIndent()
+        val sanitized = AssistantTurnSanitizer.sanitize(raw, null)
+        assertEquals("Launching Sub-Bots on shared VM.\n\nWaiting for real output.", sanitized.content)
+        assertFalse(sanitized.content.contains("<think"))
+        assertFalse(sanitized.content.contains("[SPAWN_BOT:"))
+        assertTrue(sanitized.reasoningContent?.contains("Plan parallel Sub-Bots") == true)
+        assertTrue(sanitized.reasoningContent?.contains("Trailing thought") == true)
     }
 }

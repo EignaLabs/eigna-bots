@@ -23,7 +23,7 @@ use crate::views::routines::{
     read_routine_sentence_offline, RoutineTargetScope, PANEL_ROUTINE_CADENCE_PRESETS,
 };
 use crate::views::shell::EignaBotsShell;
-use crate::vm_runtime::{coworker_workspace_path, VmPowerState};
+use crate::vm_runtime::VmPowerState;
 use gpui::{
     canvas, div, img, prelude::*, px, relative, rgb, rgba, svg, AnyElement, Context, FontWeight,
     KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, Rgba, ScrollDelta, ScrollWheelEvent,
@@ -286,23 +286,26 @@ pub fn build_terminal_lines(
     conv_id: &str,
     host_label: &str,
 ) -> Vec<(bool, String)> {
-    let is_cloud = state.coworker_runtime_mode(cw_id) == SandboxRuntimeMode::EignaCloud;
+    let owner_id = state.vm_owner_bot_id(cw_id);
+    let is_cloud = state.coworker_runtime_mode(&owner_id) == SandboxRuntimeMode::EignaCloud;
     let ws = if is_cloud {
         "/workspace".to_string()
     } else {
-        coworker_workspace_path(cw_id).unwrap_or_else(|_| format!("/workspace/{cw_id}"))
+        state
+            .coworker_workspace_path(&owner_id)
+            .unwrap_or_else(|_| format!("/workspace/{owner_id}"))
     };
     let mut lines: Vec<(bool, String)> = Vec::new();
     if is_cloud {
         let region = state
             .cloud_vm_records
-            .get(cw_id)
+            .get(&owner_id)
             .map(|r| r.public_region_badge())
             .unwrap_or("EU");
         lines.push((true, format!("eigna-cloud ({region}):{ws} $")));
         if let Some(cloud_out) = state
             .cloud_vm_last_output_by_bot
-            .get(cw_id)
+            .get(&owner_id)
             .map(String::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1016,9 +1019,14 @@ pub fn render_bot_right_panel(
     };
 
     let header_title = if active_group.is_some() {
-        "Group & Devices"
+        "Group"
     } else {
         "Devices"
+    };
+    let (status_label, status_bg, status_ink, show_live_dot) = if active_group.is_some() {
+        ("No VM".to_string(), theme.sunk, theme.muted, false)
+    } else {
+        (status_label, status_bg, status_ink, show_live_dot)
     };
 
     // Top Strip: Group Members (in Group chat) OR Bot's Device/Cloud VM placement selector
@@ -1151,6 +1159,17 @@ pub fn render_bot_right_panel(
                     ),
             )
             .child(div().flex().flex_col().gap_1p5().children(member_rows))
+            .child(
+                div()
+                    .pt_1()
+                    .text_size(px(10.5))
+                    .line_height(px(15.0))
+                    .text_color(theme.muted)
+                    .child(crate::i18n::t(
+                        state.language,
+                        "botPanel.subBots.groupNoVmNote",
+                    )),
+            )
             .into_any_element()
     } else {
         let cw_id_local = cw_id.clone();
@@ -2040,42 +2059,53 @@ pub fn render_bot_right_panel(
     };
 
     // Segmented Tabs:
-    // - Individual Bot: Screen | Terminal | Files | Vault | Routines | Chats
-    // - Bot Group: Routines | Chats (Members live in the card directly above)
-    let visible_tabs: &[BotPanelTab] = if active_group.is_some() {
+    // - Individual Bot: Screen | Terminal | Files | Sub-Bots | Vault | Routines | Chats
+    // - Bot Group: Routines | Chats (0 VMs; Members live in the card directly above)
+    let lang = state.language;
+    let is_group_view = active_group.is_some();
+    let visible_tabs: &[BotPanelTab] = if is_group_view {
         &BotPanelTab::GROUP_TABS
     } else {
         &BotPanelTab::ALL
     };
     let effective_tab = if visible_tabs.contains(&state.right_panel_tab) {
         state.right_panel_tab
-    } else if active_group.is_some() {
+    } else if is_group_view {
         BotPanelTab::Routines
     } else {
         BotPanelTab::Screen
     };
+    let sub_bots_list = if is_group_view {
+        Vec::new()
+    } else {
+        state.sub_bots_for(&cw_id)
+    };
+    let sub_bots_count = sub_bots_list.len();
+    let any_sub_bot_working = sub_bots_list.iter().any(|s| s.status == "working");
 
     let tab_bar = div()
         .w_full()
-        .p(px(2.5))
-        .rounded(px(11.0))
+        .p(px(3.5))
+        .rounded(px(12.0))
         .bg(theme.surface_2)
         .border_1()
         .border_color(theme.hairline_subtle)
         .flex()
+        .when(!is_group_view, |el| el.flex_wrap())
         .items_center()
-        .gap(px(2.0))
+        .gap(px(3.5))
         .children(visible_tabs.iter().copied().map(|tab| {
             let active = effective_tab == tab;
             let cw_id_tab = cw_id.clone();
+            let show_sub_badge = tab == BotPanelTab::SubBots && sub_bots_count > 0;
             div()
                 .id(SharedString::from(format!(
                     "bot-panel-tab-{}",
                     tab.label().to_ascii_lowercase()
                 )))
-                .flex_1()
+                .when(is_group_view, |el| el.flex_1())
                 .py(px(5.0))
-                .px_1()
+                .px_2()
                 .rounded(px(8.0))
                 .cursor_pointer()
                 .bg(if active {
@@ -2088,9 +2118,9 @@ pub fn render_bot_right_panel(
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(3.0))
+                .gap(px(4.0))
                 .whitespace_nowrap()
-                .text_size(px(10.0))
+                .text_size(px(10.5))
                 .font_weight(if active {
                     FontWeight::SEMIBOLD
                 } else {
@@ -2120,11 +2150,29 @@ pub fn render_bot_right_panel(
                 .child(
                     svg()
                         .path(tab.icon_path())
-                        .size(px(10.5))
+                        .size(px(11.0))
                         .flex_shrink_0()
                         .text_color(if active { theme.ink } else { theme.muted }),
                 )
-                .child(div().whitespace_nowrap().child(tab.label()))
+                .child(div().whitespace_nowrap().child(tab.localized_label(lang)))
+                .when(show_sub_badge, |el| {
+                    let (badge_bg, badge_ink) = if any_sub_bot_working {
+                        (theme.warn_bg, theme.warn_ink)
+                    } else {
+                        (theme.info_bg, theme.info_ink)
+                    };
+                    el.child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(0.5))
+                            .rounded_full()
+                            .bg(badge_bg)
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(badge_ink)
+                            .child(sub_bots_count.to_string()),
+                    )
+                })
         }));
 
     // Active tab body
@@ -2133,7 +2181,9 @@ pub fn render_bot_right_panel(
             let ws_path = if is_cloud {
                 "/workspace".to_string()
             } else {
-                coworker_workspace_path(&cw_id).unwrap_or_else(|_| format!("/workspace/{cw_id}"))
+                state
+                    .coworker_workspace_path(&cw_id)
+                    .unwrap_or_else(|_| format!("/workspace/{cw_id}"))
             };
             let latest_handoff = state
                 .messages_for(conv_id)
@@ -4340,7 +4390,8 @@ pub fn render_bot_right_panel(
                 let local_ws_dir = bot_workspace_dir(&cw_id).ok();
                 let files =
                     extract_panel_files_with_workspace_dir(state, conv_id, local_ws_dir.as_deref());
-                let ws_path = coworker_workspace_path(&cw_id)
+                let ws_path = state
+                    .coworker_workspace_path(&cw_id)
                     .unwrap_or_else(|_| format!("/workspace/{cw_id}"));
                 let file_rows: Vec<_> = files
                     .into_iter()
@@ -4505,6 +4556,503 @@ pub fn render_bot_right_panel(
                     })
                     .into_any_element()
             }
+        }
+        BotPanelTab::SubBots => {
+            let vm_kind_label = if is_cloud { "Cloud VM" } else { "Local VM" };
+            let shared_banner_text = crate::i18n::t_fmt(
+                lang,
+                "botPanel.subBots.sharedVmBanner",
+                &[("bot", &cw_name), ("vm", vm_kind_label)],
+            );
+            let shared_vm_chip = crate::i18n::t(lang, "botPanel.subBots.sharedVmChip");
+            let inspect_label = crate::i18n::t(lang, "botPanel.subBots.inspect");
+            let hide_label = crate::i18n::t(lang, "botPanel.subBots.hideTranscript");
+            let remove_label = crate::i18n::t(lang, "common.remove");
+            let no_msgs_label = crate::i18n::t(lang, "botPanel.subBots.noMessagesYet");
+
+            let sub_cards: Vec<AnyElement> = sub_bots_list
+                .iter()
+                .map(|sub| {
+                    let sub_id = sub.id.clone();
+                    let sub_id_inspect = sub.id.clone();
+                    let sub_id_remove = sub.id.clone();
+                    let sub_img = image_for_coworker(&state.company, sub);
+                    let model_label = state.coworker_picker_model_label(&sub.id);
+                    let is_expanded = state.expanded_sub_bot_ids.contains(&sub.id);
+                    let (st_label, st_bg, st_ink, st_dot) = match sub.status.as_str() {
+                        "working" => (
+                            crate::i18n::t(lang, "botPanel.subBots.working"),
+                            theme.warn_bg,
+                            theme.warn_ink,
+                            true,
+                        ),
+                        "error" => (
+                            crate::i18n::t(lang, "botPanel.subBots.error"),
+                            theme.danger_bg,
+                            theme.danger_ink,
+                            false,
+                        ),
+                        _ => (
+                            crate::i18n::t(lang, "botPanel.subBots.idle"),
+                            theme.ok_bg,
+                            theme.ok_ink,
+                            false,
+                        ),
+                    };
+
+                    let task_snippet = sub
+                        .system_prompt
+                        .as_deref()
+                        .or_else(|| sub.responsibilities.first().map(String::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| {
+                            let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                            if flat.chars().count() > 140 {
+                                format!("{}…", flat.chars().take(139).collect::<String>())
+                            } else {
+                                flat
+                            }
+                        });
+
+                    let sub_conv = state
+                        .conversations
+                        .iter()
+                        .find(|c| c.coworker_id == sub.id && c.group_id.is_none());
+                    let sub_messages: Vec<&crate::api::ChatMessage> = sub_conv
+                        .map(|c| state.messages_for(&c.id).iter().collect())
+                        .unwrap_or_default();
+                    let latest_reply_snippet = sub_messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == "assistant")
+                        .and_then(|m| {
+                            let (clean, _) = crate::bot_spawner::sanitize_assistant_turn_output(
+                                &m.content,
+                                m.reasoning_content.clone(),
+                            );
+                            let flat: String =
+                                clean.split_whitespace().collect::<Vec<_>>().join(" ");
+                            if flat.is_empty() {
+                                None
+                            } else if flat.chars().count() > 160 {
+                                Some(format!("{}…", flat.chars().take(159).collect::<String>()))
+                            } else {
+                                Some(flat)
+                            }
+                        });
+
+                    let transcript_rows: Vec<AnyElement> = if is_expanded {
+                        if sub_messages.is_empty() {
+                            vec![div()
+                                .text_size(px(11.0))
+                                .text_color(theme.muted)
+                                .child(no_msgs_label)
+                                .into_any_element()]
+                        } else {
+                            sub_messages
+                                .iter()
+                                .rev()
+                                .take(6)
+                                .rev()
+                                .map(|m| {
+                                    let is_task = m.role == "user";
+                                    let (clean_body, _) = if is_task {
+                                        (m.content.trim().to_string(), None)
+                                    } else {
+                                        crate::bot_spawner::sanitize_assistant_turn_output(
+                                            &m.content,
+                                            m.reasoning_content.clone(),
+                                        )
+                                    };
+                                    let shown: String = if clean_body.chars().count() > 420 {
+                                        format!(
+                                            "{}…",
+                                            clean_body.chars().take(419).collect::<String>()
+                                        )
+                                    } else {
+                                        clean_body
+                                    };
+                                    div()
+                                        .w_full()
+                                        .p_2()
+                                        .rounded(px(8.0))
+                                        .bg(if is_task {
+                                            theme.surface_1
+                                        } else {
+                                            theme.canvas
+                                        })
+                                        .border_1()
+                                        .border_color(theme.hairline_subtle)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(if is_task {
+                                                            theme.info_ink
+                                                        } else {
+                                                            theme.ink
+                                                        })
+                                                        .child(if is_task {
+                                                            "Assigned task".to_string()
+                                                        } else {
+                                                            sub.name.clone()
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(9.5))
+                                                        .text_color(theme.muted)
+                                                        .child(m.timestamp.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .line_height(px(16.0))
+                                                .text_color(theme.soft)
+                                                .child(shown),
+                                        )
+                                        .into_any_element()
+                                })
+                                .collect()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+
+                    div()
+                        .id(SharedString::from(format!("sub-bot-card-{sub_id}")))
+                        .w_full()
+                        .p_3()
+                        .rounded(px(12.0))
+                        .bg(theme.surface_2)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        // Row 1: Avatar + Name + Role + Live Status
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .size(px(30.0))
+                                                .flex_shrink_0()
+                                                .rounded_full()
+                                                .overflow_hidden()
+                                                .bg(theme.sunk)
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .child(
+                                                    img(sub_img)
+                                                        .size_full()
+                                                        .rounded_full()
+                                                        .object_fit(ObjectFit::Cover),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.ink)
+                                                        .child(sub.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .truncate()
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.muted)
+                                                        .child(sub.role.clone()),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(st_bg)
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(st_ink)
+                                        .when(st_dot, |el| {
+                                            el.child(div().size(px(5.0)).rounded_full().bg(st_ink))
+                                        })
+                                        .child(st_label),
+                                ),
+                        )
+                        // Row 2: Model/Harness badge + Shared VM chip
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(theme.canvas)
+                                        .border_1()
+                                        .border_color(theme.hairline_subtle)
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.soft)
+                                        .child(model_label),
+                                )
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(theme.info_bg)
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.info_ink)
+                                        .child(shared_vm_chip),
+                                ),
+                        )
+                        // Row 3: Assigned task & latest cleaned response snippet
+                        .when_some(task_snippet, |el, task| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .line_height(px(16.0))
+                                    .text_color(theme.soft)
+                                    .child(task),
+                            )
+                        })
+                        .when_some(latest_reply_snippet, |el, snippet| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .rounded(px(8.0))
+                                    .bg(theme.canvas)
+                                    .border_1()
+                                    .border_color(theme.hairline_subtle)
+                                    .text_size(px(11.0))
+                                    .line_height(px(16.0))
+                                    .text_color(theme.ink)
+                                    .child(snippet),
+                            )
+                        })
+                        // Row 4: Inspect + Remove actions
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .pt_1()
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("sub-bot-inspect-{sub_id}")))
+                                        .px_2p5()
+                                        .py(px(3.5))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.canvas)
+                                        .border_1()
+                                        .border_color(theme.line_strong)
+                                        .hover(|s| s.bg(theme.surface_3))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            this.state.toggle_sub_bot_expanded(&sub_id_inspect);
+                                            cx.notify();
+                                        }))
+                                        .child(if is_expanded {
+                                            hide_label
+                                        } else {
+                                            inspect_label
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("sub-bot-remove-{sub_id}")))
+                                        .px_2p5()
+                                        .py(px(3.5))
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.danger_bg)
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.danger_ink)
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            this.delete_bot_and_cleanup(&sub_id_remove, cx);
+                                        }))
+                                        .child(remove_label),
+                                ),
+                        )
+                        // Inline transcript drawer when Inspect is toggled open
+                        .when(is_expanded, |el| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .pt_1()
+                                    .border_t_1()
+                                    .border_color(theme.hairline_subtle)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .children(transcript_rows),
+                            )
+                        })
+                        .into_any_element()
+                })
+                .collect();
+
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                // Shared VM Banner card
+                .child(
+                    div()
+                        .w_full()
+                        .p_3()
+                        .rounded(px(12.0))
+                        .bg(theme.surface_2)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            svg()
+                                                .path("icons/bot.svg")
+                                                .size(px(13.5))
+                                                .text_color(theme.ink),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink)
+                                                .child(crate::i18n::t(
+                                                    lang,
+                                                    "botPanel.subBots.title",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_1p5()
+                                                .py(px(1.0))
+                                                .rounded_full()
+                                                .bg(theme.canvas)
+                                                .border_1()
+                                                .border_color(theme.line)
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.soft)
+                                                .child(sub_bots_count.to_string()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(theme.info_bg)
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.info_ink)
+                                        .child(shared_vm_chip),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .line_height(px(16.0))
+                                .text_color(theme.muted)
+                                .child(shared_banner_text),
+                        ),
+                )
+                .child(if sub_cards.is_empty() {
+                    div()
+                        .w_full()
+                        .p_4()
+                        .rounded(px(12.0))
+                        .bg(theme.surface_2)
+                        .border_1()
+                        .border_color(theme.hairline_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child(crate::i18n::t(lang, "botPanel.subBots.emptyTitle")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .line_height(px(16.5))
+                                .text_color(theme.muted)
+                                .child(crate::i18n::t(lang, "botPanel.subBots.emptyBody")),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .children(sub_cards)
+                        .into_any_element()
+                })
+                .into_any_element()
         }
         BotPanelTab::Vault => render_user_vault_panel(shell, theme, "bot-panel-vault", cx),
         BotPanelTab::Routines => {
@@ -5470,7 +6018,9 @@ pub fn render_bot_right_panel(
                                     .on_click(cx.listener(|this, _ev, window, cx| {
                                         if matches!(
                                             this.state.right_panel_tab,
-                                            BotPanelTab::Conversations | BotPanelTab::Routines
+                                            BotPanelTab::SubBots
+                                                | BotPanelTab::Conversations
+                                                | BotPanelTab::Routines
                                         ) {
                                             this.state.right_panel_tab = BotPanelTab::Screen;
                                         }
@@ -5571,7 +6121,9 @@ pub fn render_vm_expanded_modal(
     };
     let test_vm_enabled = is_test_vm_enabled(state);
     let active_tab = match state.right_panel_tab {
-        BotPanelTab::Conversations | BotPanelTab::Routines => BotPanelTab::Screen,
+        BotPanelTab::SubBots | BotPanelTab::Conversations | BotPanelTab::Routines => {
+            BotPanelTab::Screen
+        }
         other => other,
     };
 
@@ -6720,7 +7272,9 @@ pub fn render_vm_expanded_modal(
                 .into_any_element()
         }
         BotPanelTab::Vault => render_user_vault_panel(shell, theme, "vm-modal-vault", cx),
-        BotPanelTab::Routines | BotPanelTab::Conversations => div().into_any_element(),
+        BotPanelTab::SubBots | BotPanelTab::Routines | BotPanelTab::Conversations => {
+            div().into_any_element()
+        }
     };
 
     div()

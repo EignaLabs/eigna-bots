@@ -203,6 +203,17 @@ public enum WhatsNewStore {
 
     public static let releaseChangelog: [ReleaseChangelogEntry] = [
         ReleaseChangelogEntry(
+            version: "0.20.1",
+            date: "2026-12-09",
+            kind: .fix,
+            title: "Sub-Bots Hierarchy, Shared Parent VM & Clean Chat Output",
+            bullets: [
+                "Changed spawned autonomous agents into Sub-Bots owned by their parent Bot (hidden from the main Chats list, listed in the Bot Inspector Sub-Bots tab with Shared VM badges and live status).",
+                "Enforced strict VM topology: Groups have no VM, only top-level Bots own 1 VM, and Sub-Bots always share their root parent Bot's exact VM.",
+                "Extracted <think> blocks into a collapsible Thinking drawer and stripped raw control directives from visible chat messages and previews.",
+            ]
+        ),
+        ReleaseChangelogEntry(
             version: "0.20.0",
             date: "2026-12-09",
             kind: .feature,

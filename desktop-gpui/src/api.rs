@@ -1118,12 +1118,25 @@ pub struct CoWorker {
     pub voice_id: Option<String>,
     #[serde(default = "default_true_pinned")]
     pub inherit_host_skills: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "parentBotId"
+    )]
+    pub parent_bot_id: Option<String>,
 }
 
 impl CoWorker {
     /// Returns this Bot's permanently assigned voice ID, defaulting to `eigna-aria` when unset.
     pub fn effective_voice_id(&self) -> &str {
         crate::bot_voice::resolve_bot_voice_id(self.voice_id.as_deref())
+    }
+
+    /// Returns `true` when this Bot is a Sub-Bot owned by a top-level parent Bot (sharing its VM).
+    pub fn is_sub_bot(&self) -> bool {
+        self.parent_bot_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
     }
 }
 

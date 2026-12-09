@@ -1583,6 +1583,7 @@ Unknown adapter Tailscale:
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            parent_bot_id: None,
         }
     }
 

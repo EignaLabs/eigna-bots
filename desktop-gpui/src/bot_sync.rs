@@ -393,12 +393,16 @@ fn sanitize_synced_coworker(cw: &CoWorker) -> CoWorker {
     if is_immutable_orchestrator_bot(&clean) {
         clean.is_orchestrator = true;
         clean.pinned = true;
+        clean.parent_bot_id = None;
         if clean.name.trim().is_empty()
             || clean.name.eq_ignore_ascii_case("General Assistant")
             || clean.name.eq_ignore_ascii_case("Eigna")
         {
             clean.name = ORCHESTRATOR_BOT_NAME.to_string();
         }
+    } else if clean.is_sub_bot() {
+        clean.is_orchestrator = false;
+        clean.pinned = false;
     }
     clean
 }
@@ -1105,6 +1109,12 @@ pub fn merge_synced_bots_snapshot(
                 local_cw.pinned = remote_cw.pinned;
                 changed = true;
             }
+            if !is_immutable_orchestrator_bot(local_cw)
+                && local_cw.parent_bot_id != remote_cw.parent_bot_id
+            {
+                local_cw.parent_bot_id = remote_cw.parent_bot_id.clone();
+                changed = true;
+            }
             if changed {
                 report.updated_bots += 1;
             }
@@ -1403,6 +1413,9 @@ pub fn merge_synced_bots_snapshot(
     if state.ensure_orchestrator_bot() {
         report.updated_bots += 1;
     }
+
+    // Enforce strict Sub-Bot / shared parent VM topology across synced Bots.
+    state.normalize_vm_topology();
 
     // Reconcile any cross-org or retired Eigna model pins pulled from another device/org.
     let migrated_pins = state.reconcile_stale_eigna_model_pins();
@@ -1843,6 +1856,7 @@ mod tests {
             pinned: true,
             voice_id: Some("eigna-atlas".into()),
             inherit_host_skills: true,
+            parent_bot_id: None,
         }
     }
 
@@ -1963,6 +1977,7 @@ mod tests {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            parent_bot_id: None,
         });
         let mba_snap = BotSyncSnapshot::from_state(&mba);
 
@@ -2070,6 +2085,7 @@ mod tests {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            parent_bot_id: None,
         });
         let group_res = mba
             .create_bot_group(
@@ -2506,6 +2522,7 @@ mod tests {
                     pinned: true,
                     voice_id: None,
                     inherit_host_skills: true,
+                    parent_bot_id: None,
                 },
                 CoWorker {
                     id: "cw-video-maker".into(),
@@ -2528,6 +2545,7 @@ mod tests {
                     pinned: true,
                     voice_id: Some("eigna-atlas".into()),
                     inherit_host_skills: true,
+                    parent_bot_id: None,
                 },
             ],
             groups: Vec::new(),
@@ -2698,5 +2716,58 @@ mod tests {
         let legacy_snap: BotSyncSnapshot = serde_json::from_str(legacy_json).unwrap();
         assert!(legacy_snap.routines.is_empty());
         assert!(legacy_snap.deleted_routine_ids.is_empty());
+    }
+
+    #[test]
+    fn bot_sync_round_trip_preserves_sub_bot_parent_and_normalizes_shared_vm_topology() {
+        let mut device_a = AppState::bootstrap();
+        device_a.cloud_quota.plan = crate::state::CloudPlanTier::ProCloud;
+        device_a.cloud_quota.credit_balance_cents = 5000;
+        device_a
+            .set_coworker_runtime_mode(ORCHESTRATOR_BOT_ID, SandboxRuntimeMode::EignaCloud)
+            .unwrap();
+        if let Some(orch) = device_a
+            .coworkers
+            .iter_mut()
+            .find(|c| c.id == ORCHESTRATOR_BOT_ID)
+        {
+            orch.cloud_vm_state = CloudVmPowerState::Awake;
+        }
+        let conv_id = device_a.selected_conversation_id.clone();
+        let (sub_bot, _, _) = device_a
+            .spawn_bot_from_directive(
+                ORCHESTRATOR_BOT_ID,
+                &conv_id,
+                crate::bot_spawner::SpawnBotDirective {
+                    name: "ContratoAnalista".into(),
+                    role: "Smart Contract Auditor".into(),
+                    instructions: "Inspect router invariants.".into(),
+                    outfit_id: None,
+                    harness: None,
+                    model: None,
+                },
+            )
+            .unwrap();
+
+        let snap = BotSyncSnapshot::from_state(&device_a);
+        let sealed = seal_bot_sync_snapshot("org-eigna-1", "alex@example.com", &snap).unwrap();
+        let opened = open_bot_sync_snapshot("org-eigna-1", "alex@example.com", &sealed).unwrap();
+
+        let mut device_b = AppState::bootstrap();
+        device_b.cloud_quota.plan = crate::state::CloudPlanTier::ProCloud;
+        let _ = merge_synced_bots_snapshot(&mut device_b, &opened);
+
+        assert_eq!(device_b.top_level_coworkers().len(), 1);
+        let synced_sub = device_b
+            .coworker_by_id(&sub_bot.id)
+            .expect("Sub-Bot must sync across devices");
+        assert_eq!(
+            synced_sub.parent_bot_id.as_deref(),
+            Some(ORCHESTRATOR_BOT_ID)
+        );
+        assert!(!synced_sub.pinned);
+        assert_eq!(synced_sub.runtime_mode, SandboxRuntimeMode::EignaCloud);
+        assert_eq!(synced_sub.cloud_vm_state, CloudVmPowerState::Awake);
+        assert_eq!(device_b.cloud_quota.active_cloud_vms, 1);
     }
 }

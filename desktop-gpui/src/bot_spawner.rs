@@ -336,6 +336,211 @@ fn extract_bracket_directive_payloads(text: &str, tag: &str) -> Vec<String> {
     results
 }
 
+fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str, from: usize) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || from >= h.len() || n.len() > h.len() - from {
+        return None;
+    }
+    'outer: for i in from..=(h.len() - n.len()) {
+        for j in 0..n.len() {
+            if h[i + j].to_ascii_lowercase() != n[j] {
+                continue 'outer;
+            }
+        }
+        return Some(i);
+    }
+    None
+}
+
+fn extract_think_blocks(raw: &str) -> (String, Vec<String>) {
+    let mut visible = String::with_capacity(raw.len());
+    let mut thoughts = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < raw.len() {
+        let next_think = find_ascii_case_insensitive(raw, "<think>", cursor);
+        let next_thinking = find_ascii_case_insensitive(raw, "<thinking>", cursor);
+        let next_open = match (next_think, next_thinking) {
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    Some((a, "<think>".len(), "</think>"))
+                } else {
+                    Some((b, "<thinking>".len(), "</thinking>"))
+                }
+            }
+            (Some(a), None) => Some((a, "<think>".len(), "</think>")),
+            (None, Some(b)) => Some((b, "<thinking>".len(), "</thinking>")),
+            (None, None) => None,
+        };
+
+        let Some((open_idx, open_len, close_tag)) = next_open else {
+            visible.push_str(&raw[cursor..]);
+            break;
+        };
+
+        visible.push_str(&raw[cursor..open_idx]);
+        let body_start = open_idx + open_len;
+        if let Some(close_idx) = find_ascii_case_insensitive(raw, close_tag, body_start) {
+            let inner = raw[body_start..close_idx].trim();
+            if !inner.is_empty() {
+                thoughts.push(inner.to_string());
+            }
+            cursor = close_idx + close_tag.len();
+        } else {
+            // Unclosed trailing `<think>...` block: move remainder into collapsible Thinking drawer.
+            let inner = raw[body_start..].trim();
+            if !inner.is_empty() {
+                thoughts.push(inner.to_string());
+            }
+            cursor = raw.len();
+        }
+    }
+
+    // Strip any orphaned closing tags left behind by malformed model output.
+    let mut cleaned = visible;
+    for stray in ["</think>", "</thinking>"] {
+        loop {
+            let Some(pos) = find_ascii_case_insensitive(&cleaned, stray, 0) else {
+                break;
+            };
+            cleaned.replace_range(pos..pos + stray.len(), "");
+        }
+    }
+
+    (cleaned, thoughts)
+}
+
+fn strip_bracket_directives(text: &str, tags: &[&str]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut cursor = 0usize;
+
+    while cursor < bytes.len() {
+        let mut next_match: Option<(usize, usize)> = None;
+        for tag in tags {
+            let prefix = format!("[{tag}:");
+            if let Some(rel) = text[cursor..].find(&prefix) {
+                let idx = cursor + rel;
+                if next_match.is_none_or(|(best_idx, _)| idx < best_idx) {
+                    next_match = Some((idx, prefix.len()));
+                }
+            }
+        }
+
+        let Some((start_idx, prefix_len)) = next_match else {
+            out.push_str(&text[cursor..]);
+            break;
+        };
+
+        out.push_str(&text[cursor..start_idx]);
+        let mut i = start_idx + prefix_len;
+        let mut bracket_depth = 1i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut end_idx = None;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_string = true,
+                    b'[' => bracket_depth += 1,
+                    b']' => {
+                        bracket_depth -= 1;
+                        if bracket_depth == 0 {
+                            end_idx = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+
+        if let Some(end) = end_idx {
+            cursor = end + 1;
+        } else {
+            // Unclosed truncated control directive at EOF: strip remainder rather than leaking JSON.
+            cursor = bytes.len();
+        }
+    }
+
+    out
+}
+
+fn normalize_cleaned_chat_whitespace(text: &str) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    let mut consecutive_blank = 0usize;
+    for raw_line in text.lines() {
+        let trimmed_end = raw_line.trim_end();
+        if trimmed_end.trim().is_empty() {
+            consecutive_blank += 1;
+            if consecutive_blank <= 1 && !lines.is_empty() {
+                lines.push("");
+            }
+        } else {
+            consecutive_blank = 0;
+            lines.push(trimmed_end);
+        }
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n").trim().to_string()
+}
+
+/// Extracts all `<think>...</think>` and `<thinking>...</thinking>` blocks (including unclosed
+/// trailing blocks) into `reasoning_content` and strips raw `[SPAWN_BOT: ...]`, `[ASK_BOT: ...]`,
+/// `[CREATE_GROUP: ...]`, and `[CLOUD_EXEC: ...]` control directives from visible chat text.
+pub fn sanitize_assistant_turn_output(
+    raw_content: &str,
+    existing_reasoning: Option<String>,
+) -> (String, Option<String>) {
+    let (without_think, extracted_thoughts) = extract_think_blocks(raw_content);
+    let without_directives = strip_bracket_directives(
+        &without_think,
+        &["SPAWN_BOT", "ASK_BOT", "CREATE_GROUP", "CLOUD_EXEC"],
+    );
+    let visible = normalize_cleaned_chat_whitespace(&without_directives);
+
+    let mut reasoning_parts: Vec<String> = Vec::new();
+    if let Some(existing) = existing_reasoning {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            reasoning_parts.push(trimmed.to_string());
+        }
+    }
+    for thought in extracted_thoughts {
+        let clean = thought.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if !reasoning_parts
+            .iter()
+            .any(|existing| existing == clean || existing.contains(clean))
+        {
+            reasoning_parts.push(clean.to_string());
+        }
+    }
+
+    let merged_reasoning = if reasoning_parts.is_empty() {
+        None
+    } else {
+        Some(reasoning_parts.join("\n\n"))
+    };
+    (visible, merged_reasoning)
+}
+
 /// Parses `[SPAWN_BOT: {"name": "...", "role": "...", "instructions": "..."}]` or `[SPAWN_BOT: Name]`.
 pub fn parse_spawn_bot_directives(text: &str) -> Vec<SpawnBotDirective> {
     let mut out = Vec::new();
@@ -3431,6 +3636,7 @@ mod tests {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            parent_bot_id: None,
         }
     }
 
@@ -3682,5 +3888,47 @@ Also ping @Research Scout to compare benchmarks. Ignore email user@coding.bot"#,
         assert_eq!(directives.len(), 1);
         assert_eq!(directives[0].harness.as_deref(), Some("claude-code"));
         assert_eq!(directives[0].model.as_deref(), Some("claude-opus-5-5"));
+    }
+
+    #[test]
+    fn sanitize_assistant_turn_output_extracts_think_blocks_and_strips_directives_cleanly() {
+        let raw = concat!(
+            "<think>Plan 3 sub-bots for swaps.edel.finance without inventing findings.</think>\n\n",
+            "Launching **3 Sub-Bots** on our shared VM now.\n",
+            "[SPAWN_BOT: {\"name\": \"ContratoAnalista\", \"role\": \"Audit\", \"instructions\": \"Inspect [contracts] and \\\"ABI\\\"\"}]\n",
+            "[ASK_BOT: {\"to\": \"AuditorHistorico\", \"message\": \"Check public reports\"}]\n",
+            "[CREATE_GROUP: {\"name\": \"Squad\", \"members\": [\"Orchestrator Bot\", \"Coding Bot\"]}]\n",
+            "[CLOUD_EXEC: {\"command\": \"ls -la /workspace\"}]\n",
+            "<THINKING>Second trace block.</THINKING>\n",
+            "Waiting for their real output.<think>Unclosed trailing thought"
+        );
+        let (clean, reasoning) =
+            sanitize_assistant_turn_output(raw, Some("Existing reasoning.".into()));
+        assert_eq!(
+            clean,
+            "Launching **3 Sub-Bots** on our shared VM now.\n\nWaiting for their real output."
+        );
+        assert!(!clean.contains("<think"));
+        assert!(!clean.contains("[SPAWN_BOT:"));
+        assert!(!clean.contains("[ASK_BOT:"));
+        assert!(!clean.contains("[CREATE_GROUP:"));
+        assert!(!clean.contains("[CLOUD_EXEC:"));
+
+        let r = reasoning.expect("reasoning should be extracted");
+        assert!(r.contains("Existing reasoning."));
+        assert!(r.contains("Plan 3 sub-bots for swaps.edel.finance without inventing findings."));
+        assert!(r.contains("Second trace block."));
+        assert!(r.contains("Unclosed trailing thought"));
+
+        // Idempotent when re-run defensively on already-sanitized content + reasoning.
+        let (clean2, reasoning2) = sanitize_assistant_turn_output(&clean, Some(r.clone()));
+        assert_eq!(clean2, clean);
+        assert_eq!(reasoning2.as_deref(), Some(r.as_str()));
+
+        // Stray closing tags never leak either.
+        let (stray_clean, stray_reasoning) =
+            sanitize_assistant_turn_output("Clean answer</think> here.</thinking>", None);
+        assert_eq!(stray_clean, "Clean answer here.");
+        assert!(stray_reasoning.is_none());
     }
 }

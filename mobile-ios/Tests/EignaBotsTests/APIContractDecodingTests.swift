@@ -353,4 +353,51 @@ final class APIContractDecodingTests: XCTestCase {
             XCTAssertFalse(preset.endpointUrl.lowercased().contains("testnet"))
         }
     }
+
+    @MainActor
+    func testSubBotsParentTopologyAndAssistantTurnSanitizer() throws {
+        let subJson = """
+        {
+          "id": "subbot-1",
+          "name": "ContratoAnalista",
+          "role": "Smart Contract Auditor",
+          "status": "working",
+          "parent_bot_id": "cw-general",
+          "pinned": true
+        }
+        """
+        let decodedSub = try JSONDecoder().decode(BotProfile.self, from: Data(subJson.utf8))
+        XCTAssertEqual(decodedSub.parentBotId, "cw-general")
+        XCTAssertTrue(decodedSub.isSubBot)
+        XCTAssertEqual(decodedSub.status, "working")
+
+        let store = AppStore(api: EignaAPIClient(baseURL: "https://api.eigna.ai"), secrets: InMemorySecretStore())
+        store.bots = [
+            BotProfile(id: "cw-general", name: "Orchestrator Bot", role: "Orchestrator", runtimeMode: .cloud, cloudVMState: "awake", isOrchestrator: true, pinned: true),
+            decodedSub,
+        ]
+        store.normalizeVMTopology()
+
+        XCTAssertEqual(store.topLevelBots.map(\.id), ["cw-general"])
+        XCTAssertEqual(store.subBots(for: "cw-general").map(\.id), ["subbot-1"])
+        XCTAssertEqual(store.vmOwnerBotId(for: "subbot-1"), "cw-general")
+        let normalizedSub = try XCTUnwrap(store.bots.first { $0.id == "subbot-1" })
+        XCTAssertFalse(normalizedSub.pinned)
+        XCTAssertEqual(normalizedSub.runtimeMode, .cloud)
+        XCTAssertEqual(normalizedSub.cloudVMState, "awake")
+
+        let raw = """
+        <think>Plan parallel Sub-Bots without inventing findings.</think>
+        Launching Sub-Bots on shared VM.
+        [SPAWN_BOT: {"name": "ContratoAnalista", "role": "Audit", "instructions": "Inspect [ABI]"}]
+        [ASK_BOT: {"to": "AuditorHistorico", "message": "Check audits"}]
+        Waiting for real output.<think>Trailing thought
+        """
+        let sanitized = AssistantTurnSanitizer.sanitize(rawContent: raw, existingReasoning: nil)
+        XCTAssertEqual(sanitized.content, "Launching Sub-Bots on shared VM.\n\nWaiting for real output.")
+        XCTAssertFalse(sanitized.content.contains("<think"))
+        XCTAssertFalse(sanitized.content.contains("[SPAWN_BOT:"))
+        XCTAssertTrue(sanitized.reasoningContent?.contains("Plan parallel Sub-Bots") == true)
+        XCTAssertTrue(sanitized.reasoningContent?.contains("Trailing thought") == true)
+    }
 }

@@ -34,6 +34,19 @@ public struct ChatDetailView: View {
                 HStack(spacing: 8) {
                     StatusPill(bot.modelId, bg: palette.elevated.swiftUIColor, fg: palette.ink.swiftUIColor, icon: "cpu")
                     StatusPill(bot.reasoningEffort.label, bg: palette.surface.swiftUIColor, fg: palette.muted.swiftUIColor)
+                    let subCount = store.subBots(for: bot.id).count
+                    if subCount > 0 {
+                        Button {
+                            showInspectorSheet = true
+                        } label: {
+                            StatusPill(
+                                "\(subCount) Sub-\(subCount == 1 ? "Bot" : "Bots")",
+                                bg: palette.infoBg.swiftUIColor,
+                                fg: palette.infoInk.swiftUIColor
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
                     Spacer()
                     Button {
                         store.showVMFullscreenForBotId = bot.id
@@ -227,6 +240,9 @@ public struct ChatDetailView: View {
 
     private func messageBubble(_ message: ChatMessage) -> some View {
         let isUser = message.role == "user"
+        let cleaned = isUser
+            ? SanitizedTurnOutput(content: message.content, reasoningContent: message.reasoningContent)
+            : AssistantTurnSanitizer.sanitize(rawContent: message.content, existingReasoning: message.reasoningContent)
         return HStack {
             if isUser { Spacer(minLength: 42) }
             VStack(alignment: .leading, spacing: 8) {
@@ -250,16 +266,31 @@ public struct ChatDetailView: View {
                     }
                 }
 
-                if message.isStreaming && message.content.isEmpty {
+                if !isUser, let reasoning = cleaned.reasoningContent, !reasoning.isEmpty {
+                    DisclosureGroup("Thinking") {
+                        Text(reasoning)
+                            .font(.caption)
+                            .foregroundStyle(palette.muted.swiftUIColor)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.top, 4)
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.muted.swiftUIColor)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                }
+
+                if message.isStreaming && cleaned.content.isEmpty {
                     HStack(spacing: 6) {
                         ProgressView().scaleEffect(0.75)
                         Text("Streaming response...")
                             .font(.caption)
                             .foregroundStyle(palette.muted.swiftUIColor)
                     }
-                } else {
+                } else if !cleaned.content.isEmpty {
                     MarkdownMessageView(
-                        text: message.content,
+                        text: cleaned.content,
                         textColor: isUser ? palette.accentInk.swiftUIColor : palette.ink.swiftUIColor
                     )
                 }
@@ -300,6 +331,7 @@ public struct ChatDetailView: View {
 
 private enum InspectorTab: String, CaseIterable, Identifiable {
     case cloudVM = "Cloud VM"
+    case subBots = "Sub-Bots"
     case routines = "Routines"
     case voice = "Voice"
     case skills = "Skills"
@@ -346,6 +378,7 @@ public struct BotInspectorSheet: View {
                         VStack(alignment: .leading, spacing: 14) {
                             switch selectedTab {
                             case .cloudVM: cloudVMTab
+                            case .subBots: subBotsTab
                             case .routines: routinesTab
                             case .voice: voiceTab
                             case .skills: skillsTab
@@ -365,6 +398,100 @@ public struct BotInspectorSheet: View {
             .task {
                 await store.refreshVMScreen(botId: bot.id)
                 await store.refreshVMFiles(botId: bot.id)
+            }
+        }
+    }
+
+    // MARK: Sub-Bots Tab
+    private var subBotsTab: some View {
+        let subBots = store.subBots(for: bot.id)
+        let vmKind = bot.runtimeMode == .cloud ? "Cloud VM" : "Local VM"
+        let bannerText = store.t(
+            "botPanel.subBots.sharedVmBanner",
+            args: ["bot": bot.name, "vm": vmKind]
+        )
+
+        return VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Label(store.t("botPanel.subBots.title"), systemImage: "cpu.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.ink.swiftUIColor)
+                    StatusPill("\(subBots.count)", bg: palette.elevated.swiftUIColor, fg: palette.muted.swiftUIColor)
+                    Spacer()
+                    StatusPill(
+                        store.t("botPanel.subBots.sharedVmChip"),
+                        bg: palette.infoBg.swiftUIColor,
+                        fg: palette.infoInk.swiftUIColor
+                    )
+                }
+                Text(bannerText)
+                    .font(.caption)
+                    .foregroundStyle(palette.muted.swiftUIColor)
+            }
+            .padding(14)
+            .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border.swiftUIColor, lineWidth: 1))
+
+            if subBots.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(store.t("botPanel.subBots.emptyTitle"))
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.ink.swiftUIColor)
+                    Text(store.t("botPanel.subBots.emptyBody"))
+                        .font(.caption)
+                        .foregroundStyle(palette.muted.swiftUIColor)
+                }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border.swiftUIColor, lineWidth: 1))
+            } else {
+                ForEach(subBots) { sub in
+                    let isWorking = sub.status == "working"
+                    let isError = sub.status == "error"
+                    let statusLabel = isWorking
+                        ? store.t("botPanel.subBots.working")
+                        : (isError ? store.t("botPanel.subBots.error") : store.t("botPanel.subBots.idle"))
+                    let statusBg = isWorking
+                        ? palette.warnBg.swiftUIColor
+                        : (isError ? palette.dangerBg.swiftUIColor : palette.okBg.swiftUIColor)
+                    let statusFg = isWorking
+                        ? palette.warnInk.swiftUIColor
+                        : (isError ? palette.dangerInk.swiftUIColor : palette.okInk.swiftUIColor)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(sub.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(palette.ink.swiftUIColor)
+                                Text(sub.role)
+                                    .font(.caption)
+                                    .foregroundStyle(palette.muted.swiftUIColor)
+                            }
+                            Spacer()
+                            StatusPill(statusLabel, bg: statusBg, fg: statusFg)
+                        }
+                        HStack(spacing: 6) {
+                            StatusPill(sub.modelId, bg: palette.elevated.swiftUIColor, fg: palette.muted.swiftUIColor)
+                            StatusPill(
+                                store.t("botPanel.subBots.sharedVmChip"),
+                                bg: palette.infoBg.swiftUIColor,
+                                fg: palette.infoInk.swiftUIColor
+                            )
+                        }
+                        if !sub.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Text(sub.systemPrompt)
+                                .font(.caption)
+                                .foregroundStyle(palette.muted.swiftUIColor)
+                                .lineLimit(3)
+                        }
+                    }
+                    .padding(14)
+                    .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 14))
+                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border.swiftUIColor, lineWidth: 1))
+                }
             }
         }
     }

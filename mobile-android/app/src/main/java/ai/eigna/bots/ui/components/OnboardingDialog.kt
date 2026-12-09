@@ -300,6 +300,20 @@ private fun Step2MeetBotsContent(language: AppLanguage) {
         title = I18n.t(language, "onboarding.step2.point3Title"),
         body = I18n.t(language, "onboarding.step2.point3Body"),
     )
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.surface2)
+            .border(1.dp, colors.hairline, RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Text(
+            text = I18n.t(language, "onboarding.step2.vmTopologyNote"),
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.soft,
+        )
+    }
 }
 
 @Composable

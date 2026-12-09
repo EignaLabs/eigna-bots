@@ -33,7 +33,22 @@ function mockJsonResponse(status, body) {
 }
 
 describe("Mobile TestFlight & Google Play release notes script", () => {
-  it("extracts exact 0.20.0, 0.19.0, 0.18.1, 0.18.0, and 0.17.1 entries from desktop-gpui/src/whats_new.rs", () => {
+  it("extracts exact 0.20.1, 0.20.0, 0.19.0, 0.18.1, 0.18.0, and 0.17.1 entries from desktop-gpui/src/whats_new.rs", () => {
+    const notes0201 = extractChangelogForVersion(WHATS_NEW_SOURCE, "v0.20.1");
+    assert.equal(notes0201, extractChangelogForVersion(WHATS_NEW_SOURCE, "0.20.1"));
+    assert.match(
+      notes0201,
+      /Eigna Bots v0\.20\.1 - Sub-Bots Hierarchy, Shared Parent VM, Auto-Dispatch, Clean Chat & Edel Logo/
+    );
+    assert.ok(notes0201.includes("• Changed autonomous spawned agents into Sub-Bots"));
+    assert.ok(notes0201.includes("• Enforced the strict VM topology across Desktop, iOS, and Android"));
+    assert.ok(notes0201.includes("• Auto-dispatched every spawned Sub-Bot immediately in parallel"));
+    assert.ok(notes0201.includes("• Extracted raw <think> blocks into the collapsible Thinking drawer"));
+    assert.ok(notes0201.includes("• Replaced the Edel Markets plugin tile with the official Edel brand logo."));
+    assert.ok(notes0201.length <= 4000);
+    assert.ok(!notes0201.includes("--"));
+    assert.ok(!notes0201.includes("\u2014"));
+
     const notes0200 = extractChangelogForVersion(WHATS_NEW_SOURCE, "v0.20.0");
     assert.equal(notes0200, extractChangelogForVersion(WHATS_NEW_SOURCE, "0.20.0"));
     assert.match(

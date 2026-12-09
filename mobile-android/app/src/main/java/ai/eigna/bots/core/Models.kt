@@ -148,6 +148,7 @@ data class BotProfile(
     val id: String,
     val name: String,
     val role: String,
+    val status: String = "idle",
     val modelId: String = "eigna-base",
     val systemPrompt: String = "",
     val isOrchestrator: Boolean = false,
@@ -162,7 +163,234 @@ data class BotProfile(
     val unreadCount: Int = 0,
     val lastPreview: String = "",
     val updatedAtLabel: String = "Now",
+    @SerialName("parent_bot_id") val parentBotId: String? = null,
+) {
+    val isSubBot: Boolean
+        get() = !parentBotId.isNullOrBlank()
+}
+
+data class SanitizedTurnOutput(
+    val content: String,
+    val reasoningContent: String?,
 )
+
+/**
+ * Extracts `<think>...</think>` and `<thinking>...</thinking>` blocks (including unclosed trailing
+ * blocks) into collapsible reasoning and strips raw `[SPAWN_BOT: ...]`, `[ASK_BOT: ...]`,
+ * `[CREATE_GROUP: ...]`, and `[CLOUD_EXEC: ...]` control directives from visible chat text.
+ */
+object AssistantTurnSanitizer {
+    private val DIRECTIVE_TAGS = listOf("SPAWN_BOT", "ASK_BOT", "CREATE_GROUP", "CLOUD_EXEC")
+
+    fun sanitize(rawContent: String, existingReasoning: String? = null): SanitizedTurnOutput {
+        val (withoutThink, extractedThoughts) = extractThinkBlocks(rawContent)
+        val withoutDirectives = stripBracketDirectives(withoutThink)
+        val visible = normalizeWhitespace(withoutDirectives)
+
+        val parts = mutableListOf<String>()
+        existingReasoning?.trim()?.takeIf { it.isNotEmpty() }?.let { parts.add(it) }
+        for (thought in extractedThoughts) {
+            val clean = thought.trim()
+            if (clean.isEmpty()) continue
+            if (parts.none { it == clean || it.contains(clean) }) {
+                parts.add(clean)
+            }
+        }
+        val merged = parts.takeIf { it.isNotEmpty() }?.joinToString("\n\n")
+        return SanitizedTurnOutput(content = visible, reasoningContent = merged)
+    }
+
+    private fun extractThinkBlocks(raw: String): Pair<String, List<String>> {
+        val visible = StringBuilder(raw.length)
+        val thoughts = mutableListOf<String>()
+        var cursor = 0
+
+        while (cursor < raw.length) {
+            val idxThink = raw.indexOf("<think>", cursor, ignoreCase = true)
+            val idxThinking = raw.indexOf("<thinking>", cursor, ignoreCase = true)
+            val chosen: Triple<Int, Int, String>? = when {
+                idxThink >= 0 && idxThinking >= 0 -> {
+                    if (idxThink <= idxThinking) {
+                        Triple(idxThink, "<think>".length, "</think>")
+                    } else {
+                        Triple(idxThinking, "<thinking>".length, "</thinking>")
+                    }
+                }
+                idxThink >= 0 -> Triple(idxThink, "<think>".length, "</think>")
+                idxThinking >= 0 -> Triple(idxThinking, "<thinking>".length, "</thinking>")
+                else -> null
+            }
+            if (chosen == null) {
+                visible.append(raw.substring(cursor))
+                break
+            }
+            val (openIdx, openLen, closeTag) = chosen
+            visible.append(raw.substring(cursor, openIdx))
+            val bodyStart = openIdx + openLen
+            val closeIdx = raw.indexOf(closeTag, bodyStart, ignoreCase = true)
+            if (closeIdx >= 0) {
+                val inner = raw.substring(bodyStart, closeIdx).trim()
+                if (inner.isNotEmpty()) thoughts.add(inner)
+                cursor = closeIdx + closeTag.length
+            } else {
+                val inner = raw.substring(bodyStart).trim()
+                if (inner.isNotEmpty()) thoughts.add(inner)
+                cursor = raw.length
+            }
+        }
+
+        var cleaned = visible.toString()
+        for (stray in listOf("</think>", "</thinking>")) {
+            while (true) {
+                val pos = cleaned.indexOf(stray, ignoreCase = true)
+                if (pos < 0) break
+                cleaned = cleaned.removeRange(pos, pos + stray.length)
+            }
+        }
+        return Pair(cleaned, thoughts)
+    }
+
+    private fun stripBracketDirectives(text: String): String {
+        val out = StringBuilder(text.length)
+        var cursor = 0
+        while (cursor < text.length) {
+            var bestIdx = -1
+            var bestLen = 0
+            for (tag in DIRECTIVE_TAGS) {
+                val prefix = "[$tag:"
+                val idx = text.indexOf(prefix, cursor)
+                if (idx >= 0 && (bestIdx < 0 || idx < bestIdx)) {
+                    bestIdx = idx
+                    bestLen = prefix.length
+                }
+            }
+            if (bestIdx < 0) {
+                out.append(text.substring(cursor))
+                break
+            }
+            out.append(text.substring(cursor, bestIdx))
+
+            var i = bestIdx + bestLen
+            var depth = 1
+            var inString = false
+            var escaped = false
+            var endIdx = -1
+
+            while (i < text.length) {
+                val ch = text[i]
+                if (inString) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (ch == '\\') {
+                        escaped = true
+                    } else if (ch == '"') {
+                        inString = false
+                    }
+                } else {
+                    when (ch) {
+                        '"' -> inString = true
+                        '[' -> depth += 1
+                        ']' -> {
+                            depth -= 1
+                            if (depth == 0) {
+                                endIdx = i
+                                break
+                            }
+                        }
+                    }
+                }
+                i += 1
+            }
+
+            cursor = if (endIdx >= 0) endIdx + 1 else text.length
+        }
+        return out.toString()
+    }
+
+    private fun normalizeWhitespace(text: String): String {
+        val lines = mutableListOf<String>()
+        var blankCount = 0
+        for (rawLine in text.split('\n')) {
+            val trimmedEnd = rawLine.trimEnd()
+            if (trimmedEnd.isBlank()) {
+                blankCount += 1
+                if (blankCount <= 1 && lines.isNotEmpty()) {
+                    lines.add("")
+                }
+            } else {
+                blankCount = 0
+                lines.add(trimmedEnd)
+            }
+        }
+        while (lines.lastOrNull()?.isEmpty() == true) {
+            lines.removeAt(lines.lastIndex)
+        }
+        return lines.joinToString("\n").trim()
+    }
+}
+
+/**
+ * Enforces the Eigna VM Ownership Canon on Android:
+ * - Groups NEVER own a VM (`0` VMs per Group).
+ * - Only top-level Bots (`parentBotId == null && !isGroup`) own `1` VM.
+ * - Sub-Bots (`parentBotId != null`) always inherit and share their root parent Bot's exact VM.
+ */
+object BotTopology {
+    fun topLevelBots(bots: List<BotProfile>): List<BotProfile> =
+        bots.filter { !it.isSubBot }
+
+    fun subBotsFor(bots: List<BotProfile>, parentBotId: String): List<BotProfile> {
+        val rootId = vmOwnerBotId(bots, parentBotId)
+        return bots.filter { !it.isGroup && it.parentBotId == rootId }
+    }
+
+    fun vmOwnerBotId(bots: List<BotProfile>, botId: String): String {
+        var current = botId.trim()
+        if (current.isEmpty()) return "cw-general"
+        val visited = HashSet<String>()
+        repeat(8) {
+            if (!visited.add(current)) return current
+            val bot = bots.firstOrNull { it.id == current } ?: return current
+            val parent = bot.parentBotId?.trim().orEmpty()
+            if (parent.isEmpty() || parent == bot.id) return current
+            if (bots.none { it.id == parent }) return current
+            current = parent
+        }
+        return current
+    }
+
+    fun normalizeVmTopology(bots: List<BotProfile>): List<BotProfile> {
+        val cleanedParents = bots.map { bot ->
+            when {
+                bot.isGroup -> bot.copy(parentBotId = null, cloudEnabled = false, cloudPowerState = "none")
+                bot.isOrchestrator || bot.id == "cw-general" -> bot.copy(parentBotId = null)
+                else -> {
+                    val trimmed = bot.parentBotId?.trim().takeIf { !it.isNullOrEmpty() && it != bot.id }
+                    bot.copy(parentBotId = trimmed)
+                }
+            }
+        }
+        val parentVmStates = cleanedParents
+            .filter { !it.isSubBot && !it.isGroup }
+            .associateBy { it.id }
+
+        return cleanedParents.map { bot ->
+            if (!bot.isSubBot) {
+                bot
+            } else {
+                val rootId = vmOwnerBotId(cleanedParents, bot.id)
+                val parent = parentVmStates[rootId]
+                bot.copy(
+                    parentBotId = rootId,
+                    pinned = false,
+                    isOrchestrator = false,
+                    cloudEnabled = parent?.cloudEnabled ?: bot.cloudEnabled,
+                    cloudPowerState = parent?.cloudPowerState ?: bot.cloudPowerState,
+                )
+            }
+        }
+    }
+}
 
 @Serializable
 data class ChatMessageItem(

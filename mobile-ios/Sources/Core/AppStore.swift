@@ -753,6 +753,14 @@ public final class AppStore {
             list[idx].reasoningContent = (list[idx].reasoningContent ?? "") + reasoning
         }
         list[idx].isStreaming = !finished
+        if finished {
+            let cleaned = AssistantTurnSanitizer.sanitize(
+                rawContent: list[idx].content,
+                existingReasoning: list[idx].reasoningContent
+            )
+            list[idx].content = cleaned.content
+            list[idx].reasoningContent = cleaned.reasoningContent
+        }
         messagesByBot[botId] = list
     }
 
@@ -786,35 +794,107 @@ public final class AppStore {
         showToast("Created \(bot.name)")
     }
 
+    // MARK: - Sub-Bots & Shared Parent VM Topology
+
+    /// Returns only top-level Bots (`parentBotId == nil`) for main Chats/Bots lists.
+    public var topLevelBots: [BotProfile] {
+        bots.filter { !$0.isSubBot }
+    }
+
+    /// Returns all Sub-Bots owned by `parentBotId` (resolved to its root top-level Bot).
+    public func subBots(for parentBotId: String) -> [BotProfile] {
+        let rootId = vmOwnerBotId(for: parentBotId)
+        return bots.filter { $0.parentBotId == rootId }
+    }
+
+    /// Resolves the single top-level VM owner Bot ID for `botId` (cycle-safe, max depth 8).
+    public func vmOwnerBotId(for botId: String) -> String {
+        var current = botId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !current.isEmpty else { return "cw-general" }
+        var visited: Set<String> = []
+        for _ in 0..<8 {
+            guard visited.insert(current).inserted else { break }
+            guard let bot = bots.first(where: { $0.id == current }),
+                  let parent = bot.parentBotId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !parent.isEmpty,
+                  parent != bot.id,
+                  bots.contains(where: { $0.id == parent }) else {
+                break
+            }
+            current = parent
+        }
+        return current
+    }
+
+    /// Enforces strict VM Ownership Canon:
+    /// - Groups never own a VM (`0` VMs per Group).
+    /// - Only top-level Bots own 1 VM.
+    /// - Sub-Bots stay unpinned, non-orchestrator, and mirror their root parent Bot's VM state.
+    public func normalizeVMTopology() {
+        var parentLookup: [String: String?] = [:]
+        for idx in bots.indices {
+            if bots[idx].isOrchestrator || bots[idx].id == "cw-general" {
+                bots[idx].parentBotId = nil
+            } else if let p = bots[idx].parentBotId?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                bots[idx].parentBotId = (p.isEmpty || p == bots[idx].id) ? nil : p
+            }
+            parentLookup[bots[idx].id] = bots[idx].parentBotId
+        }
+
+        var parentStates: [String: (BotRuntimeMode, String)] = [:]
+        for bot in bots where !bot.isSubBot {
+            parentStates[bot.id] = (bot.runtimeMode, bot.cloudVMState)
+        }
+
+        for idx in bots.indices where bots[idx].isSubBot {
+            let rootId = vmOwnerBotId(for: bots[idx].id)
+            bots[idx].parentBotId = rootId
+            bots[idx].pinned = false
+            bots[idx].isOrchestrator = false
+            if let state = parentStates[rootId] {
+                bots[idx].runtimeMode = state.0
+                bots[idx].cloudVMState = state.1
+            }
+        }
+    }
+
     // MARK: - Cloud VM Operations
 
+    private func isGroupBot(_ id: String) -> Bool {
+        groups.contains { $0.id == id }
+    }
+
     public func refreshVMScreen(botId: String) async {
+        guard !isGroupBot(botId) else { return }
+        let ownerId = vmOwnerBotId(for: botId)
         guard activeFixtureScreen == nil else { return }
         do {
-            let snapshot = try await api.fetchCloudVMScreen(auth: authCredentials, botId: botId)
-            vmScreens[botId] = snapshot
-            cloudVMs[botId] = snapshot.vm
+            let snapshot = try await api.fetchCloudVMScreen(auth: authCredentials, botId: ownerId)
+            vmScreens[ownerId] = snapshot
+            cloudVMs[ownerId] = snapshot.vm
         } catch {
             showToast(error.localizedDescription)
         }
     }
 
     public func sendVMTap(botId: String, point: CloudVMPoint) async {
+        guard !groups.contains(where: { $0.id == botId }) else { return }
+        let ownerId = vmOwnerBotId(for: botId)
         // Auto-enable interactive takeover on the very first tap for zero-friction control.
-        vmTakeoverActive[botId] = true
+        vmTakeoverActive[ownerId] = true
         guard activeFixtureScreen == nil else {
             showToast("Sent click at (\(point.x), \(point.y))")
             return
         }
-        vmInputInFlight[botId] = true
-        defer { vmInputInFlight[botId] = false }
+        vmInputInFlight[ownerId] = true
+        defer { vmInputInFlight[ownerId] = false }
         do {
             let snap = try await api.sendCloudVMInput(
                 auth: authCredentials,
-                botId: botId,
+                botId: ownerId,
                 input: CloudVMInputPayload(action: "click", x: point.x, y: point.y, button: 1)
             )
-            vmScreens[botId] = snap
+            vmScreens[ownerId] = snap
         } catch {
             showToast(error.localizedDescription)
         }
@@ -823,13 +903,15 @@ public final class AppStore {
     // MARK: - Native QR Channel Pairing (`/v1/cloud-vms/{bot_id}/channels/*`)
 
     public func defaultChannelPairingBotId() -> String {
-        if let selected = selectedBotId,
-           bots.first(where: { $0.id == selected })?.runtimeMode == .cloud {
-            return selected
+        if let selected = selectedBotId {
+            let ownerId = vmOwnerBotId(for: selected)
+            if topLevelBots.first(where: { $0.id == ownerId })?.runtimeMode == .cloud {
+                return ownerId
+            }
         }
-        return bots.first(where: { $0.runtimeMode == .cloud && !$0.isOrchestrator })?.id
-            ?? bots.first(where: { $0.runtimeMode == .cloud })?.id
-            ?? selectedBotId
+        return topLevelBots.first(where: { $0.runtimeMode == .cloud && !$0.isOrchestrator })?.id
+            ?? topLevelBots.first(where: { $0.runtimeMode == .cloud })?.id
+            ?? selectedBotId.map(vmOwnerBotId(for:))
             ?? "cw-general"
     }
 
@@ -965,6 +1047,8 @@ public final class AppStore {
     }
 
     public func sendVMKey(botId: String, key: String) async {
+        guard !isGroupBot(botId) else { return }
+        let ownerId = vmOwnerBotId(for: botId)
         guard activeFixtureScreen == nil else {
             showToast("Sent key \(key)")
             return
@@ -972,16 +1056,18 @@ public final class AppStore {
         do {
             let snap = try await api.sendCloudVMInput(
                 auth: authCredentials,
-                botId: botId,
+                botId: ownerId,
                 input: CloudVMInputPayload(action: "key", key: key)
             )
-            vmScreens[botId] = snap
+            vmScreens[ownerId] = snap
         } catch {
             showToast(error.localizedDescription)
         }
     }
 
     public func sendVMTypeOrNavigate(botId: String, text: String) async {
+        guard !isGroupBot(botId) else { return }
+        let ownerId = vmOwnerBotId(for: botId)
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let isURL = trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://")
@@ -993,32 +1079,36 @@ public final class AppStore {
             let payload = isURL
                 ? CloudVMInputPayload(action: "navigate", url: trimmed)
                 : CloudVMInputPayload(action: "type", text: trimmed)
-            let snap = try await api.sendCloudVMInput(auth: authCredentials, botId: botId, input: payload)
-            vmScreens[botId] = snap
+            let snap = try await api.sendCloudVMInput(auth: authCredentials, botId: ownerId, input: payload)
+            vmScreens[ownerId] = snap
         } catch {
             showToast(error.localizedDescription)
         }
     }
 
     public func openZedInVM(botId: String) async {
+        guard !isGroupBot(botId) else { return }
+        let ownerId = vmOwnerBotId(for: botId)
         guard activeFixtureScreen == nil else {
             showToast("Opened Zed inside Cloud microVM")
             return
         }
         do {
-            _ = try await api.openZedInCloudVM(auth: authCredentials, botId: botId)
+            _ = try await api.openZedInCloudVM(auth: authCredentials, botId: ownerId)
             showToast("Launched Zed on Cloud VM Screen")
-            await refreshVMScreen(botId: botId)
+            await refreshVMScreen(botId: ownerId)
         } catch {
             showToast(error.localizedDescription)
         }
     }
 
     public func toggleVMPower(botId: String) async {
-        let isAwake = cloudVMs[botId]?.isAwake ?? false
+        guard !isGroupBot(botId) else { return }
+        let ownerId = vmOwnerBotId(for: botId)
+        let isAwake = cloudVMs[ownerId]?.isAwake ?? false
         guard activeFixtureScreen == nil else {
-            if let vm = cloudVMs[botId] {
-                cloudVMs[botId] = CloudVMView(
+            if let vm = cloudVMs[ownerId] {
+                cloudVMs[ownerId] = CloudVMView(
                     vmId: vm.vmId,
                     botId: vm.botId,
                     region: vm.region,
@@ -1032,47 +1122,53 @@ public final class AppStore {
         }
         do {
             let vm = isAwake
-                ? try await api.pauseCloudVM(auth: authCredentials, botId: botId)
-                : try await api.wakeCloudVM(auth: authCredentials, botId: botId)
-            cloudVMs[botId] = vm
-            if vm.isAwake { await refreshVMScreen(botId: botId) }
+                ? try await api.pauseCloudVM(auth: authCredentials, botId: ownerId)
+                : try await api.wakeCloudVM(auth: authCredentials, botId: ownerId)
+            cloudVMs[ownerId] = vm
+            if vm.isAwake { await refreshVMScreen(botId: ownerId) }
         } catch {
             showToast(error.localizedDescription)
         }
     }
 
     public func runVMTerminal(botId: String, command: String) async {
+        guard !isGroupBot(botId) else { return }
+        let ownerId = vmOwnerBotId(for: botId)
         let clean = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
         guard activeFixtureScreen == nil else {
-            vmTerminalLog[botId, default: ""] += "$ \(clean)\n/workspace/eigna-core (clean)\n"
+            vmTerminalLog[ownerId, default: ""] += "$ \(clean)\n/workspace/eigna-core (clean)\n"
             return
         }
         do {
-            let res = try await api.runCloudVMTerminal(auth: authCredentials, botId: botId, command: clean)
+            let res = try await api.runCloudVMTerminal(auth: authCredentials, botId: ownerId, command: clean)
             let chunk = "$ \(clean)\n\(res.stdout)\(res.stderr.isEmpty ? "" : "\n\(res.stderr)")\n"
-            vmTerminalLog[botId, default: ""] += chunk
+            vmTerminalLog[ownerId, default: ""] += chunk
         } catch {
-            vmTerminalLog[botId, default: ""] += "$ \(clean)\nError: \(error.localizedDescription)\n"
+            vmTerminalLog[ownerId, default: ""] += "$ \(clean)\nError: \(error.localizedDescription)\n"
         }
     }
 
     public func refreshVMFiles(botId: String) async {
+        guard !isGroupBot(botId) else { return }
+        let ownerId = vmOwnerBotId(for: botId)
         guard activeFixtureScreen == nil else { return }
-        if let res = try? await api.listCloudVMFiles(auth: authCredentials, botId: botId) {
-            vmFiles[botId] = res.entries
+        if let res = try? await api.listCloudVMFiles(auth: authCredentials, botId: ownerId) {
+            vmFiles[ownerId] = res.entries
         }
     }
 
     public func wipeVMFiles(botId: String) async {
+        guard !isGroupBot(botId) else { return }
+        let ownerId = vmOwnerBotId(for: botId)
         guard activeFixtureScreen == nil else {
-            vmFiles[botId] = []
+            vmFiles[ownerId] = []
             showToast("Cleared Cloud VM workspace files")
             return
         }
         do {
-            try await api.clearCloudVMFiles(auth: authCredentials, botId: botId)
-            vmFiles[botId] = []
+            try await api.clearCloudVMFiles(auth: authCredentials, botId: ownerId)
+            vmFiles[ownerId] = []
             showToast("Cleared Cloud VM workspace files")
         } catch {
             showToast(error.localizedDescription)

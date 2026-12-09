@@ -61,6 +61,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
@@ -93,11 +94,14 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import ai.eigna.bots.core.AssistantTurnSanitizer
 import ai.eigna.bots.core.BotProfile
+import ai.eigna.bots.core.BotTopology
 import ai.eigna.bots.core.ChatMessageItem
 import ai.eigna.bots.core.CloudRoutine
 import ai.eigna.bots.core.EignaUiState
 import ai.eigna.bots.core.EignaViewModel
+import ai.eigna.bots.core.I18n
 import ai.eigna.bots.ui.components.BotAvatarBadge
 import ai.eigna.bots.ui.components.MarkdownView
 import ai.eigna.bots.ui.components.StatusPill
@@ -180,7 +184,13 @@ fun ChatDetailScreen(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = "${bot.modelId} · ${if (bot.duplexEnabled) "Duplex Voice" else bot.role}",
+                    text = if (bot.isGroup) {
+                        "Group · No VM"
+                    } else {
+                        val subCount = BotTopology.subBotsFor(state.bots, bot.id).size
+                        val suffix = if (subCount > 0) " · $subCount sub-bot${if (subCount == 1) "" else "s"}" else ""
+                        "${bot.modelId} · ${if (bot.duplexEnabled) "Duplex Voice" else bot.role}$suffix"
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = colors.muted,
                     maxLines = 1,
@@ -422,12 +432,36 @@ private fun MessageBubble(
                 }
             }
 
-            if (!message.reasoningContent.isNullOrBlank()) {
-                Text(
-                    text = "Thinking: ${message.reasoningContent}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.muted,
-                )
+            val sanitized = remember(isUser, message.content, message.reasoningContent) {
+                if (isUser) null else AssistantTurnSanitizer.sanitize(message.content, message.reasoningContent)
+            }
+            val reasoningText = if (isUser) message.reasoningContent else sanitized?.reasoningContent
+            var showThinking by remember(message.id) { mutableStateOf(false) }
+
+            if (!reasoningText.isNullOrBlank()) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.surface2)
+                        .border(1.dp, colors.hairline, RoundedCornerShape(10.dp))
+                        .clickable { showThinking = !showThinking }
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = if (showThinking) "▾ Thinking" else "▸ Thinking",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.muted,
+                    )
+                    if (showThinking) {
+                        Text(
+                            text = reasoningText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.muted,
+                        )
+                    }
+                }
             }
 
             if (isUser) {
@@ -437,14 +471,17 @@ private fun MessageBubble(
                     color = colors.accentInk,
                 )
             } else {
-                val displayText = if (message.isStreaming && message.content.isBlank()) {
+                val cleanedContent = sanitized?.content.orEmpty()
+                val displayText = if (message.isStreaming && cleanedContent.isBlank()) {
                     "Thinking..."
                 } else if (message.isStreaming) {
-                    "${message.content} ▍"
+                    "$cleanedContent ▍"
                 } else {
-                    message.content
+                    cleanedContent
                 }
-                MarkdownView(markdown = displayText, textColor = colors.ink)
+                if (displayText.isNotBlank()) {
+                    MarkdownView(markdown = displayText, textColor = colors.ink)
+                }
             }
 
             Row(
@@ -478,8 +515,21 @@ private fun BotInspectorSheetContent(
     onOpenFullscreenVm: () -> Unit,
 ) {
     val colors = LocalEignaColors.current
-    var selectedTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("Cloud VM", "Routines", "Voice", "Skills")
+    val subBots = remember(state.bots, bot.id) { BotTopology.subBotsFor(state.bots, bot.id) }
+    var selectedTab by remember(bot.id, bot.isGroup) { mutableIntStateOf(0) }
+    val subBotsTitle = I18n.t(state.language, "botPanel.tabs.subBots")
+    val tabs = if (bot.isGroup) {
+        listOf("Routines", "Voice", "Skills")
+    } else {
+        listOf(
+            "Cloud VM",
+            if (subBots.isNotEmpty()) "$subBotsTitle (${subBots.size})" else subBotsTitle,
+            "Routines",
+            "Voice",
+            "Skills",
+        )
+    }
+    val safeTab = selectedTab.coerceIn(0, tabs.lastIndex)
 
     Column(
         modifier = Modifier
@@ -492,17 +542,49 @@ private fun BotInspectorSheetContent(
             color = colors.ink,
             modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp),
         )
-        TabRow(
-            selectedTabIndex = selectedTab,
-            containerColor = colors.surface1,
-            contentColor = colors.ink,
-        ) {
-            tabs.forEachIndexed { idx, title ->
-                Tab(
-                    selected = selectedTab == idx,
-                    onClick = { selectedTab = idx },
-                    text = { Text(title, style = MaterialTheme.typography.labelMedium) },
+        if (bot.isGroup) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.surface2)
+                    .border(1.dp, colors.hairline, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    text = I18n.t(state.language, "botPanel.subBots.groupNoVmNote"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.muted,
                 )
+            }
+            TabRow(
+                selectedTabIndex = safeTab,
+                containerColor = colors.surface1,
+                contentColor = colors.ink,
+            ) {
+                tabs.forEachIndexed { idx, title ->
+                    Tab(
+                        selected = safeTab == idx,
+                        onClick = { selectedTab = idx },
+                        text = { Text(title, style = MaterialTheme.typography.labelMedium) },
+                    )
+                }
+            }
+        } else {
+            ScrollableTabRow(
+                selectedTabIndex = safeTab,
+                containerColor = colors.surface1,
+                contentColor = colors.ink,
+                edgePadding = 12.dp,
+            ) {
+                tabs.forEachIndexed { idx, title ->
+                    Tab(
+                        selected = safeTab == idx,
+                        onClick = { selectedTab = idx },
+                        text = { Text(title, style = MaterialTheme.typography.labelMedium) },
+                    )
+                }
             }
         }
 
@@ -514,17 +596,175 @@ private fun BotInspectorSheetContent(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            when (selectedTab) {
-                0 -> CloudVmInspectorTab(
-                    bot = bot,
-                    state = state,
-                    viewModel = viewModel,
-                    onOpenFullscreenVm = onOpenFullscreenVm,
-                )
-                1 -> BotRoutinesInspectorTab(bot = bot, state = state, viewModel = viewModel)
-                2 -> BotVoiceInspectorTab(bot = bot, state = state, viewModel = viewModel)
-                3 -> BotSkillsConfigTab(bot = bot, state = state, viewModel = viewModel)
+            if (bot.isGroup) {
+                when (safeTab) {
+                    0 -> BotRoutinesInspectorTab(bot = bot, state = state, viewModel = viewModel)
+                    1 -> BotVoiceInspectorTab(bot = bot, state = state, viewModel = viewModel)
+                    else -> BotSkillsConfigTab(bot = bot, state = state, viewModel = viewModel)
+                }
+            } else {
+                when (safeTab) {
+                    0 -> CloudVmInspectorTab(
+                        bot = bot,
+                        state = state,
+                        viewModel = viewModel,
+                        onOpenFullscreenVm = onOpenFullscreenVm,
+                    )
+                    1 -> SubBotsInspectorTab(bot = bot, subBots = subBots, state = state)
+                    2 -> BotRoutinesInspectorTab(bot = bot, state = state, viewModel = viewModel)
+                    3 -> BotVoiceInspectorTab(bot = bot, state = state, viewModel = viewModel)
+                    else -> BotSkillsConfigTab(bot = bot, state = state, viewModel = viewModel)
+                }
             }
+        }
+    }
+}
+
+@Composable
+private fun SubBotsInspectorTab(
+    bot: BotProfile,
+    subBots: List<BotProfile>,
+    state: EignaUiState,
+) {
+    val colors = LocalEignaColors.current
+    val vmKind = if (bot.cloudEnabled) "Cloud VM" else "Local VM"
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(colors.surface2)
+            .border(1.dp, colors.hairline, RoundedCornerShape(12.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = I18n.t(state.language, "botPanel.subBots.title"),
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.ink,
+            )
+            StatusPill(
+                text = "${subBots.size}",
+                background = colors.surface1,
+                foreground = colors.soft,
+            )
+            Spacer(modifier = Modifier.weight(1f))
+            StatusPill(
+                text = I18n.t(state.language, "botPanel.subBots.sharedVmChip"),
+                background = colors.infoBg,
+                foreground = colors.infoInk,
+            )
+        }
+        Text(
+            text = I18n.t(
+                state.language,
+                "botPanel.subBots.sharedVmBanner",
+                mapOf("bot" to bot.name, "vm" to vmKind),
+            ),
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.muted,
+        )
+    }
+
+    if (subBots.isEmpty()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(colors.surface2)
+                .border(1.dp, colors.hairline, RoundedCornerShape(12.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = I18n.t(state.language, "botPanel.subBots.emptyTitle"),
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.ink,
+            )
+            Text(
+                text = I18n.t(state.language, "botPanel.subBots.emptyBody"),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.muted,
+            )
+        }
+        return
+    }
+
+    subBots.forEach { sub ->
+        val normalizedStatus = sub.status.lowercase()
+        val (statusLabel, statusBg, statusFg) = when (normalizedStatus) {
+            "working", "running" -> Triple(
+                I18n.t(state.language, "botPanel.subBots.working"),
+                colors.warnBg,
+                colors.warnInk,
+            )
+            "error" -> Triple(
+                I18n.t(state.language, "botPanel.subBots.error"),
+                colors.dangerBg,
+                colors.dangerInk,
+            )
+            else -> Triple(
+                I18n.t(state.language, "botPanel.subBots.idle"),
+                colors.okBg,
+                colors.okInk,
+            )
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(colors.surface2)
+                .border(1.dp, colors.hairline, RoundedCornerShape(12.dp))
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                BotAvatarBadge(name = sub.name, isGroup = false, isOrchestrator = false, size = 32.dp)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = sub.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = sub.role,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.muted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                StatusPill(text = statusLabel, background = statusBg, foreground = statusFg)
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                StatusPill(
+                    text = sub.modelId,
+                    background = colors.surface1,
+                    foreground = colors.soft,
+                )
+                StatusPill(
+                    text = I18n.t(state.language, "botPanel.subBots.sharedVmChip"),
+                    background = colors.infoBg,
+                    foreground = colors.infoInk,
+                )
+            }
+            val snippet = sub.lastPreview.takeIf { it.isNotBlank() }
+                ?: I18n.t(state.language, "botPanel.subBots.noMessagesYet")
+            Text(
+                text = AssistantTurnSanitizer.sanitize(snippet, null).content.ifBlank { snippet },
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.soft,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

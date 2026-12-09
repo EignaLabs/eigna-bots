@@ -11,11 +11,14 @@ public struct ChatListView: View {
     }
 
     private var visibleBots: [BotProfile] {
-        store.bots.filter { bot in
+        store.topLevelBots.filter { bot in
             if store.hideOrchestrator && bot.isOrchestrator { return false }
             if searchText.trimmingCharacters(in: .whitespaces).isEmpty { return true }
             let q = searchText.lowercased()
-            return bot.name.lowercased().contains(q) || bot.role.lowercased().contains(q)
+            let subMatch = store.subBots(for: bot.id).contains {
+                $0.name.lowercased().contains(q) || $0.role.lowercased().contains(q)
+            }
+            return bot.name.lowercased().contains(q) || bot.role.lowercased().contains(q) || subMatch
         }
     }
 
@@ -197,6 +200,14 @@ public struct ChatListView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(palette.ink.swiftUIColor)
                             .lineLimit(1)
+                        let subCount = store.subBots(for: bot.id).count
+                        if subCount > 0 {
+                            StatusPill(
+                                "\(subCount) sub-\(subCount == 1 ? "bot" : "bots")",
+                                bg: palette.infoBg.swiftUIColor,
+                                fg: palette.infoInk.swiftUIColor
+                            )
+                        }
                         if bot.runtimeMode == .cloud {
                             StatusPill("Cloud VM", bg: palette.elevated.swiftUIColor, fg: palette.muted.swiftUIColor)
                         }
@@ -247,7 +258,7 @@ public struct ChatListView: View {
                     Text(group.name)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(palette.ink.swiftUIColor)
-                    Text("\(group.memberBotIds.count) Bots · Shared routines & thread")
+                    Text("\(group.memberBotIds.count) Bots · No VM · Shared routines & thread")
                         .font(.caption)
                         .foregroundStyle(palette.muted.swiftUIColor)
                 }
@@ -270,7 +281,13 @@ public struct ChatListView: View {
 
     private func lastPreview(for bot: BotProfile) -> String {
         if let last = store.messagesByBot[bot.id]?.last {
-            return last.content.replacingOccurrences(of: "\n", with: " ")
+            let text = last.role == "user"
+                ? last.content
+                : AssistantTurnSanitizer.sanitize(rawContent: last.content, existingReasoning: last.reasoningContent).content
+            let flat = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !flat.isEmpty {
+                return flat
+            }
         }
         return bot.role
     }

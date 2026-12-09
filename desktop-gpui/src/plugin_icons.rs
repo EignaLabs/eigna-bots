@@ -3,7 +3,7 @@
 use gpui::{Image, ImageFormat};
 use std::sync::{Arc, OnceLock};
 
-const EMBEDDED_PLUGIN_ICONS: [(&str, &[u8]); 14] = [
+const EMBEDDED_PLUGIN_ICONS: [(&str, &[u8]); 15] = [
     ("github", include_bytes!("../assets/plugins/github.png")),
     ("slack", include_bytes!("../assets/plugins/slack.png")),
     ("linear", include_bytes!("../assets/plugins/linear.png")),
@@ -21,6 +21,10 @@ const EMBEDDED_PLUGIN_ICONS: [(&str, &[u8]); 14] = [
     ("discord", include_bytes!("../assets/plugins/discord.png")),
     ("postgres", include_bytes!("../assets/plugins/postgres.png")),
     ("eigna", include_bytes!("../assets/plugins/eigna.png")),
+    (
+        "edel-markets",
+        include_bytes!("../assets/plugins/edel-markets.png"),
+    ),
 ];
 
 static CACHED_PLUGIN_ICONS: OnceLock<Vec<(&'static str, Arc<Image>)>> = OnceLock::new();
@@ -59,8 +63,9 @@ pub fn canonical_plugin_icon_key(slug_or_name: &str) -> Option<&'static str> {
         "blender" | "plg-blender" | "blender-mcp" => Some("blender"),
         "discord" | "plg-discord" => Some("discord"),
         "postgres" | "postgresql" | "pg" | "plg-postgres" => Some("postgres"),
-        "eigna" | "markets" | "markets-mcp" | "eigna-markets" | "edel-markets-mcp"
-        | "edel-markets" => Some("eigna"),
+        "eigna" | "eigna-markets" => Some("eigna"),
+        "edel" | "edel-markets" | "edel-markets-mcp" | "plg-edel-markets" | "markets"
+        | "markets-mcp" => Some("edel-markets"),
         _ => None,
     }
 }
@@ -177,7 +182,7 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn all_fourteen_embedded_plugin_brand_icons_are_valid_cached_pngs() {
+    fn all_fifteen_embedded_plugin_brand_icons_are_valid_cached_pngs() {
         let mut seen = HashSet::new();
         for (slug, bytes) in EMBEDDED_PLUGIN_ICONS {
             assert!(bytes.len() > 500, "icon {slug} looks truncated");
@@ -192,7 +197,7 @@ mod tests {
             assert_eq!(a.format, ImageFormat::Png);
             assert!(seen.insert(a.id()));
         }
-        assert_eq!(seen.len(), 14);
+        assert_eq!(seen.len(), 15);
     }
 
     #[test]
@@ -206,8 +211,24 @@ mod tests {
             Some("google-drive")
         );
         assert_eq!(canonical_plugin_icon_key("postgresql"), Some("postgres"));
-        assert_eq!(canonical_plugin_icon_key("Markets MCP"), Some("eigna"));
-        assert_eq!(canonical_plugin_icon_key("Edel Markets"), Some("eigna"));
+        assert_eq!(canonical_plugin_icon_key("Eigna"), Some("eigna"));
+        assert_eq!(
+            canonical_plugin_icon_key("Markets MCP"),
+            Some("edel-markets")
+        );
+        assert_eq!(
+            canonical_plugin_icon_key("Edel Markets"),
+            Some("edel-markets")
+        );
+        assert_eq!(
+            canonical_plugin_icon_key("edel-markets"),
+            Some("edel-markets")
+        );
+        assert!(plugin_icon_for("edel-markets").is_some());
+        assert_ne!(
+            plugin_icon_for("edel-markets").unwrap().id(),
+            plugin_icon_for("eigna").unwrap().id()
+        );
         assert_eq!(canonical_plugin_icon_key("figma"), Some("figma"));
         assert_eq!(canonical_plugin_icon_key("Figma MCP"), Some("figma"));
         assert_eq!(canonical_plugin_icon_key("blender"), Some("blender"));

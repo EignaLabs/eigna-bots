@@ -295,6 +295,7 @@ public struct BotProfile: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public var name: String
     public var role: String
+    public var status: String
     public var modelId: String
     public var systemPrompt: String
     public var runtimeMode: BotRuntimeMode
@@ -306,11 +307,50 @@ public struct BotProfile: Codable, Equatable, Identifiable, Sendable {
     public var reasoningEffort: ReasoningEffort
     public var skills: [String]
     public var avatarSymbol: String
+    public var parentBotId: String?
+
+    public var isSubBot: Bool {
+        guard let parent = parentBotId?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return false
+        }
+        return !parent.isEmpty
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case role
+        case status
+        case modelId
+        case systemPrompt
+        case runtimeMode
+        case cloudVMState
+        case isOrchestrator
+        case pinned
+        case unreadCount
+        case voiceId
+        case reasoningEffort
+        case skills
+        case avatarSymbol
+        case parentBotId = "parent_bot_id"
+    }
+
+    private enum AltCodingKeys: String, CodingKey {
+        case parentBotId
+        case model_id
+        case system_prompt
+        case runtime_mode
+        case cloud_vm_state
+        case is_orchestrator
+        case voice_id
+        case reasoning_effort
+    }
 
     public init(
         id: String,
         name: String,
         role: String,
+        status: String = "idle",
         modelId: String = "eigna-base",
         systemPrompt: String = "",
         runtimeMode: BotRuntimeMode = .cloud,
@@ -321,11 +361,13 @@ public struct BotProfile: Codable, Equatable, Identifiable, Sendable {
         voiceId: String = "eigna-aria",
         reasoningEffort: ReasoningEffort = .medium,
         skills: [String] = [],
-        avatarSymbol: String = "sparkles"
+        avatarSymbol: String = "sparkles",
+        parentBotId: String? = nil
     ) {
         self.id = id
         self.name = name
         self.role = role
+        self.status = status
         self.modelId = modelId
         self.systemPrompt = systemPrompt
         self.runtimeMode = runtimeMode
@@ -337,6 +379,221 @@ public struct BotProfile: Codable, Equatable, Identifiable, Sendable {
         self.reasoningEffort = reasoningEffort
         self.skills = skills
         self.avatarSymbol = avatarSymbol
+        self.parentBotId = parentBotId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let alt = try decoder.container(keyedBy: AltCodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.role = (try? c.decode(String.self, forKey: .role)) ?? ""
+        self.status = (try? c.decode(String.self, forKey: .status)) ?? "idle"
+        self.modelId = (try? c.decode(String.self, forKey: .modelId))
+            ?? (try? alt.decode(String.self, forKey: .model_id))
+            ?? "eigna-base"
+        self.systemPrompt = (try? c.decode(String.self, forKey: .systemPrompt))
+            ?? (try? alt.decode(String.self, forKey: .system_prompt))
+            ?? ""
+        self.runtimeMode = (try? c.decode(BotRuntimeMode.self, forKey: .runtimeMode))
+            ?? (try? alt.decode(BotRuntimeMode.self, forKey: .runtime_mode))
+            ?? .cloud
+        self.cloudVMState = (try? c.decode(String.self, forKey: .cloudVMState))
+            ?? (try? alt.decode(String.self, forKey: .cloud_vm_state))
+            ?? "awake"
+        self.isOrchestrator = (try? c.decode(Bool.self, forKey: .isOrchestrator))
+            ?? (try? alt.decode(Bool.self, forKey: .is_orchestrator))
+            ?? false
+        self.pinned = (try? c.decode(Bool.self, forKey: .pinned)) ?? false
+        self.unreadCount = (try? c.decode(Int.self, forKey: .unreadCount)) ?? 0
+        self.voiceId = (try? c.decode(String.self, forKey: .voiceId))
+            ?? (try? alt.decode(String.self, forKey: .voice_id))
+            ?? "eigna-aria"
+        self.reasoningEffort = (try? c.decode(ReasoningEffort.self, forKey: .reasoningEffort))
+            ?? (try? alt.decode(ReasoningEffort.self, forKey: .reasoning_effort))
+            ?? .medium
+        self.skills = (try? c.decode([String].self, forKey: .skills)) ?? []
+        self.avatarSymbol = (try? c.decode(String.self, forKey: .avatarSymbol)) ?? "sparkles"
+        let rawParent = (try? c.decodeIfPresent(String.self, forKey: .parentBotId))
+            ?? (try? alt.decodeIfPresent(String.self, forKey: .parentBotId))
+        let trimmedParent = rawParent?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.parentBotId = (trimmedParent?.isEmpty == false) ? trimmedParent : nil
+    }
+}
+
+public struct SanitizedTurnOutput: Equatable, Sendable {
+    public let content: String
+    public let reasoningContent: String?
+
+    public init(content: String, reasoningContent: String?) {
+        self.content = content
+        self.reasoningContent = reasoningContent
+    }
+}
+
+/// Extracts `<think>...</think>` and `<thinking>...</thinking>` blocks (including unclosed trailing
+/// blocks) into collapsible reasoning and strips raw `[SPAWN_BOT: ...]`, `[ASK_BOT: ...]`,
+/// `[CREATE_GROUP: ...]`, and `[CLOUD_EXEC: ...]` control directives from visible chat text.
+public enum AssistantTurnSanitizer {
+    private static let directiveTags = ["SPAWN_BOT", "ASK_BOT", "CREATE_GROUP", "CLOUD_EXEC"]
+
+    public static func sanitize(
+        rawContent: String,
+        existingReasoning: String? = nil
+    ) -> SanitizedTurnOutput {
+        let (withoutThink, extractedThoughts) = extractThinkBlocks(rawContent)
+        let withoutDirectives = stripBracketDirectives(withoutThink)
+        let visible = normalizeWhitespace(withoutDirectives)
+
+        var parts: [String] = []
+        if let existing = existingReasoning?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
+            parts.append(existing)
+        }
+        for thought in extractedThoughts {
+            let clean = thought.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { continue }
+            if !parts.contains(where: { $0 == clean || $0.contains(clean) }) {
+                parts.append(clean)
+            }
+        }
+        let merged = parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+        return SanitizedTurnOutput(content: visible, reasoningContent: merged)
+    }
+
+    private static func extractThinkBlocks(_ raw: String) -> (String, [String]) {
+        var visible = ""
+        var thoughts: [String] = []
+        var cursor = raw.startIndex
+
+        while cursor < raw.endIndex {
+            let tail = raw[cursor...]
+            let thinkRange = tail.range(of: "<think>", options: .caseInsensitive)
+            let thinkingRange = tail.range(of: "<thinking>", options: .caseInsensitive)
+
+            let chosen: (Range<String.Index>, String)? = {
+                switch (thinkRange, thinkingRange) {
+                case let (a?, b?):
+                    return a.lowerBound <= b.lowerBound ? (a, "</think>") : (b, "</thinking>")
+                case let (a?, nil):
+                    return (a, "</think>")
+                case let (nil, b?):
+                    return (b, "</thinking>")
+                case (nil, nil):
+                    return nil
+                }
+            }()
+
+            guard let (openRange, closeTag) = chosen else {
+                visible.append(contentsOf: raw[cursor...])
+                break
+            }
+
+            visible.append(contentsOf: raw[cursor..<openRange.lowerBound])
+            let bodyStart = openRange.upperBound
+            if let closeRange = raw[bodyStart...].range(of: closeTag, options: .caseInsensitive) {
+                let inner = raw[bodyStart..<closeRange.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !inner.isEmpty {
+                    thoughts.append(inner)
+                }
+                cursor = closeRange.upperBound
+            } else {
+                let inner = raw[bodyStart...].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !inner.isEmpty {
+                    thoughts.append(inner)
+                }
+                cursor = raw.endIndex
+            }
+        }
+
+        for stray in ["</think>", "</thinking>"] {
+            while let range = visible.range(of: stray, options: .caseInsensitive) {
+                visible.removeSubrange(range)
+            }
+        }
+        return (visible, thoughts)
+    }
+
+    private static func stripBracketDirectives(_ text: String) -> String {
+        var out = ""
+        var cursor = text.startIndex
+
+        while cursor < text.endIndex {
+            var earliest: Range<String.Index>?
+            for tag in directiveTags {
+                let prefix = "[\(tag):"
+                if let found = text[cursor...].range(of: prefix) {
+                    if earliest == nil || found.lowerBound < earliest!.lowerBound {
+                        earliest = found
+                    }
+                }
+            }
+            guard let startRange = earliest else {
+                out.append(contentsOf: text[cursor...])
+                break
+            }
+            out.append(contentsOf: text[cursor..<startRange.lowerBound])
+
+            var idx = startRange.upperBound
+            var depth = 1
+            var inString = false
+            var escaped = false
+            var closedAt: String.Index?
+
+            while idx < text.endIndex {
+                let ch = text[idx]
+                if inString {
+                    if escaped {
+                        escaped = false
+                    } else if ch == "\\" {
+                        escaped = true
+                    } else if ch == "\"" {
+                        inString = false
+                    }
+                } else {
+                    if ch == "\"" {
+                        inString = true
+                    } else if ch == "[" {
+                        depth += 1
+                    } else if ch == "]" {
+                        depth -= 1
+                        if depth == 0 {
+                            closedAt = idx
+                            break
+                        }
+                    }
+                }
+                idx = text.index(after: idx)
+            }
+
+            if let endIdx = closedAt {
+                cursor = text.index(after: endIdx)
+            } else {
+                cursor = text.endIndex
+            }
+        }
+        return out
+    }
+
+    private static func normalizeWhitespace(_ text: String) -> String {
+        let rawLines = text.components(separatedBy: "\n")
+        var out: [String] = []
+        var blankCount = 0
+        for line in rawLines {
+            let trimmedEnd = line.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
+            if trimmedEnd.trimmingCharacters(in: .whitespaces).isEmpty {
+                blankCount += 1
+                if blankCount <= 1 && !out.isEmpty {
+                    out.append("")
+                }
+            } else {
+                blankCount = 0
+                out.append(trimmedEnd)
+            }
+        }
+        while out.last?.isEmpty == true {
+            out.removeLast()
+        }
+        return out.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
