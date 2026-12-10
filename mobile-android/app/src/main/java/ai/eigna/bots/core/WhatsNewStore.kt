@@ -43,7 +43,7 @@ data class SemverTriple(
 )
 
 object WhatsNewStore {
-    const val CURRENT_APP_VERSION: String = "0.21.1"
+    const val CURRENT_APP_VERSION: String = "0.21.2"
     const val PREF_KEY_LAST_SEEN: String = "last_seen_feature_modal_version"
 
     val FEATURE_SPOTLIGHTS: List<FeatureSpotlight> = listOf(
@@ -219,6 +219,17 @@ object WhatsNewStore {
     )
 
     val RELEASE_CHANGELOG: List<ReleaseChangelogEntry> = listOf(
+        ReleaseChangelogEntry(
+            version = "0.21.2",
+            date = "2026-12-10",
+            kind = ReleaseKind.FIX,
+            title = "Native Mobile OAuth Sign-In, Official Brand Marks & Deep-Link Return Fix",
+            bullets = listOf(
+                "Added official vector brand marks for Google, Apple, Microsoft, and GitHub on the sign-in screen, matching app.eigna.ai.",
+                "Added Microsoft as a 1-tap sign-in provider alongside Google, Apple, and GitHub.",
+                "Fixed mobile OAuth deep-link handoff by sending return_id mobile so api.eigna.ai and app.eigna.ai redirect directly back to eigna://auth/callback?handoff_id=....",
+            ),
+        ),
         ReleaseChangelogEntry(
             version = "0.21.1",
             date = "2026-12-10",

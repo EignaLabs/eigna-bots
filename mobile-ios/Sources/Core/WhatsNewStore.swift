@@ -61,7 +61,7 @@ public struct ReleaseChangelogEntry: Identifiable, Equatable, Sendable {
 /// Minor (`x.Y.0`) and Major (`X.0.0`) releases display a compact modal once after login.
 /// Patch hotfixes (`x.y.Z` where `Z > 0`) never show a modal and live strictly in the Changelog.
 public enum WhatsNewStore {
-    public static let currentAppVersion: String = "0.21.1"
+    public static let currentAppVersion: String = "0.21.2"
     public static let lastSeenStorageKey: String = "eigna.last_seen_feature_modal_version"
 
     public static let featureSpotlights: [FeatureSpotlight] = [
@@ -236,6 +236,17 @@ public enum WhatsNewStore {
     ]
 
     public static let releaseChangelog: [ReleaseChangelogEntry] = [
+        ReleaseChangelogEntry(
+            version: "0.21.2",
+            date: "2026-12-10",
+            kind: .fix,
+            title: "Native Mobile OAuth Sign-In, Official Brand Marks & Deep-Link Return Fix",
+            bullets: [
+                "Added official vector brand marks for Google, Apple, Microsoft, and GitHub on the sign-in screen, matching app.eigna.ai without generic icons or external-browser arrows.",
+                "Added Microsoft as a 1-tap sign-in provider alongside Google, Apple, and GitHub.",
+                "Fixed mobile OAuth deep-link handoff by sending return_id mobile so api.eigna.ai and app.eigna.ai redirect directly back to eigna://auth/callback?handoff_id=..., with shared Safari/Passkey/1Password sessions and .onOpenURL callback handling.",
+            ]
+        ),
         ReleaseChangelogEntry(
             version: "0.21.1",
             date: "2026-12-10",

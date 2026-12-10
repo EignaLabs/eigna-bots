@@ -13,6 +13,7 @@
 		173351E50DD6E078FC538ABE /* ChatDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7A443948B24F9DC22B7B718 /* ChatDetailView.swift */; };
 		1AB85C7BAFE7D8841000DED1 /* EignaModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6EF21EACAED84773EAC79E3C /* EignaModels.swift */; };
 		1B798B27FE64C4584C7FE2ED /* CloudVMPointerMath.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0E7D912A42D6450FC4754F /* CloudVMPointerMath.swift */; };
+		270BF1DF4AA6009BA6A9AD66 /* OAuthBrandIconView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41A820AC1821421D4B55A928 /* OAuthBrandIconView.swift */; };
 		3658220011A17F4DE949A40B /* es.json in Resources */ = {isa = PBXBuildFile; fileRef = E59FC6C952A7EC25AD695D74 /* es.json */; };
 		3809828A4C10097B5BFD5341 /* CloudVMPointerMathTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CF5F09E4E29143DE2098F4E /* CloudVMPointerMathTests.swift */; };
 		4A852FB2C2927B73B98F1D35 /* WhatsNewStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E9F1FA1C897E137C9819CB1 /* WhatsNewStoreTests.swift */; };
@@ -62,6 +63,7 @@
 		2C8BAE418F1634A3C9A351FB /* MarkdownMessageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownMessageView.swift; sourceTree = "<group>"; };
 		306A74F84AFD42E7F85B1C85 /* OnePasswordRefTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnePasswordRefTests.swift; sourceTree = "<group>"; };
 		33B4820A435FE6639F195347 /* EignaAPIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EignaAPIClient.swift; sourceTree = "<group>"; };
+		41A820AC1821421D4B55A928 /* OAuthBrandIconView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OAuthBrandIconView.swift; sourceTree = "<group>"; };
 		42F962FC29BD1C0E4CDF85D4 /* OnboardingSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingSheetView.swift; sourceTree = "<group>"; };
 		47829E9E36218BA7F4A8216A /* ChatListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChatListView.swift; sourceTree = "<group>"; };
 		47D83727E0F8EDDC24181B44 /* EignaBotsApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EignaBotsApp.swift; sourceTree = "<group>"; };
@@ -198,6 +200,7 @@
 				A1F6A522E23ABE1245049B94 /* LoginView.swift */,
 				2C8BAE418F1634A3C9A351FB /* MarkdownMessageView.swift */,
 				5F2229006BD4F8A0494784E1 /* ModelsView.swift */,
+				41A820AC1821421D4B55A928 /* OAuthBrandIconView.swift */,
 				42F962FC29BD1C0E4CDF85D4 /* OnboardingSheetView.swift */,
 				D560B143BDC8613084942D34 /* PluginsView.swift */,
 				A2DD27ECC6F328A1B81C5976 /* RootTabView.swift */,
@@ -332,6 +335,7 @@
 				82B0C1E0A646EB859D7594FA /* LoginView.swift in Sources */,
 				C6261BDD0C8AA3F42E855147 /* MarkdownMessageView.swift in Sources */,
 				A7073BFDD9BCE78FBFF108DC /* ModelsView.swift in Sources */,
+				270BF1DF4AA6009BA6A9AD66 /* OAuthBrandIconView.swift in Sources */,
 				FE1044705EAA31825AEEDD9A /* OnboardingSheetView.swift in Sources */,
 				027FE9D3E3F0C5DF0DB8C538 /* OnePasswordRef.swift in Sources */,
 				5704B2EACF8D5CC4C735A1AE /* PluginsView.swift in Sources */,
@@ -361,7 +365,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 28;
+				CURRENT_PROJECT_VERSION = 29;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Sources/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -369,7 +373,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.21.1;
+				MARKETING_VERSION = 0.21.2;
 				PRODUCT_BUNDLE_IDENTIFIER = ai.eigna.bots.mobile;
 				PRODUCT_NAME = EignaBots;
 				SDKROOT = iphoneos;
@@ -385,7 +389,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 28;
+				CURRENT_PROJECT_VERSION = 29;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Sources/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -393,7 +397,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.21.1;
+				MARKETING_VERSION = 0.21.2;
 				PRODUCT_BUNDLE_IDENTIFIER = ai.eigna.bots.mobile;
 				PRODUCT_NAME = EignaBots;
 				SDKROOT = iphoneos;

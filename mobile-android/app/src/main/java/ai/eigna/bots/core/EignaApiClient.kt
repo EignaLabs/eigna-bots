@@ -121,6 +121,7 @@ class EignaApiClient(
         redirectUri: String = ANDROID_AUTH_REDIRECT_URI,
     ): HandoffStartResponse = withContext(Dispatchers.IO) {
         val payload = HandoffStartRequest(
+            returnId = MOBILE_AUTH_RETURN_ID,
             codeChallenge = pkceChallenge,
             provider = provider?.trim()?.lowercase()?.takeIf { it.isNotEmpty() },
             redirectUri = redirectUri,
@@ -1097,6 +1098,7 @@ class EignaApiClient(
         const val EIGNA_ORIGIN_ANDROID = "eigna-bots-android"
         const val HEADER_EIGNA_URI = "X-Eigna-Uri"
         const val EIGNA_APP_ORIGIN = "https://app.eigna.ai"
+        const val MOBILE_AUTH_RETURN_ID = "mobile"
         const val ANDROID_AUTH_REDIRECT_URI = "eigna://auth/callback"
         const val ANDROID_PLUGIN_OAUTH_REDIRECT_URI = "eigna-bots://plugin-oauth/callback"
         const val ANDROID_BILLING_RETURN_URI = "eigna://billing/return"

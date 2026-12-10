@@ -243,6 +243,18 @@ pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
 
 pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
     ReleaseChangelogEntry {
+        version: "0.21.2",
+        date: "2026-12-10",
+        kind: ReleaseKind::Fix,
+        title: "Native 4-Provider OAuth Sign-In, Official Brand Marks & Mobile Deep-Link Fix",
+        bullets: &[
+            "Added native 4-provider OAuth sign-in buttons with official brand marks for Google, Apple, Microsoft, and GitHub across Desktop GPUI, iOS, and Android, launching directly into the chosen provider with email sign-in below an 'or sign in with email' divider.",
+            "Added Microsoft as a first-class 1-click sign-in provider alongside Google, Apple, and GitHub across Desktop, iOS, and Android.",
+            "Fixed mobile OAuth deep-link handoff by sending return_id mobile so api.eigna.ai and app.eigna.ai redirect directly back to eigna://auth/callback?handoff_id=..., enabling instant in-app sign-in with shared Safari/Passkey/1Password sessions on iOS and Chrome Custom Tabs on Android.",
+            "Added iOS .onOpenURL fallback handling for eigna://auth/callback so returning from Safari completes pending PKCE sign-in seamlessly.",
+        ],
+    },
+    ReleaseChangelogEntry {
         version: "0.21.1",
         date: "2026-12-10",
         kind: ReleaseKind::Fix,
@@ -557,27 +569,30 @@ mod tests {
             true
         ));
         assert!(active_spotlight_for("0.20.1").is_none());
-        assert_eq!(RELEASE_CHANGELOG[0].version, "0.21.1");
+        assert_eq!(RELEASE_CHANGELOG[0].version, "0.21.2");
         assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[1].version, "0.21.0");
-        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[2].version, "0.20.1");
-        assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[3].version, "0.20.0");
-        assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[4].version, "0.19.0");
+        assert_eq!(RELEASE_CHANGELOG[1].version, "0.21.1");
+        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[2].version, "0.21.0");
+        assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[3].version, "0.20.1");
+        assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[4].version, "0.20.0");
         assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[5].version, "0.18.1");
-        assert_eq!(RELEASE_CHANGELOG[5].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[6].version, "0.18.0");
-        assert_eq!(RELEASE_CHANGELOG[6].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[7].version, "0.17.1");
-        assert_eq!(RELEASE_CHANGELOG[7].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[8].version, "0.17.0");
-        assert_eq!(RELEASE_CHANGELOG[8].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[9].version, "0.16.1");
-        assert_eq!(RELEASE_CHANGELOG[9].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[5].version, "0.19.0");
+        assert_eq!(RELEASE_CHANGELOG[5].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[6].version, "0.18.1");
+        assert_eq!(RELEASE_CHANGELOG[6].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[7].version, "0.18.0");
+        assert_eq!(RELEASE_CHANGELOG[7].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[8].version, "0.17.1");
+        assert_eq!(RELEASE_CHANGELOG[8].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[9].version, "0.17.0");
+        assert_eq!(RELEASE_CHANGELOG[9].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[10].version, "0.16.1");
+        assert_eq!(RELEASE_CHANGELOG[10].kind, ReleaseKind::Fix);
         assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.21.0");
+        assert!(active_spotlight_for("0.21.2").is_none());
         assert!(active_spotlight_for("0.21.1").is_none());
         assert!(active_spotlight_for("0.19.1").is_none());
         assert!(active_spotlight_for("0.18.1").is_none());

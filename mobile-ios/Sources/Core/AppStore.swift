@@ -1,3 +1,4 @@
+import AuthenticationServices
 import Foundation
 import SwiftUI
 import UIKit
@@ -281,6 +282,7 @@ public final class AppStore {
     public var pendingChallengeId: String?
     public var pendingEmail: String = ""
     public var isAuthenticating = false
+    private var pendingAuthHandoff: (handoffId: String, codeVerifier: String)?
 
     // Billing (B18)
     public var billingStatus: CloudBillingStatus?
@@ -554,40 +556,97 @@ public final class AppStore {
         authError = nil
         defer { isAuthenticating = false }
         do {
+            let cleanProvider = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let pkce = EignaAPIClient.generatePKCES256()
             let handoff = try await api.startAuthHandoff(codeChallenge: pkce.challenge)
+            pendingAuthHandoff = (handoffId: handoff.handoffId, codeVerifier: pkce.verifier)
+
             var urlString = handoff.authorizationUrl
-            let separator = urlString.contains("?") ? "&" : "?"
-            urlString += "\(separator)provider=\(provider)"
+            if !cleanProvider.isEmpty, !urlString.contains("provider=") {
+                let separator = urlString.contains("?") ? "&" : "?"
+                let encoded = cleanProvider.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cleanProvider
+                urlString += "\(separator)provider=\(encoded)"
+            }
             guard let url = URL(string: urlString) else {
+                pendingAuthHandoff = nil
                 throw EignaAPIError.invalidURL(urlString)
             }
-            _ = try? await WebAuthSessionCoordinator.shared.startAuthSession(
-                url: url,
-                callbackURLScheme: "eigna"
-            )
-            // Poll exchange up to 5 attempts after returning from browser
-            for _ in 0..<5 {
+
+            var targetHandoffId = handoff.handoffId
+            do {
+                let callbackURL = try await WebAuthSessionCoordinator.shared.startAuthSession(
+                    url: url,
+                    callbackURLScheme: EignaAPIClient.mobileAuthCallbackScheme,
+                    prefersEphemeral: false
+                )
+                if let parsed = EignaAPIClient.parseAuthCallbackURL(callbackURL) {
+                    switch parsed {
+                    case .error(let message):
+                        pendingAuthHandoff = nil
+                        authError = message
+                        return
+                    case .handoff(let returnedId):
+                        targetHandoffId = returnedId
+                    }
+                }
+            } catch let authErr as ASWebAuthenticationSessionError where authErr.code == .canceledLogin {
+                if isSignedIn {
+                    pendingAuthHandoff = nil
+                    return
+                }
+                // User dismissed the sheet; check once in case sign-in already completed before dismissal.
+                if await completeAuthHandoff(handoffId: targetHandoffId, codeVerifier: pkce.verifier, maxAttempts: 1) {
+                    return
+                }
+                pendingAuthHandoff = nil
+                return
+            }
+
+            if isSignedIn {
+                pendingAuthHandoff = nil
+                return
+            }
+            _ = await completeAuthHandoff(handoffId: targetHandoffId, codeVerifier: pkce.verifier, maxAttempts: 5)
+        } catch {
+            pendingAuthHandoff = nil
+            authError = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    private func completeAuthHandoff(handoffId: String, codeVerifier: String, maxAttempts: Int = 5) async -> Bool {
+        for attempt in 0..<max(1, maxAttempts) {
+            do {
                 let outcome = try await api.exchangeAuthHandoff(
-                    handoffId: handoff.handoffId,
-                    codeVerifier: pkce.verifier
+                    handoffId: handoffId,
+                    codeVerifier: codeVerifier
                 )
                 switch outcome {
                 case .complete(let loadedAccount, let cookie):
+                    pendingAuthHandoff = nil
+                    authError = nil
                     persistSession(account: loadedAccount, cookie: cookie)
                     await refreshWorkspace()
-                    return
+                    return true
                 case .refused(_, let message):
+                    pendingAuthHandoff = nil
                     authError = message
-                    return
+                    return false
                 case .pending:
-                    try? await Task.sleep(for: .milliseconds(700))
+                    if attempt + 1 < maxAttempts {
+                        try? await Task.sleep(for: .milliseconds(700))
+                    }
                 }
+            } catch {
+                pendingAuthHandoff = nil
+                authError = error.localizedDescription
+                return false
             }
-            authError = "Sign-in is still pending. Complete approval in the browser and try again."
-        } catch {
-            authError = error.localizedDescription
         }
+        if maxAttempts > 1 {
+            authError = "Sign-in is still pending. Complete approval in the browser and try again."
+        }
+        return false
     }
 
     public func switchOrg(to membership: EignaMembership) async {
@@ -1353,6 +1412,28 @@ public final class AppStore {
     }
 
     public func handleOpenURL(_ url: URL) async {
+        if let authCallback = EignaAPIClient.parseAuthCallbackURL(url) {
+            switch authCallback {
+            case .error(let message):
+                pendingAuthHandoff = nil
+                authError = message
+            case .handoff(let returnedHandoffId):
+                guard let pending = pendingAuthHandoff else {
+                    if !isSignedIn {
+                        authError = "Sign-in session expired. Please tap Continue again."
+                    }
+                    return
+                }
+                isAuthenticating = true
+                defer { isAuthenticating = false }
+                _ = await completeAuthHandoff(
+                    handoffId: returnedHandoffId,
+                    codeVerifier: pending.codeVerifier,
+                    maxAttempts: 3
+                )
+            }
+            return
+        }
         if let parsed = EignaAPIClient.parsePluginOAuthCallbackURL(url) {
             switch parsed {
             case .error(let err, _):

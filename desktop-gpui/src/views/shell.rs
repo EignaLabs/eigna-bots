@@ -1,9 +1,10 @@
 use crate::acp::plugin_mcp_servers_from_enabled;
 use crate::api::{
-    exchange_eigna_handoff, fetch_eigna_models_with_session, fetch_eigna_session_with_plan,
-    fetch_org_brand_theme, generate_pkce_s256, is_eigna_session_expired_error, put_org_brand_theme,
-    resolve_eigna_gateway_url, start_eigna_handoff, switch_eigna_org, BrandThemePalette,
-    ChatMessage, GeneratedMediaKind, HandoffExchangeOutcome, HandoffStatus, OrgThemeError,
+    build_provider_handoff_url, exchange_eigna_handoff, fetch_eigna_models_with_session,
+    fetch_eigna_session_with_plan, fetch_org_brand_theme, generate_pkce_s256,
+    is_eigna_session_expired_error, put_org_brand_theme, resolve_eigna_gateway_url,
+    start_eigna_handoff, switch_eigna_org, BrandThemePalette, ChatMessage, GeneratedMediaKind,
+    HandoffExchangeOutcome, HandoffStatus, OrgThemeError,
 };
 use crate::avatar::{
     derive_coworker_bot_dna, image_for_coworker, image_for_custom_or_outfit,
@@ -1411,7 +1412,7 @@ impl EignaBotsShell {
         }
         state.selected_conversation_id = conv_id.clone();
         let mut fixture_secrets = SecretStore::default();
-        if scenario == "locked-fresh" {
+        if scenario == "locked-fresh" || scenario == "auth-gate" {
             state.eigna_account = None;
             state.hq_entitlement_verified = false;
             state.has_live_eigna_session = false;
@@ -3927,6 +3928,27 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
     }
 
     pub fn trigger_eigna_browser_sign_in(&mut self, cx: &mut Context<Self>) {
+        self.trigger_eigna_browser_sign_in_with_provider(None, cx);
+    }
+
+    pub fn trigger_eigna_browser_sign_in_with_provider(
+        &mut self,
+        provider: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let provider_owned = provider
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
+        if let Some(ref slug) = provider_owned {
+            if let Err(err) = build_provider_handoff_url("https://app.eigna.ai/app", Some(slug)) {
+                self.state.eigna_sign_in_state = EignaSignInState::Error(err.clone());
+                self.state.status_banner = Some(err);
+                cx.notify();
+                return;
+            }
+        }
+
         if let Some(prev) = self.sign_in_cancel.take() {
             prev.store(true, Ordering::Relaxed);
         }
@@ -3982,7 +4004,24 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             };
 
             let handoff_id = started.handoff_id.clone();
-            let auth_url = started.authorization_url.clone();
+            let auth_url = match build_provider_handoff_url(
+                &started.authorization_url,
+                provider_owned.as_deref(),
+            ) {
+                Ok(u) => u,
+                Err(err) => {
+                    let _ = this.update(cx, |shell, cx| {
+                        if shell.sign_in_run_id != run_id {
+                            return;
+                        }
+                        shell.sign_in_cancel = None;
+                        shell.state.eigna_sign_in_state = EignaSignInState::Error(err.clone());
+                        shell.state.status_banner = Some(err);
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
 
             // Plan A: start instant loopback callback listener BEFORE opening the browser.
             // If port 4950 is already in use, gracefully returns None so Plan B takes over.
@@ -3993,7 +4032,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             );
             let listener_bound = callback_rx.is_some();
 
-            let open_err = open_target(&started.authorization_url).err();
+            let open_err = open_target(&auth_url).err();
 
             let still_active = this
                 .update(cx, |shell, cx| {

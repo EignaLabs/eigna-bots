@@ -32,6 +32,22 @@ public struct LoginView: View {
                             .frame(maxWidth: 300)
                     }
 
+                    // Native in-app OAuth providers (ASWebAuthenticationSession)
+                    VStack(spacing: 10) {
+                        ForEach(OAuthProvider.allCases) { provider in
+                            oauthButton(provider: provider)
+                        }
+                    }
+
+                    // Divider
+                    HStack(spacing: 12) {
+                        Rectangle().fill(palette.border.swiftUIColor).frame(height: 1)
+                        Text("or continue with email")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(palette.muted.swiftUIColor)
+                        Rectangle().fill(palette.border.swiftUIColor).frame(height: 1)
+                    }
+
                     // Email Code Card
                     VStack(alignment: .leading, spacing: 14) {
                         Text(store.pendingChallengeId == nil ? "Sign in with email" : "Enter verification code")
@@ -122,22 +138,6 @@ public struct LoginView: View {
                     .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 18))
                     .overlay(RoundedRectangle(cornerRadius: 18).stroke(palette.border.swiftUIColor, lineWidth: 1))
 
-                    // Divider
-                    HStack(spacing: 12) {
-                        Rectangle().fill(palette.border.swiftUIColor).frame(height: 1)
-                        Text("or continue with")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(palette.muted.swiftUIColor)
-                        Rectangle().fill(palette.border.swiftUIColor).frame(height: 1)
-                    }
-
-                    // OAuth Providers via ASWebAuthenticationSession
-                    VStack(spacing: 10) {
-                        oauthButton(title: "Continue with Apple", icon: "apple.logo", provider: "apple")
-                        oauthButton(title: "Continue with Google", icon: "globe", provider: "google")
-                        oauthButton(title: "Continue with GitHub", icon: "chevron.left.forwardslash.chevron.right", provider: "github")
-                    }
-
                     Text("Encrypted end to end over eigna:// protocol. Session credentials stay in your iOS Keychain.")
                         .font(.caption2)
                         .multilineTextAlignment(.center)
@@ -150,21 +150,16 @@ public struct LoginView: View {
         }
     }
 
-    private func oauthButton(title: String, icon: String, provider: String) -> some View {
+    private func oauthButton(provider: OAuthProvider) -> some View {
         Button {
-            Task { await store.signInWithBrowserProvider(provider) }
+            Task { await store.signInWithBrowserProvider(provider.rawValue) }
         } label: {
-            HStack(spacing: 10) {
-                Image(systemName: icon)
-                    .font(.body.weight(.semibold))
-                    .frame(width: 22)
-                Text(title)
+            HStack(spacing: 12) {
+                OAuthBrandIconView(provider: provider, size: 20)
+                Text(provider.buttonTitle)
                     .font(.subheadline.weight(.semibold))
-                Spacer()
-                Image(systemName: "arrow.up.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(palette.muted.swiftUIColor)
             }
+            .frame(maxWidth: .infinity)
             .padding(.horizontal, 16)
             .padding(.vertical, 14)
             .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 14))

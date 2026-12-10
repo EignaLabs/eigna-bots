@@ -10,9 +10,87 @@ use crate::views::engines::{
 };
 use crate::views::shell::EignaBotsShell;
 use gpui::{
-    div, img, prelude::*, px, rgba, svg, AnyElement, Context, FontWeight, MouseButton, ObjectFit,
-    SharedString,
+    div, img, prelude::*, px, rgba, svg, AnyElement, Context, FontWeight, Image, ImageFormat,
+    MouseButton, ObjectFit, SharedString,
 };
+use std::sync::{Arc, OnceLock};
+
+const OAUTH_GOOGLE_PNG: &[u8] = include_bytes!("../../assets/icons/oauth-google.png");
+const OAUTH_MICROSOFT_PNG: &[u8] = include_bytes!("../../assets/icons/oauth-microsoft.png");
+
+static OAUTH_GOOGLE_IMG: OnceLock<Arc<Image>> = OnceLock::new();
+static OAUTH_MICROSOFT_IMG: OnceLock<Arc<Image>> = OnceLock::new();
+
+fn oauth_google_image() -> Arc<Image> {
+    Arc::clone(OAUTH_GOOGLE_IMG.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            OAUTH_GOOGLE_PNG.to_vec(),
+        ))
+    }))
+}
+
+fn oauth_microsoft_image() -> Arc<Image> {
+    Arc::clone(OAUTH_MICROSOFT_IMG.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            OAUTH_MICROSOFT_PNG.to_vec(),
+        ))
+    }))
+}
+
+#[derive(Clone, Copy)]
+struct OAuthProviderButtonSpec {
+    slug: &'static str,
+    id: &'static str,
+    label: &'static str,
+}
+
+const OAUTH_PROVIDER_BUTTONS: [OAuthProviderButtonSpec; 4] = [
+    OAuthProviderButtonSpec {
+        slug: "google",
+        id: "onboarding-sign-in-google",
+        label: "Continue with Google",
+    },
+    OAuthProviderButtonSpec {
+        slug: "apple",
+        id: "onboarding-sign-in-apple",
+        label: "Continue with Apple",
+    },
+    OAuthProviderButtonSpec {
+        slug: "microsoft",
+        id: "onboarding-sign-in-microsoft",
+        label: "Continue with Microsoft",
+    },
+    OAuthProviderButtonSpec {
+        slug: "github",
+        id: "onboarding-sign-in-github",
+        label: "Continue with GitHub",
+    },
+];
+
+fn render_oauth_provider_icon(slug: &str, theme: &EignaBotsTheme) -> AnyElement {
+    match slug {
+        "google" => img(oauth_google_image())
+            .size(px(18.0))
+            .object_fit(ObjectFit::Contain)
+            .into_any_element(),
+        "microsoft" => img(oauth_microsoft_image())
+            .size(px(18.0))
+            .object_fit(ObjectFit::Contain)
+            .into_any_element(),
+        "apple" => svg()
+            .path("icons/apple-store.svg")
+            .size(px(18.0))
+            .text_color(theme.ink)
+            .into_any_element(),
+        _ => svg()
+            .path("icons/oauth-github.svg")
+            .size(px(18.0))
+            .text_color(theme.ink)
+            .into_any_element(),
+    }
+}
 
 pub const APP_EIGNA_URL: &str = "https://app.eigna.ai";
 pub const EIGNA_WAITLIST_URL: &str = "https://eigna.ai/waitlist";
@@ -326,7 +404,7 @@ pub fn render_onboarding(
                 };
                 let show_expired_notice = state.session_expired && err_msg.is_none();
                 div()
-                    .w(px(380.0))
+                    .w(px(360.0))
                     .max_w_full()
                     .flex()
                     .flex_col()
@@ -366,28 +444,81 @@ pub fn render_onboarding(
                                 .child(msg),
                         )
                     })
+                    // Native 4-provider OAuth buttons matching iOS, Android, and app.eigna.ai
+                    .child(div().w_full().flex().flex_col().gap_2().children(
+                        OAUTH_PROVIDER_BUTTONS.iter().map(|spec| {
+                            let slug = spec.slug;
+                            div()
+                                .id(spec.id)
+                                .w_full()
+                                .h(px(42.0))
+                                .px_4()
+                                .rounded(px(12.0))
+                                .cursor_pointer()
+                                .bg(theme.surface)
+                                .border_1()
+                                .border_color(theme.line)
+                                .hover(|s| s.bg(theme.surface_2).border_color(theme.line_strong))
+                                .when(is_starting, |s| s.opacity(0.65))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap_2p5()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    this.trigger_eigna_browser_sign_in_with_provider(
+                                        Some(slug),
+                                        cx,
+                                    );
+                                }))
+                                .child(render_oauth_provider_icon(slug, theme))
+                                .child(spec.label)
+                        }),
+                    ))
+                    // Clean divider before email verification code option
+                    .child(
+                        div()
+                            .w_full()
+                            .py_0p5()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(div().flex_1().h(px(1.0)).bg(theme.line))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(theme.soft)
+                                    .child("or sign in with email"),
+                            )
+                            .child(div().flex_1().h(px(1.0)).bg(theme.line)),
+                    )
+                    // Email verification code sign-in via Eigna handoff
                     .child(
                         div()
                             .id("onboarding-sign-in-eigna")
+                            .w_full()
                             .h(px(42.0))
-                            .px_6()
+                            .px_4()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded_full()
+                            .rounded(px(12.0))
                             .cursor_pointer()
                             .bg(theme.accent)
                             .text_color(theme.accent_ink)
-                            .text_size(px(14.5))
+                            .text_size(px(14.0))
                             .font_weight(FontWeight::MEDIUM)
                             .hover(|s| s.opacity(0.9))
                             .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.trigger_eigna_browser_sign_in(cx);
+                                this.trigger_eigna_browser_sign_in_with_provider(None, cx);
                             }))
                             .child(if is_starting {
                                 "Opening browser..."
                             } else {
-                                "Sign in with Eigna"
+                                "Continue with email"
                             }),
                     )
                     .into_any_element()

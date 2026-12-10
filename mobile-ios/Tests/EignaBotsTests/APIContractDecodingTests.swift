@@ -517,4 +517,65 @@ final class APIContractDecodingTests: XCTestCase {
         XCTAssertEqual(codingHw.precisionBadge, "Sub-Quant · 0.85-bit")
         XCTAssertEqual(codingHw.vramReadout, "48 GB capacity")
     }
+
+    func testStartAuthHandoffSendsMobileReturnId() async throws {
+        var capturedBody: Data?
+        let responseJSON = """
+        {
+          "object": "auth.handoff",
+          "handoff_id": "hnd_mobile_01",
+          "status": "pending",
+          "authorization_url": "https://app.eigna.ai/auth/handoff?handoff_id=hnd_mobile_01",
+          "expires_at": "2026-12-10T14:00:00Z"
+        }
+        """
+
+        let client = makeMockClient { req in
+            XCTAssertEqual(req.url?.path, "/auth/handoffs/start")
+            XCTAssertEqual(req.httpMethod, "POST")
+            if let body = req.httpBody {
+                capturedBody = body
+            } else if let stream = req.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                var data = Data()
+                var buffer = [UInt8](repeating: 0, count: 1024)
+                while stream.hasBytesAvailable {
+                    let count = stream.read(&buffer, maxLength: buffer.count)
+                    if count > 0 { data.append(buffer, count: count) } else { break }
+                }
+                capturedBody = data
+            }
+            return (HTTPURLResponse(url: req.url!, statusCode: 201, httpVersion: nil, headerFields: nil)!, Data(responseJSON.utf8))
+        }
+
+        let started = try await client.startAuthHandoff(codeChallenge: "test-pkce-challenge")
+        XCTAssertEqual(started.handoffId, "hnd_mobile_01")
+        let bodyData = try XCTUnwrap(capturedBody)
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        XCTAssertEqual(json["return_id"] as? String, "mobile")
+        XCTAssertEqual(json["app_id"] as? String, "corpo_web")
+        XCTAssertEqual(json["code_challenge"] as? String, "test-pkce-challenge")
+        XCTAssertEqual(json["code_challenge_method"] as? String, "S256")
+    }
+
+    func testAuthCallbackDeepLinkParsingAndAllFourOAuthProviders() {
+        let validURL = URL(string: "eigna://auth/callback?handoff_id=hnd_ios_99")!
+        XCTAssertEqual(EignaAPIClient.parseAuthCallbackURL(validURL), .handoff(handoffId: "hnd_ios_99"))
+
+        let altURL = URL(string: "eigna-bots://auth/callback?handoff_id=hnd_alt_42")!
+        XCTAssertEqual(EignaAPIClient.parseAuthCallbackURL(altURL), .handoff(handoffId: "hnd_alt_42"))
+
+        let errorURL = URL(string: "eigna://auth/callback?error=access_denied")!
+        XCTAssertEqual(EignaAPIClient.parseAuthCallbackURL(errorURL), .error("access_denied"))
+
+        let unrelatedURL = URL(string: "eigna://plugin-oauth/callback?handoff_code=abc&provider=github")!
+        XCTAssertNil(EignaAPIClient.parseAuthCallbackURL(unrelatedURL))
+
+        XCTAssertEqual(OAuthProvider.allCases.map(\.rawValue), ["google", "apple", "microsoft", "github"])
+        XCTAssertEqual(OAuthProvider.google.buttonTitle, "Continue with Google")
+        XCTAssertEqual(OAuthProvider.apple.buttonTitle, "Continue with Apple")
+        XCTAssertEqual(OAuthProvider.microsoft.buttonTitle, "Continue with Microsoft")
+        XCTAssertEqual(OAuthProvider.github.buttonTitle, "Continue with GitHub")
+    }
 }

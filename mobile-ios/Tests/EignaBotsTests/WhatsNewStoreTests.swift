@@ -33,6 +33,12 @@ final class WhatsNewStoreTests: XCTestCase {
 
         // Patch releases MUST NEVER trigger the modal
         XCTAssertFalse(WhatsNewStore.shouldShowFeatureModal(
+            currentVersion: "0.21.2",
+            lastSeenVersion: "0.21.0",
+            isLoggedIn: true,
+            hasSpotlight: true
+        ))
+        XCTAssertFalse(WhatsNewStore.shouldShowFeatureModal(
             currentVersion: "0.21.1",
             lastSeenVersion: "0.21.0",
             isLoggedIn: true,
@@ -44,6 +50,7 @@ final class WhatsNewStoreTests: XCTestCase {
             isLoggedIn: true,
             hasSpotlight: true
         ))
+        XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.21.2"))
         XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.21.1"))
         XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.20.1"))
 
@@ -64,7 +71,8 @@ final class WhatsNewStoreTests: XCTestCase {
 
     func testChangelogIncludesCurrentAndRecentVersions() {
         let versions = WhatsNewStore.releaseChangelog.map(\.version)
-        XCTAssertEqual(versions.first, "0.21.1")
+        XCTAssertEqual(versions.first, "0.21.2")
+        XCTAssertTrue(versions.contains("0.21.1"))
         XCTAssertTrue(versions.contains("0.21.0"))
         XCTAssertTrue(versions.contains("0.20.1"))
         XCTAssertTrue(versions.contains("0.20.0"))
@@ -76,8 +84,9 @@ final class WhatsNewStoreTests: XCTestCase {
         XCTAssertTrue(versions.contains("0.16.1"))
         XCTAssertTrue(versions.contains("0.16.0"))
 
-        XCTAssertEqual(WhatsNewStore.currentAppVersion, "0.21.1")
+        XCTAssertEqual(WhatsNewStore.currentAppVersion, "0.21.2")
         XCTAssertEqual(WhatsNewStore.featureSpotlights.first?.version, "0.21.0")
+        XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.21.2"))
         XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.21.1"))
         XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.20.1"))
         XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.19.1"))

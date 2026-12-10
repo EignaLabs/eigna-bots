@@ -43,11 +43,13 @@ import androidx.compose.ui.unit.dp
 import ai.eigna.bots.core.EignaUiState
 import ai.eigna.bots.core.WhatsNewStore
 import ai.eigna.bots.ui.components.EignaMark
+import ai.eigna.bots.ui.components.OAuthBrandIcon
+import ai.eigna.bots.ui.components.OAuthProvider
 import ai.eigna.bots.ui.theme.LocalEignaColors
 
 /**
- * Mandatory sign-in gate supporting email verification code and 1-click Google, GitHub, and Apple
- * browser OAuth handoff via Chrome Custom Tabs.
+ * Mandatory sign-in gate supporting native OAuth handoff for Google, Apple, Microsoft, and GitHub
+ * plus email verification code sign-in.
  */
 @Composable
 fun LoginScreen(
@@ -106,6 +108,24 @@ fun LoginScreen(
                     .padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                OAuthProvider.entries.forEach { provider ->
+                    OAuthProviderButton(
+                        provider = provider,
+                        enabled = !state.authBusy,
+                        onClick = { onLaunchOAuth(provider.id) },
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    HorizontalDivider(modifier = Modifier.weight(1f), color = colors.hairline)
+                    Text("or continue with email", style = MaterialTheme.typography.labelSmall, color = colors.muted)
+                    HorizontalDivider(modifier = Modifier.weight(1f), color = colors.hairline)
+                }
+
                 if (!awaitingCode) {
                     Text(
                         text = "Work email",
@@ -219,32 +239,6 @@ fun LoginScreen(
                             .padding(10.dp),
                     )
                 }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    HorizontalDivider(modifier = Modifier.weight(1f), color = colors.hairline)
-                    Text("or continue with", style = MaterialTheme.typography.labelSmall, color = colors.muted)
-                    HorizontalDivider(modifier = Modifier.weight(1f), color = colors.hairline)
-                }
-
-                OAuthProviderButton(
-                    label = "Continue with Google",
-                    enabled = !state.authBusy,
-                    onClick = { onLaunchOAuth("google") },
-                )
-                OAuthProviderButton(
-                    label = "Continue with GitHub",
-                    enabled = !state.authBusy,
-                    onClick = { onLaunchOAuth("github") },
-                )
-                OAuthProviderButton(
-                    label = "Continue with Apple",
-                    enabled = !state.authBusy,
-                    onClick = { onLaunchOAuth("apple") },
-                )
             }
 
             Spacer(modifier = Modifier.height(4.dp))
@@ -259,7 +253,7 @@ fun LoginScreen(
 
 @Composable
 private fun OAuthProviderButton(
-    label: String,
+    provider: OAuthProvider,
     enabled: Boolean,
     onClick: () -> Unit,
 ) {
@@ -269,7 +263,7 @@ private fun OAuthProviderButton(
         enabled = enabled,
         modifier = Modifier
             .fillMaxWidth()
-            .height(46.dp),
+            .height(48.dp),
         shape = RoundedCornerShape(12.dp),
         border = androidx.compose.foundation.BorderStroke(1.dp, colors.hairlineStrong),
         colors = ButtonDefaults.outlinedButtonColors(
@@ -277,6 +271,12 @@ private fun OAuthProviderButton(
             contentColor = colors.ink,
         ),
     ) {
-        Text(label, style = MaterialTheme.typography.labelMedium)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            OAuthBrandIcon(provider = provider, size = 20.dp, tint = colors.ink)
+            Text(provider.buttonLabel, style = MaterialTheme.typography.labelMedium)
+        }
     }
 }

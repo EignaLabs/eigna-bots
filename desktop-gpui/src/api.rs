@@ -504,6 +504,47 @@ pub fn parse_session_response_with_plan(
     Ok((account, plan))
 }
 
+/// Supported direct OAuth sign-in providers matching `app.eigna.ai` and mobile clients.
+pub const ALLOWED_OAUTH_PROVIDERS: [&str; 4] = ["google", "apple", "microsoft", "github"];
+
+/// Appends `provider=<slug>` to an Eigna browser handoff authorization URL so `app.eigna.ai`
+/// jumps directly into the chosen OAuth provider instead of stopping at the web login form.
+pub fn build_provider_handoff_url(
+    authorization_url: &str,
+    provider: Option<&str>,
+) -> Result<String, String> {
+    let base = authorization_url.trim();
+    if base.is_empty() {
+        return Err("Authorization URL is empty.".into());
+    }
+    let Some(raw_provider) = provider.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(base.to_string());
+    };
+    let normalized = raw_provider.to_ascii_lowercase();
+    if !ALLOWED_OAUTH_PROVIDERS.contains(&normalized.as_str()) {
+        return Err(format!("Unsupported sign-in provider: {raw_provider}"));
+    }
+    let (without_fragment, fragment) = match base.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (base, None),
+    };
+    let sep = if without_fragment.contains('?') {
+        if without_fragment.ends_with('?') || without_fragment.ends_with('&') {
+            ""
+        } else {
+            "&"
+        }
+    } else {
+        "?"
+    };
+    let mut out = format!("{without_fragment}{sep}provider={normalized}");
+    if let Some(frag) = fragment {
+        out.push('#');
+        out.push_str(frag);
+    }
+    Ok(out)
+}
+
 /// Starts a PKCE `S256` browser sign-in handoff via `POST <gateway>/auth/handoffs/start`.
 pub fn start_eigna_handoff(
     gateway_url: &str,
@@ -3294,5 +3335,49 @@ mod tests {
             reqs[4].url,
             "https://api.eigna.ai/v1/bots/routines/rtn-overnight"
         );
+    }
+
+    #[test]
+    fn build_provider_handoff_url_appends_known_providers_and_rejects_unknown() {
+        assert_eq!(
+            build_provider_handoff_url("https://app.eigna.ai/app?handoff_id=h_123", Some("google"))
+                .unwrap(),
+            "https://app.eigna.ai/app?handoff_id=h_123&provider=google"
+        );
+        assert_eq!(
+            build_provider_handoff_url("https://app.eigna.ai/app", Some("Apple")).unwrap(),
+            "https://app.eigna.ai/app?provider=apple"
+        );
+        assert_eq!(
+            build_provider_handoff_url(
+                "https://app.eigna.ai/app?handoff_id=h_123&return=main#done",
+                Some("microsoft")
+            )
+            .unwrap(),
+            "https://app.eigna.ai/app?handoff_id=h_123&return=main&provider=microsoft#done"
+        );
+        assert_eq!(
+            build_provider_handoff_url(
+                "https://app.eigna.ai/app?handoff_id=h_123",
+                Some(" github ")
+            )
+            .unwrap(),
+            "https://app.eigna.ai/app?handoff_id=h_123&provider=github"
+        );
+        assert_eq!(
+            build_provider_handoff_url("https://app.eigna.ai/app?handoff_id=h_123", None).unwrap(),
+            "https://app.eigna.ai/app?handoff_id=h_123"
+        );
+        assert_eq!(
+            build_provider_handoff_url("https://app.eigna.ai/app?handoff_id=h_123", Some("   "))
+                .unwrap(),
+            "https://app.eigna.ai/app?handoff_id=h_123"
+        );
+        assert!(build_provider_handoff_url(
+            "https://app.eigna.ai/app?handoff_id=h_123",
+            Some("facebook")
+        )
+        .is_err());
+        assert!(build_provider_handoff_url("   ", Some("google")).is_err());
     }
 }

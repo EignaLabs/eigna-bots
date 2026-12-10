@@ -52,6 +52,11 @@ public struct ChatStreamDelta: Equatable, Sendable {
     public let reasoningContent: String?
 }
 
+public enum ParsedAuthCallback: Equatable, Sendable {
+    case handoff(handoffId: String)
+    case error(String)
+}
+
 /// Pure Swift 6 `URLSession` async/await client for `https://api.eigna.ai`.
 public final class EignaAPIClient: Sendable {
     public static let defaultGatewayURL = "https://api.eigna.ai"
@@ -60,6 +65,8 @@ public final class EignaAPIClient: Sendable {
     public static let clientOriginHeaderName = "X-Eigna-Origin"
     public static let clientOriginValue = "eigna-bots-ios"
     public static let webOriginHeaderValue = "https://app.eigna.ai"
+    public static let mobileAuthReturnId = "mobile"
+    public static let mobileAuthCallbackScheme = "eigna"
     public static let mobilePluginOAuthRedirectURI = "eigna-bots://oauth/callback"
     public static let mcpProtocolVersion = "2025-03-26"
 
@@ -226,11 +233,15 @@ public final class EignaAPIClient: Sendable {
         return cookie
     }
 
-    /// Starts PKCE browser OAuth handoff (`POST /auth/handoffs/start`).
-    public func startAuthHandoff(codeChallenge: String) async throws -> HandoffStartResponse {
+    /// Starts PKCE mobile OAuth handoff (`POST /auth/handoffs/start`) with `return_id: "mobile"`
+    /// so `api.eigna.ai` + `app.eigna.ai` redirect back to `eigna://auth/callback?handoff_id=...`.
+    public func startAuthHandoff(
+        codeChallenge: String,
+        returnId: String = EignaAPIClient.mobileAuthReturnId
+    ) async throws -> HandoffStartResponse {
         let payload = try JSONSerialization.data(withJSONObject: [
             "app_id": "corpo_web",
-            "return_id": "main",
+            "return_id": returnId,
             "code_challenge": codeChallenge,
             "code_challenge_method": "S256",
         ])
@@ -240,6 +251,31 @@ public final class EignaAPIClient: Sendable {
             throw parseHTTPError(status: http.statusCode, data: data)
         }
         return try JSONDecoder().decode(HandoffStartResponse.self, from: data)
+    }
+
+    /// Parses `eigna://auth/callback?handoff_id=...` (or `eigna-bots://auth/callback?handoff_id=...`)
+    /// returned by `ASWebAuthenticationSession` or Safari `.onOpenURL`.
+    public static func parseAuthCallbackURL(_ url: URL) -> ParsedAuthCallback? {
+        let scheme = url.scheme?.lowercased() ?? ""
+        let host = url.host?.lowercased() ?? ""
+        let path = url.path.lowercased()
+        guard (scheme == "eigna" || scheme == "eigna-bots"),
+              host == "auth",
+              path == "/callback" || path == "/callback/",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        let items = components.queryItems ?? []
+        func val(_ name: String) -> String? {
+            items.first(where: { $0.name == name })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let error = val("error_description") ?? val("error"), !error.isEmpty {
+            return .error(error)
+        }
+        guard let handoffId = val("handoff_id"), !handoffId.isEmpty else {
+            return nil
+        }
+        return .handoff(handoffId: handoffId)
     }
 
     /// Exchanges completed browser handoff (`POST /auth/handoffs/exchange`).

@@ -38,7 +38,7 @@ data class EmailAuthVerifyRequest(
 @Serializable
 data class HandoffStartRequest(
     @SerialName("app_id") val appId: String = "corpo_web",
-    @SerialName("return_id") val returnId: String = "main",
+    @SerialName("return_id") val returnId: String = "mobile",
     @SerialName("code_challenge") val codeChallenge: String,
     @SerialName("code_challenge_method") val codeChallengeMethod: String = "S256",
     val provider: String? = null,

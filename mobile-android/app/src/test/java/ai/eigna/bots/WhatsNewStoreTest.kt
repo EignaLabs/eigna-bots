@@ -20,6 +20,7 @@ class WhatsNewStoreTest {
         assertTrue(WhatsNewStore.isFeatureRelease("1.0.0"))
         assertTrue(WhatsNewStore.isFeatureRelease("2.1.0"))
 
+        assertFalse(WhatsNewStore.isFeatureRelease("0.21.2"))
         assertFalse(WhatsNewStore.isFeatureRelease("0.21.1"))
         assertFalse(WhatsNewStore.isFeatureRelease("0.20.1"))
         assertFalse(WhatsNewStore.isFeatureRelease("0.19.1"))
@@ -69,6 +70,14 @@ class WhatsNewStoreTest {
         // Patch release NEVER shows modal even if hasSpotlight=true is forced
         assertFalse(
             WhatsNewStore.shouldShowFeatureModal(
+                currentVersion = "0.21.2",
+                lastSeenVersion = null,
+                isLoggedIn = true,
+                hasSpotlight = true,
+            ),
+        )
+        assertFalse(
+            WhatsNewStore.shouldShowFeatureModal(
                 currentVersion = "0.21.1",
                 lastSeenVersion = null,
                 isLoggedIn = true,
@@ -90,8 +99,9 @@ class WhatsNewStoreTest {
         val v021 = WhatsNewStore.activeSpotlightFor("0.21.0")
         assertNotNull(v021)
         assertEquals("0.21.0", v021!!.version)
-        assertEquals("0.21.1", WhatsNewStore.CURRENT_APP_VERSION)
+        assertEquals("0.21.2", WhatsNewStore.CURRENT_APP_VERSION)
         assertEquals("0.21.0", WhatsNewStore.FEATURE_SPOTLIGHTS.first().version)
+        assertNull(WhatsNewStore.activeSpotlightFor("0.21.2"))
         assertNull(WhatsNewStore.activeSpotlightFor("0.21.1"))
         assertNull(WhatsNewStore.activeSpotlightFor("0.20.1"))
         assertNull(WhatsNewStore.activeSpotlightFor("0.19.1"))
@@ -99,6 +109,6 @@ class WhatsNewStoreTest {
         assertNull(WhatsNewStore.activeSpotlightFor("0.17.1"))
 
         val versions = WhatsNewStore.RELEASE_CHANGELOG.map { it.version }
-        assertEquals(listOf("0.21.1", "0.21.0", "0.20.1", "0.20.0", "0.19.0", "0.18.1", "0.18.0", "0.17.1", "0.17.0", "0.16.1", "0.16.0"), versions)
+        assertEquals(listOf("0.21.2", "0.21.1", "0.21.0", "0.20.1", "0.20.0", "0.19.0", "0.18.1", "0.18.0", "0.17.1", "0.17.0", "0.16.1", "0.16.0"), versions)
     }
 }

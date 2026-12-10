@@ -9,7 +9,9 @@ import ai.eigna.bots.core.ChannelActionRequest
 import ai.eigna.bots.core.CloudVmChannelsResponse
 import ai.eigna.bots.core.EignaApiClient
 import ai.eigna.bots.core.EignaViewModel
+import ai.eigna.bots.core.HandoffStartRequest
 import ai.eigna.bots.core.StartChannelPairRequest
+import ai.eigna.bots.ui.components.OAuthProvider
 import ai.eigna.bots.ui.components.encodeQrMatrix
 import ai.eigna.bots.core.GetBotSyncResponse
 import ai.eigna.bots.core.PluginOAuthCallback
@@ -510,5 +512,41 @@ class EignaApiSerializationTest {
         assertEquals(null, codingHw.vramUsageRatio)
         assertEquals("Sub-Quant · 0.85-bit", codingHw.precisionBadge)
         assertEquals("48 GB capacity", codingHw.vramReadout)
+    }
+
+    @Test
+    fun mobileAuthHandoff_usesMobileReturnIdAndSupportsAllFourProviders() {
+        val request = HandoffStartRequest(
+            returnId = EignaApiClient.MOBILE_AUTH_RETURN_ID,
+            codeChallenge = "android-pkce-challenge",
+            provider = "microsoft",
+            redirectUri = EignaApiClient.ANDROID_AUTH_REDIRECT_URI,
+        )
+        val encoded = EignaApiClient.EignaJson.encodeToString(request)
+        assertTrue(encoded.contains("\"return_id\":\"mobile\""))
+        assertTrue(encoded.contains("\"app_id\":\"corpo_web\""))
+        assertTrue(encoded.contains("\"code_challenge_method\":\"S256\""))
+        assertTrue(encoded.contains("\"provider\":\"microsoft\""))
+
+        val defaultRequest = HandoffStartRequest(codeChallenge = "default-challenge")
+        assertEquals("mobile", defaultRequest.returnId)
+
+        val callback = EignaApiClient.parseAuthDeepLinkUrl("eigna://auth/callback?handoff_id=hnd_android_77")
+        assertTrue(callback is AuthDeepLinkCallback.Handoff)
+        assertEquals("hnd_android_77", (callback as AuthDeepLinkCallback.Handoff).handoffId)
+
+        assertEquals(
+            listOf("google", "apple", "microsoft", "github"),
+            OAuthProvider.entries.map { it.id },
+        )
+        assertEquals(
+            listOf(
+                "Continue with Google",
+                "Continue with Apple",
+                "Continue with Microsoft",
+                "Continue with GitHub",
+            ),
+            OAuthProvider.entries.map { it.buttonLabel },
+        )
     }
 }

@@ -81,6 +81,7 @@ const ICON_EIGNA_VOICE_6_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voic
 const ICON_EIGNA_VOICE_7_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voice-7.svg");
 const ICON_APPLE_STORE_SVG: &[u8] = include_bytes!("../assets/icons/apple-store.svg");
 const ICON_GOOGLE_PLAY_SVG: &[u8] = include_bytes!("../assets/icons/google-play.svg");
+const ICON_OAUTH_GITHUB_SVG: &[u8] = include_bytes!("../assets/icons/oauth-github.svg");
 const ICON_PLUGIN_GOOGLE_WORKSPACE_SVG: &[u8] =
     include_bytes!("../assets/icons/plugin-google-workspace.svg");
 const ICON_PLUGIN_GOOGLE_CALENDAR_SVG: &[u8] =
@@ -135,7 +136,7 @@ pub const EMBEDDED_MEDIA_ASSETS: [(&str, &[u8]); 6] = [
 ];
 
 /// Embedded vector SVG icons served to GPUI `svg().path(...)` without filesystem dependencies.
-pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 65] = [
+pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 66] = [
     ("icons/settings.svg", ICON_SETTINGS_SVG),
     ("icons/laptop.svg", ICON_LAPTOP_SVG),
     ("icons/refresh-cw.svg", ICON_REFRESH_CW_SVG),
@@ -191,6 +192,7 @@ pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 65] = [
     ("icons/eigna-voice-7.svg", ICON_EIGNA_VOICE_7_SVG),
     ("icons/apple-store.svg", ICON_APPLE_STORE_SVG),
     ("icons/google-play.svg", ICON_GOOGLE_PLAY_SVG),
+    ("icons/oauth-github.svg", ICON_OAUTH_GITHUB_SVG),
     (
         "icons/plugin-google-workspace.svg",
         ICON_PLUGIN_GOOGLE_WORKSPACE_SVG,
@@ -1364,6 +1366,7 @@ mod tests {
         let brand_vector_paths = [
             "icons/apple-store.svg",
             "icons/google-play.svg",
+            "icons/oauth-github.svg",
             "icons/plugin-google-workspace.svg",
             "icons/plugin-google-calendar.svg",
             "icons/plugin-google-sheets.svg",
