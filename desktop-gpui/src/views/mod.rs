@@ -1,5 +1,6 @@
 pub mod approvals;
 pub mod bot_panel;
+pub mod canvas;
 pub mod chat;
 pub mod computer;
 pub mod coworkers;

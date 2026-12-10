@@ -21,11 +21,11 @@ public struct WhatsNewModalView: View {
     }
 
     public var body: some View {
-        let isV020 = spotlight.version == "0.20.0"
-        let eyebrow = isV020 ? t("spotlight.eyebrow") : spotlight.eyebrow
-        let headline = isV020 ? t("spotlight.headline") : spotlight.headline
-        let summary = isV020 ? t("spotlight.summary") : spotlight.summary
-        let ctaLabel = isV020 ? t("spotlight.gotIt") : spotlight.primaryCtaLabel
+        let isV021 = spotlight.version == "0.21.0"
+        let eyebrow = isV021 ? t("spotlight.eyebrow") : spotlight.eyebrow
+        let headline = isV021 ? t("spotlight.headline") : spotlight.headline
+        let summary = isV021 ? t("spotlight.summary") : spotlight.summary
+        let ctaLabel = isV021 ? t("spotlight.gotIt") : spotlight.primaryCtaLabel
 
         ZStack {
             palette.bg.swiftUIColor.ignoresSafeArea()
@@ -57,7 +57,7 @@ public struct WhatsNewModalView: View {
                     VStack(spacing: 12) {
                         ForEach(Array(spotlight.highlights.enumerated()), id: \.element.id) { idx, item in
                             let itemTitle: String = {
-                                guard isV020 else { return item.title }
+                                guard isV021 else { return item.title }
                                 switch idx {
                                 case 0: return t("spotlight.h1Title")
                                 case 1: return t("spotlight.h2Title")
@@ -67,7 +67,7 @@ public struct WhatsNewModalView: View {
                                 }
                             }()
                             let itemDetail: String = {
-                                guard isV020 else { return item.detail }
+                                guard isV021 else { return item.detail }
                                 switch idx {
                                 case 0: return t("spotlight.h1Detail")
                                 case 1: return t("spotlight.h2Detail")

@@ -53,12 +53,13 @@ fun WhatsNewDialog(
     onOpenChangelog: () -> Unit,
 ) {
     val colors = LocalEignaColors.current
-    val isV020 = spotlight.version == "0.20.0"
-    val eyebrow = if (isV020) I18n.t(language, "spotlight.eyebrow") else spotlight.eyebrow
-    val headline = if (isV020) I18n.t(language, "spotlight.headline") else spotlight.headline
-    val summary = if (isV020) I18n.t(language, "spotlight.summary") else spotlight.summary
-    val ctaLabel = if (isV020) I18n.t(language, "spotlight.gotIt") else spotlight.primaryCtaLabel
+    val isV021 = spotlight.version == "0.21.0"
+    val eyebrow = if (isV021) I18n.t(language, "spotlight.eyebrow") else spotlight.eyebrow
+    val headline = if (isV021) I18n.t(language, "spotlight.headline") else spotlight.headline
+    val summary = if (isV021) I18n.t(language, "spotlight.summary") else spotlight.summary
+    val ctaLabel = if (isV021) I18n.t(language, "spotlight.gotIt") else spotlight.primaryCtaLabel
     val heroRes = when (spotlight.version) {
+        "0.21.0" -> R.drawable.whats_new_v0210_hero
         "0.20.0" -> R.drawable.whats_new_v0200_hero
         "0.19.0" -> R.drawable.whats_new_v0190_hero
         else -> R.drawable.whats_new_v0180_hero
@@ -130,7 +131,7 @@ fun WhatsNewDialog(
 
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         spotlight.highlights.forEachIndexed { idx, item ->
-                            val itemTitle = if (isV020) {
+                            val itemTitle = if (isV021) {
                                 when (idx) {
                                     0 -> I18n.t(language, "spotlight.h1Title")
                                     1 -> I18n.t(language, "spotlight.h2Title")
@@ -141,7 +142,7 @@ fun WhatsNewDialog(
                             } else {
                                 item.title
                             }
-                            val itemDetail = if (isV020) {
+                            val itemDetail = if (isV021) {
                                 when (idx) {
                                     0 -> I18n.t(language, "spotlight.h1Detail")
                                     1 -> I18n.t(language, "spotlight.h2Detail")

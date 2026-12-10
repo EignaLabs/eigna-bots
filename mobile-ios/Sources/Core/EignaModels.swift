@@ -1443,3 +1443,548 @@ public enum AnyCodableValue: Codable, Equatable, Sendable {
         }
     }
 }
+
+// MARK: - Inline Candle Bars & Interactive Change-Request Canvas (v0.21.0)
+
+public struct CandleBar: Codable, Equatable, Sendable {
+    public let label: String
+    public let open: Double
+    public let high: Double
+    public let low: Double
+    public let close: Double
+    public let volume: Double?
+
+    public var isBullish: Bool { close >= open }
+
+    public init(
+        label: String,
+        open: Double,
+        high: Double,
+        low: Double,
+        close: Double,
+        volume: Double? = nil
+    ) {
+        self.label = label
+        self.open = open
+        self.high = max(high, max(open, close))
+        self.low = min(low, min(open, close))
+        self.close = close
+        self.volume = volume
+    }
+}
+
+public struct CandleChartSpec: Codable, Equatable, Sendable {
+    public static let defaultSpreadGuardMinPct: Double = 1.0
+    public static let defaultSpreadGuardMaxPct: Double = 5.0
+
+    public let symbol: String
+    public let timeframe: String
+    public let candles: [CandleBar]
+    public let bid: Double?
+    public let ask: Double?
+    public let midRef: Double?
+    public let spreadPct: Double?
+    public let skewBps: Double?
+    public let forecastP10: Double?
+    public let forecastP50: Double?
+    public let forecastP90: Double?
+    public let spreadGuardMinPct: Double?
+    public let spreadGuardMaxPct: Double?
+    public let title: String?
+
+    public var displayTitle: String {
+        if let t = title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            return t
+        }
+        return "\(symbol) · \(timeframe)"
+    }
+
+    public var firstOpen: Double { candles.first?.open ?? 0 }
+    public var lastClose: Double { candles.last?.close ?? 0 }
+
+    public var changePct: Double? {
+        guard abs(firstOpen) > 1e-12 else { return nil }
+        let pct = ((lastClose - firstOpen) / firstOpen) * 100.0
+        return pct.isFinite ? pct : nil
+    }
+
+    public var effectiveMid: Double {
+        if let m = midRef, m.isFinite, m > 0 { return m }
+        if let b = bid, let a = ask, b.isFinite, a.isFinite, b > 0, a > 0 {
+            return (b + a) * 0.5
+        }
+        return lastClose
+    }
+
+    public var effectiveSpreadPct: Double? {
+        if let sp = spreadPct, sp.isFinite, sp >= 0 { return sp }
+        if let b = bid, let a = ask, b.isFinite, a.isFinite, b > 0, a >= b {
+            let mid = effectiveMid
+            if mid > 1e-12 { return ((a - b) / mid) * 100.0 }
+        }
+        return nil
+    }
+
+    public var guardMinPct: Double {
+        if let v = spreadGuardMinPct, v.isFinite, v >= 0 { return v }
+        return Self.defaultSpreadGuardMinPct
+    }
+
+    public var guardMaxPct: Double {
+        let minVal = guardMinPct
+        if let v = spreadGuardMaxPct, v.isFinite, v >= minVal { return v }
+        return max(Self.defaultSpreadGuardMaxPct, minVal)
+    }
+
+    public var isWithinSpreadGuard: Bool? {
+        guard let sp = effectiveSpreadPct else { return nil }
+        return sp >= guardMinPct && sp <= guardMaxPct
+    }
+
+    public var hasForecast: Bool {
+        forecastP10 != nil || forecastP50 != nil || forecastP90 != nil
+    }
+
+    public var hasBidAsk: Bool {
+        bid != nil || ask != nil
+    }
+
+    public func priceBounds(showBidAsk: Bool, showForecast: Bool) -> (min: Double, max: Double) {
+        var lo = Double.infinity
+        var hi = -Double.infinity
+        for bar in candles {
+            lo = min(lo, bar.low)
+            hi = max(hi, bar.high)
+        }
+        if showBidAsk {
+            for val in [bid, ask, midRef].compactMap({ $0 }) {
+                lo = min(lo, val)
+                hi = max(hi, val)
+            }
+        }
+        if showForecast {
+            for val in [forecastP10, forecastP50, forecastP90].compactMap({ $0 }) {
+                lo = min(lo, val)
+                hi = max(hi, val)
+            }
+        }
+        guard lo.isFinite, hi.isFinite else { return (0, 1) }
+        let span = abs(hi - lo)
+        let pad = span < 1e-9 ? max(abs(hi) * 0.02, 0.5) : span * 0.08
+        return (lo - pad, hi + pad)
+    }
+}
+
+public enum CanvasArtifact: Equatable, Sendable, Identifiable {
+    case candles(CandleChartSpec)
+    case document(title: String, language: String?, body: String)
+
+    public var id: String {
+        switch self {
+        case .candles(let spec):
+            return "candles:\(spec.symbol):\(spec.timeframe):\(spec.candles.count):\(spec.lastClose)"
+        case .document(let title, let lang, let body):
+            return "doc:\(title):\(lang ?? ""):\(body.count)"
+        }
+    }
+
+    public var title: String {
+        switch self {
+        case .candles(let spec): return spec.displayTitle
+        case .document(let title, _, _): return title
+        }
+    }
+
+    public var isCandles: Bool {
+        if case .candles = self { return true }
+        return false
+    }
+}
+
+public struct ExtractedChatArtifacts: Equatable, Sendable {
+    public let displayText: String
+    public let candles: [CandleChartSpec]
+    public let documents: [CanvasArtifact]
+
+    public var primaryArtifact: CanvasArtifact? {
+        if let last = candles.last { return .candles(last) }
+        return documents.first
+    }
+}
+
+public enum CanvasArtifactParser {
+    public static func formatPrice(_ value: Double) -> String {
+        guard value.isFinite else { return "0.00" }
+        let a = abs(value)
+        if a >= 1000.0 { return String(format: "%.1f", value) }
+        if a >= 1.0 || a == 0.0 { return String(format: "%.2f", value) }
+        if a >= 0.01 { return String(format: "%.4f", value) }
+        return String(format: "%.6f", value)
+    }
+
+    private static func finiteDouble(_ value: Any?) -> Double? {
+        if let num = value as? NSNumber {
+            // Avoid treating JSON booleans as 0/1
+            if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+            let d = num.doubleValue
+            return d.isFinite ? d : nil
+        }
+        if let str = value as? String,
+           let d = Double(str.trimmingCharacters(in: .whitespacesAndNewlines)),
+           d.isFinite {
+            return d
+        }
+        return nil
+    }
+
+    private static func optDouble(_ dict: [String: Any], _ keys: [String]) -> Double? {
+        for key in keys {
+            if let v = finiteDouble(dict[key]) { return v }
+        }
+        return nil
+    }
+
+    private static func optString(_ dict: [String: Any], _ keys: [String]) -> String? {
+        for key in keys {
+            if let s = dict[key] as? String {
+                let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            } else if let num = dict[key] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+                return num.stringValue
+            }
+        }
+        return nil
+    }
+
+    private static func parseCandle(_ raw: Any, index: Int) -> CandleBar? {
+        if let dict = raw as? [String: Any] {
+            guard let o = optDouble(dict, ["o", "open"]),
+                  let h = optDouble(dict, ["h", "high"]),
+                  let l = optDouble(dict, ["l", "low"]),
+                  let c = optDouble(dict, ["c", "close"]) else {
+                return nil
+            }
+            let vol = optDouble(dict, ["v", "vol", "volume"]).flatMap { $0 >= 0 ? $0 : nil }
+            let label = optString(dict, ["t", "time", "timestamp", "label", "date"]) ?? "#\(index + 1)"
+            return CandleBar(label: label, open: o, high: h, low: l, close: c, volume: vol)
+        }
+        if let arr = raw as? [Any], arr.count >= 5 {
+            let label: String
+            if let s = arr[0] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                label = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if let num = arr[0] as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() {
+                label = num.stringValue
+            } else {
+                label = "#\(index + 1)"
+            }
+            guard let o = finiteDouble(arr[1]),
+                  let h = finiteDouble(arr[2]),
+                  let l = finiteDouble(arr[3]),
+                  let c = finiteDouble(arr[4]) else {
+                return nil
+            }
+            let vol = arr.count > 5 ? finiteDouble(arr[5]).flatMap { $0 >= 0 ? $0 : nil } : nil
+            return CandleBar(label: label, open: o, high: h, low: l, close: c, volume: vol)
+        }
+        return nil
+    }
+
+    public static func parseCandleChartJSON(_ raw: String) -> CandleChartSpec? {
+        guard let data = raw.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let arr = (obj["candles"] ?? obj["ohlcv"] ?? obj["bars"]) as? [Any],
+              arr.count >= 2 else {
+            return nil
+        }
+        var bars: [CandleBar] = []
+        bars.reserveCapacity(arr.count)
+        for (idx, item) in arr.enumerated() {
+            guard let bar = parseCandle(item, index: idx) else { return nil }
+            bars.append(bar)
+        }
+        guard bars.count >= 2 else { return nil }
+
+        let symbol = optString(obj, ["symbol", "ticker", "pair", "market", "asset"]) ?? "MARKET"
+        let timeframe = optString(obj, ["timeframe", "tf", "interval"]) ?? "15m"
+        let nestedForecast = obj["forecast"] as? [String: Any]
+        let p10 = optDouble(obj, ["forecast_p10", "forecastP10", "p10"])
+            ?? nestedForecast.flatMap { optDouble($0, ["p10", "low"]) }
+        let p50 = optDouble(obj, ["forecast_p50", "forecastP50", "p50"])
+            ?? nestedForecast.flatMap { optDouble($0, ["p50", "mid", "median"]) }
+        let p90 = optDouble(obj, ["forecast_p90", "forecastP90", "p90"])
+            ?? nestedForecast.flatMap { optDouble($0, ["p90", "high"]) }
+        let guardMin = optDouble(obj, ["spread_guard_min_pct", "spreadGuardMinPct"]).flatMap { $0 >= 0 ? $0 : nil }
+            ?? CandleChartSpec.defaultSpreadGuardMinPct
+        let guardMax = optDouble(obj, ["spread_guard_max_pct", "spreadGuardMaxPct"]).flatMap { $0 >= 0 ? $0 : nil }
+            ?? CandleChartSpec.defaultSpreadGuardMaxPct
+
+        return CandleChartSpec(
+            symbol: symbol,
+            timeframe: timeframe,
+            candles: bars,
+            bid: optDouble(obj, ["bid"]),
+            ask: optDouble(obj, ["ask"]),
+            midRef: optDouble(obj, ["mid_ref", "midRef", "mid"]),
+            spreadPct: optDouble(obj, ["spread_pct", "spreadPct", "spread"]),
+            skewBps: optDouble(obj, ["skew_bps", "skewBps", "skew"]),
+            forecastP10: p10,
+            forecastP50: p50,
+            forecastP90: p90,
+            spreadGuardMinPct: guardMin,
+            spreadGuardMaxPct: guardMax,
+            title: optString(obj, ["title", "name"])
+        )
+    }
+
+    private static func parseFenceHeader(_ rawInfo: String) -> (String, String?) {
+        let trimmed = rawInfo.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("", nil) }
+        if let colonIdx = trimmed.firstIndex(of: ":") {
+            let lang = trimmed[..<colonIdx].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let title = trimmed[trimmed.index(after: colonIdx)...]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            return (lang, title.isEmpty ? nil : title)
+        }
+        let parts = trimmed.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
+        let lang = parts.first.map { String($0).lowercased() } ?? ""
+        let rest = parts.count > 1 ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        if rest.hasPrefix("title=") {
+            let clean = String(rest.dropFirst(6)).trimmingCharacters(in: CharacterSet(charactersIn: "\" "))
+            return (lang, clean.isEmpty ? nil : clean)
+        }
+        let clean = rest.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+        return (lang, clean.isEmpty ? nil : clean)
+    }
+
+    private static func inferDocumentTitle(lang: String, customTitle: String?, body: String) -> String {
+        if let t = customTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+            return t
+        }
+        if lang == "json",
+           let data = body.data(using: .utf8),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+            if let t = optString(obj, ["title", "name", "strategy", "symbol"]) {
+                return "\(t) (JSON)"
+            }
+            if obj["spread_pct"] != nil || obj["bid"] != nil || obj["skew_bps"] != nil {
+                return "Quoting Policy (JSON)"
+            }
+            return "JSON Config"
+        }
+        for line in body.components(separatedBy: .newlines).prefix(3) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("# ") {
+                let h = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespaces)
+                if !h.isEmpty { return h }
+            }
+        }
+        switch lang {
+        case "canvas", "md", "markdown": return "Canvas Draft"
+        case "rs", "rust": return "Rust Snippet"
+        case "swift": return "Swift Snippet"
+        case "ts", "tsx", "typescript": return "TypeScript Snippet"
+        case "py", "python": return "Python Script"
+        case "sql": return "SQL Query"
+        case "yaml", "yml": return "YAML Config"
+        case "": return "Canvas Block"
+        default: return "\(lang.uppercased()) Block"
+        }
+    }
+
+    private static func extractRawCandleJSONObjects(_ text: String, candles: inout [CandleChartSpec]) -> String {
+        guard text.contains("{"),
+              text.contains("\"candles\"") || text.contains("\"ohlcv\"") || text.contains("\"bars\"") else {
+            return text
+        }
+        let chars = Array(text)
+        var out = ""
+        var cursor = 0
+        var i = 0
+        while i < chars.count {
+            if chars[i] == "{" {
+                var depth = 0
+                var inStr = false
+                var escaped = false
+                var endIdx: Int?
+                var j = i
+                while j < chars.count {
+                    let ch = chars[j]
+                    if inStr {
+                        if escaped {
+                            escaped = false
+                        } else if ch == "\\" {
+                            escaped = true
+                        } else if ch == "\"" {
+                            inStr = false
+                        }
+                    } else {
+                        if ch == "\"" {
+                            inStr = true
+                        } else if ch == "{" {
+                            depth += 1
+                        } else if ch == "}" {
+                            depth = max(0, depth - 1)
+                            if depth == 0 {
+                                endIdx = j + 1
+                                break
+                            }
+                        }
+                    }
+                    j += 1
+                }
+                if let end = endIdx {
+                    let candidate = String(chars[i..<end])
+                    if let spec = parseCandleChartJSON(candidate) {
+                        out += String(chars[cursor..<i])
+                        candles.append(spec)
+                        cursor = end
+                        i = end
+                        continue
+                    }
+                }
+            }
+            i += 1
+        }
+        out += String(chars[cursor..<chars.count])
+        return out
+    }
+
+    public static func extract(from content: String) -> ExtractedChatArtifacts {
+        var candles: [CandleChartSpec] = []
+        var documents: [CanvasArtifact] = []
+        var proseSegments: [String] = []
+        var currentProse = ""
+
+        var inFence = false
+        var fenceLang = ""
+        var fenceTitle: String?
+        var fenceOpenLine = ""
+        var fenceBody = ""
+
+        for line in content.components(separatedBy: .newlines) {
+            let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+            if !inFence {
+                if trimmed.hasPrefix("```") {
+                    if !currentProse.isEmpty {
+                        proseSegments.append(extractRawCandleJSONObjects(currentProse, candles: &candles))
+                        currentProse = ""
+                    }
+                    let info = String(trimmed.dropFirst(3))
+                    let (lang, title) = parseFenceHeader(info)
+                    fenceLang = lang
+                    fenceTitle = title
+                    fenceOpenLine = line
+                    fenceBody = ""
+                    inFence = true
+                    continue
+                }
+                if !currentProse.isEmpty { currentProse += "\n" }
+                currentProse += line
+            } else if trimmed.hasPrefix("```") {
+                let bodyTrimmed = fenceBody.trimmingCharacters(in: .whitespacesAndNewlines)
+                let isCandleFence = ["candles", "ohlcv", "candlestick", "json", ""].contains(fenceLang)
+                if isCandleFence, let spec = parseCandleChartJSON(bodyTrimmed) {
+                    candles.append(spec)
+                } else {
+                    let nonEmptyCount = bodyTrimmed
+                        .components(separatedBy: .newlines)
+                        .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                        .count
+                    let isExplicitCanvas = fenceLang == "canvas"
+                    if !bodyTrimmed.isEmpty && (isExplicitCanvas || nonEmptyCount >= 3) {
+                        let title = inferDocumentTitle(lang: fenceLang, customTitle: fenceTitle, body: bodyTrimmed)
+                        let lang = (!fenceLang.isEmpty && fenceLang != "canvas") ? fenceLang : nil
+                        documents.append(.document(title: title, language: lang, body: bodyTrimmed))
+                    }
+                    if isExplicitCanvas {
+                        if !bodyTrimmed.isEmpty { proseSegments.append(bodyTrimmed) }
+                    } else {
+                        var block = fenceOpenLine + "\n" + fenceBody
+                        if !fenceBody.hasSuffix("\n") && !fenceBody.isEmpty { block += "\n" }
+                        block += "```"
+                        proseSegments.append(block)
+                    }
+                }
+                inFence = false
+                fenceLang = ""
+                fenceTitle = nil
+                fenceOpenLine = ""
+                fenceBody = ""
+            } else {
+                if !fenceBody.isEmpty { fenceBody += "\n" }
+                fenceBody += line
+            }
+        }
+
+        if inFence {
+            proseSegments.append(fenceOpenLine + (fenceBody.isEmpty ? "" : "\n" + fenceBody))
+        } else if !currentProse.isEmpty {
+            proseSegments.append(extractRawCandleJSONObjects(currentProse, candles: &candles))
+        }
+
+        let joined = proseSegments
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n\n")
+
+        return ExtractedChatArtifacts(displayText: joined, candles: candles, documents: documents)
+    }
+
+    public static func buildChangePrompt(
+        artifact: CanvasArtifact,
+        selectedCandle: Int?,
+        selectedLine: Int?,
+        showBidAsk: Bool,
+        showSpreadGuard: Bool,
+        showForecast: Bool,
+        instruction: String
+    ) -> String {
+        let clean = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch artifact {
+        case .candles(let spec):
+            var lines: [String] = []
+            lines.append("[Canvas change request for \(spec.symbol) (\(spec.timeframe))]")
+            var parts = ["Last close \(formatPrice(spec.lastClose))"]
+            if let b = spec.bid { parts.append("Bid \(formatPrice(b))") }
+            if let a = spec.ask { parts.append("Ask \(formatPrice(a))") }
+            if let sp = spec.effectiveSpreadPct { parts.append(String(format: "Spread %.2f%%", sp)) }
+            if let sk = spec.skewBps { parts.append(String(format: "Skew %+.1f bps", sk)) }
+            lines.append("Current state: \(parts.joined(separator: " · "))")
+            if let idx = selectedCandle, spec.candles.indices.contains(idx) {
+                let bar = spec.candles[idx]
+                lines.append(
+                    "Focused candle #\(idx + 1) (\(bar.label)): O \(formatPrice(bar.open)) · H \(formatPrice(bar.high)) · L \(formatPrice(bar.low)) · C \(formatPrice(bar.close))"
+                )
+            }
+            var overlays: [String] = []
+            if showBidAsk { overlays.append("Bid/Ask") }
+            if showSpreadGuard {
+                overlays.append(String(format: "Spread Guard (%.1f%%–%.1f%%)", spec.guardMinPct, spec.guardMaxPct))
+            }
+            if showForecast { overlays.append("Forecast (p10–p90)") }
+            if !overlays.isEmpty {
+                lines.append("Active overlays: \(overlays.joined(separator: ", "))")
+            }
+            lines.append("Requested change: \(clean)")
+            lines.append("Apply this change and return an updated ```candles JSON block (keeping symbol, timeframe, candles, and updated bid, ask, spread_pct, skew_bps, and forecast fields) so the Canvas updates automatically.")
+            return lines.joined(separator: "\n")
+
+        case .document(let title, let lang, let body):
+            var lines: [String] = []
+            let langTag = lang.map { " (\($0))" } ?? ""
+            lines.append("[Canvas change request for \(title)\(langTag)]")
+            if let idx = selectedLine {
+                let bodyLines = body.components(separatedBy: .newlines)
+                if bodyLines.indices.contains(idx) {
+                    lines.append("Focused line \(idx + 1): \(bodyLines[idx].trimmingCharacters(in: .whitespaces))")
+                }
+            }
+            let snippet = String(body.prefix(2400))
+            lines.append("Current content:\n```\n\(snippet)\n```")
+            lines.append("Requested change: \(clean)")
+            lines.append("Apply this change and return the complete updated content inside a fenced ```canvas block so the Canvas refreshes automatically.")
+            return lines.joined(separator: "\n")
+        }
+    }
+}

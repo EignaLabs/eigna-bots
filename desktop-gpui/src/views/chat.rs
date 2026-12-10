@@ -4201,11 +4201,15 @@ pub fn render_chat(
                 let mut clean_msg_for_quote = msg.clone();
                 clean_msg_for_quote.content = cleaned_body.clone();
                 let bot_reply_quote = build_reply_quote(&clean_msg_for_quote, reply_bot_name);
-                let bot_shows_text = !safe_text.trim().is_empty()
+                let extracted_artifacts =
+                    crate::canvas_artifacts::extract_chat_artifacts(&safe_text);
+                let rendered_text = extracted_artifacts.display_text.clone();
+                let bot_shows_text = !rendered_text.trim().is_empty()
                     && (msg.generated_media.is_none()
-                        || (!safe_text.contains("/Users/")
-                            && !safe_text.contains(".config/eigna")));
-                let bot_has_copyable_text = bot_shows_text && !safe_text.trim().is_empty();
+                        || (!rendered_text.contains("/Users/")
+                            && !rendered_text.contains(".config/eigna")));
+                let bot_has_copyable_text = !cleaned_body.trim().is_empty()
+                    && (bot_shows_text || !extracted_artifacts.is_empty());
                 let prev_prompt = messages[..idx]
                     .iter()
                     .rev()
@@ -4251,7 +4255,7 @@ pub fn render_chat(
                     });
 
                 let warming_fallback_note = state.warming_fallback_notes.get(&msg.id).cloned();
-                let bot_display_chars = message_display_text(&safe_text, true).chars().count();
+                let bot_display_chars = message_display_text(&rendered_text, true).chars().count();
                 let bot_sel_chars =
                     shell
                         .chat_selection
@@ -4442,7 +4446,7 @@ pub fn render_chat(
                         )
                     })
                     .when(bot_shows_text, |el| {
-                        let blocks = parse_markdown_blocks(&safe_text);
+                        let blocks = parse_markdown_blocks(&rendered_text);
                         let is_single_text =
                             blocks.len() == 1 && matches!(&blocks[0], MarkdownBlock::Text(_));
                         if is_single_text {
@@ -4456,7 +4460,7 @@ pub fn render_chat(
                                     .text_color(theme.ink)
                                     .child(SelectableMessageText::new(
                                         idx,
-                                        &safe_text,
+                                        &rendered_text,
                                         true,
                                         false,
                                         bot_sel_chars,
@@ -4540,6 +4544,35 @@ pub fn render_chat(
                                     .children(block_elements),
                             )
                         }
+                    })
+                    .when(!extracted_artifacts.candles.is_empty(), |el| {
+                        let candle_cards: Vec<AnyElement> = extracted_artifacts
+                            .candles
+                            .iter()
+                            .enumerate()
+                            .map(|(chart_idx, spec)| {
+                                crate::views::canvas::render_inline_candle_card(
+                                    &msg.id, chart_idx, spec, shell, theme, cx,
+                                )
+                            })
+                            .collect();
+                        el.child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .children(candle_cards),
+                        )
+                    })
+                    .when(!extracted_artifacts.documents.is_empty(), |el| {
+                        el.child(crate::views::canvas::render_inline_document_canvas_strip(
+                            &msg.id,
+                            &extracted_artifacts.documents,
+                            shell,
+                            theme,
+                            cx,
+                        ))
                     })
                     .when_some(msg.generated_media.as_ref(), |el, asset| {
                         el.child(render_generated_media_card(

@@ -79,29 +79,43 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import ai.eigna.bots.core.AppLanguage
 import ai.eigna.bots.core.AssistantTurnSanitizer
 import ai.eigna.bots.core.BotProfile
 import ai.eigna.bots.core.BotTopology
+import ai.eigna.bots.core.CandleChartSpec
+import ai.eigna.bots.core.CanvasArtifact
+import ai.eigna.bots.core.CanvasArtifactParser
 import ai.eigna.bots.core.ChatMessageItem
 import ai.eigna.bots.core.CloudRoutine
 import ai.eigna.bots.core.EignaUiState
 import ai.eigna.bots.core.EignaViewModel
 import ai.eigna.bots.core.I18n
+import java.util.Locale
+import kotlin.math.max
+import kotlin.math.min
 import ai.eigna.bots.ui.components.BotAvatarBadge
 import ai.eigna.bots.ui.components.MarkdownView
 import ai.eigna.bots.ui.components.StatusPill
@@ -127,6 +141,20 @@ fun ChatDetailScreen(
     val pendingImages = remember { mutableStateListOf<String>() }
     var showInspector by remember { mutableStateOf(false) }
     var showFullscreenVm by remember { mutableStateOf(false) }
+    var activeCanvasArtifact by remember { mutableStateOf<CanvasArtifact?>(null) }
+    var canvasRevision by remember { mutableIntStateOf(1) }
+
+    val latestMessage = messages.lastOrNull()
+    LaunchedEffect(latestMessage?.id, latestMessage?.content, latestMessage?.isStreaming) {
+        if (activeCanvasArtifact != null && latestMessage != null && latestMessage.role == "assistant" && !latestMessage.isStreaming) {
+            val cleaned = AssistantTurnSanitizer.sanitize(latestMessage.content, latestMessage.reasoningContent).content
+            val nextArt = CanvasArtifactParser.extract(cleaned).primaryArtifact
+            if (nextArt != null) {
+                activeCanvasArtifact = nextArt
+                canvasRevision += 1
+            }
+        }
+    }
 
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 4),
@@ -226,7 +254,12 @@ fun ChatDetailScreen(
             items(messages, key = { it.id }) { msg ->
                 MessageBubble(
                     message = msg,
+                    language = state.language,
                     onPlayVoice = { viewModel.previewVoice(bot.voiceId) },
+                    onOpenCanvas = { artifact ->
+                        canvasRevision = 1
+                        activeCanvasArtifact = artifact
+                    },
                 )
             }
         }
@@ -373,12 +406,34 @@ fun ChatDetailScreen(
             onDismiss = { showFullscreenVm = false },
         )
     }
+
+    val canvasArtifact = activeCanvasArtifact
+    if (canvasArtifact != null) {
+        val canvasSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { activeCanvasArtifact = null },
+            sheetState = canvasSheetState,
+            containerColor = colors.surface1,
+        ) {
+            InteractiveCanvasSheet(
+                artifact = canvasArtifact,
+                revision = canvasRevision,
+                language = state.language,
+                onClose = { activeCanvasArtifact = null },
+                onRequestChange = { prompt ->
+                    viewModel.sendMessage(bot.id, prompt, emptyList())
+                },
+            )
+        }
+    }
 }
 
 @Composable
 private fun MessageBubble(
     message: ChatMessageItem,
+    language: AppLanguage,
     onPlayVoice: () -> Unit,
+    onOpenCanvas: (CanvasArtifact) -> Unit,
 ) {
     val colors = LocalEignaColors.current
     val isUser = message.role == "user"
@@ -472,15 +527,63 @@ private fun MessageBubble(
                 )
             } else {
                 val cleanedContent = sanitized?.content.orEmpty()
-                val displayText = if (message.isStreaming && cleanedContent.isBlank()) {
+                val extracted = remember(cleanedContent) {
+                    CanvasArtifactParser.extract(cleanedContent)
+                }
+                val displayText = if (message.isStreaming && extracted.displayText.isBlank() && extracted.candles.isEmpty()) {
                     "Thinking..."
-                } else if (message.isStreaming) {
-                    "$cleanedContent ▍"
+                } else if (message.isStreaming && extracted.displayText.isNotBlank()) {
+                    "${extracted.displayText} ▍"
                 } else {
-                    cleanedContent
+                    extracted.displayText
                 }
                 if (displayText.isNotBlank()) {
                     MarkdownView(markdown = displayText, textColor = colors.ink)
+                }
+                if (extracted.candles.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        extracted.candles.forEach { spec ->
+                            CandlestickChartCard(
+                                spec = spec,
+                                language = language,
+                                onOpenCanvas = { onOpenCanvas(CanvasArtifact.Candles(spec)) },
+                            )
+                        }
+                    }
+                }
+                if (extracted.documents.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        extracted.documents.forEach { doc ->
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(colors.surface2)
+                                    .border(1.dp, colors.hairlineStrong, RoundedCornerShape(10.dp))
+                                    .clickable { onOpenCanvas(doc) }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = doc.docTitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = I18n.t(language, "canvas.openInCanvas"),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.infoInk,
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1639,3 +1742,595 @@ private fun decodeBase64Bitmap(rawB64: String): ImageBitmap? = runCatching {
     val bytes = Base64.decode(rawB64.trim(), Base64.DEFAULT)
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
 }.getOrNull()
+
+// ============================================================================
+// Inline Candlestick Chart & Interactive Change-Request Canvas (v0.21.0)
+// ============================================================================
+
+@Composable
+fun CandlestickChartCard(
+    spec: CandleChartSpec,
+    language: AppLanguage,
+    plotHeight: Dp = 148.dp,
+    interactive: Boolean = false,
+    selectedIndex: Int? = null,
+    showBidAsk: Boolean = true,
+    showSpreadGuard: Boolean = true,
+    showForecast: Boolean = true,
+    onSelectCandle: ((Int) -> Unit)? = null,
+    onOpenCanvas: (() -> Unit)? = null,
+) {
+    val colors = LocalEignaColors.current
+    val isDark = colors.canvas.luminance() < 0.5f
+    val bullColor = if (isDark) Color(0xFF22C55E) else Color(0xFF16A34A)
+    val bearColor = if (isDark) Color(0xFFEF4444) else Color(0xFFDC2626)
+    val wellBg = if (isDark) Color(0xFF0B0E13) else colors.canvas
+    val gridColor = if (isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.08f)
+
+    val (minPrice, maxPrice) = remember(spec, showBidAsk, showForecast) {
+        spec.priceBounds(showBidAsk = showBidAsk, showForecast = showForecast)
+    }
+    val midPrice = (minPrice + maxPrice) * 0.5
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(colors.surface2)
+            .border(1.dp, colors.hairlineStrong, RoundedCornerShape(14.dp))
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        if (onOpenCanvas != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(
+                        text = spec.symbol,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.ink,
+                        maxLines = 1,
+                    )
+                    Text(
+                        text = spec.timeframe,
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = colors.muted,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(colors.surface1)
+                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                    )
+                    Text(
+                        text = CanvasArtifactParser.formatPrice(spec.lastClose),
+                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                        color = colors.ink,
+                    )
+                    spec.changePct?.let { pct ->
+                        val c = if (pct >= 0.0) bullColor else bearColor
+                        Text(
+                            text = String.format(Locale.US, "%+.2f%%", pct),
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                            color = c,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(c.copy(alpha = 0.14f))
+                                .padding(horizontal = 5.dp, vertical = 2.dp),
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(colors.surface1)
+                        .border(1.dp, colors.hairlineStrong, RoundedCornerShape(8.dp))
+                        .clickable(onClick = onOpenCanvas)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Fullscreen,
+                        contentDescription = null,
+                        tint = colors.ink,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = I18n.t(language, "canvas.openInCanvas"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.ink,
+                    )
+                }
+            }
+        }
+
+        if (spec.effectiveSpreadPct != null || spec.bid != null || spec.ask != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                spec.effectiveSpreadPct?.let { sp ->
+                    val inGuard = spec.isWithinSpreadGuard ?: true
+                    val chipColor = if (inGuard) bullColor else colors.warnInk
+                    Text(
+                        text = String.format(Locale.US, "Spread %.2f%%", sp),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = chipColor,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(chipColor.copy(alpha = 0.14f))
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+                spec.bid?.let { b ->
+                    Text(
+                        text = "Bid ${CanvasArtifactParser.formatPrice(b)}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = colors.muted,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(colors.surface1)
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+                spec.ask?.let { a ->
+                    Text(
+                        text = "Ask ${CanvasArtifactParser.formatPrice(a)}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        color = colors.muted,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(colors.surface1)
+                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(wellBg)
+                .border(1.dp, colors.hairline, RoundedCornerShape(10.dp))
+                .padding(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            var plotSize by remember { mutableStateOf(IntSize.Zero) }
+            val hasForecast = showForecast && spec.hasForecast
+
+            Canvas(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(plotHeight)
+                    .onSizeChanged { plotSize = it }
+                    .then(
+                        if (interactive && onSelectCandle != null) {
+                            Modifier.pointerInput(spec.candles.size, hasForecast, plotSize) {
+                                detectTapGestures { offset ->
+                                    if (spec.candles.isEmpty() || plotSize.width <= 0) return@detectTapGestures
+                                    val forecastPx = if (hasForecast) 32.dp.toPx() else 0f
+                                    val plotW = max(plotSize.width.toFloat() - forecastPx, 24f)
+                                    val clampedX = offset.x.coerceIn(0f, plotW - 1f)
+                                    val idx = ((clampedX / plotW) * spec.candles.size).toInt()
+                                        .coerceIn(0, spec.candles.lastIndex)
+                                    onSelectCandle(idx)
+                                }
+                            }
+                        } else {
+                            Modifier
+                        },
+                    ),
+            ) {
+                val padY = 8.dp.toPx()
+                val usableH = max(size.height - padY * 2f, 16f)
+                val forecastW = if (hasForecast) 32.dp.toPx() else 0f
+                val plotW = max(size.width - forecastW, 24f)
+                val span = max(maxPrice - minPrice, 1e-9)
+
+                fun yFor(price: Double): Float {
+                    val frac = ((maxPrice - price) / span).coerceIn(0.0, 1.0).toFloat()
+                    return padY + frac * usableH
+                }
+
+                // Gridlines
+                listOf(padY, size.height * 0.5f, size.height - padY).forEach { gy ->
+                    drawLine(gridColor, Offset(0f, gy), Offset(size.width, gy), strokeWidth = 1.dp.toPx())
+                }
+
+                // Spread guard corridor
+                if (showSpreadGuard) {
+                    val mid = spec.effectiveMid
+                    if (mid > 1e-9) {
+                        val half = mid * (spec.guardMaxPct / 200.0)
+                        val yTop = yFor(mid + half)
+                        val yBot = yFor(mid - half)
+                        drawRect(
+                            color = Color.Gray.copy(alpha = 0.14f),
+                            topLeft = Offset(0f, yTop),
+                            size = Size(plotW, max(yBot - yTop, 3f)),
+                        )
+                    }
+                }
+
+                // Bid / Ask dashed lines
+                if (showBidAsk) {
+                    val dash = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
+                    spec.ask?.let { a ->
+                        val ay = yFor(a)
+                        drawLine(bearColor.copy(alpha = 0.65f), Offset(0f, ay), Offset(plotW, ay), strokeWidth = 1.dp.toPx(), pathEffect = dash)
+                    }
+                    spec.bid?.let { b ->
+                        val by = yFor(b)
+                        drawLine(bullColor.copy(alpha = 0.65f), Offset(0f, by), Offset(plotW, by), strokeWidth = 1.dp.toPx(), pathEffect = dash)
+                    }
+                }
+
+                // Candles
+                val count = max(spec.candles.size, 1)
+                val step = plotW / count.toFloat()
+                val bodyW = (step * 0.62f).coerceIn(3.dp.toPx(), 12.dp.toPx())
+                spec.candles.forEachIndexed { idx, bar ->
+                    val cx = (idx + 0.5f) * step
+                    val c = if (bar.isBullish) bullColor else bearColor
+                    if (interactive && selectedIndex == idx) {
+                        drawRoundRect(
+                            color = bullColor.copy(alpha = 0.14f),
+                            topLeft = Offset(cx - step * 0.45f, 2f),
+                            size = Size(step * 0.9f, size.height - 4f),
+                            cornerRadius = CornerRadius(4.dp.toPx()),
+                        )
+                        drawRoundRect(
+                            color = bullColor.copy(alpha = 0.65f),
+                            topLeft = Offset(cx - step * 0.45f, 2f),
+                            size = Size(step * 0.9f, size.height - 4f),
+                            cornerRadius = CornerRadius(4.dp.toPx()),
+                            style = Stroke(width = 1.dp.toPx()),
+                        )
+                    }
+                    val yHigh = yFor(bar.high)
+                    val yLow = yFor(bar.low)
+                    drawLine(c, Offset(cx, yHigh), Offset(cx, max(yLow, yHigh + 2f)), strokeWidth = 1.5.dp.toPx())
+
+                    val yOpen = yFor(bar.open)
+                    val yClose = yFor(bar.close)
+                    val bodyTop = min(yOpen, yClose)
+                    val bodyH = max(kotlin.math.abs(yClose - yOpen), 2.5.dp.toPx())
+                    drawRoundRect(
+                        color = c,
+                        topLeft = Offset(cx - bodyW * 0.5f, bodyTop),
+                        size = Size(bodyW, bodyH),
+                        cornerRadius = CornerRadius(2.dp.toPx()),
+                    )
+                }
+
+                // Forecast band
+                if (hasForecast && forecastW > 0f) {
+                    val p90 = spec.forecastP90 ?: spec.forecastP50 ?: spec.lastClose
+                    val p10 = spec.forecastP10 ?: spec.forecastP50 ?: spec.lastClose
+                    val p50 = spec.forecastP50 ?: ((p10 + p90) * 0.5)
+                    val topY = yFor(max(p90, p10))
+                    val botY = yFor(min(p90, p10))
+                    val midY = yFor(p50)
+                    val fx = plotW + 4.dp.toPx()
+                    val fw = max(forecastW - 8.dp.toPx(), 6f)
+                    drawRoundRect(
+                        color = bullColor.copy(alpha = 0.16f),
+                        topLeft = Offset(fx, topY),
+                        size = Size(fw, max(botY - topY, 4f)),
+                        cornerRadius = CornerRadius(4.dp.toPx()),
+                    )
+                    drawLine(bullColor, Offset(fx, midY), Offset(fx + fw, midY), strokeWidth = 2.dp.toPx())
+                }
+            }
+
+            Column(
+                modifier = Modifier.height(plotHeight).widthIn(min = 48.dp),
+                verticalArrangement = Arrangement.SpaceBetween,
+                horizontalAlignment = Alignment.End,
+            ) {
+                Text(CanvasArtifactParser.formatPrice(maxPrice), style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = colors.muted)
+                Text(CanvasArtifactParser.formatPrice(midPrice), style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = colors.muted)
+                Text(CanvasArtifactParser.formatPrice(minPrice), style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = colors.muted)
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(end = 52.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(spec.candles.firstOrNull()?.label.orEmpty(), style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = colors.muted)
+            Text(spec.candles.getOrNull(spec.candles.size / 2)?.label.orEmpty(), style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = colors.muted)
+            Text(spec.candles.lastOrNull()?.label.orEmpty(), style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace), color = colors.muted)
+        }
+    }
+}
+
+@Composable
+private fun InteractiveCanvasSheet(
+    artifact: CanvasArtifact,
+    revision: Int,
+    language: AppLanguage,
+    onClose: () -> Unit,
+    onRequestChange: (String) -> Unit,
+) {
+    val colors = LocalEignaColors.current
+    val clipboard = LocalClipboardManager.current
+    var selectedCandle by remember(artifact) { mutableStateOf<Int?>(null) }
+    var selectedLine by remember(artifact) { mutableStateOf<Int?>(null) }
+    var showBidAsk by remember { mutableStateOf(true) }
+    var showSpreadGuard by remember { mutableStateOf(true) }
+    var showForecast by remember { mutableStateOf(true) }
+    var changeInput by remember { mutableStateOf("") }
+
+    fun submit(instruction: String) {
+        val clean = instruction.trim()
+        if (clean.isEmpty()) return
+        val prompt = CanvasArtifactParser.buildChangePrompt(
+            artifact = artifact,
+            selectedCandle = selectedCandle,
+            selectedLine = selectedLine,
+            showBidAsk = showBidAsk,
+            showSpreadGuard = showSpreadGuard,
+            showForecast = showForecast,
+            instruction = clean,
+        )
+        changeInput = ""
+        onRequestChange(prompt)
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .imePadding()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Text(
+                    text = artifact.title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.ink,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                StatusPill(
+                    text = "v${max(revision, 1)}",
+                    background = colors.infoBg,
+                    foreground = colors.infoInk,
+                )
+            }
+            IconButton(onClick = onClose) {
+                Icon(Icons.Rounded.Close, contentDescription = I18n.t(language, "common.close"), tint = colors.muted)
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            when (artifact) {
+                is CanvasArtifact.Candles -> {
+                    val spec = artifact.spec
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CanvasToggleChip(I18n.t(language, "canvas.spreadGuard"), showSpreadGuard) {
+                            showSpreadGuard = !showSpreadGuard
+                        }
+                        CanvasToggleChip(I18n.t(language, "canvas.forecast"), showForecast) {
+                            showForecast = !showForecast
+                        }
+                        CanvasToggleChip(I18n.t(language, "canvas.bidAsk"), showBidAsk) {
+                            showBidAsk = !showBidAsk
+                        }
+                    }
+
+                    CandlestickChartCard(
+                        spec = spec,
+                        language = language,
+                        plotHeight = 216.dp,
+                        interactive = true,
+                        selectedIndex = selectedCandle,
+                        showBidAsk = showBidAsk,
+                        showSpreadGuard = showSpreadGuard,
+                        showForecast = showForecast,
+                        onSelectCandle = { idx ->
+                            selectedCandle = if (selectedCandle == idx) null else idx
+                        },
+                    )
+
+                    val activeBar = selectedCandle?.let { spec.candles.getOrNull(it) } ?: spec.candles.lastOrNull()
+                    if (activeBar != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(colors.surface2)
+                                .border(1.dp, colors.hairline, RoundedCornerShape(10.dp))
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = activeBar.label,
+                                style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                                color = colors.ink,
+                            )
+                            Text(
+                                text = "O ${CanvasArtifactParser.formatPrice(activeBar.open)} · H ${CanvasArtifactParser.formatPrice(activeBar.high)} · L ${CanvasArtifactParser.formatPrice(activeBar.low)} · C ${CanvasArtifactParser.formatPrice(activeBar.close)}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = colors.muted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+                is CanvasArtifact.Document -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        artifact.language?.let { lang ->
+                            StatusPill(lang, background = colors.surface2, foreground = colors.muted)
+                        } ?: Spacer(Modifier.size(1.dp))
+                        OutlinedButton(onClick = { clipboard.setText(AnnotatedString(artifact.body)) }) {
+                            Text(I18n.t(language, "canvas.copy"))
+                        }
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.surface2)
+                            .border(1.dp, colors.hairline, RoundedCornerShape(12.dp))
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        artifact.body.lines().take(120).forEachIndexed { idx, line ->
+                            val focused = selectedLine == idx
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (focused) colors.infoBg else Color.Transparent)
+                                    .clickable { selectedLine = if (focused) null else idx }
+                                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = String.format(Locale.US, "%2d", idx + 1),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = colors.muted,
+                                )
+                                Text(
+                                    text = line.ifEmpty { " " },
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = if (focused) colors.infoInk else colors.ink,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Quick 1-click change chips
+            val chips = if (artifact.isCandles) {
+                listOf(
+                    I18n.t(language, "canvas.chipTightenSpread") to "Tighten spread toward 1.8% inside the 1.0%–5.0% Spread Guard.",
+                    I18n.t(language, "canvas.chipWidenOffHours") to "Widen off-hours spread and risk buffer while staying within the guard.",
+                    I18n.t(language, "canvas.chipAdjustSkew") to "Adjust inventory skew based on recent momentum and mid reference.",
+                    I18n.t(language, "canvas.chipSwitchTimeframe") to "Switch timeframe to 1h candles and refresh the forecast cone.",
+                )
+            } else {
+                listOf(
+                    I18n.t(language, "canvas.chipSimplify") to "Simplify this configuration while preserving all essential fields.",
+                    I18n.t(language, "canvas.chipAddRiskChecks") to "Add explicit spread guard and risk limit checks.",
+                    I18n.t(language, "canvas.chipExplainDiff") to "Summarize the key parameters and highlight any risk edge cases.",
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                chips.forEach { (label, promptText) ->
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colors.ink,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(colors.surface2)
+                            .border(1.dp, colors.hairlineStrong, CircleShape)
+                            .clickable { submit(promptText) }
+                            .padding(horizontal = 11.dp, vertical = 6.dp),
+                    )
+                }
+            }
+        }
+
+        // Request change input row
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedTextField(
+                value = changeInput,
+                onValueChange = { changeInput = it },
+                singleLine = true,
+                placeholder = { Text(I18n.t(language, "canvas.askPlaceholder"), color = colors.muted) },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(14.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = colors.accent,
+                    unfocusedBorderColor = colors.hairlineStrong,
+                    focusedTextColor = colors.ink,
+                    unfocusedTextColor = colors.ink,
+                ),
+            )
+            Button(
+                onClick = { submit(changeInput) },
+                enabled = changeInput.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = colors.accent,
+                    contentColor = colors.accentInk,
+                ),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Text(I18n.t(language, "canvas.requestChange"))
+            }
+        }
+    }
+}
+
+@Composable
+private fun CanvasToggleChip(
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    val colors = LocalEignaColors.current
+    Text(
+        text = label,
+        style = MaterialTheme.typography.labelSmall,
+        color = if (active) colors.accentInk else colors.muted,
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(if (active) colors.accent else colors.surface2)
+            .border(1.dp, if (active) colors.accent else colors.hairlineStrong, CircleShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 6.dp),
+    )
+}

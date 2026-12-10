@@ -390,4 +390,62 @@ class EignaApiSerializationTest {
         assertTrue(sanitized.reasoningContent?.contains("Plan parallel Sub-Bots") == true)
         assertTrue(sanitized.reasoningContent?.contains("Trailing thought") == true)
     }
+
+    @Test
+    fun canvasArtifactParser_extractsCandlesDocumentsAndBuildsChangePrompt() {
+        val raw = """
+            Live NVDAe 15m tape:
+
+            ```candles
+            {
+              "symbol": "NVDAe",
+              "timeframe": "15m",
+              "bid": 137.40,
+              "ask": 142.60,
+              "spread_pct": 3.71,
+              "forecast_p10": 136.4,
+              "forecast_p50": 140.9,
+              "forecast_p90": 144.6,
+              "candles": [
+                {"t": "09:30", "o": 138.0, "h": 139.2, "l": 137.5, "c": 138.9, "v": 14200},
+                {"time": "09:45", "open": 138.9, "high": 140.5, "low": 138.6, "close": 140.1}
+              ]
+            }
+            ```
+
+            ```canvas:Quoting Policy
+            {
+              "spread_pct": 3.71,
+              "skew_bps": -12.5
+            }
+            ```
+        """.trimIndent()
+
+        val extracted = ai.eigna.bots.core.CanvasArtifactParser.extract(raw)
+        assertEquals(1, extracted.candles.size)
+        assertEquals(1, extracted.documents.size)
+        assertFalse(extracted.displayText.contains("\"candles\""))
+        assertTrue(extracted.displayText.contains("Live NVDAe 15m tape:"))
+
+        val spec = extracted.candles.first()
+        assertEquals("NVDAe", spec.symbol)
+        assertEquals("15m", spec.timeframe)
+        assertEquals(2, spec.candles.size)
+        assertEquals(true, spec.isWithinSpreadGuard)
+        assertTrue(spec.hasForecast)
+
+        val prompt = ai.eigna.bots.core.CanvasArtifactParser.buildChangePrompt(
+            artifact = ai.eigna.bots.core.CanvasArtifact.Candles(spec),
+            selectedCandle = 0,
+            selectedLine = null,
+            showBidAsk = true,
+            showSpreadGuard = true,
+            showForecast = true,
+            instruction = "Tighten spread to 1.8%",
+        )
+        assertTrue(prompt.contains("NVDAe (15m)"))
+        assertTrue(prompt.contains("Focused candle #1 (09:30)"))
+        assertTrue(prompt.contains("Tighten spread to 1.8%"))
+        assertFalse(prompt.contains("--"))
+    }
 }

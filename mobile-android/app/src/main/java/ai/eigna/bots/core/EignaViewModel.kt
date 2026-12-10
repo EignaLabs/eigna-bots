@@ -1912,7 +1912,7 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                     id = "m-welcome-orch",
                     botId = "cw-general",
                     role = "assistant",
-                    content = "Welcome to **Eigna Bots v0.20.0** for Android.\n\n- Tap any awake **Cloud VM Screen** directly for instant clicks (with Fullscreen & Open Zed), **24/7 Routines**, **Duplex Voice**, and **Skills** via the top-right inspector button.\n- Connect **Figma** and **Blender** creative plugins, or pair WhatsApp, Signal, and Telegram natively with QR codes in **Plugins**.",
+                    content = "Welcome to **Eigna Bots v0.21.0** for Android.\n\n- View inline **Candlestick Charts** in chat and tap **Open in Canvas** on any chart, strategy JSON, or document to request targeted Bot changes.\n- Tap any awake **Cloud VM Screen** directly for instant clicks (with Fullscreen & Open Zed), **24/7 Routines**, **Duplex Voice**, and **Skills** via the top-right inspector button.",
                     timestampLabel = "Now",
                 ),
             ),

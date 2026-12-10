@@ -18,6 +18,14 @@ fn main() {
         println!("eigna-bots {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    if args.iter().any(|a| a == "--acp") {
+        install_pq_tls_provider();
+        if let Err(err) = eigna_bots_desktop::acp_server::run_stdio_acp() {
+            eprintln!("eigna-bots --acp error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--probe-local-node") {
         let detected = eigna_bots_desktop::local_detect::probe_eigna_local_node_engine_at(
             None,

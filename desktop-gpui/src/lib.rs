@@ -1,10 +1,12 @@
 pub mod acp;
+pub mod acp_server;
 pub mod api;
 pub mod avatar;
 pub mod bot_skills;
 pub mod bot_spawner;
 pub mod bot_sync;
 pub mod bot_voice;
+pub mod canvas_artifacts;
 pub mod chat_selection;
 pub mod clipboard_media;
 pub mod cloud_vms;
@@ -45,7 +47,7 @@ pub mod zk_data;
 #[cfg(test)]
 mod tests {
     #[test]
-    fn crate_version_matches_release_v0_20_1() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.20.1");
+    fn crate_version_matches_release_v0_21_0() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.21.0");
     }
 }

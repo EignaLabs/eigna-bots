@@ -61,10 +61,44 @@ public struct ReleaseChangelogEntry: Identifiable, Equatable, Sendable {
 /// Minor (`x.Y.0`) and Major (`X.0.0`) releases display a compact modal once after login.
 /// Patch hotfixes (`x.y.Z` where `Z > 0`) never show a modal and live strictly in the Changelog.
 public enum WhatsNewStore {
-    public static let currentAppVersion: String = "0.20.0"
+    public static let currentAppVersion: String = "0.21.0"
     public static let lastSeenStorageKey: String = "eigna.last_seen_feature_modal_version"
 
     public static let featureSpotlights: [FeatureSpotlight] = [
+        FeatureSpotlight(
+            version: "0.21.0",
+            eyebrow: "v0.21.0 · What's new",
+            headline: "Inline Candle Bars & Interactive Change-Request Canvas",
+            summary: "Render crisp candlestick charts right inside chat with Bid/Ask, Spread Guard, and forecast overlays, then open any chart, strategy JSON, or document in Canvas to request targeted Bot changes.",
+            heroAssetName: "WhatsNewV0210Hero",
+            primaryCtaLabel: "Got it",
+            highlights: [
+                FeatureHighlight(
+                    id: "inline-candle-charts",
+                    icon: "chart.bar.xaxis",
+                    title: "Inline Candlestick Charts in Chat",
+                    detail: "View OHLC candle bars with Bid/Ask hairlines, 1.0%–5.0% Spread Guard bands, and forecast ranges right inside Bot replies."
+                ),
+                FeatureHighlight(
+                    id: "interactive-canvas-revisions",
+                    icon: "arrow.up.left.and.arrow.down.right",
+                    title: "Interactive Canvas & Live Revisions",
+                    detail: "Tap Open in Canvas on any chart, quoting config, or code block to inspect bars or lines and watch revisions refresh automatically."
+                ),
+                FeatureHighlight(
+                    id: "targeted-change-requests",
+                    icon: "pencil.and.outline",
+                    title: "Targeted Change Requests",
+                    detail: "Tap any candle bar or line, toggle overlays, and send 1-click or custom change instructions straight to your active Bot."
+                ),
+                FeatureHighlight(
+                    id: "lockstep-mobile-parity",
+                    icon: "iphone",
+                    title: "Lockstep Native iOS & Android Parity",
+                    detail: "Native SwiftUI Canvas charts on iOS and Jetpack Compose Canvas charts on Android with identical change-request sheets and EN/ES/DE packs."
+                ),
+            ]
+        ),
         FeatureSpotlight(
             version: "0.20.0",
             eyebrow: "v0.20.0 · What's new",
@@ -202,6 +236,18 @@ public enum WhatsNewStore {
     ]
 
     public static let releaseChangelog: [ReleaseChangelogEntry] = [
+        ReleaseChangelogEntry(
+            version: "0.21.0",
+            date: "2026-12-10",
+            kind: .feature,
+            title: "Inline Candle Bars, Interactive Change-Request Canvas & Mobile Parity",
+            bullets: [
+                "Added native inline Candlestick Charts inside chat bubbles across Desktop GPUI, iOS SwiftUI, and Android Jetpack Compose, parsing fenced candles/ohlcv/candlestick/json blocks and raw OHLCV JSON objects with emerald bullish and coral bearish bars, Bid/Ask hairlines, 1.0%–5.0% Spread Guard bands, and forecast ranges.",
+                "Added the Interactive Change-Request Canvas sheet with tap-to-inspect candle OHLC readouts, overlay toggle chips (Spread Guard, Forecast, Bid / Ask), 1-click quick-change chips, custom Bot edit instructions, and automatic live revisions when the Bot replies.",
+                "Enabled Open in Canvas on strategy JSON, quoting configs, fenced canvas blocks, and multi-line code or markdown artifacts.",
+                "Added the v0.21.0 What's New spotlight modal with matching hero artwork and synchronized EN, ES, and DE i18n packs.",
+            ]
+        ),
         ReleaseChangelogEntry(
             version: "0.20.1",
             date: "2026-12-09",

@@ -268,6 +268,7 @@ pub struct EignaBotsShell {
     pub voice_clone_ref_text_input: Entity<TextInput>,
     pub bot_skill_name_input: Entity<TextInput>,
     pub bot_skill_body_input: Entity<TextInput>,
+    pub canvas_change_input: Entity<TextInput>,
     pub(crate) bot_voice_player: crate::bot_voice::BotVoicePlayer,
     voice_play_run_id: u64,
     // Full-conversation drag-to-select state & per-frame painted text layout registry
@@ -298,6 +299,8 @@ pub struct EignaBotsShell {
     plugin_connect_run_id: u64,
     routine_scheduler_started: bool,
     running_routine_ids: std::collections::HashSet<String>,
+    _local_acp_listener: Option<crate::acp_server::LocalAcpListener>,
+    acp_bridge: crate::acp_server::LiveAcpBridgeState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -625,8 +628,22 @@ impl EignaBotsShell {
         let create_group_name_input = cx.new(|cx| {
             TextInput::new("create-group-name-input", "e.g. Launch Squad", cx).compact(true)
         });
+        let canvas_placeholder = t(state.language, "canvas.askPlaceholder");
+        let canvas_change_input = cx.new(|cx| {
+            TextInput::new("canvas-change-input", canvas_placeholder, cx)
+                .compact(true)
+                .min_height(30.0)
+        });
 
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe(
+            &canvas_change_input,
+            |this, _entity, event: &TextInputEvent, cx| {
+                if matches!(event, TextInputEvent::Submit(_)) {
+                    this.submit_canvas_change_request(cx);
+                }
+            },
+        ));
 
         subscriptions.push(cx.subscribe(&search_input, |this, _, event, cx| {
             if let TextInputEvent::Changed(query) = event {
@@ -1018,6 +1035,7 @@ impl EignaBotsShell {
             voice_clone_ref_text_input,
             bot_skill_name_input,
             bot_skill_body_input,
+            canvas_change_input,
             bot_voice_player: crate::bot_voice::BotVoicePlayer::default(),
             voice_play_run_id: 0,
             chat_selection: ChatSelectionState::default(),
@@ -1043,10 +1061,13 @@ impl EignaBotsShell {
             plugin_connect_run_id: 0,
             routine_scheduler_started: false,
             running_routine_ids: std::collections::HashSet::new(),
+            _local_acp_listener: None,
+            acp_bridge: crate::acp_server::LiveAcpBridgeState::default(),
             _subscriptions: subscriptions,
         };
 
-        // Kick off real background discovery, silent update check, 24/7 routine scheduler, and live sync loop.
+        // Kick off real background discovery, silent update check, 24/7 routine scheduler, local ACP bridge, and live sync loop.
+        shell.start_local_acp_bridge(cx);
         shell.trigger_local_engine_scan(cx);
         shell.trigger_local_session_scan(cx);
         shell.trigger_server_health_check(cx);
@@ -1102,6 +1123,7 @@ impl EignaBotsShell {
         cx.set_global(state.theme_mode);
 
         let scenario = std::env::var("EIGNA_BOTS_FIXTURE_SCENARIO")
+            .or_else(|_| std::env::var("EIGNA_FIXTURE_SCENARIO"))
             .unwrap_or_else(|_| "default".into())
             .to_ascii_lowercase();
 
@@ -1586,6 +1608,7 @@ impl EignaBotsShell {
             || scenario == "v0180-spotlight-modal"
             || scenario == "v0190-spotlight-modal"
             || scenario == "v0200-spotlight-modal"
+            || scenario == "v0210-spotlight-modal"
         {
             state.route = Route::Chat;
             state.right_panel_open = false;
@@ -2548,6 +2571,97 @@ impl EignaBotsShell {
             state.expanded_sub_bot_ids.insert("subbot-2".into());
             state.normalize_vm_topology();
             fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+        } else if scenario == "candles-canvas" {
+            let bot_conv_id = state.open_bot_workspace(&lead_id);
+            state.route = Route::Chat;
+            state.sidebar_open = false;
+            state.right_panel_open = true;
+            state.right_panel_tab = BotPanelTab::Canvas;
+            state.selected_coworker_id = lead_id.clone();
+            state.selected_conversation_id = bot_conv_id.clone();
+            state.active_group_id = None;
+            state.bot_panel_details_open = false;
+            state.status_banner = None;
+            let fixture_candle_msg = r#"Here is the live NVDAe 15m candle tape with Bid/Ask and Spread Guard overlays:
+
+```candles
+{
+  "symbol": "NVDAe",
+  "timeframe": "15m",
+  "bid": 137.40,
+  "ask": 142.60,
+  "mid_ref": 140.00,
+  "spread_pct": 3.71,
+  "skew_bps": -12.5,
+  "forecast_p10": 136.40,
+  "forecast_p50": 140.90,
+  "forecast_p90": 144.60,
+  "spread_guard_min_pct": 1.0,
+  "spread_guard_max_pct": 5.0,
+  "candles": [
+    {"t": "09:30", "o": 136.40, "h": 137.20, "l": 135.80, "c": 136.10, "v": 14200},
+    {"t": "09:45", "o": 136.10, "h": 136.85, "l": 135.50, "c": 135.75, "v": 15900},
+    {"t": "10:00", "o": 135.75, "h": 137.10, "l": 135.60, "c": 136.95, "v": 16800},
+    {"t": "10:15", "o": 136.95, "h": 138.10, "l": 136.70, "c": 137.80, "v": 18200},
+    {"t": "10:30", "o": 137.80, "h": 138.40, "l": 136.90, "c": 137.20, "v": 14900},
+    {"t": "10:45", "o": 137.20, "h": 137.90, "l": 136.60, "c": 137.75, "v": 13500},
+    {"t": "11:00", "o": 137.75, "h": 138.95, "l": 137.50, "c": 138.70, "v": 19400},
+    {"t": "11:15", "o": 138.70, "h": 139.60, "l": 138.30, "c": 139.35, "v": 21100},
+    {"t": "11:30", "o": 139.35, "h": 139.80, "l": 138.45, "c": 138.60, "v": 17300},
+    {"t": "11:45", "o": 138.60, "h": 139.90, "l": 138.40, "c": 139.65, "v": 18900},
+    {"t": "12:00", "o": 139.65, "h": 141.10, "l": 139.50, "c": 140.85, "v": 24600},
+    {"t": "12:15", "o": 140.85, "h": 141.60, "l": 139.90, "c": 140.20, "v": 20300},
+    {"t": "12:30", "o": 140.20, "h": 141.80, "l": 139.95, "c": 141.45, "v": 22900},
+    {"t": "12:45", "o": 141.45, "h": 142.30, "l": 140.60, "c": 140.85, "v": 19500},
+    {"t": "13:00", "o": 140.85, "h": 141.95, "l": 140.30, "c": 141.70, "v": 21700},
+    {"t": "13:15", "o": 141.70, "h": 142.50, "l": 141.20, "c": 142.15, "v": 23800}
+  ]
+}
+```
+
+Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspect bars or request parameter changes."#;
+            state.messages_by_conversation.insert(
+                bot_conv_id,
+                vec![
+                    ChatMessage {
+                        id: "fx-candle-u1".into(),
+                        role: "user".into(),
+                        content:
+                            "Show NVDAe 15m candles with current Bid/Ask spread guard and forecast."
+                                .into(),
+                        timestamp: "13:16".into(),
+                        engine_label: None,
+                        routing_receipt: None,
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: None,
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                    ChatMessage {
+                        id: "fx-candle-a1".into(),
+                        role: "assistant".into(),
+                        content: fixture_candle_msg.into(),
+                        timestamp: "13:16".into(),
+                        engine_label: Some("Eigna API · edel-mm".into()),
+                        routing_receipt: Some("Eigna Model · Private".into()),
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: Some(lead_id.clone()),
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                ],
+            );
+            if let Some(art) = crate::canvas_artifacts::extract_chat_artifacts(fixture_candle_msg)
+                .primary_artifact()
+            {
+                state.open_in_canvas(art);
+                state.canvas_selected_candle = Some(12);
+            }
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
         } else if scenario == "badges-showcase" || scenario == "settings-security" {
             state.route = Route::Settings;
             state.settings_tab = SettingsTab::General;
@@ -2753,6 +2867,8 @@ impl EignaBotsShell {
                     },
                 ],
             );
+        } else if scenario == "candles-canvas" {
+            // Conversation messages and active Canvas artifact already populated above.
         } else {
             state.messages_by_conversation.insert(
                 conv_id.clone(),
@@ -3061,6 +3177,15 @@ impl EignaBotsShell {
                 .compact(true)
                 .min_height(46.0)
             }),
+            canvas_change_input: cx.new(|cx| {
+                TextInput::new(
+                    "fx-canvas-change-input",
+                    t(AppLanguage::En, "canvas.askPlaceholder"),
+                    cx,
+                )
+                .compact(true)
+                .min_height(30.0)
+            }),
             bot_voice_player: crate::bot_voice::BotVoicePlayer::default(),
             voice_play_run_id: 0,
             chat_selection,
@@ -3086,7 +3211,313 @@ impl EignaBotsShell {
             plugin_connect_run_id: 0,
             routine_scheduler_started: false,
             running_routine_ids: std::collections::HashSet::new(),
+            _local_acp_listener: None,
+            acp_bridge: crate::acp_server::LiveAcpBridgeState::default(),
             _subscriptions: Vec::new(),
+        }
+    }
+
+    fn start_local_acp_bridge(&mut self, cx: &mut Context<Self>) {
+        if cfg!(test) || std::env::var("EIGNA_BOTS_FIXTURE_MODE").as_deref() == Ok("1") {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let Ok(listener) =
+            crate::acp_server::LocalAcpListener::start_in(crate::acp_server::default_acp_dir(), tx)
+        else {
+            return;
+        };
+        self._local_acp_listener = Some(listener);
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(40))
+                .await;
+            let mut batch = Vec::new();
+            while let Ok(req) = rx.try_recv() {
+                batch.push(req);
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            let alive = this.update(cx, |shell, cx| {
+                for req in batch {
+                    shell.handle_live_acp_request(req, cx);
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn handle_live_acp_request(
+        &mut self,
+        req: crate::acp_server::LiveAcpBridgeRequest,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::acp_server::{
+            build_approvals_value, build_bots_value, build_canvas_value, build_initialize_result,
+            build_plugins_value, build_prompt_notifications, build_status_value,
+            collect_canvas_artifacts_json, extract_prompt_text, make_error, make_response,
+            resolve_session_new, LiveAcpBridgeEvent, JSONRPC_INVALID_PARAMS,
+            JSONRPC_METHOD_NOT_FOUND,
+        };
+        use serde_json::{json, Value};
+
+        let send_resp = |tx: &std::sync::mpsc::Sender<LiveAcpBridgeEvent>, val: Value| {
+            let _ = tx.send(LiveAcpBridgeEvent::Response(val));
+        };
+
+        match req.method.as_str() {
+            "initialize" => send_resp(
+                &req.event_tx,
+                make_response(req.id, build_initialize_result(true)),
+            ),
+            "session/new" => {
+                let seq = self.acp_bridge.next_seq();
+                match resolve_session_new(&self.state, &req.params, seq) {
+                    Ok(rec) => {
+                        let val = serde_json::to_value(&rec).unwrap_or_else(|_| json!({}));
+                        self.acp_bridge.sessions.insert(rec.session_id.clone(), rec);
+                        send_resp(&req.event_tx, make_response(req.id, val));
+                    }
+                    Err(err) => send_resp(
+                        &req.event_tx,
+                        make_error(req.id, JSONRPC_INVALID_PARAMS, err),
+                    ),
+                }
+            }
+            "session/cancel" => {
+                self.stop_running_turn(cx);
+                send_resp(
+                    &req.event_tx,
+                    make_response(req.id, json!({ "cancelled": true })),
+                );
+            }
+            "eigna/status" => send_resp(
+                &req.event_tx,
+                make_response(req.id, build_status_value(&self.state, true)),
+            ),
+            "eigna/bots" => send_resp(
+                &req.event_tx,
+                make_response(req.id, build_bots_value(&self.state)),
+            ),
+            "eigna/plugins" => send_resp(
+                &req.event_tx,
+                make_response(req.id, build_plugins_value(&self.state, &self.secrets)),
+            ),
+            "eigna/canvas" => send_resp(
+                &req.event_tx,
+                make_response(req.id, build_canvas_value(&self.state)),
+            ),
+            "eigna/approvals" => send_resp(
+                &req.event_tx,
+                make_response(req.id, build_approvals_value(&self.state)),
+            ),
+            "session/prompt" | "eigna/canvas/requestChange" => {
+                let (prompt_text, prompt_echo) = if req.method == "eigna/canvas/requestChange" {
+                    let Some(instruction) = req
+                        .params
+                        .get("instruction")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        send_resp(
+                            &req.event_tx,
+                            make_error(req.id, JSONRPC_INVALID_PARAMS, "instruction is required."),
+                        );
+                        return;
+                    };
+                    let Some(artifact) = self.state.active_canvas_artifact.clone() else {
+                        send_resp(
+                            &req.event_tx,
+                            make_error(
+                                req.id,
+                                JSONRPC_INVALID_PARAMS,
+                                "No active Canvas artifact is open.",
+                            ),
+                        );
+                        return;
+                    };
+                    if let Some(idx) = req
+                        .params
+                        .get("selectedCandleIndex")
+                        .and_then(Value::as_u64)
+                    {
+                        self.state.canvas_selected_candle = Some(idx as usize);
+                    }
+                    let built = crate::canvas_artifacts::build_canvas_change_prompt(
+                        &artifact,
+                        self.state.canvas_selected_candle,
+                        self.state.canvas_selected_line,
+                        self.state.canvas_show_bid_ask,
+                        self.state.canvas_show_spread_guard,
+                        self.state.canvas_show_forecast,
+                        instruction,
+                    );
+                    (built.clone(), Some(built))
+                } else {
+                    let Some(text) = extract_prompt_text(&req.params) else {
+                        send_resp(
+                            &req.event_tx,
+                            make_error(req.id, JSONRPC_INVALID_PARAMS, "prompt text is required."),
+                        );
+                        return;
+                    };
+                    (text, None)
+                };
+
+                let session = if let Some(sid) = req
+                    .params
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    match self.acp_bridge.sessions.get(sid).cloned() {
+                        Some(s) => s,
+                        None => {
+                            send_resp(
+                                &req.event_tx,
+                                make_error(
+                                    req.id,
+                                    JSONRPC_INVALID_PARAMS,
+                                    format!("Unknown sessionId '{sid}'."),
+                                ),
+                            );
+                            return;
+                        }
+                    }
+                } else {
+                    let seq = self.acp_bridge.next_seq();
+                    match resolve_session_new(&self.state, &req.params, seq) {
+                        Ok(rec) => {
+                            self.acp_bridge
+                                .sessions
+                                .insert(rec.session_id.clone(), rec.clone());
+                            rec
+                        }
+                        Err(err) => {
+                            send_resp(
+                                &req.event_tx,
+                                make_error(req.id, JSONRPC_INVALID_PARAMS, err),
+                            );
+                            return;
+                        }
+                    }
+                };
+
+                let conv_id = if let Some(gid) = session.group_id.as_deref() {
+                    self.state
+                        .open_bot_group(gid)
+                        .unwrap_or_else(|| self.state.open_bot_workspace(&session.bot_id))
+                } else {
+                    self.state.open_bot_workspace(&session.bot_id)
+                };
+                if let Some(mid) = session.model_id.clone() {
+                    self.state.select_model(Some(mid));
+                }
+                if self.state.is_hq_approved() {
+                    self.state.route = Route::Chat;
+                }
+                let before_len = self.state.messages_for(&conv_id).len();
+                let before_sub_ids: std::collections::HashSet<String> = self
+                    .state
+                    .coworkers
+                    .iter()
+                    .filter(|c| c.is_sub_bot())
+                    .map(|c| c.id.clone())
+                    .collect();
+
+                self.send_chat_message(prompt_text, cx);
+                let run_id = self.active_run_id;
+                let req_id = req.id;
+                let event_tx = req.event_tx;
+                let session_id = session.session_id.clone();
+                let model_id = session.model_id.clone();
+
+                cx.spawn(async move |this, cx| {
+                    for _ in 0..3000 {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(100))
+                            .await;
+                        let done = this.update(cx, |shell, _| {
+                            let still_running =
+                                shell.active_run_cancel.is_some() && shell.active_run_id == run_id;
+                            if still_running {
+                                return false;
+                            }
+                            let msgs = shell.state.messages_for(&conv_id);
+                            let asst = msgs[before_len.min(msgs.len())..]
+                                .iter()
+                                .rev()
+                                .find(|m| m.role == "assistant")
+                                .cloned();
+                            let reply = asst.as_ref().map(|m| m.content.clone()).unwrap_or_default();
+                            let thinking = asst.as_ref().and_then(|m| m.reasoning_content.clone());
+                            let routing_receipt = asst.as_ref().and_then(|m| m.routing_receipt.clone());
+                            let canvas_artifacts = collect_canvas_artifacts_json(&reply);
+                            let bots_json = build_bots_value(&shell.state);
+                            let all_sub_bots = bots_json["subBots"].as_array().cloned().unwrap_or_default();
+                            let spawned_sub_bots: Vec<Value> = all_sub_bots
+                                .iter()
+                                .filter(|b| {
+                                    b.get("id")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|id| !before_sub_ids.contains(id))
+                                })
+                                .cloned()
+                                .collect();
+                            for notif in build_prompt_notifications(
+                                &session_id,
+                                thinking.as_deref(),
+                                &reply,
+                                &spawned_sub_bots,
+                                &canvas_artifacts,
+                            ) {
+                                let _ = event_tx.send(LiveAcpBridgeEvent::Notification(notif));
+                            }
+                            let approvals = build_approvals_value(&shell.state)["approvals"].clone();
+                            let mut result = json!({
+                                "stopReason": if shell.active_run_id != run_id && asst.is_none() { "cancelled" } else { "end_turn" },
+                                "sessionId": session_id,
+                                "reply": reply,
+                                "thinking": thinking,
+                                "modelId": model_id,
+                                "routingReceipt": routing_receipt,
+                                "subBots": all_sub_bots,
+                                "canvasArtifacts": canvas_artifacts,
+                                "pendingApprovals": approvals,
+                            });
+                            if let Some(echo) = prompt_echo.clone() {
+                                if let Some(obj) = result.as_object_mut() {
+                                    obj.insert("prompt".into(), Value::String(echo));
+                                }
+                            }
+                            let _ = event_tx.send(LiveAcpBridgeEvent::Response(make_response(
+                                req_id.clone(),
+                                result,
+                            )));
+                            true
+                        });
+                        match done {
+                            Ok(true) | Err(_) => break,
+                            Ok(false) => {}
+                        }
+                    }
+                })
+                .detach();
+            }
+            other => send_resp(
+                &req.event_tx,
+                make_error(
+                    req.id,
+                    JSONRPC_METHOD_NOT_FOUND,
+                    format!("Method not found: {other}"),
+                ),
+            ),
         }
     }
 
@@ -3123,8 +3554,55 @@ impl EignaBotsShell {
         self.search_input.update(cx, |input, cx| {
             input.set_placeholder(search_placeholder, cx)
         });
+        let canvas_placeholder = t(language, "canvas.askPlaceholder");
+        self.canvas_change_input.update(cx, |input, cx| {
+            input.set_placeholder(canvas_placeholder, cx)
+        });
         self.persist_state();
         cx.notify();
+    }
+
+    pub fn open_artifact_in_canvas(
+        &mut self,
+        artifact: crate::canvas_artifacts::CanvasArtifact,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.open_in_canvas(artifact);
+        cx.notify();
+    }
+
+    pub fn submit_canvas_change_request(&mut self, cx: &mut Context<Self>) {
+        let instruction = self.canvas_change_input.read(cx).text().trim().to_string();
+        if instruction.is_empty() {
+            return;
+        }
+        self.canvas_change_input
+            .update(cx, |input, cx| input.clear(cx));
+        self.submit_canvas_change_with_instruction(instruction, cx);
+    }
+
+    pub fn submit_canvas_change_with_instruction(
+        &mut self,
+        instruction: String,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = instruction.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let Some(artifact) = self.state.active_canvas_artifact.clone() else {
+            return;
+        };
+        let prompt = crate::canvas_artifacts::build_canvas_change_prompt(
+            &artifact,
+            self.state.canvas_selected_candle,
+            self.state.canvas_selected_line,
+            self.state.canvas_show_bid_ask,
+            self.state.canvas_show_spread_guard,
+            self.state.canvas_show_forecast,
+            clean,
+        );
+        self.send_chat_message(prompt, cx);
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -4717,6 +5195,7 @@ impl EignaBotsShell {
             &self.voice_clone_ref_text_input,
             &self.bot_skill_name_input,
             &self.bot_skill_body_input,
+            &self.canvas_change_input,
             &self.vm_url_input,
             &self.vm_terminal_input,
         ]
@@ -17934,18 +18413,18 @@ impl Render for EignaBotsShell {
                 },
                 |el, spotlight| {
                     let hero_img = crate::theme::embedded_media_image(spotlight.hero_asset_path);
-                    let is_v020 = spotlight.version == "0.20.0";
-                    let eyebrow_text = if is_v020 {
+                    let is_v021 = spotlight.version == "0.21.0";
+                    let eyebrow_text = if is_v021 {
                         t(lang, "spotlight.eyebrow")
                     } else {
                         spotlight.eyebrow
                     };
-                    let headline_text = if is_v020 {
+                    let headline_text = if is_v021 {
                         t(lang, "spotlight.headline")
                     } else {
                         spotlight.headline
                     };
-                    let cta_text = if is_v020 {
+                    let cta_text = if is_v021 {
                         t(lang, "spotlight.gotIt")
                     } else {
                         spotlight.primary_cta_label
@@ -17955,7 +18434,7 @@ impl Render for EignaBotsShell {
                         .iter()
                         .enumerate()
                         .map(|(idx, h)| {
-                            let (h_title, h_detail) = if is_v020 {
+                            let (h_title, h_detail) = if is_v021 {
                                 match idx {
                                     0 => (t(lang, "spotlight.h1Title"), t(lang, "spotlight.h1Detail")),
                                     1 => (t(lang, "spotlight.h2Title"), t(lang, "spotlight.h2Detail")),

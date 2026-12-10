@@ -2059,7 +2059,7 @@ pub fn render_bot_right_panel(
     };
 
     // Segmented Tabs:
-    // - Individual Bot: Screen | Terminal | Files | Sub-Bots | Vault | Routines | Chats
+    // - Individual Bot: Screen | Canvas | Terminal | Files | Sub-Bots | Vault | Routines | Chats
     // - Bot Group: Routines | Chats (0 VMs; Members live in the card directly above)
     let lang = state.language;
     let is_group_view = active_group.is_some();
@@ -2068,7 +2068,9 @@ pub fn render_bot_right_panel(
     } else {
         &BotPanelTab::ALL
     };
-    let effective_tab = if visible_tabs.contains(&state.right_panel_tab) {
+    let effective_tab = if visible_tabs.contains(&state.right_panel_tab)
+        || (state.right_panel_tab == BotPanelTab::Canvas && state.active_canvas_artifact.is_some())
+    {
         state.right_panel_tab
     } else if is_group_view {
         BotPanelTab::Routines
@@ -3533,6 +3535,7 @@ pub fn render_bot_right_panel(
                 )
                 .into_any_element()
         }
+        BotPanelTab::Canvas => crate::views::canvas::render_canvas_panel(shell, theme, cx),
         BotPanelTab::Terminal => {
             if is_cloud {
                 let term_session = state
@@ -6018,7 +6021,8 @@ pub fn render_bot_right_panel(
                                     .on_click(cx.listener(|this, _ev, window, cx| {
                                         if matches!(
                                             this.state.right_panel_tab,
-                                            BotPanelTab::SubBots
+                                            BotPanelTab::Canvas
+                                                | BotPanelTab::SubBots
                                                 | BotPanelTab::Conversations
                                                 | BotPanelTab::Routines
                                         ) {
@@ -6121,9 +6125,10 @@ pub fn render_vm_expanded_modal(
     };
     let test_vm_enabled = is_test_vm_enabled(state);
     let active_tab = match state.right_panel_tab {
-        BotPanelTab::SubBots | BotPanelTab::Conversations | BotPanelTab::Routines => {
-            BotPanelTab::Screen
-        }
+        BotPanelTab::Canvas
+        | BotPanelTab::SubBots
+        | BotPanelTab::Conversations
+        | BotPanelTab::Routines => BotPanelTab::Screen,
         other => other,
     };
 
@@ -7272,9 +7277,10 @@ pub fn render_vm_expanded_modal(
                 .into_any_element()
         }
         BotPanelTab::Vault => render_user_vault_panel(shell, theme, "vm-modal-vault", cx),
-        BotPanelTab::SubBots | BotPanelTab::Routines | BotPanelTab::Conversations => {
-            div().into_any_element()
-        }
+        BotPanelTab::Canvas
+        | BotPanelTab::SubBots
+        | BotPanelTab::Routines
+        | BotPanelTab::Conversations => div().into_any_element(),
     };
 
     div()

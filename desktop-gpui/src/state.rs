@@ -334,6 +334,7 @@ impl SettingsTab {
 pub enum BotPanelTab {
     #[default]
     Screen,
+    Canvas,
     Terminal,
     Files,
     SubBots,
@@ -343,8 +344,9 @@ pub enum BotPanelTab {
 }
 
 impl BotPanelTab {
-    pub const ALL: [BotPanelTab; 7] = [
+    pub const ALL: [BotPanelTab; 8] = [
         Self::Screen,
+        Self::Canvas,
         Self::Terminal,
         Self::Files,
         Self::SubBots,
@@ -361,6 +363,7 @@ impl BotPanelTab {
     pub fn label(self) -> &'static str {
         match self {
             Self::Screen => "Screen",
+            Self::Canvas => "Canvas",
             Self::Terminal => "Terminal",
             Self::Files => "Files",
             Self::SubBots => "Sub-Bots",
@@ -373,6 +376,7 @@ impl BotPanelTab {
     pub fn localized_label(self, lang: AppLanguage) -> &'static str {
         let key = match self {
             Self::Screen => "botPanel.tabs.screen",
+            Self::Canvas => "botPanel.tabs.canvas",
             Self::Terminal => "botPanel.tabs.terminal",
             Self::Files => "botPanel.tabs.files",
             Self::SubBots => "botPanel.tabs.subBots",
@@ -386,6 +390,7 @@ impl BotPanelTab {
     pub fn icon_path(self) -> &'static str {
         match self {
             Self::Screen => "icons/monitor.svg",
+            Self::Canvas => "icons/maximize-2.svg",
             Self::Terminal => "icons/terminal.svg",
             Self::Files => "icons/folder.svg",
             Self::SubBots => "icons/bot.svg",
@@ -978,6 +983,14 @@ pub struct AppState {
     pub onboarding_focus: Option<String>,
     pub onboarding_skipped_harnesses: HashSet<EngineKind>,
     pub onboarding_pending_plugin_slug: Option<String>,
+    // v0.21.0 Inline Candle Bars & Interactive Change-Request Canvas
+    pub active_canvas_artifact: Option<crate::canvas_artifacts::CanvasArtifact>,
+    pub canvas_revision: u32,
+    pub canvas_selected_candle: Option<usize>,
+    pub canvas_selected_line: Option<usize>,
+    pub canvas_show_bid_ask: bool,
+    pub canvas_show_spread_guard: bool,
+    pub canvas_show_forecast: bool,
 }
 
 impl AppState {
@@ -1310,6 +1323,13 @@ impl AppState {
             onboarding_focus: None,
             onboarding_skipped_harnesses: HashSet::new(),
             onboarding_pending_plugin_slug: None,
+            active_canvas_artifact: None,
+            canvas_revision: 0,
+            canvas_selected_candle: None,
+            canvas_selected_line: None,
+            canvas_show_bid_ask: true,
+            canvas_show_spread_guard: true,
+            canvas_show_forecast: true,
         };
         state.normalize_vm_topology();
         state
@@ -2017,10 +2037,71 @@ impl AppState {
     }
 
     pub fn push_message(&mut self, conv_id: &str, msg: ChatMessage) {
+        let should_refresh_canvas = msg.role == "assistant"
+            && conv_id == self.selected_conversation_id
+            && self.right_panel_open
+            && self.right_panel_tab == BotPanelTab::Canvas;
+        let maybe_canvas_update = if should_refresh_canvas {
+            crate::canvas_artifacts::extract_chat_artifacts(&msg.content).primary_artifact()
+        } else {
+            None
+        };
         self.messages_by_conversation
             .entry(conv_id.to_string())
             .or_default()
             .push(msg);
+        if let Some(updated_artifact) = maybe_canvas_update {
+            self.active_canvas_artifact = Some(updated_artifact);
+            self.canvas_revision = self.canvas_revision.saturating_add(1).max(1);
+            self.canvas_selected_candle = None;
+            self.canvas_selected_line = None;
+        }
+    }
+
+    pub fn open_in_canvas(&mut self, artifact: crate::canvas_artifacts::CanvasArtifact) {
+        let same_target = self
+            .active_canvas_artifact
+            .as_ref()
+            .is_some_and(|cur| cur.title() == artifact.title());
+        self.active_canvas_artifact = Some(artifact);
+        self.canvas_revision = if same_target {
+            self.canvas_revision.max(1)
+        } else {
+            1
+        };
+        self.canvas_selected_candle = None;
+        self.canvas_selected_line = None;
+        self.right_panel_open = true;
+        self.right_panel_tab = BotPanelTab::Canvas;
+    }
+
+    pub fn close_canvas(&mut self) {
+        self.active_canvas_artifact = None;
+        self.canvas_selected_candle = None;
+        self.canvas_selected_line = None;
+        if self.right_panel_tab == BotPanelTab::Canvas {
+            self.right_panel_tab = if self.active_group_id.is_some() {
+                BotPanelTab::Routines
+            } else {
+                BotPanelTab::Screen
+            };
+        }
+    }
+
+    pub fn toggle_canvas_selected_candle(&mut self, idx: usize) {
+        if self.canvas_selected_candle == Some(idx) {
+            self.canvas_selected_candle = None;
+        } else {
+            self.canvas_selected_candle = Some(idx);
+        }
+    }
+
+    pub fn toggle_canvas_selected_line(&mut self, idx: usize) {
+        if self.canvas_selected_line == Some(idx) {
+            self.canvas_selected_line = None;
+        } else {
+            self.canvas_selected_line = Some(idx);
+        }
     }
 
     /// Creates a brand-new conversation for `coworker_id`, selects it, and returns its id.
@@ -6158,6 +6239,11 @@ impl AppState {
                 .to_string(),
         );
 
+        parts.push(
+            "Inline visual artifacts: When showing price action or candle charts, emit a fenced ```candles JSON block with symbol, timeframe, candles ([{t,o,h,l,c,v}]), and optional bid, ask, mid_ref, spread_pct, skew_bps, forecast_p10, forecast_p50, forecast_p90 so Eigna Bots renders native candle bars and lets the user open Canvas to request changes. For editable strategy JSON or structured drafts, use a fenced ```canvas block."
+                .to_string(),
+        );
+
         if include_delegation_hint {
             if let Some(gid) = active_group_id {
                 if let Some(group) = self.group_by_id(gid) {
@@ -7254,7 +7340,7 @@ mod tests {
             .collect();
         assert_eq!(
             panel_labels,
-            vec!["Screen", "Terminal", "Files", "Sub-Bots", "Vault", "Routines", "Chats"]
+            vec!["Screen", "Canvas", "Terminal", "Files", "Sub-Bots", "Vault", "Routines", "Chats"]
         );
         let group_panel_labels: Vec<&str> = BotPanelTab::GROUP_TABS
             .into_iter()
@@ -8860,7 +8946,7 @@ mod tests {
                 .into_iter()
                 .map(BotPanelTab::label)
                 .collect::<Vec<_>>(),
-            vec!["Screen", "Terminal", "Files", "Sub-Bots", "Vault", "Routines", "Chats"]
+            vec!["Screen", "Canvas", "Terminal", "Files", "Sub-Bots", "Vault", "Routines", "Chats"]
         );
         assert_eq!(
             BotPanelTab::MODAL_TABS
@@ -11090,5 +11176,62 @@ Launching 3 Sub-Bots on our shared VM.
             .unwrap();
         assert!(sys_prompt.contains("Anti-hallucination rule"));
         assert!(sys_prompt.contains("Groups never have a VM"));
+        assert!(sys_prompt.contains("```candles"));
+    }
+
+    #[test]
+    fn canvas_open_live_auto_refresh_and_close_preserve_zero_vm_group_invariant() {
+        let mut state = AppState::bootstrap();
+        let conv_id = state.selected_conversation_id.clone();
+
+        let initial_doc = crate::canvas_artifacts::CanvasArtifact::Document {
+            title: "Quoting Policy".into(),
+            language: Some("json".into()),
+            body: "{\n  \"spread_pct\": 3.71\n}".into(),
+        };
+        state.open_in_canvas(initial_doc);
+        assert!(state.right_panel_open);
+        assert_eq!(state.right_panel_tab, BotPanelTab::Canvas);
+        assert_eq!(state.canvas_revision, 1);
+
+        state.toggle_canvas_selected_line(1);
+        assert_eq!(state.canvas_selected_line, Some(1));
+
+        // Incoming assistant message with ```candles auto-refreshes the open Canvas to v2!
+        state.push_message(
+            &conv_id,
+            ChatMessage {
+                id: "m-canvas-v2".into(),
+                role: "assistant".into(),
+                content: r#"Tightened spread to 1.80%:
+```candles
+{"symbol":"NVDAe","timeframe":"15m","spread_pct":1.8,"candles":[{"t":"09:30","o":138,"h":139,"l":137.5,"c":138.8},{"t":"09:45","o":138.8,"h":140.2,"l":138.5,"c":139.9}]}
+```"#
+                    .into(),
+                timestamp: "Now".into(),
+                engine_label: None,
+                routing_receipt: None,
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: Some(ORCHESTRATOR_BOT_ID.into()),
+                generated_media: None,
+                attached_image_paths: Vec::new(),
+                reply_to: None,
+            },
+        );
+        assert_eq!(state.canvas_revision, 2);
+        assert!(state.canvas_selected_line.is_none());
+        let refreshed = state
+            .active_canvas_artifact
+            .as_ref()
+            .and_then(|a| a.as_candles())
+            .expect("canvas should auto-refresh to candles");
+        assert_eq!(refreshed.symbol, "NVDAe");
+        assert_eq!(refreshed.effective_spread_pct(), Some(1.8));
+
+        state.close_canvas();
+        assert!(state.active_canvas_artifact.is_none());
+        assert_eq!(state.right_panel_tab, BotPanelTab::Screen);
+        assert!(!BotPanelTab::GROUP_TABS.contains(&BotPanelTab::Canvas));
     }
 }

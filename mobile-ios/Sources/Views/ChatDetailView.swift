@@ -11,6 +11,8 @@ public struct ChatDetailView: View {
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var pendingAttachments: [ChatImageAttachment] = []
     @State private var showInspectorSheet = false
+    @State private var activeCanvasArtifact: CanvasArtifact? = nil
+    @State private var canvasRevision: Int = 1
 
     public init(store: AppStore, botId: String) {
         self.store = store
@@ -216,6 +218,31 @@ public struct ChatDetailView: View {
             BotInspectorSheet(store: store, bot: bot)
                 .environment(\.eignaPalette, palette)
         }
+        .sheet(item: $activeCanvasArtifact) { artifact in
+            InteractiveCanvasSheet(
+                artifact: artifact,
+                revision: canvasRevision,
+                language: store.language,
+                onRequestChange: { prompt in
+                    Task {
+                        await store.sendChatMessage(botId: bot.id, text: prompt, attachments: [])
+                    }
+                }
+            )
+            .environment(\.eignaPalette, palette)
+        }
+        .onChange(of: messages.last?.content) { _, newContent in
+            guard activeCanvasArtifact != nil,
+                  let last = messages.last,
+                  last.role == "assistant",
+                  !last.isStreaming,
+                  let raw = newContent else { return }
+            let cleaned = AssistantTurnSanitizer.sanitize(rawContent: raw, existingReasoning: last.reasoningContent)
+            if let nextArtifact = CanvasArtifactParser.extract(from: cleaned.content).primaryArtifact {
+                activeCanvasArtifact = nextArtifact
+                canvasRevision += 1
+            }
+        }
     }
 
     private var emptyThreadCard: some View {
@@ -281,18 +308,67 @@ public struct ChatDetailView: View {
                     .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
                 }
 
-                if message.isStreaming && cleaned.content.isEmpty {
+                let extracted = isUser
+                    ? ExtractedChatArtifacts(displayText: cleaned.content, candles: [], documents: [])
+                    : CanvasArtifactParser.extract(from: cleaned.content)
+
+                if message.isStreaming && extracted.displayText.isEmpty && extracted.candles.isEmpty {
                     HStack(spacing: 6) {
                         ProgressView().scaleEffect(0.75)
                         Text("Streaming response...")
                             .font(.caption)
                             .foregroundStyle(palette.muted.swiftUIColor)
                     }
-                } else if !cleaned.content.isEmpty {
+                } else if !extracted.displayText.isEmpty {
                     MarkdownMessageView(
-                        text: cleaned.content,
+                        text: extracted.displayText,
                         textColor: isUser ? palette.accentInk.swiftUIColor : palette.ink.swiftUIColor
                     )
+                }
+
+                if !isUser && !extracted.candles.isEmpty {
+                    VStack(spacing: 10) {
+                        ForEach(Array(extracted.candles.enumerated()), id: \.offset) { _, spec in
+                            CandlestickChartView(
+                                spec: spec,
+                                language: store.language,
+                                onOpenCanvas: {
+                                    canvasRevision = 1
+                                    activeCanvasArtifact = .candles(spec)
+                                }
+                            )
+                        }
+                    }
+                }
+
+                if !isUser && !extracted.documents.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(extracted.documents) { doc in
+                                Button {
+                                    canvasRevision = 1
+                                    activeCanvasArtifact = doc
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                            .font(.caption2.weight(.semibold))
+                                        Text(doc.title)
+                                            .font(.caption.weight(.medium))
+                                            .lineLimit(1)
+                                        Text(store.t("canvas.openInCanvas"))
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(palette.infoInk.swiftUIColor)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border.swiftUIColor, lineWidth: 1))
+                                    .foregroundStyle(palette.ink.swiftUIColor)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
                 }
 
                 if isUser {
@@ -1022,5 +1098,483 @@ public struct BotInspectorSheet: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(palette.ink.swiftUIColor)
         }
+    }
+}
+
+// MARK: - Inline Candlestick Chart & Interactive Change-Request Canvas (v0.21.0)
+
+public struct CandlestickChartView: View {
+    public let spec: CandleChartSpec
+    public let language: AppLanguage
+    public var plotHeight: CGFloat = 152
+    public var interactive: Bool = false
+    public var selectedIndex: Int? = nil
+    public var showBidAsk: Bool = true
+    public var showSpreadGuard: Bool = true
+    public var showForecast: Bool = true
+    public var onSelectCandle: ((Int) -> Void)? = nil
+    public var onOpenCanvas: (() -> Void)? = nil
+
+    @Environment(\.eignaPalette) private var palette
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var bullColor: Color { colorScheme == .dark ? Color(red: 0.133, green: 0.773, blue: 0.369) : Color(red: 0.086, green: 0.639, blue: 0.290) }
+    private var bearColor: Color { colorScheme == .dark ? Color(red: 0.937, green: 0.267, blue: 0.267) : Color(red: 0.863, green: 0.149, blue: 0.149) }
+    private var wellColor: Color { colorScheme == .dark ? Color(red: 0.043, green: 0.055, blue: 0.075) : palette.bg.swiftUIColor }
+
+    private func t(_ key: String) -> String {
+        I18nStore.shared.t(key, lang: language)
+    }
+
+    public var body: some View {
+        let bounds = spec.priceBounds(showBidAsk: showBidAsk, showForecast: showForecast)
+        let midPrice = (bounds.min + bounds.max) * 0.5
+
+        VStack(alignment: .leading, spacing: 8) {
+            if onOpenCanvas != nil {
+                HStack(alignment: .center, spacing: 6) {
+                    Text(spec.symbol)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.ink.swiftUIColor)
+                    Text(spec.timeframe)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(palette.muted.swiftUIColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 6))
+                    Text(CanvasArtifactParser.formatPrice(spec.lastClose))
+                        .font(.system(.subheadline, design: .monospaced).weight(.semibold))
+                        .foregroundStyle(palette.ink.swiftUIColor)
+                    if let pct = spec.changePct {
+                        let up = pct >= 0
+                        Text(String(format: "%+.2f%%", pct))
+                            .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                            .foregroundStyle(up ? bullColor : bearColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background((up ? bullColor : bearColor).opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    Spacer(minLength: 4)
+                    if let openAction = onOpenCanvas {
+                        Button(action: openAction) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    .font(.caption2.weight(.semibold))
+                                Text(t("canvas.openInCanvas"))
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 8))
+                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.border.swiftUIColor, lineWidth: 1))
+                            .foregroundStyle(palette.ink.swiftUIColor)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            if spec.effectiveSpreadPct != nil || spec.bid != nil || spec.ask != nil {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        if let sp = spec.effectiveSpreadPct {
+                            let inGuard = spec.isWithinSpreadGuard ?? true
+                            Text(String(format: "Spread %.2f%%", sp))
+                                .font(.system(.caption2, design: .monospaced).weight(.medium))
+                                .foregroundStyle(inGuard ? bullColor : palette.warnInk.swiftUIColor)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background((inGuard ? bullColor : palette.warnInk.swiftUIColor).opacity(0.14), in: Capsule())
+                        }
+                        if let bid = spec.bid {
+                            Text("Bid \(CanvasArtifactParser.formatPrice(bid))")
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(palette.muted.swiftUIColor)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(palette.elevated.swiftUIColor, in: Capsule())
+                        }
+                        if let ask = spec.ask {
+                            Text("Ask \(CanvasArtifactParser.formatPrice(ask))")
+                                .font(.system(.caption2, design: .monospaced))
+                                .foregroundStyle(palette.muted.swiftUIColor)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(palette.elevated.swiftUIColor, in: Capsule())
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 4) {
+                GeometryReader { geo in
+                    let w = max(geo.size.width, 40)
+                    let h = max(geo.size.height, 40)
+                    let forecastWidth: CGFloat = (showForecast && spec.hasForecast) ? 34 : 0
+                    let plotW = max(w - forecastWidth, 24)
+                    let padY: CGFloat = 8
+                    let usableH = max(h - padY * 2, 16)
+                    let span = max(bounds.max - bounds.min, 1e-9)
+
+                    let yFor: (Double) -> CGFloat = { price in
+                        let frac = min(max((bounds.max - price) / span, 0), 1)
+                        return padY + CGFloat(frac) * usableH
+                    }
+
+                    Canvas { ctx, size in
+                        // Subtle horizontal gridlines
+                        let gridColor = colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.08)
+                        for gy in [padY, size.height * 0.5, size.height - padY] {
+                            var p = Path()
+                            p.move(to: CGPoint(x: 0, y: gy))
+                            p.addLine(to: CGPoint(x: size.width, y: gy))
+                            ctx.stroke(p, with: .color(gridColor), lineWidth: 1)
+                        }
+
+                        // Spread Guard band
+                        if showSpreadGuard {
+                            let mid = spec.effectiveMid
+                            if mid > 1e-9 {
+                                let half = mid * (spec.guardMaxPct / 200.0)
+                                let topY = yFor(mid + half)
+                                let botY = yFor(mid - half)
+                                let rect = CGRect(x: 0, y: topY, width: plotW, height: max(botY - topY, 3))
+                                ctx.fill(Path(rect), with: .color(Color.gray.opacity(0.12)))
+                            }
+                        }
+
+                        // Bid & Ask hairlines
+                        if showBidAsk {
+                            if let ask = spec.ask {
+                                let ay = yFor(ask)
+                                var p = Path()
+                                p.move(to: CGPoint(x: 0, y: ay))
+                                p.addLine(to: CGPoint(x: plotW, y: ay))
+                                ctx.stroke(p, with: .color(bearColor.opacity(0.65)), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                            }
+                            if let bid = spec.bid {
+                                let by = yFor(bid)
+                                var p = Path()
+                                p.move(to: CGPoint(x: 0, y: by))
+                                p.addLine(to: CGPoint(x: plotW, y: by))
+                                ctx.stroke(p, with: .color(bullColor.opacity(0.65)), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                            }
+                        }
+
+                        // Candles
+                        let count = max(spec.candles.count, 1)
+                        let step = plotW / CGFloat(count)
+                        let bodyW = min(max(step * 0.62, 3), 12)
+                        for (idx, bar) in spec.candles.enumerated() {
+                            let cx = (CGFloat(idx) + 0.5) * step
+                            let color = bar.isBullish ? bullColor : bearColor
+                            if interactive && selectedIndex == idx {
+                                let selRect = CGRect(x: cx - step * 0.45, y: 2, width: step * 0.9, height: size.height - 4)
+                                ctx.fill(Path(roundedRect: selRect, cornerRadius: 4), with: .color(bullColor.opacity(0.14)))
+                                ctx.stroke(Path(roundedRect: selRect, cornerRadius: 4), with: .color(bullColor.opacity(0.65)), lineWidth: 1)
+                            }
+                            let yHigh = yFor(bar.high)
+                            let yLow = yFor(bar.low)
+                            var wick = Path()
+                            wick.move(to: CGPoint(x: cx, y: yHigh))
+                            wick.addLine(to: CGPoint(x: cx, y: max(yLow, yHigh + 2)))
+                            ctx.stroke(wick, with: .color(color), lineWidth: 1.5)
+
+                            let yOpen = yFor(bar.open)
+                            let yClose = yFor(bar.close)
+                            let bodyTop = min(yOpen, yClose)
+                            let bodyH = max(abs(yClose - yOpen), 2.5)
+                            let bodyRect = CGRect(x: cx - bodyW * 0.5, y: bodyTop, width: bodyW, height: bodyH)
+                            ctx.fill(Path(roundedRect: bodyRect, cornerRadius: 2), with: .color(color))
+                        }
+
+                        // Forecast cone on right rail
+                        if showForecast && spec.hasForecast && forecastWidth > 0 {
+                            let p90 = spec.forecastP90 ?? spec.forecastP50 ?? spec.lastClose
+                            let p10 = spec.forecastP10 ?? spec.forecastP50 ?? spec.lastClose
+                            let p50 = spec.forecastP50 ?? ((p10 + p90) * 0.5)
+                            let topY = yFor(max(p90, p10))
+                            let botY = yFor(min(p90, p10))
+                            let midY = yFor(p50)
+                            let fRect = CGRect(x: plotW + 4, y: topY, width: forecastWidth - 8, height: max(botY - topY, 4))
+                            ctx.fill(Path(roundedRect: fRect, cornerRadius: 4), with: .color(bullColor.opacity(0.16)))
+                            ctx.stroke(Path(roundedRect: fRect, cornerRadius: 4), with: .color(bullColor.opacity(0.45)), lineWidth: 1)
+                            var midPath = Path()
+                            midPath.move(to: CGPoint(x: plotW + 4, y: midY))
+                            midPath.addLine(to: CGPoint(x: plotW + forecastWidth - 4, y: midY))
+                            ctx.stroke(midPath, with: .color(bullColor), lineWidth: 2)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onEnded { value in
+                                guard interactive, !spec.candles.isEmpty else { return }
+                                let clampedX = min(max(value.location.x, 0), plotW - 1)
+                                let idx = Int((clampedX / plotW) * CGFloat(spec.candles.count))
+                                if spec.candles.indices.contains(idx) {
+                                    onSelectCandle?(idx)
+                                }
+                            }
+                    )
+                }
+                .frame(height: plotHeight)
+
+                VStack(alignment: .trailing) {
+                    Text(CanvasArtifactParser.formatPrice(bounds.max))
+                    Spacer()
+                    Text(CanvasArtifactParser.formatPrice(midPrice))
+                    Spacer()
+                    Text(CanvasArtifactParser.formatPrice(bounds.min))
+                }
+                .font(.system(size: 9.5, design: .monospaced))
+                .foregroundStyle(palette.muted.swiftUIColor)
+                .frame(width: 52, height: plotHeight)
+            }
+            .padding(8)
+            .background(wellColor, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border.swiftUIColor, lineWidth: 1))
+
+            HStack {
+                Text(spec.candles.first?.label ?? "")
+                Spacer()
+                Text(spec.candles.indices.contains(spec.candles.count / 2) ? spec.candles[spec.candles.count / 2].label : "")
+                Spacer()
+                Text(spec.candles.last?.label ?? "")
+            }
+            .font(.system(size: 9.5, design: .monospaced))
+            .foregroundStyle(palette.muted.swiftUIColor)
+            .padding(.trailing, 54)
+        }
+        .padding(11)
+        .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border.swiftUIColor, lineWidth: 1))
+    }
+}
+
+public struct InteractiveCanvasSheet: View {
+    public let artifact: CanvasArtifact
+    public let revision: Int
+    public let language: AppLanguage
+    public let onRequestChange: (String) -> Void
+
+    @Environment(\.eignaPalette) private var palette
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedCandle: Int? = nil
+    @State private var selectedLine: Int? = nil
+    @State private var showBidAsk = true
+    @State private var showSpreadGuard = true
+    @State private var showForecast = true
+    @State private var changeInstruction = ""
+
+    private func t(_ key: String) -> String {
+        I18nStore.shared.t(key, lang: language)
+    }
+
+    private func submitChange(_ instruction: String) {
+        let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let prompt = CanvasArtifactParser.buildChangePrompt(
+            artifact: artifact,
+            selectedCandle: selectedCandle,
+            selectedLine: selectedLine,
+            showBidAsk: showBidAsk,
+            showSpreadGuard: showSpreadGuard,
+            showForecast: showForecast,
+            instruction: trimmed
+        )
+        changeInstruction = ""
+        onRequestChange(prompt)
+    }
+
+    public var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        switch artifact {
+                        case .candles(let spec):
+                            // Overlay toggle chips
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    overlayToggle(t("canvas.spreadGuard"), isOn: $showSpreadGuard)
+                                    overlayToggle(t("canvas.forecast"), isOn: $showForecast)
+                                    overlayToggle(t("canvas.bidAsk"), isOn: $showBidAsk)
+                                }
+                            }
+
+                            CandlestickChartView(
+                                spec: spec,
+                                language: language,
+                                plotHeight: 230,
+                                interactive: true,
+                                selectedIndex: selectedCandle,
+                                showBidAsk: showBidAsk,
+                                showSpreadGuard: showSpreadGuard,
+                                showForecast: showForecast,
+                                onSelectCandle: { idx in
+                                    selectedCandle = (selectedCandle == idx) ? nil : idx
+                                }
+                            )
+
+                            if let bar = selectedCandle.flatMap({ spec.candles.indices.contains($0) ? spec.candles[$0] : nil }) ?? spec.candles.last {
+                                HStack(spacing: 8) {
+                                    Text(bar.label)
+                                        .font(.system(.caption, design: .monospaced).weight(.semibold))
+                                        .foregroundStyle(palette.ink.swiftUIColor)
+                                    Text("O \(CanvasArtifactParser.formatPrice(bar.open)) · H \(CanvasArtifactParser.formatPrice(bar.high)) · L \(CanvasArtifactParser.formatPrice(bar.low)) · C \(CanvasArtifactParser.formatPrice(bar.close))")
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(palette.muted.swiftUIColor)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.8)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(10)
+                                .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border.swiftUIColor, lineWidth: 1))
+                            }
+
+                        case .document(_, let lang, let body):
+                            HStack {
+                                if let lang {
+                                    StatusPill(lang, bg: palette.elevated.swiftUIColor, fg: palette.muted.swiftUIColor)
+                                }
+                                Spacer()
+                                Button {
+                                    UIPasteboard.general.string = body
+                                } label: {
+                                    Text(t("canvas.copy"))
+                                        .font(.caption.weight(.semibold))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(palette.elevated.swiftUIColor, in: Capsule())
+                                        .foregroundStyle(palette.ink.swiftUIColor)
+                                }
+                            }
+
+                            let lines = body.components(separatedBy: .newlines)
+                            VStack(alignment: .leading, spacing: 2) {
+                                ForEach(Array(lines.prefix(160).enumerated()), id: \.offset) { idx, line in
+                                    let focused = selectedLine == idx
+                                    Button {
+                                        selectedLine = focused ? nil : idx
+                                    } label: {
+                                        HStack(alignment: .top, spacing: 8) {
+                                            Text(String(format: "%2d", idx + 1))
+                                                .font(.system(.caption2, design: .monospaced))
+                                                .foregroundStyle(palette.muted.swiftUIColor)
+                                                .frame(width: 24, alignment: .trailing)
+                                            Text(line.isEmpty ? " " : line)
+                                                .font(.system(.caption, design: .monospaced))
+                                                .foregroundStyle(focused ? palette.infoInk.swiftUIColor : palette.ink.swiftUIColor)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(focused ? palette.infoBg.swiftUIColor : Color.clear, in: RoundedRectangle(cornerRadius: 6))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(10)
+                            .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.border.swiftUIColor, lineWidth: 1))
+                        }
+
+                        // Quick 1-click change chips
+                        let chips: [(String, String)] = artifact.isCandles
+                            ? [
+                                (t("canvas.chipTightenSpread"), "Tighten spread toward 1.8% inside the 1.0%–5.0% Spread Guard."),
+                                (t("canvas.chipWidenOffHours"), "Widen off-hours spread and risk buffer while staying within the guard."),
+                                (t("canvas.chipAdjustSkew"), "Adjust inventory skew based on recent momentum and mid reference."),
+                                (t("canvas.chipSwitchTimeframe"), "Switch timeframe to 1h candles and refresh the forecast cone."),
+                            ]
+                            : [
+                                (t("canvas.chipSimplify"), "Simplify this configuration while preserving all essential fields."),
+                                (t("canvas.chipAddRiskChecks"), "Add explicit spread guard and risk limit checks."),
+                                (t("canvas.chipExplainDiff"), "Summarize the key parameters and highlight any risk edge cases."),
+                            ]
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(chips, id: \.0) { label, promptText in
+                                    Button {
+                                        submitChange(promptText)
+                                    } label: {
+                                        Text(label)
+                                            .font(.caption.weight(.medium))
+                                            .padding(.horizontal, 11)
+                                            .padding(.vertical, 6)
+                                            .background(palette.surface.swiftUIColor, in: Capsule())
+                                            .overlay(Capsule().stroke(palette.border.swiftUIColor, lineWidth: 1))
+                                            .foregroundStyle(palette.ink.swiftUIColor)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    .padding(16)
+                }
+
+                // Change-request input bar
+                HStack(spacing: 10) {
+                    TextField(t("canvas.askPlaceholder"), text: $changeInstruction)
+                        .font(.subheadline)
+                        .foregroundStyle(palette.ink.swiftUIColor)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 9)
+                        .background(palette.bg.swiftUIColor, in: RoundedRectangle(cornerRadius: 14))
+                        .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border.swiftUIColor, lineWidth: 1))
+                        .onSubmit {
+                            submitChange(changeInstruction)
+                        }
+
+                    Button {
+                        submitChange(changeInstruction)
+                    } label: {
+                        Text(t("canvas.requestChange"))
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 10)
+                            .background(palette.accent.swiftUIColor, in: RoundedRectangle(cornerRadius: 12))
+                            .foregroundStyle(palette.accentInk.swiftUIColor)
+                    }
+                    .disabled(changeInstruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .padding(12)
+                .background(palette.surface.swiftUIColor)
+                .overlay(alignment: .top) {
+                    Divider().overlay(palette.border.swiftUIColor)
+                }
+            }
+            .background(palette.bg.swiftUIColor.ignoresSafeArea())
+            .navigationTitle("\(artifact.title) · v\(max(revision, 1))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button(t("common.close")) { dismiss() }
+                }
+            }
+        }
+    }
+
+    private func overlayToggle(_ title: String, isOn: Binding<Bool>) -> some View {
+        Button {
+            isOn.wrappedValue.toggle()
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 6)
+                .background(
+                    isOn.wrappedValue ? palette.accent.swiftUIColor : palette.surface.swiftUIColor,
+                    in: Capsule()
+                )
+                .overlay(Capsule().stroke(isOn.wrappedValue ? palette.accent.swiftUIColor : palette.border.swiftUIColor, lineWidth: 1))
+                .foregroundStyle(isOn.wrappedValue ? palette.accentInk.swiftUIColor : palette.muted.swiftUIColor)
+        }
+        .buttonStyle(.plain)
     }
 }

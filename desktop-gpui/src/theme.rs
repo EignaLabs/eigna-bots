@@ -121,13 +121,17 @@ pub const WHATS_NEW_V0_19_0_HERO_PATH: &str = "whats-new/v0.19.0-hero.png";
 const WHATS_NEW_V0_19_0_HERO_PNG: &[u8] = include_bytes!("../assets/whats-new/v0.19.0-hero.png");
 pub const WHATS_NEW_V0_20_0_HERO_PATH: &str = "whats-new/v0.20.0-hero.png";
 const WHATS_NEW_V0_20_0_HERO_PNG: &[u8] = include_bytes!("../assets/whats-new/v0.20.0-hero.png");
+pub const WHATS_NEW_V0_21_0_HERO_PATH: &str = "whats-new/v0210-candles-canvas-hero.jpg";
+const WHATS_NEW_V0_21_0_HERO_JPG: &[u8] =
+    include_bytes!("../assets/whats-new/v0210-candles-canvas-hero.jpg");
 
-pub const EMBEDDED_MEDIA_ASSETS: [(&str, &[u8]); 5] = [
+pub const EMBEDDED_MEDIA_ASSETS: [(&str, &[u8]); 6] = [
     (WHATS_NEW_V0_16_0_HERO_PATH, WHATS_NEW_V0_16_0_HERO_PNG),
     (WHATS_NEW_V0_17_0_HERO_PATH, WHATS_NEW_V0_17_0_HERO_PNG),
     (WHATS_NEW_V0_18_0_HERO_PATH, WHATS_NEW_V0_18_0_HERO_PNG),
     (WHATS_NEW_V0_19_0_HERO_PATH, WHATS_NEW_V0_19_0_HERO_PNG),
     (WHATS_NEW_V0_20_0_HERO_PATH, WHATS_NEW_V0_20_0_HERO_PNG),
+    (WHATS_NEW_V0_21_0_HERO_PATH, WHATS_NEW_V0_21_0_HERO_JPG),
 ];
 
 /// Embedded vector SVG icons served to GPUI `svg().path(...)` without filesystem dependencies.
@@ -247,9 +251,7 @@ fn decoded_embedded_media() -> &'static [(&'static str, Arc<RenderImage>)] {
         EMBEDDED_MEDIA_ASSETS
             .iter()
             .filter_map(|(asset_path, bytes)| {
-                let mut rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
-                    .ok()?
-                    .to_rgba8();
+                let mut rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
                 for px_c in rgba.pixels_mut() {
                     px_c.0.swap(0, 2);
                 }

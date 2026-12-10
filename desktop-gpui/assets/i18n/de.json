@@ -161,24 +161,25 @@
     }
   },
   "spotlight": {
-    "eyebrow": "v0.20.0 · Neuigkeiten",
-    "headline": "Kreativ-Plugins, sprachgeführter Start & ruhiger Arbeitsbereich",
-    "summary": "Verbinde native Figma- und Blender-Plugins mit Freigabe unter Braucht dich, starte auf Englisch, Spanisch oder Deutsch mit 1-Klick-Harness-Setup und arbeite ablenkungsfrei.",
+    "eyebrow": "v0.21.0 · Neuigkeiten",
+    "headline": "Inline-Kerzencharts & interaktives Canvas für Änderungsanfragen",
+    "summary": "Zeige klare Kerzencharts direkt im Chat mit Bid/Ask, Spread Guard und Prognose und öffne jedes Chart, Strategie-JSON oder Dokument im Canvas für gezielte Bot-Änderungen.",
     "gotIt": "Verstanden",
     "viewChangelog": "Änderungsprotokoll",
     "connectPlugins": "Plugins verbinden",
-    "h1Title": "Native Figma- & Blender-Plugins",
-    "h1Detail": "Prüfe Figma-Dateien, Tokens und Live-Blender-3D-Szenen, während Kommentare und bpy-Skripte sicher unter Braucht dich warten.",
-    "h2Title": "Sprachgeführtes Onboarding & Harness-Setup",
-    "h2Detail": "Starte in deiner Sprache und verbinde Claude Code, Codex, AGY, Cursor, Gemini CLI oder Ollama / LM Studio mit einem Klick.",
-    "h3Title": "Ruhiger Standard-Arbeitsbereich",
-    "h3Detail": "Die Bots-Seitenleiste bleibt beim ersten Start ausgeblendet und lässt sich jederzeit oben links oder mit Cmd/Ctrl+B öffnen.",
-    "h4Title": "Mehrsprachiges i18n (EN · ES · DE)",
-    "h4Detail": "Wechsle in den Einstellungen sofort zwischen English, Español und Deutsch mit je einer JSON-Datei pro Sprache auf Desktop, iOS und Android."
+    "h1Title": "Inline-Kerzencharts im Chat",
+    "h1Detail": "Sieh OHLC-Kerzen mit Bid/Ask-Linien, 1.0%–5.0% Spread-Guard-Band und Prognosebereich direkt in Bot-Antworten.",
+    "h2Title": "Interaktives Canvas & Live-Revisionen",
+    "h2Detail": "Klicke auf Im Canvas öffnen bei jedem Chart, Quoting-JSON oder Codeblock, prüfe Kerzen oder Zeilen und sieh neue Versionen automatisch.",
+    "h3Title": "Gezielte Änderungsanfragen",
+    "h3Detail": "Fokussiere eine Kerze oder Zeile, schalte Overlays um und sende 1-Klick- oder eigene Änderungswünsche direkt an deinen aktiven Bot.",
+    "h4Title": "Native Parität auf iOS & Android",
+    "h4Detail": "Native SwiftUI-Canvas-Charts auf iOS und Jetpack-Compose-Canvas-Charts auf Android mit identischen Änderungs-Sheets und EN/ES/DE-Paketen."
   },
   "botPanel": {
     "tabs": {
       "screen": "Screen",
+      "canvas": "Canvas",
       "terminal": "Terminal",
       "files": "Dateien",
       "subBots": "Sub-Bots",
@@ -200,5 +201,32 @@
       "noMessagesYet": "Aufgabe startet auf der geteilten VM…",
       "groupNoVmNote": "Gruppen haben keine VM. Jeder beteiligte Bot nutzt seine eigene VM."
     }
+  },
+  "canvas": {
+    "title": "Canvas",
+    "openInCanvas": "Im Canvas öffnen",
+    "emptyTitle": "Interaktives Canvas",
+    "emptyBody": "Klicke bei einem Kerzenchart, Strategie-JSON oder Dokument im Chat auf Im Canvas öffnen, um es zu prüfen und Änderungen anzufordern.",
+    "loadLatest": "Letztes aus Chat laden",
+    "revision": "v{rev}",
+    "bidAsk": "Bid / Ask",
+    "spreadGuard": "Spread Guard",
+    "forecast": "Prognose",
+    "tapCandleHint": "Kerze zum Fokussieren anklicken",
+    "tapLineHint": "Zeile zum Fokussieren anklicken",
+    "focusedLine": "Zeile {line}",
+    "askPlaceholder": "Bot um Änderung bitten…",
+    "requestChange": "Änderung anfragen",
+    "copy": "Kopieren",
+    "copied": "Kopiert",
+    "inGuard": "Im Limit",
+    "outOfGuard": "Außerhalb",
+    "chipTightenSpread": "Spread verengen",
+    "chipWidenOffHours": "Off-Hours erweitern",
+    "chipAdjustSkew": "Skew anpassen",
+    "chipSwitchTimeframe": "Zeitrahmen wechseln",
+    "chipSimplify": "Vereinfachen",
+    "chipAddRiskChecks": "Risiko-Checks ergänzen",
+    "chipExplainDiff": "Änderungen erklären"
   }
 }

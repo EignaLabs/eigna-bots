@@ -6,7 +6,7 @@
 
 use crate::theme::{
     WHATS_NEW_V0_16_0_HERO_PATH, WHATS_NEW_V0_17_0_HERO_PATH, WHATS_NEW_V0_18_0_HERO_PATH,
-    WHATS_NEW_V0_19_0_HERO_PATH, WHATS_NEW_V0_20_0_HERO_PATH,
+    WHATS_NEW_V0_19_0_HERO_PATH, WHATS_NEW_V0_20_0_HERO_PATH, WHATS_NEW_V0_21_0_HERO_PATH,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +50,29 @@ pub struct ReleaseChangelogEntry {
     pub title: &'static str,
     pub bullets: &'static [&'static str],
 }
+
+const V0_21_0_HIGHLIGHTS: &[FeatureHighlight] = &[
+    FeatureHighlight {
+        icon_path: "icons/sparkles.svg",
+        title: "Inline Candlestick Charts in Chat",
+        detail: "View OHLC candle bars with Bid/Ask hairlines, 1.0%–5.0% Spread Guard bands, and forecast ranges right inside Bot replies.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/maximize-2.svg",
+        title: "Interactive Canvas & Live Revisions",
+        detail: "Click Open in Canvas on any chart, quoting config, or code block to inspect bars or lines and watch revisions refresh automatically.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/pencil.svg",
+        title: "Targeted Change Requests",
+        detail: "Focus any candle bar or line, toggle overlays, and send 1-click or custom change instructions straight to your active Bot.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/laptop.svg",
+        title: "Lockstep Native iOS & Android Parity",
+        detail: "Native SwiftUI Canvas charts on iOS and Jetpack Compose Canvas charts on Android with identical change-request sheets and EN/ES/DE packs.",
+    },
+];
 
 const V0_20_0_HIGHLIGHTS: &[FeatureHighlight] = &[
     FeatureHighlight {
@@ -163,6 +186,15 @@ const V0_16_0_HIGHLIGHTS: &[FeatureHighlight] = &[
 
 pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
     FeatureSpotlight {
+        version: "0.21.0",
+        eyebrow: "v0.21.0 · What's new",
+        headline: "Inline Candle Bars & Interactive Change-Request Canvas",
+        summary: "Render crisp candlestick charts right inside chat with Bid/Ask, Spread Guard, and forecast overlays, then open any chart, strategy JSON, or document in Canvas to request targeted Bot changes.",
+        hero_asset_path: WHATS_NEW_V0_21_0_HERO_PATH,
+        primary_cta_label: "Got it",
+        highlights: V0_21_0_HIGHLIGHTS,
+    },
+    FeatureSpotlight {
         version: "0.20.0",
         eyebrow: "v0.20.0 · What's new",
         headline: "Creative Plugins, Language-First Onboarding & Calm Workspace",
@@ -210,6 +242,18 @@ pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
 ];
 
 pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
+    ReleaseChangelogEntry {
+        version: "0.21.0",
+        date: "2026-12-10",
+        kind: ReleaseKind::Feature,
+        title: "Inline Candle Bars, Interactive Change-Request Canvas & Mobile Parity",
+        bullets: &[
+            "Added native inline Candlestick Charts inside chat bubbles across Desktop GPUI, iOS SwiftUI, and Android Jetpack Compose, parsing fenced candles/ohlcv/candlestick/json blocks and raw OHLCV JSON objects with emerald bullish and coral bearish bars, Bid/Ask hairlines, 1.0%–5.0% Spread Guard bands, and forecast ranges.",
+            "Added the Interactive Change-Request Canvas panel (Desktop right-hand Canvas tab plus native iOS and Android Canvas sheets) with click/tap candle OHLC focus, overlay toggle chips (Spread Guard, Forecast, Bid / Ask), 1-click quick-change suggestions, custom Bot edit instructions, and live automatic revision updates when the Bot replies.",
+            "Enabled Open in Canvas on strategy JSON, quoting configs, fenced canvas blocks, and multi-line code or markdown artifacts with line-level focus and copy controls.",
+            "Added the v0.21.0 What's New feature spotlight modal with matching hero artwork and synchronized EN, ES, and DE i18n packs across Desktop, iOS, and Android.",
+        ],
+    },
     ReleaseChangelogEntry {
         version: "0.20.1",
         date: "2026-12-09",
@@ -501,56 +545,61 @@ mod tests {
             true
         ));
         assert!(active_spotlight_for("0.20.1").is_none());
-        assert_eq!(RELEASE_CHANGELOG[0].version, "0.20.1");
-        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[1].version, "0.20.0");
-        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[2].version, "0.19.0");
+        assert_eq!(RELEASE_CHANGELOG[0].version, "0.21.0");
+        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[1].version, "0.20.1");
+        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[2].version, "0.20.0");
         assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[3].version, "0.18.1");
-        assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[4].version, "0.18.0");
-        assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[5].version, "0.17.1");
-        assert_eq!(RELEASE_CHANGELOG[5].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[6].version, "0.17.0");
-        assert_eq!(RELEASE_CHANGELOG[6].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[7].version, "0.16.1");
-        assert_eq!(RELEASE_CHANGELOG[7].kind, ReleaseKind::Fix);
-        assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.20.0");
+        assert_eq!(RELEASE_CHANGELOG[3].version, "0.19.0");
+        assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[4].version, "0.18.1");
+        assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[5].version, "0.18.0");
+        assert_eq!(RELEASE_CHANGELOG[5].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[6].version, "0.17.1");
+        assert_eq!(RELEASE_CHANGELOG[6].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[7].version, "0.17.0");
+        assert_eq!(RELEASE_CHANGELOG[7].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[8].version, "0.16.1");
+        assert_eq!(RELEASE_CHANGELOG[8].kind, ReleaseKind::Fix);
+        assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.21.0");
+        assert!(active_spotlight_for("0.21.1").is_none());
         assert!(active_spotlight_for("0.19.1").is_none());
         assert!(active_spotlight_for("0.18.1").is_none());
 
         // Already seen -> FALSE
         assert!(!should_show_feature_modal(
-            "0.20.0",
-            Some("0.20.0"),
+            "0.21.0",
+            Some("0.21.0"),
             true,
             true
         ));
         assert!(!should_show_feature_modal(
-            "0.20.0",
-            Some("v0.20.0"),
+            "0.21.0",
+            Some("v0.21.0"),
             true,
             true
         ));
 
         // Missing spotlight definition -> FALSE
-        assert!(!should_show_feature_modal("0.21.0", None, true, false));
+        assert!(!should_show_feature_modal("0.22.0", None, true, false));
     }
 
     #[test]
-    fn active_spotlight_v0_20_0_hero_asset_is_embedded_and_copy_is_compliant() {
-        let spotlight = active_spotlight_for("0.20.0").expect("v0.20.0 spotlight must exist");
+    fn active_spotlight_v0_21_0_hero_asset_is_embedded_and_copy_is_compliant() {
+        let spotlight = active_spotlight_for("0.21.0").expect("v0.21.0 spotlight must exist");
         assert_eq!(
             spotlight.headline,
-            "Creative Plugins, Language-First Onboarding & Calm Workspace"
+            "Inline Candle Bars & Interactive Change-Request Canvas"
         );
         assert_eq!(spotlight.highlights.len(), 4);
+        assert!(active_spotlight_for("0.20.0").is_some());
         assert!(active_spotlight_for("0.19.0").is_some());
         assert!(active_spotlight_for("0.18.0").is_some());
         assert!(active_spotlight_for("0.17.0").is_some());
         assert!(active_spotlight_for("0.16.0").is_some());
+        assert!(active_spotlight_for("0.21.1").is_none());
         assert!(active_spotlight_for("0.20.1").is_none());
         assert!(active_spotlight_for("0.19.1").is_none());
         assert!(active_spotlight_for("0.18.1").is_none());
@@ -561,11 +610,15 @@ mod tests {
             let hero_bytes = assets
                 .load(sp.hero_asset_path)
                 .expect("asset source error")
-                .expect("spotlight hero png must be embedded");
-            assert!(hero_bytes.starts_with(b"\x89PNG"));
+                .expect("spotlight hero image must be embedded");
+            assert!(
+                hero_bytes.starts_with(b"\x89PNG") || hero_bytes.starts_with(b"\xff\xd8\xff"),
+                "spotlight hero must be valid PNG or JPEG: {}",
+                sp.hero_asset_path
+            );
             assert!(
                 crate::theme::embedded_media_image(sp.hero_asset_path).is_some(),
-                "spotlight hero png must decode into RenderImage: {}",
+                "spotlight hero image must decode into RenderImage: {}",
                 sp.hero_asset_path
             );
 

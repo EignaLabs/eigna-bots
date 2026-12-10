@@ -400,4 +400,61 @@ final class APIContractDecodingTests: XCTestCase {
         XCTAssertTrue(sanitized.reasoningContent?.contains("Plan parallel Sub-Bots") == true)
         XCTAssertTrue(sanitized.reasoningContent?.contains("Trailing thought") == true)
     }
+
+    func testCanvasArtifactParserExtractsCandlesDocumentsAndBuildsChangePrompt() throws {
+        let raw = """
+        Live NVDAe 15m tape:
+
+        ```candles
+        {
+          "symbol": "NVDAe",
+          "timeframe": "15m",
+          "bid": 137.40,
+          "ask": 142.60,
+          "spread_pct": 3.71,
+          "forecast_p10": 136.4,
+          "forecast_p50": 140.9,
+          "forecast_p90": 144.6,
+          "candles": [
+            {"t": "09:30", "o": 138.0, "h": 139.2, "l": 137.5, "c": 138.9, "v": 14200},
+            {"time": "09:45", "open": 138.9, "high": 140.5, "low": 138.6, "close": 140.1}
+          ]
+        }
+        ```
+
+        ```canvas:Quoting Policy
+        {
+          "spread_pct": 3.71,
+          "skew_bps": -12.5
+        }
+        ```
+        """
+
+        let extracted = CanvasArtifactParser.extract(from: raw)
+        XCTAssertEqual(extracted.candles.count, 1)
+        XCTAssertEqual(extracted.documents.count, 1)
+        XCTAssertFalse(extracted.displayText.contains("\"candles\""))
+        XCTAssertTrue(extracted.displayText.contains("Live NVDAe 15m tape:"))
+
+        let spec = try XCTUnwrap(extracted.candles.first)
+        XCTAssertEqual(spec.symbol, "NVDAe")
+        XCTAssertEqual(spec.timeframe, "15m")
+        XCTAssertEqual(spec.candles.count, 2)
+        XCTAssertEqual(spec.isWithinSpreadGuard, true)
+        XCTAssertTrue(spec.hasForecast)
+
+        let prompt = CanvasArtifactParser.buildChangePrompt(
+            artifact: .candles(spec),
+            selectedCandle: 0,
+            selectedLine: nil,
+            showBidAsk: true,
+            showSpreadGuard: true,
+            showForecast: true,
+            instruction: "Tighten spread to 1.8%"
+        )
+        XCTAssertTrue(prompt.contains("NVDAe (15m)"))
+        XCTAssertTrue(prompt.contains("Focused candle #1 (09:30)"))
+        XCTAssertTrue(prompt.contains("Tighten spread to 1.8%"))
+        XCTAssertFalse(prompt.contains("--"))
+    }
 }

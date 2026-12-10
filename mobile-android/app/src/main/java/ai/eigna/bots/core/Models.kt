@@ -2,6 +2,16 @@ package ai.eigna.bots.core
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.doubleOrNull
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 
 // ============================================================================
 // Auth & Organization Session DTOs
@@ -836,3 +846,511 @@ data class VaultSecretItem(
     val value: String,
     val updatedAt: String = "Synced",
 )
+
+// ============================================================================
+// Inline Candle Bars & Interactive Change-Request Canvas (v0.21.0)
+// ============================================================================
+
+data class CandleBar(
+    val label: String,
+    val open: Double,
+    val high: Double,
+    val low: Double,
+    val close: Double,
+    val volume: Double? = null,
+) {
+    val isBullish: Boolean get() = close >= open
+}
+
+data class CandleChartSpec(
+    val symbol: String,
+    val timeframe: String = "15m",
+    val candles: List<CandleBar>,
+    val bid: Double? = null,
+    val ask: Double? = null,
+    val midRef: Double? = null,
+    val spreadPct: Double? = null,
+    val skewBps: Double? = null,
+    val forecastP10: Double? = null,
+    val forecastP50: Double? = null,
+    val forecastP90: Double? = null,
+    val spreadGuardMinPct: Double? = DEFAULT_SPREAD_GUARD_MIN_PCT,
+    val spreadGuardMaxPct: Double? = DEFAULT_SPREAD_GUARD_MAX_PCT,
+    val title: String? = null,
+) {
+    companion object {
+        const val DEFAULT_SPREAD_GUARD_MIN_PCT: Double = 1.0
+        const val DEFAULT_SPREAD_GUARD_MAX_PCT: Double = 5.0
+    }
+
+    val displayTitle: String
+        get() = title?.trim()?.takeIf { it.isNotEmpty() } ?: "$symbol · $timeframe"
+
+    val firstOpen: Double get() = candles.firstOrNull()?.open ?: 0.0
+    val lastClose: Double get() = candles.lastOrNull()?.close ?: 0.0
+
+    val changePct: Double?
+        get() {
+            val open = firstOpen
+            if (abs(open) <= 1e-12) return null
+            val pct = ((lastClose - open) / open) * 100.0
+            return if (pct.isFinite()) pct else null
+        }
+
+    val effectiveMid: Double
+        get() {
+            if (midRef != null && midRef.isFinite() && midRef > 0.0) return midRef
+            if (bid != null && ask != null && bid.isFinite() && ask.isFinite() && bid > 0.0 && ask > 0.0) {
+                return (bid + ask) * 0.5
+            }
+            return lastClose
+        }
+
+    val effectiveSpreadPct: Double?
+        get() {
+            if (spreadPct != null && spreadPct.isFinite() && spreadPct >= 0.0) return spreadPct
+            if (bid != null && ask != null && bid.isFinite() && ask.isFinite() && bid > 0.0 && ask >= bid) {
+                val mid = effectiveMid
+                if (mid > 1e-12) return ((ask - bid) / mid) * 100.0
+            }
+            return null
+        }
+
+    val guardMinPct: Double
+        get() = spreadGuardMinPct?.takeIf { it.isFinite() && it >= 0.0 } ?: DEFAULT_SPREAD_GUARD_MIN_PCT
+
+    val guardMaxPct: Double
+        get() {
+            val lo = guardMinPct
+            return spreadGuardMaxPct?.takeIf { it.isFinite() && it >= lo }
+                ?: max(DEFAULT_SPREAD_GUARD_MAX_PCT, lo)
+        }
+
+    val isWithinSpreadGuard: Boolean?
+        get() = effectiveSpreadPct?.let { sp -> sp >= guardMinPct && sp <= guardMaxPct }
+
+    val hasForecast: Boolean
+        get() = forecastP10 != null || forecastP50 != null || forecastP90 != null
+
+    val hasBidAsk: Boolean
+        get() = bid != null || ask != null
+
+    fun priceBounds(showBidAsk: Boolean, showForecast: Boolean): Pair<Double, Double> {
+        var lo = Double.POSITIVE_INFINITY
+        var hi = Double.NEGATIVE_INFINITY
+        for (bar in candles) {
+            lo = min(lo, bar.low)
+            hi = max(hi, bar.high)
+        }
+        if (showBidAsk) {
+            listOfNotNull(bid, ask, midRef).forEach { v ->
+                lo = min(lo, v)
+                hi = max(hi, v)
+            }
+        }
+        if (showForecast) {
+            listOfNotNull(forecastP10, forecastP50, forecastP90).forEach { v ->
+                lo = min(lo, v)
+                hi = max(hi, v)
+            }
+        }
+        if (!lo.isFinite() || !hi.isFinite()) return 0.0 to 1.0
+        val span = abs(hi - lo)
+        val pad = if (span < 1e-9) max(abs(hi) * 0.02, 0.5) else span * 0.08
+        return (lo - pad) to (hi + pad)
+    }
+}
+
+sealed class CanvasArtifact {
+    data class Candles(val spec: CandleChartSpec) : CanvasArtifact()
+    data class Document(
+        val docTitle: String,
+        val language: String?,
+        val body: String,
+    ) : CanvasArtifact()
+
+    val title: String
+        get() = when (this) {
+            is Candles -> spec.displayTitle
+            is Document -> docTitle
+        }
+
+    val isCandles: Boolean get() = this is Candles
+}
+
+data class ExtractedChatArtifacts(
+    val displayText: String,
+    val candles: List<CandleChartSpec>,
+    val documents: List<CanvasArtifact.Document>,
+) {
+    val primaryArtifact: CanvasArtifact?
+        get() = candles.lastOrNull()?.let { CanvasArtifact.Candles(it) } ?: documents.firstOrNull()
+}
+
+object CanvasArtifactParser {
+    private val lenientJson = Json { ignoreUnknownKeys = true }
+
+    fun formatPrice(value: Double): String {
+        if (!value.isFinite()) return "0.00"
+        val a = abs(value)
+        return when {
+            a >= 1000.0 -> String.format(Locale.US, "%.1f", value)
+            a >= 1.0 || a == 0.0 -> String.format(Locale.US, "%.2f", value)
+            a >= 0.01 -> String.format(Locale.US, "%.4f", value)
+            else -> String.format(Locale.US, "%.6f", value)
+        }
+    }
+
+    private fun finiteDouble(elem: JsonElement?): Double? {
+        val prim = elem as? JsonPrimitive ?: return null
+        if (!prim.isString && (prim.content == "true" || prim.content == "false" || prim.content == "null")) {
+            return null
+        }
+        val d = prim.doubleOrNull ?: prim.content.trim().toDoubleOrNull() ?: return null
+        return if (d.isFinite()) d else null
+    }
+
+    private fun optDouble(obj: JsonObject, vararg keys: String): Double? {
+        for (k in keys) {
+            val v = finiteDouble(obj[k])
+            if (v != null) return v
+        }
+        return null
+    }
+
+    private fun optString(obj: JsonObject, vararg keys: String): String? {
+        for (k in keys) {
+            val prim = obj[k] as? JsonPrimitive ?: continue
+            if (!prim.isString && (prim.content == "true" || prim.content == "false" || prim.content == "null")) {
+                continue
+            }
+            val s = prim.content.trim()
+            if (s.isNotEmpty()) return s
+        }
+        return null
+    }
+
+    private fun parseCandle(elem: JsonElement, index: Int): CandleBar? {
+        return when (elem) {
+            is JsonObject -> {
+                val o = optDouble(elem, "o", "open") ?: return null
+                val rawH = optDouble(elem, "h", "high") ?: return null
+                val rawL = optDouble(elem, "l", "low") ?: return null
+                val c = optDouble(elem, "c", "close") ?: return null
+                val h = max(rawH, max(o, c))
+                val l = min(rawL, min(o, c))
+                val vol = optDouble(elem, "v", "vol", "volume")?.takeIf { it >= 0.0 }
+                val label = optString(elem, "t", "time", "timestamp", "label", "date") ?: "#${index + 1}"
+                CandleBar(label = label, open = o, high = h, low = l, close = c, volume = vol)
+            }
+            is JsonArray -> {
+                if (elem.size < 5) return null
+                val labelPrim = elem[0] as? JsonPrimitive
+                val label = labelPrim?.content?.trim()?.takeIf { it.isNotEmpty() } ?: "#${index + 1}"
+                val o = finiteDouble(elem[1]) ?: return null
+                val rawH = finiteDouble(elem[2]) ?: return null
+                val rawL = finiteDouble(elem[3]) ?: return null
+                val c = finiteDouble(elem[4]) ?: return null
+                val h = max(rawH, max(o, c))
+                val l = min(rawL, min(o, c))
+                val vol = elem.getOrNull(5)?.let(::finiteDouble)?.takeIf { it >= 0.0 }
+                CandleBar(label = label, open = o, high = h, low = l, close = c, volume = vol)
+            }
+            else -> null
+        }
+    }
+
+    fun parseCandleChartJson(raw: String): CandleChartSpec? {
+        val elem = runCatching { lenientJson.parseToJsonElement(raw.trim()) }.getOrNull() as? JsonObject
+            ?: return null
+        val arr = (elem["candles"] ?: elem["ohlcv"] ?: elem["bars"]) as? JsonArray ?: return null
+        if (arr.size < 2) return null
+        val bars = ArrayList<CandleBar>(arr.size)
+        for ((idx, item) in arr.withIndex()) {
+            val bar = parseCandle(item, idx) ?: return null
+            bars += bar
+        }
+        if (bars.size < 2) return null
+
+        val symbol = optString(elem, "symbol", "ticker", "pair", "market", "asset") ?: "MARKET"
+        val timeframe = optString(elem, "timeframe", "tf", "interval") ?: "15m"
+        val nestedForecast = elem["forecast"] as? JsonObject
+        val p10 = optDouble(elem, "forecast_p10", "forecastP10", "p10")
+            ?: nestedForecast?.let { optDouble(it, "p10", "low") }
+        val p50 = optDouble(elem, "forecast_p50", "forecastP50", "p50")
+            ?: nestedForecast?.let { optDouble(it, "p50", "mid", "median") }
+        val p90 = optDouble(elem, "forecast_p90", "forecastP90", "p90")
+            ?: nestedForecast?.let { optDouble(it, "p90", "high") }
+
+        val guardMin = optDouble(elem, "spread_guard_min_pct", "spreadGuardMinPct")?.takeIf { it >= 0.0 }
+            ?: CandleChartSpec.DEFAULT_SPREAD_GUARD_MIN_PCT
+        val guardMax = optDouble(elem, "spread_guard_max_pct", "spreadGuardMaxPct")?.takeIf { it >= 0.0 }
+            ?: CandleChartSpec.DEFAULT_SPREAD_GUARD_MAX_PCT
+
+        return CandleChartSpec(
+            symbol = symbol,
+            timeframe = timeframe,
+            candles = bars,
+            bid = optDouble(elem, "bid"),
+            ask = optDouble(elem, "ask"),
+            midRef = optDouble(elem, "mid_ref", "midRef", "mid"),
+            spreadPct = optDouble(elem, "spread_pct", "spreadPct", "spread"),
+            skewBps = optDouble(elem, "skew_bps", "skewBps", "skew"),
+            forecastP10 = p10,
+            forecastP50 = p50,
+            forecastP90 = p90,
+            spreadGuardMinPct = guardMin,
+            spreadGuardMaxPct = guardMax,
+            title = optString(elem, "title", "name"),
+        )
+    }
+
+    private fun parseFenceHeader(info: String): Pair<String, String?> {
+        val trimmed = info.trim()
+        if (trimmed.isEmpty()) return "" to null
+        val colonIdx = trimmed.indexOf(':')
+        if (colonIdx >= 0) {
+            val lang = trimmed.substring(0, colonIdx).trim().lowercase(Locale.US)
+            val title = trimmed.substring(colonIdx + 1).trim().trim('"').trim().takeIf { it.isNotEmpty() }
+            return lang to title
+        }
+        val parts = trimmed.split(Regex("\\s+"), limit = 2)
+        val lang = parts.firstOrNull()?.lowercase(Locale.US).orEmpty()
+        val rest = parts.getOrNull(1)?.trim().orEmpty()
+        val title = if (rest.startsWith("title=")) {
+            rest.removePrefix("title=").trim().trim('"').trim().takeIf { it.isNotEmpty() }
+        } else {
+            rest.trim('"').trim().takeIf { it.isNotEmpty() }
+        }
+        return lang to title
+    }
+
+    private fun inferDocumentTitle(lang: String, customTitle: String?, body: String): String {
+        customTitle?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
+        if (lang == "json") {
+            val obj = runCatching { lenientJson.parseToJsonElement(body.trim()) }.getOrNull() as? JsonObject
+            if (obj != null) {
+                optString(obj, "title", "name", "strategy", "symbol")?.let { return "$it (JSON)" }
+                if (obj.containsKey("spread_pct") || obj.containsKey("bid") || obj.containsKey("skew_bps")) {
+                    return "Quoting Policy (JSON)"
+                }
+            }
+            return "JSON Config"
+        }
+        body.lines().take(3).forEach { line ->
+            val t = line.trim()
+            if (t.startsWith("# ")) {
+                val h = t.removePrefix("# ").trim()
+                if (h.isNotEmpty()) return h
+            }
+        }
+        return when (lang) {
+            "canvas", "md", "markdown" -> "Canvas Draft"
+            "rs", "rust" -> "Rust Snippet"
+            "kt", "kotlin" -> "Kotlin Snippet"
+            "ts", "tsx", "typescript" -> "TypeScript Snippet"
+            "py", "python" -> "Python Script"
+            "sql" -> "SQL Query"
+            "yaml", "yml" -> "YAML Config"
+            "" -> "Canvas Block"
+            else -> "${lang.uppercase(Locale.US)} Block"
+        }
+    }
+
+    private fun extractRawCandleJsonObjects(text: String, candlesOut: MutableList<CandleChartSpec>): String {
+        if (!text.contains('{') || (!text.contains("\"candles\"") && !text.contains("\"ohlcv\"") && !text.contains("\"bars\""))) {
+            return text
+        }
+        val out = StringBuilder(text.length)
+        var cursor = 0
+        var i = 0
+        while (i < text.length) {
+            if (text[i] == '{') {
+                var depth = 0
+                var inStr = false
+                var escaped = false
+                var endIdx: Int? = null
+                var j = i
+                while (j < text.length) {
+                    val ch = text[j]
+                    if (inStr) {
+                        if (escaped) {
+                            escaped = false
+                        } else if (ch == '\\') {
+                            escaped = true
+                        } else if (ch == '"') {
+                            inStr = false
+                        }
+                    } else {
+                        when (ch) {
+                            '"' -> inStr = true
+                            '{' -> depth += 1
+                            '}' -> {
+                                depth = max(0, depth - 1)
+                                if (depth == 0) {
+                                    endIdx = j + 1
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    j += 1
+                }
+                if (endIdx != null) {
+                    val candidate = text.substring(i, endIdx)
+                    val spec = parseCandleChartJson(candidate)
+                    if (spec != null) {
+                        out.append(text, cursor, i)
+                        candlesOut += spec
+                        cursor = endIdx
+                        i = endIdx
+                        continue
+                    }
+                }
+            }
+            i += 1
+        }
+        out.append(text, cursor, text.length)
+        return out.toString()
+    }
+
+    fun extract(content: String): ExtractedChatArtifacts {
+        val candles = mutableListOf<CandleChartSpec>()
+        val documents = mutableListOf<CanvasArtifact.Document>()
+        val proseSegments = mutableListOf<String>()
+        val currentProse = StringBuilder()
+
+        var inFence = false
+        var fenceLang = ""
+        var fenceTitle: String? = null
+        var fenceOpenLine = ""
+        val fenceBody = StringBuilder()
+
+        for (line in content.lines()) {
+            val trimmed = line.trimStart()
+            if (!inFence) {
+                if (trimmed.startsWith("```")) {
+                    if (currentProse.isNotEmpty()) {
+                        proseSegments += extractRawCandleJsonObjects(currentProse.toString(), candles)
+                        currentProse.clear()
+                    }
+                    val (lang, title) = parseFenceHeader(trimmed.removePrefix("```"))
+                    fenceLang = lang
+                    fenceTitle = title
+                    fenceOpenLine = line
+                    fenceBody.clear()
+                    inFence = true
+                    continue
+                }
+                if (currentProse.isNotEmpty()) currentProse.append('\n')
+                currentProse.append(line)
+            } else if (trimmed.startsWith("```")) {
+                val bodyTrimmed = fenceBody.toString().trim()
+                val isCandleFence = fenceLang in setOf("candles", "ohlcv", "candlestick", "json", "")
+                val parsedCandle = if (isCandleFence) parseCandleChartJson(bodyTrimmed) else null
+                if (parsedCandle != null) {
+                    candles += parsedCandle
+                } else {
+                    val nonEmptyCount = bodyTrimmed.lines().count { it.trim().isNotEmpty() }
+                    val isExplicitCanvas = fenceLang == "canvas"
+                    if (bodyTrimmed.isNotEmpty() && (isExplicitCanvas || nonEmptyCount >= 3)) {
+                        val title = inferDocumentTitle(fenceLang, fenceTitle, bodyTrimmed)
+                        val lang = if (fenceLang.isNotEmpty() && fenceLang != "canvas") fenceLang else null
+                        documents += CanvasArtifact.Document(docTitle = title, language = lang, body = bodyTrimmed)
+                    }
+                    if (isExplicitCanvas) {
+                        if (bodyTrimmed.isNotEmpty()) proseSegments += bodyTrimmed
+                    } else {
+                        val rebuilt = buildString {
+                            append(fenceOpenLine)
+                            append('\n')
+                            append(fenceBody)
+                            if (fenceBody.isNotEmpty() && !fenceBody.endsWith("\n")) append('\n')
+                            append("```")
+                        }
+                        proseSegments += rebuilt
+                    }
+                }
+                inFence = false
+                fenceLang = ""
+                fenceTitle = null
+                fenceOpenLine = ""
+                fenceBody.clear()
+            } else {
+                if (fenceBody.isNotEmpty()) fenceBody.append('\n')
+                fenceBody.append(line)
+            }
+        }
+
+        if (inFence) {
+            proseSegments += if (fenceBody.isEmpty()) fenceOpenLine else "$fenceOpenLine\n$fenceBody"
+        } else if (currentProse.isNotEmpty()) {
+            proseSegments += extractRawCandleJsonObjects(currentProse.toString(), candles)
+        }
+
+        val display = proseSegments
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .joinToString("\n\n")
+
+        return ExtractedChatArtifacts(
+            displayText = display,
+            candles = candles,
+            documents = documents,
+        )
+    }
+
+    fun buildChangePrompt(
+        artifact: CanvasArtifact,
+        selectedCandle: Int?,
+        selectedLine: Int?,
+        showBidAsk: Boolean,
+        showSpreadGuard: Boolean,
+        showForecast: Boolean,
+        instruction: String,
+    ): String {
+        val clean = instruction.trim()
+        return when (artifact) {
+            is CanvasArtifact.Candles -> {
+                val spec = artifact.spec
+                val lines = mutableListOf<String>()
+                lines += "[Canvas change request for ${spec.symbol} (${spec.timeframe})]"
+                val parts = mutableListOf("Last close ${formatPrice(spec.lastClose)}")
+                spec.bid?.let { parts += "Bid ${formatPrice(it)}" }
+                spec.ask?.let { parts += "Ask ${formatPrice(it)}" }
+                spec.effectiveSpreadPct?.let { parts += String.format(Locale.US, "Spread %.2f%%", it) }
+                spec.skewBps?.let { parts += String.format(Locale.US, "Skew %+.1f bps", it) }
+                lines += "Current state: ${parts.joinToString(" · ")}"
+                if (selectedCandle != null && selectedCandle in spec.candles.indices) {
+                    val bar = spec.candles[selectedCandle]
+                    lines += "Focused candle #${selectedCandle + 1} (${bar.label}): O ${formatPrice(bar.open)} · H ${formatPrice(bar.high)} · L ${formatPrice(bar.low)} · C ${formatPrice(bar.close)}"
+                }
+                val overlays = mutableListOf<String>()
+                if (showBidAsk) overlays += "Bid/Ask"
+                if (showSpreadGuard) {
+                    overlays += String.format(Locale.US, "Spread Guard (%.1f%%–%.1f%%)", spec.guardMinPct, spec.guardMaxPct)
+                }
+                if (showForecast) overlays += "Forecast (p10–p90)"
+                if (overlays.isNotEmpty()) lines += "Active overlays: ${overlays.joinToString(", ")}"
+                lines += "Requested change: $clean"
+                lines += "Apply this change and return an updated ```candles JSON block (keeping symbol, timeframe, candles, and updated bid, ask, spread_pct, skew_bps, and forecast fields) so the Canvas updates automatically."
+                lines.joinToString("\n")
+            }
+            is CanvasArtifact.Document -> {
+                val lines = mutableListOf<String>()
+                val langTag = artifact.language?.let { " ($it)" } ?: ""
+                lines += "[Canvas change request for ${artifact.docTitle}$langTag]"
+                if (selectedLine != null) {
+                    val bodyLines = artifact.body.lines()
+                    if (selectedLine in bodyLines.indices) {
+                        lines += "Focused line ${selectedLine + 1}: ${bodyLines[selectedLine].trim()}"
+                    }
+                }
+                lines += "Current content:\n```\n${artifact.body.take(2400)}\n```"
+                lines += "Requested change: $clean"
+                lines += "Apply this change and return the complete updated content inside a fenced ```canvas block so the Canvas refreshes automatically."
+                lines.joinToString("\n")
+            }
+        }
+    }
+}

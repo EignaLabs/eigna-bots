@@ -161,24 +161,25 @@
     }
   },
   "spotlight": {
-    "eyebrow": "v0.20.0 · Novedades",
-    "headline": "Plugins creativos, bienvenida en tu idioma y espacio en calma",
-    "summary": "Conecta los plugins nativos de Figma y Blender con aprobación en Te necesita, configura tus harnesses en un clic y disfruta de un inicio limpio.",
+    "eyebrow": "v0.21.0 · Novedades",
+    "headline": "Velas en chat y Canvas interactivo para pedir cambios",
+    "summary": "Visualiza gráficos de velas directamente en el chat con Bid/Ask, Spread Guard y pronóstico, y abre cualquier gráfico, JSON de estrategia o documento en Canvas para pedir cambios puntuales.",
     "gotIt": "Entendido",
     "viewChangelog": "Ver historial",
     "connectPlugins": "Conectar Plugins",
-    "h1Title": "Plugins nativos de Figma y Blender",
-    "h1Detail": "Inspecciona archivos de Figma, tokens y escenas 3D de Blender manteniendo comentarios y scripts bpy protegidos en Te necesita.",
-    "h2Title": "Bienvenida por idioma y configuración de Harnesses",
-    "h2Detail": "Empieza en tu idioma y conecta Claude Code, Codex, AGY, Cursor, Gemini CLI u Ollama / LM Studio en un clic.",
-    "h3Title": "Espacio limpio por defecto",
-    "h3Detail": "La barra lateral de Bots empieza oculta en la primera visita para evitar ruido visual y se abre con el botón superior izquierdo o Cmd/Ctrl+B.",
-    "h4Title": "Multilenguaje i18n (EN · ES · DE)",
-    "h4Detail": "Cambia al instante entre English, Español y Deutsch en Configuración con un archivo JSON por idioma en Desktop, iOS y Android."
+    "h1Title": "Gráficos de velas en el chat",
+    "h1Detail": "Muestra velas OHLC con líneas Bid/Ask, banda Spread Guard 1.0%–5.0% y rango de pronóstico dentro de las respuestas del Bot.",
+    "h2Title": "Canvas interactivo y revisiones en vivo",
+    "h2Detail": "Pulsa Abrir en Canvas en cualquier gráfico, configuración de cotización o bloque de código para inspeccionar barras o líneas con actualización automática.",
+    "h3Title": "Cambios puntuales al Bot",
+    "h3Detail": "Selecciona una vela o línea, activa capas y envía instrucciones rápidas o personalizadas directamente a tu Bot activo.",
+    "h4Title": "Paridad nativa en iOS y Android",
+    "h4Detail": "Gráficos nativos SwiftUI Canvas en iOS y Jetpack Compose Canvas en Android con hojas de cambio idénticas y paquetes EN/ES/DE."
   },
   "botPanel": {
     "tabs": {
       "screen": "Pantalla",
+      "canvas": "Canvas",
       "terminal": "Terminal",
       "files": "Archivos",
       "subBots": "Sub-Bots",
@@ -200,5 +201,32 @@
       "noMessagesYet": "Iniciando tarea en la VM compartida…",
       "groupNoVmNote": "Los Grupos no tienen VM. Cada Bot miembro usa su propia VM."
     }
+  },
+  "canvas": {
+    "title": "Canvas",
+    "openInCanvas": "Abrir en Canvas",
+    "emptyTitle": "Canvas interactivo",
+    "emptyBody": "Pulsa Abrir en Canvas en cualquier gráfico de velas, JSON de estrategia o documento en el chat para inspeccionarlo y pedir cambios.",
+    "loadLatest": "Cargar último del chat",
+    "revision": "v{rev}",
+    "bidAsk": "Bid / Ask",
+    "spreadGuard": "Spread Guard",
+    "forecast": "Pronóstico",
+    "tapCandleHint": "Pulsa una vela para enfocar",
+    "tapLineHint": "Pulsa una línea para enfocar",
+    "focusedLine": "Línea {line}",
+    "askPlaceholder": "Pide cambios al Bot…",
+    "requestChange": "Pedir cambio",
+    "copy": "Copiar",
+    "copied": "Copiado",
+    "inGuard": "En rango",
+    "outOfGuard": "Fuera de rango",
+    "chipTightenSpread": "Ajustar spread",
+    "chipWidenOffHours": "Ampliar fuera de horario",
+    "chipAdjustSkew": "Ajustar skew",
+    "chipSwitchTimeframe": "Cambiar marco temporal",
+    "chipSimplify": "Simplificar",
+    "chipAddRiskChecks": "Añadir controles de riesgo",
+    "chipExplainDiff": "Explicar cambios"
   }
 }
