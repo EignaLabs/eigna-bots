@@ -629,6 +629,45 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun renameBot(botId: String, newName: String) {
+        val clean = newName.trim()
+        if (clean.isEmpty()) return
+        _state.update { st ->
+            st.copy(
+                bots = st.bots.map { if (it.id == botId) it.copy(name = clean) else it },
+                toastMessage = "Renamed Bot to $clean",
+            )
+        }
+    }
+
+    fun deleteBot(botId: String): Boolean {
+        val current = _state.value
+        val target = current.bots.firstOrNull { it.id == botId } ?: return false
+        if (target.isOrchestrator || target.id == "cw-general") {
+            _state.update { it.copy(toastMessage = "Orchestrator Bot cannot be deleted") }
+            return false
+        }
+        val removedIds = current.bots
+            .filter { it.id == botId || it.parentBotId == botId }
+            .map { it.id }
+            .toSet()
+        _state.update { st ->
+            val remainingBots = st.bots.filterNot { it.id in removedIds }
+            val nextSelected = if (st.selectedBotId in removedIds) {
+                BotTopology.topLevelBots(remainingBots).firstOrNull()?.id
+            } else {
+                st.selectedBotId
+            }
+            st.copy(
+                bots = remainingBots,
+                messagesByBot = st.messagesByBot.filterKeys { it !in removedIds },
+                selectedBotId = nextSelected,
+                toastMessage = "Deleted ${target.name}",
+            )
+        }
+        return true
+    }
+
     fun toggleHideOrchestrator(hide: Boolean) {
         secureStore.hideOrchestratorBot = hide
         _state.update { it.copy(hideOrchestratorBot = hide) }

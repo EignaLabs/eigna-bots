@@ -228,5 +228,13 @@
     "chipSimplify": "Simplify",
     "chipAddRiskChecks": "Add risk checks",
     "chipExplainDiff": "Explain diff"
+  },
+  "botMenu": {
+    "pin": "Pin Bot",
+    "unpin": "Unpin Bot",
+    "rename": "Rename",
+    "delete": "Delete",
+    "renameTitle": "Rename Bot",
+    "renamePlaceholder": "Bot name"
   }
 }

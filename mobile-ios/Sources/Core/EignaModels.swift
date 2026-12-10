@@ -241,6 +241,83 @@ public enum ModelReadiness: String, Codable, Sendable {
     }
 }
 
+public struct ModelHardwareTelemetry: Codable, Equatable, Sendable {
+    public let gpuName: String
+    public let machineId: String
+    public let vramUsedGb: Double?
+    public let vramTotalGb: Double
+    public let precision: String
+    public let bitsPerWeight: Double
+    public let quantization: String
+
+    enum CodingKeys: String, CodingKey {
+        case gpuName = "gpu_name"
+        case machineId = "machine_id"
+        case vramUsedGb = "vram_used_gb"
+        case vramTotalGb = "vram_total_gb"
+        case precision
+        case bitsPerWeight = "bits_per_weight"
+        case quantization
+    }
+
+    public init(
+        gpuName: String,
+        machineId: String,
+        vramUsedGb: Double? = nil,
+        vramTotalGb: Double,
+        precision: String,
+        bitsPerWeight: Double,
+        quantization: String
+    ) {
+        self.gpuName = gpuName
+        self.machineId = machineId
+        self.vramUsedGb = vramUsedGb
+        self.vramTotalGb = vramTotalGb
+        self.precision = precision
+        self.bitsPerWeight = bitsPerWeight
+        self.quantization = quantization
+    }
+
+    public var precisionBadge: String {
+        let quantLower = quantization.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let precTrim = precision.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isSubQuant = quantLower == "sub-quant"
+            || quantLower == "sub_quant"
+            || quantLower == "subquant"
+            || precTrim.lowercased() == "sub-quant"
+            || bitsPerWeight < 1.5
+        if isSubQuant {
+            if bitsPerWeight.isFinite && bitsPerWeight > 0 && bitsPerWeight < 1.5 {
+                let raw = String(format: "%.2f", bitsPerWeight)
+                let trimmed = raw.replacingOccurrences(of: #"(\.\d*?[1-9])0+$|\.0+$"#, with: "$1", options: .regularExpression)
+                return "Sub-Quant · \(trimmed)-bit"
+            }
+            return "Sub-Quant · <1-bit"
+        }
+        let label = precTrim.isEmpty ? quantLower.uppercased() : precTrim
+        let rounded = bitsPerWeight.rounded()
+        if bitsPerWeight.isFinite && abs(bitsPerWeight - rounded) < 0.05 && rounded >= 1 {
+            return "\(label) · \(Int(rounded))-bit"
+        }
+        return String(format: "%@ · %.1f-bit", label, bitsPerWeight)
+    }
+
+    public var vramUsageRatio: Double? {
+        guard let used = vramUsedGb, used.isFinite, vramTotalGb.isFinite, vramTotalGb > 0 else {
+            return nil
+        }
+        return min(max(used / vramTotalGb, 0.0), 1.0)
+    }
+
+    public var vramReadout: String {
+        if let used = vramUsedGb, let ratio = vramUsageRatio {
+            let pct = Int((ratio * 100.0).rounded())
+            return String(format: "%.1f / %.0f GB (%d%%)", used, vramTotalGb, pct)
+        }
+        return String(format: "%.0f GB capacity", vramTotalGb)
+    }
+}
+
 public struct EignaModelItem: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public let name: String
@@ -249,6 +326,7 @@ public struct EignaModelItem: Codable, Equatable, Identifiable, Sendable {
     public let version: String
     public let tier: ModelTier
     public let protocolUri: String?
+    public let hardware: ModelHardwareTelemetry?
 
     public init(
         id: String,
@@ -257,7 +335,8 @@ public struct EignaModelItem: Codable, Equatable, Identifiable, Sendable {
         status: ModelReadiness,
         version: String,
         tier: ModelTier,
-        protocolUri: String? = nil
+        protocolUri: String? = nil,
+        hardware: ModelHardwareTelemetry? = nil
     ) {
         self.id = id
         self.name = name
@@ -266,6 +345,7 @@ public struct EignaModelItem: Codable, Equatable, Identifiable, Sendable {
         self.version = version
         self.tier = tier
         self.protocolUri = protocolUri
+        self.hardware = hardware
     }
 }
 

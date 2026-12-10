@@ -139,6 +139,62 @@ data class BillingPortalResponse(
 // ============================================================================
 
 @Serializable
+data class ModelHardwareTelemetry(
+    @SerialName("gpu_name") val gpuName: String = "",
+    @SerialName("machine_id") val machineId: String = "",
+    @SerialName("vram_used_gb") val vramUsedGb: Double? = null,
+    @SerialName("vram_total_gb") val vramTotalGb: Double = 0.0,
+    val precision: String = "",
+    @SerialName("bits_per_weight") val bitsPerWeight: Double = 0.0,
+    val quantization: String = "",
+) {
+    val precisionBadge: String
+        get() {
+            val quantLower = quantization.trim().lowercase(Locale.US)
+            val precTrim = precision.trim()
+            val isSubQuant = quantLower == "sub-quant" ||
+                quantLower == "sub_quant" ||
+                quantLower == "subquant" ||
+                precTrim.equals("sub-quant", ignoreCase = true) ||
+                bitsPerWeight < 1.5
+            if (isSubQuant) {
+                if (bitsPerWeight.isFinite() && bitsPerWeight > 0.0 && bitsPerWeight < 1.5) {
+                    val raw = String.format(Locale.US, "%.2f", bitsPerWeight)
+                    val trimmed = raw.trimEnd('0').trimEnd('.')
+                    return "Sub-Quant · $trimmed-bit"
+                }
+                return "Sub-Quant · <1-bit"
+            }
+            val label = precTrim.ifEmpty { quantLower.uppercase(Locale.US) }
+            val rounded = kotlin.math.round(bitsPerWeight)
+            return if (bitsPerWeight.isFinite() && abs(bitsPerWeight - rounded) < 0.05 && rounded >= 1.0) {
+                "$label · ${rounded.toInt()}-bit"
+            } else {
+                String.format(Locale.US, "%s · %.1f-bit", label, bitsPerWeight)
+            }
+        }
+
+    val vramUsageRatio: Float?
+        get() {
+            val used = vramUsedGb ?: return null
+            if (!used.isFinite() || !vramTotalGb.isFinite() || vramTotalGb <= 0.0) return null
+            return (used / vramTotalGb).coerceIn(0.0, 1.0).toFloat()
+        }
+
+    val vramReadout: String
+        get() {
+            val used = vramUsedGb
+            val ratio = vramUsageRatio
+            return if (used != null && ratio != null) {
+                val pct = kotlin.math.round(ratio * 100f).toInt()
+                String.format(Locale.US, "%.1f / %.0f GB (%d%%)", used, vramTotalGb, pct)
+            } else {
+                String.format(Locale.US, "%.0f GB capacity", vramTotalGb)
+            }
+        }
+}
+
+@Serializable
 data class EignaModelItem(
     val id: String,
     val name: String,
@@ -151,6 +207,7 @@ data class EignaModelItem(
     val protocolUri: String? = null,
     val supportsVision: Boolean = true,
     val supportsVoice: Boolean = false,
+    val hardware: ModelHardwareTelemetry? = null,
 )
 
 @Serializable

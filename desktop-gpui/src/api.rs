@@ -1287,7 +1287,63 @@ pub struct PluginItem {
     pub scope: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Live GPU, machine, VRAM, and precision/quantization telemetry attached to a model from
+/// `GET /v1/models` (`hardware` object).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelHardwareTelemetry {
+    pub gpu_name: String,
+    pub machine_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_used_gb: Option<f64>,
+    pub vram_total_gb: f64,
+    pub precision: String,
+    pub bits_per_weight: f64,
+    pub quantization: String,
+}
+
+/// Formats a compact precision and bits-per-weight badge for a model's hardware telemetry.
+pub fn format_precision_badge(hw: &ModelHardwareTelemetry) -> String {
+    let quant_lower = hw.quantization.trim().to_ascii_lowercase();
+    let is_sub_quant = quant_lower == "sub-quant"
+        || quant_lower == "sub_quant"
+        || quant_lower == "subquant"
+        || hw.precision.trim().eq_ignore_ascii_case("sub-quant")
+        || hw.bits_per_weight < 1.5;
+    if is_sub_quant {
+        if hw.bits_per_weight.is_finite() && hw.bits_per_weight > 0.0 && hw.bits_per_weight < 1.5 {
+            let formatted = format!("{:.2}", hw.bits_per_weight);
+            let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+            return format!("Sub-Quant · {trimmed}-bit");
+        }
+        return "Sub-Quant · <1-bit".to_string();
+    }
+    let precision = if hw.precision.trim().is_empty() {
+        hw.quantization.trim().to_ascii_uppercase()
+    } else {
+        hw.precision.trim().to_string()
+    };
+    let rounded = hw.bits_per_weight.round();
+    if hw.bits_per_weight.is_finite()
+        && (hw.bits_per_weight - rounded).abs() < 0.05
+        && rounded >= 1.0
+    {
+        format!("{precision} · {}-bit", rounded as u32)
+    } else {
+        format!("{precision} · {:.1}-bit", hw.bits_per_weight)
+    }
+}
+
+/// Returns the clamped `[0.0, 1.0]` VRAM usage ratio when live `vram_used_gb` is available
+/// and `vram_total_gb > 0.0`.
+pub fn vram_usage_ratio(hw: &ModelHardwareTelemetry) -> Option<f32> {
+    let used = hw.vram_used_gb?;
+    if !used.is_finite() || !hw.vram_total_gb.is_finite() || hw.vram_total_gb <= 0.0 {
+        return None;
+    }
+    Some((used / hw.vram_total_gb).clamp(0.0, 1.0) as f32)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ModelItem {
     pub id: String,
     pub name: String,
@@ -1314,6 +1370,8 @@ pub struct ModelItem {
     pub protocol_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<ModelCapabilities>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<ModelHardwareTelemetry>,
 }
 
 impl ModelItem {

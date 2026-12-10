@@ -441,6 +441,15 @@ public final class EignaAPIClient: Sendable {
             let ownedBy = (item["owned_by"] as? String)?.lowercased()
             let uri = tier == .base ? "eigna://base/\(idLower)" : (ownedBy.map { "eigna://org/\($0)/model/\(idLower)" } ?? "eigna://base/\(idLower)")
 
+            var hardware: ModelHardwareTelemetry? = nil
+            if let hwObj = item["hardware"] as? [String: Any],
+               let hwData = try? JSONSerialization.data(withJSONObject: hwObj),
+               let decodedHw = try? JSONDecoder().decode(ModelHardwareTelemetry.self, from: hwData),
+               (!decodedHw.gpuName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                   || !decodedHw.machineId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                hardware = decodedHw
+            }
+
             items.append(EignaModelItem(
                 id: id,
                 name: displayName,
@@ -448,7 +457,8 @@ public final class EignaAPIClient: Sendable {
                 status: status,
                 version: version,
                 tier: tier,
-                protocolUri: uri
+                protocolUri: uri,
+                hardware: hardware
             ))
         }
 

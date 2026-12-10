@@ -18,6 +18,7 @@ pub mod handoff_callback;
 pub mod harness_icons;
 pub mod i18n;
 pub mod imports;
+pub mod local_channels;
 pub mod local_detect;
 pub mod local_sessions;
 pub mod mcp_client;
@@ -47,7 +48,7 @@ pub mod zk_data;
 #[cfg(test)]
 mod tests {
     #[test]
-    fn crate_version_matches_release_v0_21_0() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.21.0");
+    fn crate_version_matches_release_v0_21_1() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.21.1");
     }
 }

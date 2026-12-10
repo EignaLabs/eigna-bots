@@ -21,11 +21,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.QrCode2
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -37,7 +39,10 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -46,6 +51,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import ai.eigna.bots.core.ChannelActionRequest
 import ai.eigna.bots.core.ChannelPairingUiState
@@ -60,7 +66,7 @@ import kotlinx.coroutines.delay
 /**
  * Pure-JVM QR matrix encoder backed by ZXing core (Apache-2.0, zero camera deps).
  * Returns a square matrix of dark module booleans (without quiet zone; the Compose canvas adds
- * a crisp 4-module white quiet zone around the modules for reliable scanning).
+ * a crisp quiet zone around the modules for reliable scanning).
  */
 fun encodeQrMatrix(payload: String): List<BooleanArray>? {
     val trimmed = payload.trim()
@@ -88,10 +94,10 @@ fun NativeQrCodeBox(
     if (matrix == null || matrix.isEmpty()) {
         Box(
             modifier = modifier
-                .size(212.dp)
-                .clip(RoundedCornerShape(14.dp))
+                .size(220.dp)
+                .clip(RoundedCornerShape(16.dp))
                 .background(colors.surface2)
-                .border(1.dp, colors.hairline, RoundedCornerShape(14.dp)),
+                .border(1.dp, colors.hairline, RoundedCornerShape(16.dp)),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
@@ -106,14 +112,14 @@ fun NativeQrCodeBox(
 
     Box(
         modifier = modifier
-            .size(220.dp)
+            .size(236.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(Color.White)
             .border(1.dp, colors.hairlineStrong, RoundedCornerShape(16.dp))
-            .padding(14.dp),
+            .padding(16.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Canvas(modifier = Modifier.size(192.dp)) {
+        Canvas(modifier = Modifier.size(204.dp)) {
             val rows = matrix.size
             val cols = matrix.first().size
             val quiet = 2
@@ -138,7 +144,9 @@ fun NativeQrCodeBox(
 }
 
 /**
- * OpenClaw-style Native QR Channel Pairing modal sheet for WhatsApp, Signal, and Telegram.
+ * Clean QR-Only Channel Pairing sheet for WhatsApp, Signal, and Telegram.
+ * Auto-generates QR codes immediately on open and tab switch; DM policy and allowlist controls
+ * live inside a collapsed `Advanced` section.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -156,7 +164,20 @@ fun ChannelPairingSheet(
     val selected = pairing.selectedChannel
     val current = pairing.channels.firstOrNull { it.channel.equals(selected, ignoreCase = true) }
         ?: ChannelState(channel = selected)
-    val isQrChannel = selected == "whatsapp" || selected == "signal"
+    var advancedExpanded by remember(pairing.botId) { mutableStateOf(false) }
+
+    val scanLine = when (selected) {
+        "signal" -> "Open Signal -> Settings -> Linked Devices"
+        "telegram" -> "Open Telegram -> Settings -> Devices -> Link Desktop Device"
+        else -> "Open WhatsApp -> Linked Devices -> Link a Device"
+    }
+
+    // Auto-generate QR immediately when opening or switching to a disconnected channel tab
+    LaunchedEffect(pairing.open, pairing.botId, selected) {
+        if (pairing.open && current.status != "connected" && current.qr.isNullOrBlank() && !pairing.busy) {
+            onStartPair(selected, false)
+        }
+    }
 
     // Auto-refresh every 3s while awaiting QR scan
     LaunchedEffect(pairing.open, pairing.botId, selected, current.status) {
@@ -179,431 +200,383 @@ fun ChannelPairingSheet(
                 .padding(bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            // Header
+            // Header: Channels + Bot badge + Close
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
-                    Text("Channel Pairing", style = MaterialTheme.typography.titleLarge, color = colors.ink)
-                    Text(
-                        text = "$botName · Isolated microVM",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.muted,
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onRefreshChannels) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "Sync channels", tint = colors.ink)
-                    }
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Close", tint = colors.muted)
-                    }
-                }
-            }
-
-            // Channel selector pills
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                val tabs = listOf(
-                    Triple("whatsapp", "WhatsApp", "QR Device"),
-                    Triple("signal", "Signal", "QR Device"),
-                    Triple("telegram", "Telegram", "Bot Pair"),
-                )
-                tabs.forEach { (slug, title, sub) ->
-                    val active = selected == slug
-                    val st = pairing.channels.firstOrNull { it.channel.equals(slug, ignoreCase = true) }?.status ?: "disconnected"
-                    val dotColor = when (st) {
-                        "connected" -> colors.okInk
-                        "awaiting_scan" -> colors.warnInk
-                        "error" -> colors.dangerInk
-                        else -> colors.muted
-                    }
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(if (active) colors.accent else colors.surface2)
-                            .border(
-                                1.dp,
-                                if (active) colors.accent else colors.hairline,
-                                RoundedCornerShape(12.dp),
-                            )
-                            .clickable { onSelectChannel(slug) }
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = title,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = if (active) colors.accentInk else colors.ink,
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(dotColor),
-                            )
-                        }
-                        Text(
-                            text = sub,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (active) colors.accentInk.copy(alpha = 0.8f) else colors.muted,
-                        )
-                    }
-                }
-            }
-
-            val errText = pairing.error ?: current.lastError
-            if (!errText.isNullOrBlank()) {
-                Text(
-                    text = errText,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.dangerInk,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(colors.dangerBg)
-                        .padding(10.dp),
-                )
-            }
-
-            // Device Pairing Card
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(colors.surface2)
-                    .border(1.dp, colors.hairline, RoundedCornerShape(16.dp))
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    val (pillText, pillBg, pillFg) = when (current.status) {
-                        "connected" -> Triple(
-                            current.linkedIdentity?.takeIf { it.isNotBlank() }?.let { "Linked · $it" } ?: "Linked",
-                            colors.okBg,
-                            colors.okInk,
-                        )
-                        "awaiting_scan" -> Triple(
-                            if (current.qrVersion > 0) "Awaiting scan · QR v${current.qrVersion}" else "Awaiting scan",
-                            colors.warnBg,
-                            colors.warnInk,
-                        )
-                        "error" -> Triple("Error", colors.dangerBg, colors.dangerInk)
-                        else -> Triple("Disconnected", colors.canvas, colors.muted)
-                    }
-                    StatusPill(text = pillText, background = pillBg, foreground = pillFg)
-                    if (current.status == "connected") {
-                        TextButton(
-                            onClick = { onAction(selected, ChannelActionRequest(action = "logout")) },
-                        ) {
-                            Text("Unlink device", color = colors.dangerInk, style = MaterialTheme.typography.labelSmall)
-                        }
-                    }
-                }
-
-                if (isQrChannel) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        val qrData = current.qr?.trim().orEmpty()
-                        if (qrData.isNotEmpty()) {
-                            NativeQrCodeBox(payload = qrData)
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .size(210.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(colors.canvas)
-                                    .border(1.dp, colors.hairline, RoundedCornerShape(14.dp))
-                                    .padding(16.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.QrCode2,
-                                        contentDescription = null,
-                                        tint = if (current.status == "connected") colors.okInk else colors.muted,
-                                        modifier = Modifier.size(36.dp),
-                                    )
-                                    Text(
-                                        text = if (current.status == "connected") {
-                                            "Linked and active inside your Bot's microVM."
-                                        } else {
-                                            "Generate a fresh QR code to pair your device directly."
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = colors.muted,
-                                    )
-                                }
-                            }
-                        }
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Button(
-                                onClick = { onStartPair(selected, true) },
-                                enabled = !pairing.busy,
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = colors.accent,
-                                    contentColor = colors.accentInk,
-                                ),
-                                shape = RoundedCornerShape(999.dp),
-                            ) {
-                                Text(
-                                    if (pairing.busy) {
-                                        "Generating..."
-                                    } else if (current.status == "awaiting_scan") {
-                                        "Refresh QR"
-                                    } else {
-                                        "Generate QR Code"
-                                    },
-                                )
-                            }
-                            if (current.status == "awaiting_scan") {
-                                Text("Auto-syncs every 3s", style = MaterialTheme.typography.labelSmall, color = colors.muted)
-                            }
-                        }
-                    }
-
-                    Text(
-                        text = if (selected == "signal") {
-                            "1. Open Signal -> 2. Settings -> Linked Devices -> 3. Tap Link New Device and scan."
-                        } else {
-                            "1. Open WhatsApp -> 2. Settings -> Linked Devices -> 3. Tap Link a Device and scan."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.soft,
-                    )
-
-                    if (selected == "whatsapp") {
-                        Text(
-                            text = "Enterprise WhatsApp accounts can also use WhatsApp Business Tools MCP & Cloud API in Plugins.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = colors.muted,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(colors.canvas)
-                                .padding(10.dp),
-                        )
-                    }
-                } else {
-                    Text("Telegram Bot Pairing", style = MaterialTheme.typography.titleMedium, color = colors.ink)
-                    Text(
-                        text = "Configure your BotFather token in Plugins. Incoming senders follow the DM Policy and sender approval queue below.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.soft,
-                    )
-                }
-            }
-
-            // OpenClaw-Style Pairing Security Panel
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(colors.surface2)
-                    .border(1.dp, colors.hairline, RoundedCornerShape(16.dp))
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(colors.okBg)
-                        .padding(10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(Icons.Rounded.Lock, contentDescription = null, tint = colors.okInk, modifier = Modifier.size(16.dp))
-                    Text(
-                        text = "Needs you enforced · Outbound sends always ask you first",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = colors.okInk,
-                    )
+                    Text("Channels", style = MaterialTheme.typography.titleLarge, color = colors.ink)
+                    StatusPill(text = botName, background = colors.surface2, foreground = colors.soft)
                 }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Close", tint = colors.muted)
+                }
+            }
 
-                // DM Policy Selector
-                Text("DM POLICY", style = MaterialTheme.typography.labelSmall, color = colors.muted)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    listOf(
-                        "pairing" to "Pairing",
-                        "allowlist" to "Allowlist",
-                        "disabled" to "Disabled",
-                    ).forEach { (policyVal, label) ->
-                        val active = current.dmPolicy.equals(policyVal, ignoreCase = true)
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .clip(RoundedCornerShape(999.dp))
-                                .background(if (active) colors.accent else colors.canvas)
-                                .border(1.dp, if (active) colors.accent else colors.hairline, RoundedCornerShape(999.dp))
-                                .clickable {
-                                    onAction(
-                                        selected,
-                                        ChannelActionRequest(
-                                            action = "set_policy",
-                                            dmPolicy = policyVal,
-                                            allowFrom = current.allowFrom,
-                                        ),
-                                    )
-                                }
-                                .padding(vertical = 7.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (active) colors.accentInk else colors.soft,
+            // Segmented Channel Tabs: WhatsApp | Signal | Telegram
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.surface2)
+                    .border(1.dp, colors.hairline, RoundedCornerShape(12.dp))
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                val tabs = listOf(
+                    "whatsapp" to "WhatsApp",
+                    "signal" to "Signal",
+                    "telegram" to "Telegram",
+                )
+                tabs.forEach { (slug, title) ->
+                    val active = selected == slug
+                    val isConnected = pairing.channels
+                        .firstOrNull { it.channel.equals(slug, ignoreCase = true) }
+                        ?.status == "connected"
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (active) colors.surface1 else Color.Transparent)
+                            .clickable { onSelectChannel(slug) }
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (active) colors.ink else colors.muted,
+                        )
+                        if (isConnected) {
+                            Spacer(modifier = Modifier.size(6.dp))
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(colors.okInk),
                             )
                         }
                     }
                 }
+            }
 
-                // Pending Pairing Requests
+            // Main QR-Only Card
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(colors.surface2)
+                    .border(1.dp, colors.hairline, RoundedCornerShape(16.dp))
+                    .padding(18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (current.status == "connected") {
+                    StatusPill(
+                        text = "Connected",
+                        background = colors.okBg,
+                        foreground = colors.okInk,
+                    )
+                    current.linkedIdentity?.takeIf { it.isNotBlank() }?.let { id ->
+                        Text(
+                            text = id,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.ink,
+                        )
+                    }
+                    Button(
+                        onClick = { onAction(selected, ChannelActionRequest(action = "logout")) },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.dangerBg,
+                            contentColor = colors.dangerInk,
+                        ),
+                        shape = RoundedCornerShape(999.dp),
+                    ) {
+                        Text("Unlink", style = MaterialTheme.typography.labelMedium)
+                    }
+                } else {
+                    val qrData = current.qr?.trim().orEmpty()
+                    val errText = pairing.error ?: current.lastError
+                    if (qrData.isNotEmpty()) {
+                        NativeQrCodeBox(payload = qrData)
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(236.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(colors.canvas)
+                                .border(1.dp, colors.hairline, RoundedCornerShape(16.dp))
+                                .padding(18.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                if (pairing.busy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(26.dp),
+                                        strokeWidth = 2.5.dp,
+                                        color = colors.accent,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.QrCode2,
+                                        contentDescription = null,
+                                        tint = colors.muted,
+                                        modifier = Modifier.size(32.dp),
+                                    )
+                                }
+                                Text(
+                                    text = when {
+                                        pairing.busy -> "Generating QR code..."
+                                        !errText.isNullOrBlank() -> errText
+                                        else -> "Waiting for QR code..."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (!errText.isNullOrBlank() && !pairing.busy) {
+                                        colors.dangerInk
+                                    } else {
+                                        colors.muted
+                                    },
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                        }
+                    }
+
+                    TextButton(
+                        onClick = { onStartPair(selected, true) },
+                        enabled = !pairing.busy,
+                    ) {
+                        Text(
+                            text = if (pairing.busy) "Refreshing QR..." else "Refresh QR",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.soft,
+                        )
+                    }
+
+                    Text(
+                        text = scanLine,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.muted,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+            }
+
+            // Collapsed-by-default Advanced section (DM Policy, Needs you, Allowlist)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(colors.surface2)
+                    .border(1.dp, colors.hairline, RoundedCornerShape(14.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { advancedExpanded = !advancedExpanded },
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("PENDING PAIRING REQUESTS", style = MaterialTheme.typography.labelSmall, color = colors.muted)
-                    StatusPill(
-                        text = "${current.pairingRequests.size} pending",
-                        background = if (current.pairingRequests.isNotEmpty()) colors.warnBg else colors.canvas,
-                        foreground = if (current.pairingRequests.isNotEmpty()) colors.warnInk else colors.muted,
-                    )
-                }
-
-                if (current.pairingRequests.isEmpty()) {
-                    Text(
-                        text = "No pending requests. Unknown senders receive a 6-character code to approve here.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.muted,
-                    )
-                } else {
-                    current.pairingRequests.forEach { req ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(colors.canvas)
-                                .border(1.dp, colors.hairline, RoundedCornerShape(10.dp))
-                                .padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = req.code,
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                ),
-                                color = colors.infoInk,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(colors.infoBg)
-                                    .padding(horizontal = 7.dp, vertical = 4.dp),
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = req.senderLabel.ifBlank { req.senderId },
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = colors.ink,
-                                )
-                                Text(
-                                    text = req.senderId,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                    color = colors.muted,
-                                )
-                            }
-                            Button(
-                                onClick = {
-                                    onAction(selected, ChannelActionRequest(action = "approve", code = req.code))
-                                },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = colors.okBg,
-                                    contentColor = colors.okInk,
-                                ),
-                                shape = RoundedCornerShape(999.dp),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            ) {
-                                Text("Approve", style = MaterialTheme.typography.labelSmall)
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    onAction(selected, ChannelActionRequest(action = "dismiss", code = req.code))
-                                },
-                                shape = RoundedCornerShape(999.dp),
-                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                            ) {
-                                Text("Dismiss", color = colors.dangerInk, style = MaterialTheme.typography.labelSmall)
-                            }
-                        }
-                    }
-                }
-
-                // Approved Allowlist
-                Text(
-                    text = "APPROVED ALLOWLIST (${current.allowFrom.size})",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = colors.muted,
-                )
-                if (current.allowFrom.isEmpty()) {
-                    Text("No approved senders yet.", style = MaterialTheme.typography.bodySmall, color = colors.muted)
-                } else {
                     Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        current.allowFrom.forEach { sender ->
+                        Text(
+                            text = "Advanced",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colors.muted,
+                        )
+                        if (current.pairingRequests.isNotEmpty()) {
+                            StatusPill(
+                                text = "${current.pairingRequests.size}",
+                                background = colors.warnBg,
+                                foreground = colors.warnInk,
+                            )
+                        }
+                    }
+                    Icon(
+                        imageVector = if (advancedExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = if (advancedExpanded) "Hide advanced" else "Show advanced",
+                        tint = colors.muted,
+                    )
+                }
+
+                if (advancedExpanded) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.okBg)
+                            .padding(10.dp),
+                        verticalAlignment = Alignment.Top,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = colors.okInk,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "Needs you enforced · Outbound sends always ask you first",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.okInk,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    Text("DM POLICY", style = MaterialTheme.typography.labelSmall, color = colors.muted)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            "pairing" to "Pairing",
+                            "allowlist" to "Allowlist",
+                            "disabled" to "Disabled",
+                        ).forEach { (policyVal, label) ->
+                            val active = current.dmPolicy.equals(policyVal, ignoreCase = true)
                             Box(
                                 modifier = Modifier
+                                    .weight(1f)
                                     .clip(RoundedCornerShape(999.dp))
-                                    .background(colors.canvas)
-                                    .border(1.dp, colors.hairline, RoundedCornerShape(999.dp))
+                                    .background(if (active) colors.accent else colors.canvas)
+                                    .border(
+                                        1.dp,
+                                        if (active) colors.accent else colors.hairline,
+                                        RoundedCornerShape(999.dp),
+                                    )
                                     .clickable {
-                                        val next = current.allowFrom.filterNot { it == sender }
                                         onAction(
                                             selected,
                                             ChannelActionRequest(
                                                 action = "set_policy",
-                                                dmPolicy = current.dmPolicy,
-                                                allowFrom = next,
+                                                dmPolicy = policyVal,
+                                                allowFrom = current.allowFrom,
                                             ),
                                         )
                                     }
-                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                                    .padding(vertical = 7.dp),
+                                contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    text = "$sender ×",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                    color = colors.ink,
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (active) colors.accentInk else colors.soft,
                                 )
+                            }
+                        }
+                    }
+
+                    if (current.pairingRequests.isNotEmpty()) {
+                        Text(
+                            text = "PENDING REQUESTS",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.muted,
+                        )
+                        current.pairingRequests.forEach { req ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(colors.canvas)
+                                    .border(1.dp, colors.hairline, RoundedCornerShape(10.dp))
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = req.code,
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                    ),
+                                    color = colors.infoInk,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(colors.infoBg)
+                                        .padding(horizontal = 7.dp, vertical = 4.dp),
+                                )
+                                Text(
+                                    text = req.senderLabel.ifBlank { req.senderId },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.ink,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Button(
+                                    onClick = {
+                                        onAction(selected, ChannelActionRequest(action = "approve", code = req.code))
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = colors.okBg,
+                                        contentColor = colors.okInk,
+                                    ),
+                                    shape = RoundedCornerShape(999.dp),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                ) {
+                                    Text("Approve", style = MaterialTheme.typography.labelSmall)
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        onAction(selected, ChannelActionRequest(action = "dismiss", code = req.code))
+                                    },
+                                    shape = RoundedCornerShape(999.dp),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                ) {
+                                    Text("Dismiss", color = colors.dangerInk, style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+
+                    if (current.allowFrom.isNotEmpty()) {
+                        Text(
+                            text = "APPROVED ALLOWLIST",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.muted,
+                        )
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            current.allowFrom.forEach { sender ->
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(colors.canvas)
+                                        .border(1.dp, colors.hairline, RoundedCornerShape(999.dp))
+                                        .clickable {
+                                            val next = current.allowFrom.filterNot { it == sender }
+                                            onAction(
+                                                selected,
+                                                ChannelActionRequest(
+                                                    action = "set_policy",
+                                                    dmPolicy = current.dmPolicy,
+                                                    allowFrom = next,
+                                                ),
+                                            )
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                                ) {
+                                    Text(
+                                        text = "$sender ×",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                        color = colors.ink,
+                                    )
+                                }
                             }
                         }
                     }

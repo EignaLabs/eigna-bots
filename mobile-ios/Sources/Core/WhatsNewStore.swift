@@ -61,7 +61,7 @@ public struct ReleaseChangelogEntry: Identifiable, Equatable, Sendable {
 /// Minor (`x.Y.0`) and Major (`X.0.0`) releases display a compact modal once after login.
 /// Patch hotfixes (`x.y.Z` where `Z > 0`) never show a modal and live strictly in the Changelog.
 public enum WhatsNewStore {
-    public static let currentAppVersion: String = "0.21.0"
+    public static let currentAppVersion: String = "0.21.1"
     public static let lastSeenStorageKey: String = "eigna.last_seen_feature_modal_version"
 
     public static let featureSpotlights: [FeatureSpotlight] = [
@@ -236,6 +236,17 @@ public enum WhatsNewStore {
     ]
 
     public static let releaseChangelog: [ReleaseChangelogEntry] = [
+        ReleaseChangelogEntry(
+            version: "0.21.1",
+            date: "2026-12-10",
+            kind: .fix,
+            title: "QR-Only Channel Pairing, Bot Context Menu & Models GPU/VRAM Cards",
+            bullets: [
+                "Redesigned Channels into a compact single-column QR-only pairing flow for WhatsApp, Signal, and Telegram with auto-generated QR codes, collapsible Advanced policy controls, and fixed pill wrapping overflow.",
+                "Added a long-press Bot context menu in Chats to Pin or Unpin, Rename, or Delete Bots while protecting Orchestrator Bot, and sanitized legacy <think> tags from sidebar previews.",
+                "Enhanced Models screen cards with GPU name, sanitized Machine ID, live color-coded VRAM usage bar, and precision/quantization badge (FP32, BF16, FP4, Sub-Quant).",
+            ]
+        ),
         ReleaseChangelogEntry(
             version: "0.21.0",
             date: "2026-12-10",

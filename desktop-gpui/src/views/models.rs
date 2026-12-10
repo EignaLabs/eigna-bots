@@ -1,8 +1,118 @@
-use crate::api::{EignaModelTier, ModelItem};
+use crate::api::{
+    format_precision_badge, vram_usage_ratio, EignaModelTier, ModelHardwareTelemetry, ModelItem,
+};
 use crate::state::Route;
-use crate::theme::{EignaBotsTheme, EIGNA_MARK_ICON_PATH};
+use crate::theme::{ui_mono_font_family, EignaBotsTheme, EIGNA_MARK_ICON_PATH};
 use crate::views::shell::EignaBotsShell;
-use gpui::{div, prelude::*, px, relative, svg, AnyElement, Context, FontWeight, SharedString};
+use gpui::{
+    div, prelude::*, px, relative, rgb, svg, AnyElement, Context, FontWeight, SharedString,
+};
+
+fn render_hardware_strip(hw: &ModelHardwareTelemetry, theme: &EignaBotsTheme) -> AnyElement {
+    let precision_badge = format_precision_badge(hw);
+    let ratio = vram_usage_ratio(hw);
+    let vram_readout = match (hw.vram_used_gb, ratio) {
+        (Some(used), Some(r)) => format!(
+            "{used:.1} / {:.0} GB ({}%)",
+            hw.vram_total_gb,
+            (r * 100.0).round() as u32
+        ),
+        _ => format!("{:.0} GB capacity", hw.vram_total_gb),
+    };
+    let bar_color = match ratio {
+        Some(r) if r >= 0.90 => rgb(0xef4444),
+        Some(r) if r >= 0.70 => rgb(0xf59e0b),
+        _ => rgb(0x22c55e),
+    };
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .px_3()
+        .py_2p5()
+        .rounded_lg()
+        .bg(theme.sunk)
+        .border_1()
+        .border_color(theme.hairline_subtle)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.ink)
+                        .child(hw.gpu_name.clone()),
+                )
+                .when(!hw.machine_id.trim().is_empty(), |row| {
+                    row.child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.5))
+                            .rounded_sm()
+                            .bg(theme.surface)
+                            .border_1()
+                            .border_color(theme.hairline_subtle)
+                            .font_family(ui_mono_font_family())
+                            .text_size(px(11.0))
+                            .text_color(theme.muted)
+                            .child(hw.machine_id.clone()),
+                    )
+                })
+                .child(
+                    div()
+                        .px_2()
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(theme.info_bg)
+                        .text_color(theme.info_ink)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(precision_badge),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.5))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.soft)
+                                .child("VRAM"),
+                        )
+                        .child(
+                            div()
+                                .font_family(ui_mono_font_family())
+                                .text_color(theme.muted)
+                                .child(vram_readout),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(theme.line)
+                        .overflow_hidden()
+                        .when_some(ratio, |track, r| {
+                            track.child(div().h_full().w(relative(r)).rounded_full().bg(bar_color))
+                        }),
+                ),
+        )
+        .into_any_element()
+}
 
 pub fn auto_learning_ratio(units: u32, target: u32) -> f32 {
     if target == 0 {
@@ -169,6 +279,9 @@ fn render_model_card(
                         ),
                 ),
         )
+        .when_some(model.hardware.as_ref(), |el, hw| {
+            el.child(render_hardware_strip(hw, theme))
+        })
         .when(model.auto_learning_units > 0, |el| {
             el.child(
                 div()
@@ -625,6 +738,7 @@ mod tests {
                 serving_state: None,
                 protocol_uri: None,
                 capabilities: None,
+                hardware: None,
             },
             ModelItem {
                 id: "eigna-media-studio-video-v1".into(),
@@ -643,6 +757,7 @@ mod tests {
                 serving_state: None,
                 protocol_uri: None,
                 capabilities: None,
+                hardware: None,
             },
             ModelItem {
                 id: "eigna-crypto-sec-v1".into(),
@@ -661,6 +776,7 @@ mod tests {
                 serving_state: None,
                 protocol_uri: None,
                 capabilities: None,
+                hardware: None,
             },
         ];
 
@@ -689,5 +805,124 @@ mod tests {
         let bound = state.bots_bound_to_model("eigna-pathology-v1");
         assert_eq!(bound.len(), 1);
         assert_eq!(bound[0].id, created.id);
+    }
+
+    #[test]
+    fn format_precision_badge_handles_fp32_bf16_fp4_and_sub_quant() {
+        let mk = |precision: &str, bits: f64, quant: &str| ModelHardwareTelemetry {
+            gpu_name: "NVIDIA GB10 (DGX Spark)".into(),
+            machine_id: "eigna-node-spark-01".into(),
+            vram_used_gb: Some(15.3),
+            vram_total_gb: 128.0,
+            precision: precision.into(),
+            bits_per_weight: bits,
+            quantization: quant.into(),
+        };
+
+        assert_eq!(
+            format_precision_badge(&mk("FP32", 32.0, "fp32")),
+            "FP32 · 32-bit"
+        );
+        assert_eq!(
+            format_precision_badge(&mk("BF16", 16.0, "bf16")),
+            "BF16 · 16-bit"
+        );
+        assert_eq!(
+            format_precision_badge(&mk("FP4", 4.0, "fp4")),
+            "FP4 · 4-bit"
+        );
+        assert_eq!(
+            format_precision_badge(&mk("Sub-Quant", 0.85, "sub-quant")),
+            "Sub-Quant · 0.85-bit"
+        );
+        assert_eq!(
+            format_precision_badge(&mk("Sub-Quant", 0.0, "sub-quant")),
+            "Sub-Quant · <1-bit"
+        );
+    }
+
+    #[test]
+    fn vram_usage_ratio_clamps_and_handles_null_or_zero_capacity() {
+        let mut hw = ModelHardwareTelemetry {
+            gpu_name: "NVIDIA H200".into(),
+            machine_id: "eigna-node-h200-04".into(),
+            vram_used_gb: Some(42.0),
+            vram_total_gb: 141.0,
+            precision: "FP4".into(),
+            bits_per_weight: 4.0,
+            quantization: "fp4".into(),
+        };
+        let ratio = vram_usage_ratio(&hw).expect("valid ratio");
+        assert!((ratio - (42.0f32 / 141.0f32)).abs() < 1e-4);
+
+        hw.vram_used_gb = Some(200.0);
+        assert_eq!(vram_usage_ratio(&hw), Some(1.0));
+
+        hw.vram_used_gb = Some(-5.0);
+        assert_eq!(vram_usage_ratio(&hw), Some(0.0));
+
+        hw.vram_used_gb = None;
+        assert_eq!(vram_usage_ratio(&hw), None);
+
+        hw.vram_used_gb = Some(10.0);
+        hw.vram_total_gb = 0.0;
+        assert_eq!(vram_usage_ratio(&hw), None);
+    }
+
+    #[test]
+    fn parse_eigna_models_response_decodes_hardware_with_and_without_vram_used() {
+        let raw = r#"{
+            "object": "list",
+            "data": [
+                {
+                    "id": "eigna-base",
+                    "name": "Eigna Base",
+                    "kind": "base",
+                    "version": "v2.4",
+                    "status": "ready",
+                    "hardware": {
+                        "gpu_name": "NVIDIA GB10 (DGX Spark)",
+                        "machine_id": "eigna-node-spark-01",
+                        "vram_used_gb": 15.3,
+                        "vram_total_gb": 128.0,
+                        "precision": "BF16",
+                        "bits_per_weight": 16.0,
+                        "quantization": "bf16"
+                    }
+                },
+                {
+                    "id": "eigna-coding-v1",
+                    "name": "Eigna Coding Specialist",
+                    "kind": "coding",
+                    "version": "v3.1",
+                    "status": "ready",
+                    "hardware": {
+                        "gpu_name": "NVIDIA L40S",
+                        "machine_id": "eigna-pool-l40s",
+                        "vram_used_gb": null,
+                        "vram_total_gb": 48.0,
+                        "precision": "Sub-Quant",
+                        "bits_per_weight": 0.85,
+                        "quantization": "sub-quant"
+                    }
+                }
+            ]
+        }"#;
+
+        let models = crate::executor::parse_eigna_models_response(raw).expect("parse models");
+        assert_eq!(models.len(), 2);
+
+        let base_hw = models[0].hardware.as_ref().expect("base hardware");
+        assert_eq!(base_hw.gpu_name, "NVIDIA GB10 (DGX Spark)");
+        assert_eq!(base_hw.machine_id, "eigna-node-spark-01");
+        assert_eq!(base_hw.vram_used_gb, Some(15.3));
+        assert_eq!(base_hw.vram_total_gb, 128.0);
+        assert_eq!(format_precision_badge(base_hw), "BF16 · 16-bit");
+
+        let coding_hw = models[1].hardware.as_ref().expect("coding hardware");
+        assert_eq!(coding_hw.gpu_name, "NVIDIA L40S");
+        assert_eq!(coding_hw.vram_used_gb, None);
+        assert_eq!(vram_usage_ratio(coding_hw), None);
+        assert_eq!(format_precision_badge(coding_hw), "Sub-Quant · 0.85-bit");
     }
 }

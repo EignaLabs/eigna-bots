@@ -23,10 +23,13 @@ public enum NativeQRCodeRenderer {
     }
 }
 
-/// OpenClaw-style Native QR Channel Pairing sheet for WhatsApp, Signal, and Telegram.
+/// Clean QR-Only Channel Pairing sheet for WhatsApp, Signal, and Telegram.
+/// Auto-generates QR codes immediately on open and tab switch; DM policy and allowlist controls
+/// live inside a collapsed `DisclosureGroup("Advanced")`.
 public struct ChannelPairingSheet: View {
     @Bindable var store: AppStore
     public let botId: String
+    @State private var advancedExpanded = false
     @Environment(\.eignaPalette) private var palette
     @Environment(\.dismiss) private var dismiss
 
@@ -40,7 +43,7 @@ public struct ChannelPairingSheet: View {
     }
 
     private var botName: String {
-        store.bots.first(where: { $0.id == botId })?.name ?? "Cloud Bot"
+        store.bots.first(where: { $0.id == botId })?.name ?? "Bot"
     }
 
     private var channels: [ChannelState] {
@@ -52,8 +55,15 @@ public struct ChannelPairingSheet: View {
             ?? ChannelState(channel: selectedChannel)
     }
 
-    private var isQRChannel: Bool {
-        selectedChannel == "whatsapp" || selectedChannel == "signal"
+    private var scanLine: String {
+        switch selectedChannel {
+        case "signal":
+            "Open Signal -> Settings -> Linked Devices"
+        case "telegram":
+            "Open Telegram -> Settings -> Devices -> Link Desktop Device"
+        default:
+            "Open WhatsApp -> Linked Devices -> Link a Device"
+        }
     }
 
     public var body: some View {
@@ -61,24 +71,10 @@ public struct ChannelPairingSheet: View {
             ZStack {
                 palette.bg.swiftUIColor.ignoresSafeArea()
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        // Channel selector pills
-                        channelSelector
-
-                        if let err = store.channelPairingError ?? current.lastError, !err.isEmpty {
-                            Text(err)
-                                .font(.caption)
-                                .foregroundStyle(palette.dangerInk.swiftUIColor)
-                                .padding(12)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(palette.dangerBg.swiftUIColor, in: RoundedRectangle(cornerRadius: 12))
-                        }
-
-                        // Device pairing card
-                        devicePairingCard
-
-                        // OpenClaw-style Pairing Security & Sender Approvals
-                        securityPanelCard
+                    VStack(spacing: 16) {
+                        channelTabs
+                        qrOnlyBody
+                        advancedDisclosure
                     }
                     .padding(16)
                 }
@@ -86,21 +82,37 @@ public struct ChannelPairingSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .principal) {
-                    VStack(spacing: 1) {
-                        Text("Channel Pairing")
+                    HStack(spacing: 6) {
+                        Text("Channels")
                             .font(.headline)
                             .foregroundStyle(palette.ink.swiftUIColor)
                         Text(botName)
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(palette.muted.swiftUIColor)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(palette.surface.swiftUIColor, in: Capsule())
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") {
+                    Button("Close") {
                         store.channelPairingBotId = nil
                         dismiss()
                     }
                     .fontWeight(.semibold)
+                }
+            }
+            .task(id: "\(botId)-\(selectedChannel)") {
+                await store.refreshChannels(botId: botId)
+                let updated = (store.vmChannelsByBot[botId] ?? [])
+                    .first(where: { $0.channel.lowercased() == selectedChannel.lowercased() })
+                let hasQR = !(updated?.qr?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                if updated?.status != "connected" && !hasQR && !store.channelPairingBusy {
+                    await store.startChannelPair(
+                        botId: botId,
+                        channel: selectedChannel,
+                        forceRefresh: false
+                    )
                 }
             }
             .task(id: "\(botId)-\(selectedChannel)-\(current.status)") {
@@ -113,66 +125,65 @@ public struct ChannelPairingSheet: View {
         }
     }
 
-    private var channelSelector: some View {
-        HStack(spacing: 8) {
-            channelPill(slug: "whatsapp", title: "WhatsApp", subtitle: "QR Device", icon: "message.fill")
-            channelPill(slug: "signal", title: "Signal", subtitle: "QR Device", icon: "lock.bubble.fill")
-            channelPill(slug: "telegram", title: "Telegram", subtitle: "Bot Pair", icon: "paperplane.fill")
+    private var channelTabs: some View {
+        HStack(spacing: 4) {
+            channelPill(slug: "whatsapp", title: "WhatsApp", icon: "message.fill")
+            channelPill(slug: "signal", title: "Signal", icon: "lock.bubble.fill")
+            channelPill(slug: "telegram", title: "Telegram", icon: "paperplane.fill")
         }
+        .padding(4)
+        .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.border.swiftUIColor, lineWidth: 1))
     }
 
-    private func channelPill(slug: String, title: String, subtitle: String, icon: String) -> some View {
+    private func channelPill(slug: String, title: String, icon: String) -> some View {
         let active = selectedChannel == slug
-        let status = channels.first(where: { $0.channel.lowercased() == slug })?.status ?? "disconnected"
-        let dotColor: Color = switch status {
-        case "connected": palette.okInk.swiftUIColor
-        case "awaiting_scan": palette.warnInk.swiftUIColor
-        case "error": palette.dangerInk.swiftUIColor
-        default: palette.muted.swiftUIColor.opacity(0.5)
-        }
+        let isConnected = channels.first(where: { $0.channel.lowercased() == slug })?.status == "connected"
 
         return Button {
             store.channelPairingSelectedChannel = slug
             store.channelPairingError = nil
         } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Image(systemName: icon)
-                        .font(.caption.weight(.semibold))
-                    Spacer(minLength: 2)
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 7, height: 7)
-                }
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.caption2.weight(.semibold))
                 Text(title)
-                    .font(.caption.weight(.semibold))
+                    .font(.caption.weight(active ? .semibold : .medium))
                     .lineLimit(1)
-                Text(subtitle)
-                    .font(.caption2)
-                    .foregroundStyle(active ? palette.accentInk.swiftUIColor.opacity(0.8) : palette.muted.swiftUIColor)
-                    .lineLimit(1)
+                if isConnected {
+                    Circle()
+                        .fill(palette.okInk.swiftUIColor)
+                        .frame(width: 6, height: 6)
+                }
             }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
             .background(
-                active ? palette.accent.swiftUIColor : palette.surface.swiftUIColor,
-                in: RoundedRectangle(cornerRadius: 12)
+                active ? palette.elevated.swiftUIColor : Color.clear,
+                in: RoundedRectangle(cornerRadius: 9)
             )
-            .foregroundStyle(active ? palette.accentInk.swiftUIColor : palette.ink.swiftUIColor)
-            .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(active ? palette.accent.swiftUIColor : palette.border.swiftUIColor, lineWidth: 1)
-            )
+            .foregroundStyle(active ? palette.ink.swiftUIColor : palette.muted.swiftUIColor)
         }
         .buttonStyle(.plain)
     }
 
-    private var devicePairingCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                statusPill
-                Spacer()
-                if current.status == "connected" {
+    private var qrOnlyBody: some View {
+        VStack(spacing: 14) {
+            if current.status == "connected" {
+                VStack(spacing: 12) {
+                    StatusPill(
+                        "Connected",
+                        bg: palette.okBg.swiftUIColor,
+                        fg: palette.okInk.swiftUIColor,
+                        icon: "checkmark.circle.fill"
+                    )
+                    if let identity = current.linkedIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !identity.isEmpty {
+                        Text(identity)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(palette.ink.swiftUIColor)
+                    }
                     Button {
                         Task {
                             await store.sendChannelAction(
@@ -182,312 +193,251 @@ public struct ChannelPairingSheet: View {
                             )
                         }
                     } label: {
-                        Text("Unlink device")
+                        Text("Unlink")
                             .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
                             .background(palette.dangerBg.swiftUIColor, in: Capsule())
                             .foregroundStyle(palette.dangerInk.swiftUIColor)
                     }
+                    .padding(.top, 2)
                 }
-            }
-
-            if isQRChannel {
-                VStack(spacing: 12) {
-                    if let qrRaw = current.qr?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !qrRaw.isEmpty,
-                       let qrImage = NativeQRCodeRenderer.renderUIImage(from: qrRaw, scale: 10.0) {
-                        Image(uiImage: qrImage)
-                            .interpolation(.none)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: 210, height: 210)
-                            .padding(14)
-                            .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 16)
-                                    .stroke(palette.border.swiftUIColor, lineWidth: 1)
-                            )
-                    } else {
-                        VStack(spacing: 8) {
-                            Image(systemName: current.status == "connected" ? "checkmark.seal.fill" : "qrcode")
-                                .font(.system(size: 36))
-                                .foregroundStyle(
-                                    current.status == "connected"
-                                        ? palette.okInk.swiftUIColor
-                                        : palette.muted.swiftUIColor
-                                )
-                            Text(
-                                current.status == "connected"
-                                    ? "Linked and active inside your Bot's microVM."
-                                    : "Generate a fresh QR code to pair your device directly."
-                            )
-                            .font(.caption)
-                            .multilineTextAlignment(.center)
-                            .foregroundStyle(palette.muted.swiftUIColor)
-                        }
-                        .frame(width: 220, height: 180)
-                        .background(palette.bg.swiftUIColor, in: RoundedRectangle(cornerRadius: 16))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 20)
+            } else {
+                let errText = store.channelPairingError ?? current.lastError
+                if let qrRaw = current.qr?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !qrRaw.isEmpty,
+                   let qrImage = NativeQRCodeRenderer.renderUIImage(from: qrRaw, scale: 10.0) {
+                    Image(uiImage: qrImage)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 212, height: 212)
+                        .padding(16)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
                         .overlay(
                             RoundedRectangle(cornerRadius: 16)
                                 .stroke(palette.border.swiftUIColor, lineWidth: 1)
                         )
-                    }
-
-                    HStack(spacing: 10) {
-                        Button {
-                            Task {
-                                await store.startChannelPair(
-                                    botId: botId,
-                                    channel: selectedChannel,
-                                    forceRefresh: true
-                                )
-                            }
-                        } label: {
-                            Label(
-                                store.channelPairingBusy
-                                    ? "Generating..."
-                                    : (current.status == "awaiting_scan" ? "Refresh QR" : "Generate QR Code"),
-                                systemImage: "arrow.clockwise"
-                            )
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(palette.accent.swiftUIColor, in: Capsule())
-                            .foregroundStyle(palette.accentInk.swiftUIColor)
-                        }
-                        .disabled(store.channelPairingBusy)
-
-                        if current.status == "awaiting_scan" {
-                            Text("Auto-syncs every 3s")
-                                .font(.caption2)
+                } else {
+                    VStack(spacing: 10) {
+                        if store.channelPairingBusy {
+                            ProgressView()
+                        } else {
+                            Image(systemName: "qrcode")
+                                .font(.system(size: 32))
                                 .foregroundStyle(palette.muted.swiftUIColor)
                         }
-                    }
-                }
-                .frame(maxWidth: .infinity)
-
-                Text(
-                    selectedChannel == "signal"
-                        ? "1. Open Signal -> 2. Settings -> Linked Devices -> 3. Tap Link New Device and scan."
-                        : "1. Open WhatsApp -> 2. Settings -> Linked Devices -> 3. Tap Link a Device and scan."
-                )
-                .font(.caption)
-                .foregroundStyle(palette.muted.swiftUIColor)
-
-                if selectedChannel == "whatsapp" {
-                    Text("Enterprise WhatsApp accounts can also use WhatsApp Business Tools MCP & Cloud API in Plugins.")
-                        .font(.caption2)
-                        .foregroundStyle(palette.muted.swiftUIColor)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(palette.bg.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Telegram Bot Pairing")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(palette.ink.swiftUIColor)
-                    Text("Configure your BotFather token in Plugins. Incoming senders follow the DM Policy and sender approval queue below.")
+                        Text(
+                            store.channelPairingBusy
+                                ? "Generating QR code..."
+                                : (errText?.isEmpty == false ? errText! : "Waiting for QR code...")
+                        )
                         .font(.caption)
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(
+                            errText?.isEmpty == false && !store.channelPairingBusy
+                                ? palette.dangerInk.swiftUIColor
+                                : palette.muted.swiftUIColor
+                        )
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(18)
+                    .frame(width: 244, height: 244)
+                    .background(palette.bg.swiftUIColor, in: RoundedRectangle(cornerRadius: 16))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16)
+                            .stroke(palette.border.swiftUIColor, lineWidth: 1)
+                    )
+                }
+
+                Button {
+                    Task {
+                        await store.startChannelPair(
+                            botId: botId,
+                            channel: selectedChannel,
+                            forceRefresh: true
+                        )
+                    }
+                } label: {
+                    Text(store.channelPairingBusy ? "Refreshing QR..." : "Refresh QR")
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(palette.muted.swiftUIColor)
                 }
+                .disabled(store.channelPairingBusy)
+
+                Text(scanLine)
+                    .font(.caption)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(palette.muted.swiftUIColor)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
-        .padding(14)
+        .padding(18)
+        .frame(maxWidth: .infinity)
         .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.border.swiftUIColor, lineWidth: 1))
     }
 
-    @ViewBuilder
-    private var statusPill: some View {
-        switch current.status {
-        case "connected":
-            let label = current.linkedIdentity.map { "Linked · \($0)" } ?? "Linked"
-            StatusPill(label, bg: palette.okBg.swiftUIColor, fg: palette.okInk.swiftUIColor, icon: "checkmark.circle.fill")
-        case "awaiting_scan":
-            let label = current.qrVersion > 0 ? "Awaiting scan · QR v\(current.qrVersion)" : "Awaiting scan"
-            StatusPill(label, bg: palette.warnBg.swiftUIColor, fg: palette.warnInk.swiftUIColor, icon: "qrcode.viewfinder")
-        case "error":
-            StatusPill("Error", bg: palette.dangerBg.swiftUIColor, fg: palette.dangerInk.swiftUIColor, icon: "exclamationmark.triangle.fill")
-        default:
-            StatusPill("Disconnected", bg: palette.elevated.swiftUIColor, fg: palette.muted.swiftUIColor, icon: "circle.dashed")
-        }
-    }
-
-    private var securityPanelCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            // Mandatory Needs You outbound approval guard
-            HStack(spacing: 8) {
-                Image(systemName: "lock.shield.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(palette.okInk.swiftUIColor)
-                Text("Needs you enforced · Outbound sends always ask you first")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(palette.okInk.swiftUIColor)
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(palette.okBg.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
-
-            // DM Policy selector
-            VStack(alignment: .leading, spacing: 8) {
-                Text("DM POLICY")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(palette.muted.swiftUIColor)
-                Picker(
-                    "DM Policy",
-                    selection: Binding(
-                        get: { current.dmPolicy },
-                        set: { nextPolicy in
-                            Task {
-                                await store.sendChannelAction(
-                                    botId: botId,
-                                    channel: selectedChannel,
-                                    request: ChannelActionRequest(
-                                        action: "set_policy",
-                                        dmPolicy: nextPolicy,
-                                        allowFrom: current.allowFrom
-                                    )
-                                )
-                            }
-                        }
-                    )
-                ) {
-                    Text("Pairing").tag("pairing")
-                    Text("Allowlist").tag("allowlist")
-                    Text("Disabled").tag("disabled")
+    private var advancedDisclosure: some View {
+        DisclosureGroup(isExpanded: $advancedExpanded) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.okInk.swiftUIColor)
+                    Text("Needs you enforced · Outbound sends always ask you first")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.okInk.swiftUIColor)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .pickerStyle(.segmented)
-            }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.okBg.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
 
-            // Pending Pairing Requests
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("PENDING PAIRING REQUESTS")
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("DM POLICY")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(palette.muted.swiftUIColor)
-                    Spacer()
-                    StatusPill(
-                        "\(current.pairingRequests.count) pending",
-                        bg: current.pairingRequests.isEmpty ? palette.elevated.swiftUIColor : palette.warnBg.swiftUIColor,
-                        fg: current.pairingRequests.isEmpty ? palette.muted.swiftUIColor : palette.warnInk.swiftUIColor
-                    )
+                    Picker(
+                        "DM Policy",
+                        selection: Binding(
+                            get: { current.dmPolicy },
+                            set: { nextPolicy in
+                                Task {
+                                    await store.sendChannelAction(
+                                        botId: botId,
+                                        channel: selectedChannel,
+                                        request: ChannelActionRequest(
+                                            action: "set_policy",
+                                            dmPolicy: nextPolicy,
+                                            allowFrom: current.allowFrom
+                                        )
+                                    )
+                                }
+                            }
+                        )
+                    ) {
+                        Text("Pairing").tag("pairing")
+                        Text("Allowlist").tag("allowlist")
+                        Text("Disabled").tag("disabled")
+                    }
+                    .pickerStyle(.segmented)
                 }
 
-                if current.pairingRequests.isEmpty {
-                    Text("No pending requests. Unknown senders receive a 6-character code to approve here.")
-                        .font(.caption)
-                        .foregroundStyle(palette.muted.swiftUIColor)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(palette.bg.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
-                } else {
-                    ForEach(current.pairingRequests) { req in
-                        HStack(spacing: 10) {
-                            Text(req.code)
-                                .font(.system(.caption, design: .monospaced).weight(.bold))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 6))
-                                .foregroundStyle(palette.ink.swiftUIColor)
-
-                            VStack(alignment: .leading, spacing: 1) {
+                if !current.pairingRequests.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("PENDING REQUESTS")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(palette.muted.swiftUIColor)
+                        ForEach(current.pairingRequests) { req in
+                            HStack(spacing: 8) {
+                                Text(req.code)
+                                    .font(.system(.caption, design: .monospaced).weight(.bold))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 6))
+                                    .foregroundStyle(palette.ink.swiftUIColor)
                                 Text(req.senderLabel.isEmpty ? req.senderId : req.senderLabel)
-                                    .font(.caption.weight(.semibold))
+                                    .font(.caption.weight(.medium))
                                     .foregroundStyle(palette.ink.swiftUIColor)
                                     .lineLimit(1)
-                                Text(req.senderId)
-                                    .font(.system(.caption2, design: .monospaced))
-                                    .foregroundStyle(palette.muted.swiftUIColor)
-                                    .lineLimit(1)
-                            }
-
-                            Spacer(minLength: 4)
-
-                            Button("Approve") {
-                                Task {
-                                    await store.sendChannelAction(
-                                        botId: botId,
-                                        channel: selectedChannel,
-                                        request: ChannelActionRequest(action: "approve", code: req.code)
-                                    )
-                                }
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(palette.okBg.swiftUIColor, in: Capsule())
-                            .foregroundStyle(palette.okInk.swiftUIColor)
-
-                            Button("Dismiss") {
-                                Task {
-                                    await store.sendChannelAction(
-                                        botId: botId,
-                                        channel: selectedChannel,
-                                        request: ChannelActionRequest(action: "dismiss", code: req.code)
-                                    )
-                                }
-                            }
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 6)
-                            .background(palette.dangerBg.swiftUIColor, in: Capsule())
-                            .foregroundStyle(palette.dangerInk.swiftUIColor)
-                        }
-                        .padding(10)
-                        .background(palette.bg.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
-                    }
-                }
-            }
-
-            // Approved Allowlist chips
-            VStack(alignment: .leading, spacing: 8) {
-                Text("APPROVED ALLOWLIST (\(current.allowFrom.count))")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(palette.muted.swiftUIColor)
-                if current.allowFrom.isEmpty {
-                    Text("No approved senders yet.")
-                        .font(.caption)
-                        .foregroundStyle(palette.muted.swiftUIColor)
-                } else {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(current.allowFrom, id: \.self) { sender in
-                                Button {
-                                    let updated = current.allowFrom.filter { $0 != sender }
+                                Spacer(minLength: 4)
+                                Button("Approve") {
                                     Task {
                                         await store.sendChannelAction(
                                             botId: botId,
                                             channel: selectedChannel,
-                                            request: ChannelActionRequest(
-                                                action: "set_policy",
-                                                dmPolicy: current.dmPolicy,
-                                                allowFrom: updated
-                                            )
+                                            request: ChannelActionRequest(action: "approve", code: req.code)
                                         )
                                     }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Text(sender)
-                                            .font(.system(.caption2, design: .monospaced))
-                                        Image(systemName: "xmark")
-                                            .font(.system(size: 9, weight: .bold))
+                                }
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(palette.okBg.swiftUIColor, in: Capsule())
+                                .foregroundStyle(palette.okInk.swiftUIColor)
+                                Button("Dismiss") {
+                                    Task {
+                                        await store.sendChannelAction(
+                                            botId: botId,
+                                            channel: selectedChannel,
+                                            request: ChannelActionRequest(action: "dismiss", code: req.code)
+                                        )
                                     }
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 5)
-                                    .background(palette.bg.swiftUIColor, in: Capsule())
-                                    .overlay(Capsule().stroke(palette.border.swiftUIColor, lineWidth: 1))
-                                    .foregroundStyle(palette.ink.swiftUIColor)
+                                }
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(palette.dangerBg.swiftUIColor, in: Capsule())
+                                .foregroundStyle(palette.dangerInk.swiftUIColor)
+                            }
+                            .padding(8)
+                            .background(palette.bg.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                        }
+                    }
+                }
+
+                if !current.allowFrom.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("APPROVED ALLOWLIST")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(palette.muted.swiftUIColor)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(current.allowFrom, id: \.self) { sender in
+                                    Button {
+                                        let updated = current.allowFrom.filter { $0 != sender }
+                                        Task {
+                                            await store.sendChannelAction(
+                                                botId: botId,
+                                                channel: selectedChannel,
+                                                request: ChannelActionRequest(
+                                                    action: "set_policy",
+                                                    dmPolicy: current.dmPolicy,
+                                                    allowFrom: updated
+                                                )
+                                            )
+                                        }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Text(sender)
+                                                .font(.system(.caption2, design: .monospaced))
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 9, weight: .bold))
+                                        }
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 5)
+                                        .background(palette.bg.swiftUIColor, in: Capsule())
+                                        .overlay(Capsule().stroke(palette.border.swiftUIColor, lineWidth: 1))
+                                        .foregroundStyle(palette.ink.swiftUIColor)
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+            .padding(.top, 12)
+        } label: {
+            HStack(spacing: 6) {
+                Text("Advanced")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.muted.swiftUIColor)
+                if !current.pairingRequests.isEmpty {
+                    Text("\(current.pairingRequests.count)")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(palette.warnBg.swiftUIColor, in: Capsule())
+                        .foregroundStyle(palette.warnInk.swiftUIColor)
+                }
+            }
         }
+        .tint(palette.muted.swiftUIColor)
         .padding(14)
-        .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 16))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.border.swiftUIColor, lineWidth: 1))
+        .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border.swiftUIColor, lineWidth: 1))
     }
 }

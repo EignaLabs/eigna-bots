@@ -1280,6 +1280,11 @@ class EignaApiClient(
                     if (idLower == DEFAULT_MODEL_ID) "Eigna Base" else id
                 }
                 val ownedBy = obj.str("owned_by").takeIf { it.isNotEmpty() }
+                val hardware = (obj["hardware"] as? JsonObject)?.let { hwObj ->
+                    runCatching {
+                        EignaJson.decodeFromString<ModelHardwareTelemetry>(hwObj.toString())
+                    }.getOrNull()?.takeIf { it.gpuName.isNotBlank() || it.machineId.isNotBlank() }
+                }
                 EignaModelItem(
                     id = id,
                     name = name,
@@ -1292,6 +1297,7 @@ class EignaApiClient(
                     protocolUri = buildModelProtocolUri(ownedBy, id, tier),
                     supportsVision = (obj["capabilities"] as? JsonObject)?.get("image_input")?.jsonPrimitive?.booleanOrNull ?: true,
                     supportsVoice = idLower.contains("voice") || idLower.contains("duplex"),
+                    hardware = hardware,
                 )
             }
             return models.sortedWith(

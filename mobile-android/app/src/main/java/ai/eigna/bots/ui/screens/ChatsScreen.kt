@@ -1,8 +1,10 @@
 package ai.eigna.bots.ui.screens
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,17 +19,23 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,10 +46,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import ai.eigna.bots.core.AppLanguage
 import ai.eigna.bots.core.AssistantTurnSanitizer
 import ai.eigna.bots.core.BotProfile
 import ai.eigna.bots.core.BotTopology
 import ai.eigna.bots.core.EignaUiState
+import ai.eigna.bots.core.I18n
 import ai.eigna.bots.ui.components.BotAvatarBadge
 import ai.eigna.bots.ui.components.StatusPill
 import ai.eigna.bots.ui.theme.LocalEignaColors
@@ -51,12 +61,17 @@ fun ChatsScreen(
     state: EignaUiState,
     onSelectBot: (String) -> Unit,
     onTogglePin: (String) -> Unit,
+    onRenameBot: (String, String) -> Unit,
+    onDeleteBot: (String) -> Unit,
     onToggleHideOrchestrator: (Boolean) -> Unit,
     onSwitchOrg: (String) -> Unit,
     onOpenForge: () -> Unit,
 ) {
     val colors = LocalEignaColors.current
+    val language = state.language
     var orgMenuExpanded by remember { mutableStateOf(false) }
+    var renamingBot by remember { mutableStateOf<BotProfile?>(null) }
+    var renameDraft by remember { mutableStateOf("") }
 
     val visibleBots = BotTopology.topLevelBots(state.bots).filter { bot ->
         !(state.hideOrchestratorBot && bot.isOrchestrator)
@@ -178,9 +193,15 @@ fun ChatsScreen(
                 items(pinned, key = { "pin-${it.id}" }) { bot ->
                     BotConversationRow(
                         bot = bot,
+                        language = language,
                         subBotCount = BotTopology.subBotsFor(state.bots, bot.id).size,
                         onClick = { onSelectBot(bot.id) },
                         onTogglePin = { onTogglePin(bot.id) },
+                        onRequestRename = {
+                            renameDraft = bot.name
+                            renamingBot = bot
+                        },
+                        onDelete = { onDeleteBot(bot.id) },
                     )
                 }
             }
@@ -197,9 +218,15 @@ fun ChatsScreen(
             items(unpinned, key = { it.id }) { bot ->
                 BotConversationRow(
                     bot = bot,
+                    language = language,
                     subBotCount = BotTopology.subBotsFor(state.bots, bot.id).size,
                     onClick = { onSelectBot(bot.id) },
                     onTogglePin = { onTogglePin(bot.id) },
+                    onRequestRename = {
+                        renameDraft = bot.name
+                        renamingBot = bot
+                    },
+                    onDelete = { onDeleteBot(bot.id) },
                 )
             }
         }
@@ -214,25 +241,83 @@ fun ChatsScreen(
         ) {
             Icon(imageVector = Icons.Rounded.Add, contentDescription = "Create Bot or Group")
         }
+
+        renamingBot?.let { target ->
+            AlertDialog(
+                onDismissRequest = { renamingBot = null },
+                containerColor = colors.surface2,
+                title = {
+                    Text(
+                        text = I18n.t(language, "botMenu.renameTitle"),
+                        color = colors.ink,
+                    )
+                },
+                text = {
+                    OutlinedTextField(
+                        value = renameDraft,
+                        onValueChange = { renameDraft = it },
+                        singleLine = true,
+                        placeholder = {
+                            Text(
+                                text = I18n.t(language, "botMenu.renamePlaceholder"),
+                                color = colors.muted,
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            val trimmed = renameDraft.trim()
+                            if (trimmed.isNotEmpty()) {
+                                onRenameBot(target.id, trimmed)
+                            }
+                            renamingBot = null
+                        },
+                    ) {
+                        Text(
+                            text = I18n.t(language, "botMenu.rename"),
+                            color = colors.accent,
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { renamingBot = null }) {
+                        Text(text = "Cancel", color = colors.muted)
+                    }
+                },
+            )
+        }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun BotConversationRow(
     bot: BotProfile,
+    language: AppLanguage,
     subBotCount: Int,
     onClick: () -> Unit,
     onTogglePin: () -> Unit,
+    onRequestRename: () -> Unit,
+    onDelete: () -> Unit,
 ) {
     val colors = LocalEignaColors.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(colors.surface1)
-            .border(1.dp, colors.hairline, RoundedCornerShape(16.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+    var menuExpanded by remember(bot.id) { mutableStateOf(false) }
+    val isImmutable = bot.isOrchestrator || bot.id == "cw-general"
+    Box(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(colors.surface1)
+                .border(1.dp, colors.hairline, RoundedCornerShape(16.dp))
+                .combinedClickable(
+                    onClick = onClick,
+                    onLongClick = { menuExpanded = true },
+                )
+                .padding(horizontal = 14.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -315,6 +400,77 @@ private fun BotConversationRow(
                     contentDescription = if (bot.pinned) "Unpin" else "Pin",
                     tint = if (bot.pinned) colors.accent else colors.muted.copy(alpha = 0.45f),
                     modifier = Modifier.size(16.dp),
+                )
+            }
+        }
+        }
+
+        DropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = { menuExpanded = false },
+            modifier = Modifier.background(colors.surface2),
+        ) {
+            DropdownMenuItem(
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.PushPin,
+                        contentDescription = null,
+                        tint = if (bot.pinned) colors.accent else colors.muted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                text = {
+                    Text(
+                        text = I18n.t(language, if (bot.pinned) "botMenu.unpin" else "botMenu.pin"),
+                        color = colors.ink,
+                    )
+                },
+                onClick = {
+                    menuExpanded = false
+                    onTogglePin()
+                },
+            )
+            DropdownMenuItem(
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = null,
+                        tint = colors.muted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                text = {
+                    Text(
+                        text = I18n.t(language, "botMenu.rename"),
+                        color = colors.ink,
+                    )
+                },
+                onClick = {
+                    menuExpanded = false
+                    onRequestRename()
+                },
+            )
+            if (!isImmutable) {
+                HorizontalDivider(color = colors.hairline)
+                DropdownMenuItem(
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Delete,
+                            contentDescription = null,
+                            tint = colors.dangerInk,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    text = {
+                        Text(
+                            text = I18n.t(language, "botMenu.delete"),
+                            color = colors.dangerInk,
+                        )
+                    },
+                    onClick = {
+                        menuExpanded = false
+                        onDelete()
+                    },
                 )
             }
         }

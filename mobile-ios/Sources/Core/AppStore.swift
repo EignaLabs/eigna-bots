@@ -794,6 +794,39 @@ public final class AppStore {
         showToast("Created \(bot.name)")
     }
 
+    public func toggleBotPin(botId: String) {
+        guard let idx = bots.firstIndex(where: { $0.id == botId && !$0.isSubBot }) else { return }
+        bots[idx].pinned.toggle()
+    }
+
+    public func renameBot(botId: String, newName: String) {
+        let clean = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, let idx = bots.firstIndex(where: { $0.id == botId }) else { return }
+        bots[idx].name = clean
+        showToast("Renamed Bot to \(clean)")
+    }
+
+    @discardableResult
+    public func deleteBot(botId: String) -> Bool {
+        guard let target = bots.first(where: { $0.id == botId }) else { return false }
+        if target.isOrchestrator || target.id == "cw-general" {
+            showToast("Orchestrator Bot cannot be deleted")
+            return false
+        }
+        let removedIds: Set<String> = Set(
+            bots.filter { $0.id == botId || $0.parentBotId == botId }.map(\.id)
+        )
+        bots.removeAll { removedIds.contains($0.id) }
+        for id in removedIds {
+            messagesByBot.removeValue(forKey: id)
+        }
+        if let sel = selectedBotId, removedIds.contains(sel) {
+            selectedBotId = topLevelBots.first?.id
+        }
+        showToast("Deleted \(target.name)")
+        return true
+    }
+
     // MARK: - Sub-Bots & Shared Parent VM Topology
 
     /// Returns only top-level Bots (`parentBotId == nil`) for main Chats/Bots lists.

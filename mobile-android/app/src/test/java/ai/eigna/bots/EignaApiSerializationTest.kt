@@ -448,4 +448,67 @@ class EignaApiSerializationTest {
         assertTrue(prompt.contains("Tighten spread to 1.8%"))
         assertFalse(prompt.contains("--"))
     }
+
+    @Test
+    fun modelsHardwareTelemetry_deserializesWithAndWithoutVramUsed() {
+        val raw = """
+            {
+              "object": "list",
+              "data": [
+                {
+                  "id": "eigna-base",
+                  "name": "Eigna Base",
+                  "kind": "base",
+                  "version": "v2.4",
+                  "status": "ready",
+                  "hardware": {
+                    "gpu_name": "NVIDIA GB10 (DGX Spark)",
+                    "machine_id": "eigna-node-spark-01",
+                    "vram_used_gb": 15.3,
+                    "vram_total_gb": 128.0,
+                    "precision": "BF16",
+                    "bits_per_weight": 16.0,
+                    "quantization": "bf16"
+                  }
+                },
+                {
+                  "id": "eigna-coding-v1",
+                  "name": "Eigna Coding Specialist",
+                  "kind": "coding",
+                  "version": "v3.1",
+                  "status": "ready",
+                  "hardware": {
+                    "gpu_name": "NVIDIA L40S",
+                    "machine_id": "eigna-pool-l40s",
+                    "vram_used_gb": null,
+                    "vram_total_gb": 48.0,
+                    "precision": "Sub-Quant",
+                    "bits_per_weight": 0.85,
+                    "quantization": "sub-quant"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val models = EignaApiClient.parseModelsJson(raw)
+        assertEquals(2, models.size)
+
+        val baseHw = models[0].hardware
+        assertNotNull(baseHw)
+        assertEquals("NVIDIA GB10 (DGX Spark)", baseHw!!.gpuName)
+        assertEquals("eigna-node-spark-01", baseHw.machineId)
+        assertEquals(15.3, baseHw.vramUsedGb!!, 0.001)
+        assertEquals(128.0, baseHw.vramTotalGb, 0.001)
+        assertEquals("BF16 · 16-bit", baseHw.precisionBadge)
+        assertEquals("15.3 / 128 GB (12%)", baseHw.vramReadout)
+
+        val codingHw = models[1].hardware
+        assertNotNull(codingHw)
+        assertEquals("NVIDIA L40S", codingHw!!.gpuName)
+        assertEquals(null, codingHw.vramUsedGb)
+        assertEquals(null, codingHw.vramUsageRatio)
+        assertEquals("Sub-Quant · 0.85-bit", codingHw.precisionBadge)
+        assertEquals("48 GB capacity", codingHw.vramReadout)
+    }
 }

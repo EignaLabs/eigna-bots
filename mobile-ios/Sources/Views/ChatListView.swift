@@ -5,6 +5,12 @@ public struct ChatListView: View {
     @Environment(\.eignaPalette) private var palette
     @State private var path: [String] = []
     @State private var searchText = ""
+    @State private var renamingBot: BotProfile?
+    @State private var renameDraft = ""
+
+    private func t(_ key: String) -> String {
+        I18nStore.shared.t(key, lang: store.language)
+    }
 
     public init(store: AppStore) {
         self.store = store
@@ -170,6 +176,23 @@ public struct ChatListView: View {
                     path = [newId]
                 }
             }
+            .alert(
+                t("botMenu.renameTitle"),
+                isPresented: Binding(
+                    get: { renamingBot != nil },
+                    set: { if !$0 { renamingBot = nil } }
+                ),
+                presenting: renamingBot
+            ) { bot in
+                TextField(t("botMenu.renamePlaceholder"), text: $renameDraft)
+                Button(t("botMenu.rename")) {
+                    store.renameBot(botId: bot.id, newName: renameDraft)
+                    renamingBot = nil
+                }
+                Button("Cancel", role: .cancel) {
+                    renamingBot = nil
+                }
+            }
         }
     }
 
@@ -239,6 +262,30 @@ public struct ChatListView: View {
             .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border.swiftUIColor, lineWidth: 1))
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            Button {
+                store.toggleBotPin(botId: bot.id)
+            } label: {
+                Label(
+                    t(bot.pinned ? "botMenu.unpin" : "botMenu.pin"),
+                    systemImage: bot.pinned ? "pin.slash" : "pin"
+                )
+            }
+            Button {
+                renameDraft = bot.name
+                renamingBot = bot
+            } label: {
+                Label(t("botMenu.rename"), systemImage: "pencil")
+            }
+            if !bot.isOrchestrator && bot.id != "cw-general" {
+                Divider()
+                Button(role: .destructive) {
+                    store.deleteBot(botId: bot.id)
+                } label: {
+                    Label(t("botMenu.delete"), systemImage: "trash")
+                }
+            }
+        }
     }
 
     private func groupRow(_ group: BotGroup) -> some View {
@@ -281,9 +328,10 @@ public struct ChatListView: View {
 
     private func lastPreview(for bot: BotProfile) -> String {
         if let last = store.messagesByBot[bot.id]?.last {
-            let text = last.role == "user"
-                ? last.content
-                : AssistantTurnSanitizer.sanitize(rawContent: last.content, existingReasoning: last.reasoningContent).content
+            let text = AssistantTurnSanitizer.sanitize(
+                rawContent: last.content,
+                existingReasoning: last.reasoningContent
+            ).content
             let flat = text.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
             if !flat.isEmpty {
                 return flat

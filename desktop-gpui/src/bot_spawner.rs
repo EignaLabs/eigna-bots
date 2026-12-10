@@ -2867,6 +2867,7 @@ pub fn build_queued_specialist_model_item(
         serving_state: Some(status.to_string()),
         protocol_uri: uri,
         capabilities: None,
+        hardware: None,
     }
 }
 
@@ -3069,6 +3070,7 @@ mod tests {
             serving_state: Some("ready".into()),
             protocol_uri: None,
             capabilities: None,
+            hardware: None,
         }
     }
 

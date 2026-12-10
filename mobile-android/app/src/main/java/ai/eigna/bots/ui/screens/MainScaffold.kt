@@ -159,6 +159,8 @@ fun MainScaffold(
                         state = state,
                         onSelectBot = { viewModel.selectBot(it) },
                         onTogglePin = { viewModel.toggleBotPin(it) },
+                        onRenameBot = { id, name -> viewModel.renameBot(id, name) },
+                        onDeleteBot = { viewModel.deleteBot(it) },
                         onToggleHideOrchestrator = { viewModel.toggleHideOrchestrator(it) },
                         onSwitchOrg = { viewModel.switchOrganization(it) },
                         onOpenForge = {

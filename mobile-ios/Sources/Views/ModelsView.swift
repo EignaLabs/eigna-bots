@@ -104,6 +104,10 @@ public struct ModelsView: View {
                 readinessPill(model.status)
             }
 
+            if let hw = model.hardware {
+                hardwareStrip(hw)
+            }
+
             HStack {
                 Text(model.tier == .base ? "Always ready · Shared base" : "Own weights · Dedicated specialist")
                     .font(.caption2)
@@ -138,5 +142,99 @@ public struct ModelsView: View {
         case .asleep:
             return StatusPill("Asleep", bg: palette.elevated.swiftUIColor, fg: palette.muted.swiftUIColor, icon: "moon.fill")
         }
+    }
+
+    private func hardwareStrip(_ hw: ModelHardwareTelemetry) -> some View {
+        let ratio = hw.vramUsageRatio
+        let barColor: Color = {
+            guard let r = ratio else { return Color(red: 0.133, green: 0.773, blue: 0.369) }
+            if r >= 0.90 { return Color(red: 0.937, green: 0.267, blue: 0.267) }
+            if r >= 0.70 { return Color(red: 0.961, green: 0.620, blue: 0.043) }
+            return Color(red: 0.133, green: 0.773, blue: 0.369)
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    hardwareMetadataChips(hw)
+                    Spacer(minLength: 0)
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(hw.gpuName)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(palette.ink.swiftUIColor)
+                    HStack(spacing: 6) {
+                        if !hw.machineId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            machineIdChip(hw.machineId)
+                        }
+                        precisionChip(hw.precisionBadge)
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("VRAM")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(palette.muted.swiftUIColor)
+                    Spacer()
+                    Text(hw.vramReadout)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundStyle(palette.muted.swiftUIColor)
+                }
+
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(palette.border.swiftUIColor)
+                            .frame(height: 6)
+                        if let r = ratio {
+                            Capsule()
+                                .fill(barColor)
+                                .frame(width: max(0, geo.size.width * r), height: 6)
+                        }
+                    }
+                }
+                .frame(height: 6)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border.swiftUIColor, lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private func hardwareMetadataChips(_ hw: ModelHardwareTelemetry) -> some View {
+        Text(hw.gpuName)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(palette.ink.swiftUIColor)
+            .lineLimit(1)
+        if !hw.machineId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            machineIdChip(hw.machineId)
+        }
+        precisionChip(hw.precisionBadge)
+    }
+
+    private func machineIdChip(_ id: String) -> some View {
+        Text(id)
+            .font(.system(.caption2, design: .monospaced))
+            .foregroundStyle(palette.muted.swiftUIColor)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 5))
+            .overlay(RoundedRectangle(cornerRadius: 5).stroke(palette.border.swiftUIColor, lineWidth: 1))
+            .lineLimit(1)
+    }
+
+    private func precisionChip(_ badge: String) -> some View {
+        Text(badge)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(palette.infoInk.swiftUIColor)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 2)
+            .background(palette.infoBg.swiftUIColor, in: Capsule())
+            .lineLimit(1)
     }
 }

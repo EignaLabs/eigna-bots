@@ -1778,6 +1778,12 @@ pub fn parse_eigna_models_response(raw: &str) -> Result<Vec<ModelItem>, String> 
             }
         }
         let capabilities = Some(parsed_caps);
+        let hardware = item
+            .get("hardware")
+            .and_then(|v| {
+                serde_json::from_value::<crate::api::ModelHardwareTelemetry>(v.clone()).ok()
+            })
+            .filter(|hw| !hw.gpu_name.trim().is_empty() || !hw.machine_id.trim().is_empty());
 
         out.push(ModelItem {
             id: id.to_string(),
@@ -1796,6 +1802,7 @@ pub fn parse_eigna_models_response(raw: &str) -> Result<Vec<ModelItem>, String> 
             serving_state,
             protocol_uri,
             capabilities,
+            hardware,
         });
     }
 

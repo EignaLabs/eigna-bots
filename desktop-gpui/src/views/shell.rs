@@ -85,10 +85,10 @@ use crate::routines::{
 use crate::state::{
     active_cloud_plan_badge_label, asset_skeleton_kind_for, cloud_subscribe_url,
     coworker_uses_cybersecurity_model, directives_require_bots_sync, initials_for_name,
-    is_immutable_orchestrator_bot, sidebar_bot_host_tag, sidebar_profile_lines,
-    ActiveMediaGeneration, AppState, AssetSkeletonKind, BotPanelTab, CloudPlanTier,
-    CloudVmPowerState, EignaSignInState, PlannedBotAcpDelegation, QuotaError, Route,
-    SandboxRuntimeMode, SettingsTab, ORCHESTRATOR_BOT_NAME,
+    is_immutable_orchestrator_bot, sanitize_sidebar_preview, sidebar_bot_host_tag,
+    sidebar_profile_lines, ActiveMediaGeneration, AppState, AssetSkeletonKind, BotPanelTab,
+    CloudPlanTier, CloudVmPowerState, EignaSignInState, PlannedBotAcpDelegation, QuotaError, Route,
+    SandboxRuntimeMode, SettingsTab, SidebarBotContextMenu, ORCHESTRATOR_BOT_NAME,
 };
 use crate::storage::{
     clear_bot_workspace_files, default_config_dir, export_encrypted_backup,
@@ -1636,6 +1636,32 @@ impl EignaBotsShell {
             state.onboarding_modal_open = false;
             state.whats_new_modal_open = false;
             fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+        } else if scenario == "sidebar-context-menu" {
+            state.route = Route::Chat;
+            state.sidebar_open = true;
+            state.right_panel_open = false;
+            state.status_banner = None;
+            state.onboarding_completed = true;
+            state.onboarding_modal_open = false;
+            state.last_seen_feature_modal_version = Some(env!("CARGO_PKG_VERSION").into());
+            state.whats_new_modal_open = false;
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+            // Inject a legacy unclosed `<think>` preview on a conversation to verify sidebar sanitization.
+            if let Some(conv) = state.conversations.first_mut() {
+                conv.preview = "<think> Okay, let's see what tools we need...".into();
+            }
+            let target_bot_id = state
+                .coworkers
+                .iter()
+                .find(|c| !c.is_sub_bot() && !is_immutable_orchestrator_bot(c))
+                .or_else(|| state.coworkers.first())
+                .map(|c| c.id.clone())
+                .unwrap_or_else(|| "cw-general".into());
+            state.sidebar_context_menu = Some(SidebarBotContextMenu {
+                bot_id: target_bot_id,
+                x: 156.0,
+                y: 238.0,
+            });
         } else if scenario == "channel-pairing-modal" || scenario == "v0190-channel-pairing" {
             let demo_qr =
                 "2@EignaV0190NativeQRPairingPayload9f4a8b2c7d1e6f3a0b5c8d2e,eigna-demo-device,1";
@@ -2108,7 +2134,7 @@ impl EignaBotsShell {
                     },
                 ],
             );
-        } else if scenario == "models-create-bot" {
+        } else if scenario == "models" || scenario == "models-create-bot" {
             state.route = Route::Models;
             state.right_panel_open = false;
             state.status_banner = None;
@@ -2130,6 +2156,15 @@ impl EignaBotsShell {
                     serving_state: None,
                     protocol_uri: Some("eigna://base".into()),
                     capabilities: None,
+                    hardware: Some(crate::api::ModelHardwareTelemetry {
+                        gpu_name: "NVIDIA GB10 (DGX Spark)".into(),
+                        machine_id: "eigna-node-spark-01".into(),
+                        vram_used_gb: Some(15.3),
+                        vram_total_gb: 128.0,
+                        precision: "BF16".into(),
+                        bits_per_weight: 16.0,
+                        quantization: "bf16".into(),
+                    }),
                 },
                 crate::api::ModelItem {
                     id: "eigna-pathology-v1".into(),
@@ -2148,6 +2183,15 @@ impl EignaBotsShell {
                     serving_state: None,
                     protocol_uri: Some("eigna://acme/pathology-v1".into()),
                     capabilities: None,
+                    hardware: Some(crate::api::ModelHardwareTelemetry {
+                        gpu_name: "NVIDIA H200".into(),
+                        machine_id: "eigna-node-h200-04".into(),
+                        vram_used_gb: Some(42.0),
+                        vram_total_gb: 141.0,
+                        precision: "FP4".into(),
+                        bits_per_weight: 4.0,
+                        quantization: "fp4".into(),
+                    }),
                 },
                 crate::api::ModelItem {
                     id: "eigna-coding-v1".into(),
@@ -2166,6 +2210,15 @@ impl EignaBotsShell {
                     serving_state: None,
                     protocol_uri: Some("eigna://acme/coding-v1".into()),
                     capabilities: None,
+                    hardware: Some(crate::api::ModelHardwareTelemetry {
+                        gpu_name: "NVIDIA L40S".into(),
+                        machine_id: "eigna-node-l40s-07".into(),
+                        vram_used_gb: Some(6.4),
+                        vram_total_gb: 48.0,
+                        precision: "Sub-Quant".into(),
+                        bits_per_weight: 0.85,
+                        quantization: "sub-quant".into(),
+                    }),
                 },
                 crate::api::ModelItem {
                     id: "eigna-media-studio-video-v1".into(),
@@ -2184,6 +2237,15 @@ impl EignaBotsShell {
                     serving_state: None,
                     protocol_uri: Some("eigna://acme/media-studio-v1".into()),
                     capabilities: None,
+                    hardware: Some(crate::api::ModelHardwareTelemetry {
+                        gpu_name: "NVIDIA H100".into(),
+                        machine_id: "eigna-node-h100-02".into(),
+                        vram_used_gb: Some(62.4),
+                        vram_total_gb: 80.0,
+                        precision: "FP32".into(),
+                        bits_per_weight: 32.0,
+                        quantization: "fp32".into(),
+                    }),
                 },
             ];
             fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
@@ -2257,6 +2319,7 @@ impl EignaBotsShell {
                     serving_state: None,
                     protocol_uri: Some("eigna://base".into()),
                     capabilities: None,
+                    hardware: None,
                 },
                 crate::api::ModelItem {
                     id: "eigna-pathology-v1".into(),
@@ -2275,6 +2338,7 @@ impl EignaBotsShell {
                     serving_state: None,
                     protocol_uri: Some("eigna://acme/pathology-v1".into()),
                     capabilities: None,
+                    hardware: None,
                 },
                 crate::api::ModelItem {
                     id: "eigna-coding-v1".into(),
@@ -2293,6 +2357,7 @@ impl EignaBotsShell {
                     serving_state: None,
                     protocol_uri: Some("eigna://acme/coding-v1".into()),
                     capabilities: None,
+                    hardware: None,
                 },
                 crate::api::ModelItem {
                     id: "eigna-media-studio-video-v1".into(),
@@ -2311,6 +2376,7 @@ impl EignaBotsShell {
                     serving_state: None,
                     protocol_uri: Some("eigna://acme/media-studio-v1".into()),
                     capabilities: None,
+                    hardware: None,
                 },
             ];
             state.upsert_engine_account(crate::engines::EngineAccount {
@@ -6670,15 +6736,12 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
 
     pub fn default_channel_pairing_bot_id(&self) -> String {
         let active = self.active_bot_id_for_panel();
-        if self.state.coworker_runtime_mode(&active) == SandboxRuntimeMode::EignaCloud {
-            return active;
-        }
-        self.state
-            .coworkers
-            .iter()
-            .find(|cw| cw.runtime_mode == SandboxRuntimeMode::EignaCloud)
-            .map(|cw| cw.id.clone())
-            .unwrap_or(active)
+        self.state.vm_owner_bot_id(&active)
+    }
+
+    fn is_cloud_vm_bot(&self, bot_id: &str) -> bool {
+        let owner_id = self.state.vm_owner_bot_id(bot_id);
+        self.state.coworker_runtime_mode(&owner_id) == SandboxRuntimeMode::EignaCloud
     }
 
     fn cache_channel_qr_images(&mut self, channels: &[ChannelState]) {
@@ -6710,29 +6773,57 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         }
     }
 
+    fn channel_needs_auto_qr(&self, bot_id: &str, channel: &str) -> bool {
+        let existing = self
+            .state
+            .channel_pairing_states
+            .get(bot_id)
+            .and_then(|chs| chs.iter().find(|c| c.channel.eq_ignore_ascii_case(channel)));
+        match existing {
+            None => true,
+            Some(ch) => {
+                ch.status != "connected"
+                    && ch
+                        .qr
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_none()
+            }
+        }
+    }
+
     pub fn open_channel_pairing_modal(
         &mut self,
         bot_id: String,
         initial_channel: String,
         cx: &mut Context<Self>,
     ) {
+        let owner_id = self.state.vm_owner_bot_id(&bot_id);
         let norm_channel = match initial_channel.trim().to_ascii_lowercase().as_str() {
             "signal" => "signal",
             "telegram" => "telegram",
             _ => "whatsapp",
         };
-        self.state.channel_pairing_modal_bot_id = Some(bot_id.clone());
+        self.state.channel_pairing_modal_bot_id = Some(owner_id.clone());
         self.state.channel_pairing_selected_channel = norm_channel.to_string();
         self.state.channel_pairing_error = None;
+        self.state.channel_pairing_advanced_open = false;
         cx.notify();
-        self.trigger_fetch_vm_channels(bot_id.clone(), cx);
-        self.ensure_channel_pairing_poll(bot_id, cx);
+        self.trigger_fetch_vm_channels_inner(owner_id.clone(), true, cx);
+        self.ensure_channel_pairing_poll(owner_id, cx);
     }
 
     pub fn close_channel_pairing_modal(&mut self, cx: &mut Context<Self>) {
         self.state.channel_pairing_modal_bot_id = None;
         self.state.channel_pairing_error = None;
+        self.state.channel_pairing_advanced_open = false;
         self.channel_pairing_poll_run_id = self.channel_pairing_poll_run_id.wrapping_add(1);
+        cx.notify();
+    }
+
+    pub fn toggle_channel_pairing_advanced(&mut self, cx: &mut Context<Self>) {
+        self.state.channel_pairing_advanced_open = !self.state.channel_pairing_advanced_open;
         cx.notify();
     }
 
@@ -6745,12 +6836,59 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         self.state.channel_pairing_selected_channel = norm.to_string();
         self.state.channel_pairing_error = None;
         if let Some(bot_id) = self.state.channel_pairing_modal_bot_id.clone() {
+            if self.channel_needs_auto_qr(&bot_id, norm) && !self.state.channel_pairing_busy {
+                self.trigger_start_channel_pair(bot_id.clone(), norm.to_string(), false, cx);
+            }
             self.ensure_channel_pairing_poll(bot_id, cx);
         }
         cx.notify();
     }
 
     pub fn trigger_fetch_vm_channels(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        self.trigger_fetch_vm_channels_inner(bot_id, false, cx);
+    }
+
+    fn trigger_fetch_vm_channels_inner(
+        &mut self,
+        bot_id: String,
+        auto_pair_if_disconnected: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let owner_id = self.state.vm_owner_bot_id(&bot_id);
+        let is_cloud = self.is_cloud_vm_bot(&owner_id);
+        if !is_cloud {
+            self.state.channel_pairing_loading = true;
+            cx.notify();
+            let owner_req = owner_id.clone();
+            cx.spawn(async move |this, cx| {
+                let channels = cx
+                    .background_executor()
+                    .spawn(async move { crate::local_channels::list_local_channels(&owner_req) })
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.state.channel_pairing_loading = false;
+                    shell.cache_channel_qr_images(&channels);
+                    shell
+                        .state
+                        .channel_pairing_states
+                        .insert(owner_id.clone(), channels);
+                    if auto_pair_if_disconnected
+                        && shell.state.channel_pairing_modal_bot_id.as_deref()
+                            == Some(owner_id.as_str())
+                        && !shell.state.channel_pairing_busy
+                    {
+                        let selected = shell.state.channel_pairing_selected_channel.clone();
+                        if shell.channel_needs_auto_qr(&owner_id, &selected) {
+                            shell.trigger_start_channel_pair(owner_id.clone(), selected, false, cx);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
         let auth = self.cloud_gateway_auth();
         if !auth.has_credentials() {
             return;
@@ -6759,7 +6897,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         self.state.channel_pairing_loading = true;
         cx.notify();
 
-        let bot_id_req = bot_id.clone();
+        let bot_id_req = owner_id.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -6773,8 +6911,23 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                         shell
                             .state
                             .channel_pairing_states
-                            .insert(bot_id.clone(), resp.channels);
+                            .insert(owner_id.clone(), resp.channels);
                         shell.state.channel_pairing_error = None;
+                        if auto_pair_if_disconnected
+                            && shell.state.channel_pairing_modal_bot_id.as_deref()
+                                == Some(owner_id.as_str())
+                            && !shell.state.channel_pairing_busy
+                        {
+                            let selected = shell.state.channel_pairing_selected_channel.clone();
+                            if shell.channel_needs_auto_qr(&owner_id, &selected) {
+                                shell.trigger_start_channel_pair(
+                                    owner_id.clone(),
+                                    selected,
+                                    false,
+                                    cx,
+                                );
+                            }
+                        }
                     }
                     Err(err) => {
                         if matches!(err, CloudVmError::Unauthorized) {
@@ -6839,6 +6992,46 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         force_refresh: bool,
         cx: &mut Context<Self>,
     ) {
+        let owner_id = self.state.vm_owner_bot_id(&bot_id);
+        let is_cloud = self.is_cloud_vm_bot(&owner_id);
+        if !is_cloud {
+            self.state.channel_pairing_busy = true;
+            self.state.channel_pairing_error = None;
+            cx.notify();
+
+            let owner_req = owner_id.clone();
+            let channel_req = channel.clone();
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::local_channels::start_local_channel_pair(
+                            &owner_req,
+                            &channel_req,
+                            force_refresh,
+                            "Eigna Bots Desktop",
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.state.channel_pairing_busy = false;
+                    match res {
+                        Ok(state) => {
+                            shell.upsert_channel_state_for_bot(&owner_id, state);
+                            shell.state.channel_pairing_error = None;
+                            shell.ensure_channel_pairing_poll(owner_id.clone(), cx);
+                        }
+                        Err(err) => {
+                            shell.state.channel_pairing_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
         let auth = self.cloud_gateway_auth();
         if !auth.has_credentials() {
             self.state.channel_pairing_error =
@@ -6851,7 +7044,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         self.state.channel_pairing_error = None;
         cx.notify();
 
-        let bot_id_req = bot_id.clone();
+        let bot_id_req = owner_id.clone();
         let channel_req = channel.clone();
         let payload = StartChannelPairPayload {
             force_refresh,
@@ -6874,9 +7067,9 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                 shell.state.channel_pairing_busy = false;
                 match res {
                     Ok(state) => {
-                        shell.upsert_channel_state_for_bot(&bot_id, state);
+                        shell.upsert_channel_state_for_bot(&owner_id, state);
                         shell.state.channel_pairing_error = None;
-                        shell.ensure_channel_pairing_poll(bot_id.clone(), cx);
+                        shell.ensure_channel_pairing_poll(owner_id.clone(), cx);
                     }
                     Err(err) => {
                         if matches!(err, CloudVmError::Unauthorized) {
@@ -6899,6 +7092,44 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         payload: ChannelActionPayload,
         cx: &mut Context<Self>,
     ) {
+        let owner_id = self.state.vm_owner_bot_id(&bot_id);
+        let is_cloud = self.is_cloud_vm_bot(&owner_id);
+        if !is_cloud {
+            self.state.channel_pairing_busy = true;
+            self.state.channel_pairing_error = None;
+            cx.notify();
+
+            let owner_req = owner_id.clone();
+            let channel_req = channel.clone();
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::local_channels::apply_local_channel_action(
+                            &owner_req,
+                            &channel_req,
+                            &payload,
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.state.channel_pairing_busy = false;
+                    match res {
+                        Ok(state) => {
+                            shell.upsert_channel_state_for_bot(&owner_id, state);
+                            shell.state.channel_pairing_error = None;
+                        }
+                        Err(err) => {
+                            shell.state.channel_pairing_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
         let auth = self.cloud_gateway_auth();
         if !auth.has_credentials() {
             self.state.channel_pairing_error =
@@ -6911,7 +7142,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         self.state.channel_pairing_error = None;
         cx.notify();
 
-        let bot_id_req = bot_id.clone();
+        let bot_id_req = owner_id.clone();
         let channel_req = channel.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -6930,7 +7161,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                 shell.state.channel_pairing_busy = false;
                 match res {
                     Ok(state) => {
-                        shell.upsert_channel_state_for_bot(&bot_id, state);
+                        shell.upsert_channel_state_for_bot(&owner_id, state);
                         shell.state.channel_pairing_error = None;
                     }
                     Err(err) => {
@@ -13638,8 +13869,7 @@ impl Render for EignaBotsShell {
                         .next()
                 });
             let preview_line = latest_conv
-                .map(|c| c.preview.clone())
-                .filter(|p| !p.trim().is_empty())
+                .and_then(|c| sanitize_sidebar_preview(&c.preview))
                 .unwrap_or_else(|| {
                     members
                         .iter()
@@ -13855,17 +14085,11 @@ impl Render for EignaBotsShell {
                 .cloned()
                 .unwrap_or_else(|| cw.role.clone());
             let preview_line = latest_conv
-                .and_then(|c| {
-                    let p = c.preview.trim();
-                    if p.is_empty() || p == "Ready when you are." {
-                        None
-                    } else {
-                        Some(p.to_string())
-                    }
-                })
+                .and_then(|c| sanitize_sidebar_preview(&c.preview))
                 .unwrap_or(role_fallback);
 
             let bot_id_open = cw.id.clone();
+            let bot_id_ctx = cw.id.clone();
             let bot_id_subbots = cw.id.clone();
             let inspect_cw_id = cw.id.clone();
             let bot_id_pin = cw.id.clone();
@@ -13904,8 +14128,24 @@ impl Render for EignaBotsShell {
                 .items_center()
                 .gap_2p5()
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.state.close_sidebar_bot_context_menu();
                     this.open_bot_workspace(&bot_id_open, cx);
                 }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        let vp = window.viewport_size();
+                        this.state.open_sidebar_bot_context_menu(
+                            &bot_id_ctx,
+                            f32::from(ev.position.x),
+                            f32::from(ev.position.y),
+                            f32::from(vp.width),
+                            f32::from(vp.height),
+                        );
+                        cx.notify();
+                    }),
+                )
                 .child(
                     div()
                         .id(SharedString::from(format!("rail-face-{}", cw.id)))
@@ -16894,6 +17134,189 @@ impl Render for EignaBotsShell {
                                                                 "sidebar.restoreOrchestrator",
                                                             )),
                                                     ),
+                                            ),
+                                    )
+                                }),
+                        ),
+                )
+            })
+            // Floating right-click context menu for sidebar Bot rows (Pin / Rename / Delete)
+            .when_some(self.state.sidebar_context_menu.clone(), |el, ctx_menu| {
+                let Some(target_bot) = self.state.coworker_by_id(&ctx_menu.bot_id) else {
+                    return el;
+                };
+                let bot_id_pin = target_bot.id.clone();
+                let bot_id_rename = target_bot.id.clone();
+                let bot_id_delete = target_bot.id.clone();
+                let is_pinned = target_bot.pinned;
+                let is_immutable = is_immutable_orchestrator_bot(target_bot);
+                let pin_label = t(
+                    lang,
+                    if is_pinned {
+                        "botMenu.unpin"
+                    } else {
+                        "botMenu.pin"
+                    },
+                );
+                let rename_label = t(lang, "botMenu.rename");
+                let delete_label = t(lang, "botMenu.delete");
+
+                el.child(
+                    div()
+                        .id("sidebar-bot-context-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.state.close_sidebar_bot_context_menu();
+                            cx.notify();
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, _ev, _window, cx| {
+                                this.state.close_sidebar_bot_context_menu();
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("sidebar-bot-context-menu")
+                                .absolute()
+                                .left(px(ctx_menu.x))
+                                .top(px(ctx_menu.y))
+                                .w(px(184.0))
+                                .p_1p5()
+                                .rounded_lg()
+                                .bg(theme.surface_1)
+                                .border_1()
+                                .border_color(theme.line)
+                                .shadow_lg()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .occlude()
+                                .on_mouse_down(MouseButton::Left, |_ev, _window, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_mouse_down(MouseButton::Right, |_ev, _window, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(|_ev, _window, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .id("sidebar-bot-ctx-pin")
+                                        .w_full()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.surface_2))
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            this.state.close_sidebar_bot_context_menu();
+                                            this.state.toggle_bot_pin(&bot_id_pin);
+                                            this.persist_state();
+                                            this.trigger_push_bots_sync(cx);
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path("icons/pin.svg")
+                                                .size(px(14.0))
+                                                .text_color(if is_pinned {
+                                                    theme.ink
+                                                } else {
+                                                    theme.soft
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ink)
+                                                .child(pin_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("sidebar-bot-ctx-rename")
+                                        .w_full()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.surface_2))
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .on_click(cx.listener(move |this, _ev, window, cx| {
+                                            this.state.close_sidebar_bot_context_menu();
+                                            this.open_bot_workspace(&bot_id_rename, cx);
+                                            this.open_edit_bot_modal(
+                                                bot_id_rename.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path("icons/pencil.svg")
+                                                .size(px(14.0))
+                                                .text_color(theme.soft),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.ink)
+                                                .child(rename_label),
+                                        ),
+                                )
+                                .when(!is_immutable, |menu| {
+                                    menu.child(
+                                        div()
+                                            .my_1()
+                                            .h(px(1.0))
+                                            .w_full()
+                                            .bg(theme.hairline_subtle),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sidebar-bot-ctx-delete")
+                                            .w_full()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme.danger_bg))
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .on_click(cx.listener(
+                                                move |this, _ev, _window, cx| {
+                                                    this.state.close_sidebar_bot_context_menu();
+                                                    this.delete_bot_and_cleanup(
+                                                        &bot_id_delete,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .child(
+                                                svg()
+                                                    .path("icons/trash-2.svg")
+                                                    .size(px(14.0))
+                                                    .text_color(theme.danger_ink),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.danger_ink)
+                                                    .child(delete_label),
                                             ),
                                     )
                                 }),

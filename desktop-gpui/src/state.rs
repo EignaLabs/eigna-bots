@@ -662,6 +662,37 @@ impl CloudVmTerminalSession {
 }
 
 /// Compact host placement tag displayed on each Bot row in the left sidebar.
+/// Transient floating right-click context menu anchored to a sidebar Bot row.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SidebarBotContextMenu {
+    pub bot_id: String,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// Clamps floating sidebar context menu coordinates inside the window viewport.
+pub fn clamp_context_menu_position(x: f32, y: f32, viewport_w: f32, viewport_h: f32) -> (f32, f32) {
+    const MENU_W: f32 = 184.0;
+    const MENU_H: f32 = 148.0;
+    const MARGIN: f32 = 8.0;
+    let max_x = (viewport_w - MENU_W - MARGIN).max(MARGIN);
+    let max_y = (viewport_h - MENU_H - MARGIN).max(MARGIN);
+    (x.clamp(MARGIN, max_x), y.clamp(MARGIN, max_y))
+}
+
+/// Sanitizes a sidebar conversation preview string so `<think>` / `<thinking>` blocks
+/// (including truncated unclosed legacy tags) and control directives never leak into
+/// the sidebar list. Returns `None` when the sanitized preview is empty or the default greeting.
+pub fn sanitize_sidebar_preview(raw: &str) -> Option<String> {
+    let (clean, _) = crate::bot_spawner::sanitize_assistant_turn_output(raw, None);
+    let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || collapsed == "Ready when you are." {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarBotHostTag {
     pub label: String,
@@ -881,6 +912,7 @@ pub struct AppState {
     pub right_panel_takeover: bool,
     pub expanded_sub_bot_ids: HashSet<String>,
     pub sidebar_create_menu_open: bool,
+    pub sidebar_context_menu: Option<SidebarBotContextMenu>,
     pub create_group_modal_open: bool,
     pub create_group_selected_bot_ids: Vec<String>,
     pub create_group_error: Option<String>,
@@ -973,6 +1005,7 @@ pub struct AppState {
     pub channel_pairing_loading: bool,
     pub channel_pairing_busy: bool,
     pub channel_pairing_error: Option<String>,
+    pub channel_pairing_advanced_open: bool,
     pub channel_pairing_states: HashMap<String, Vec<crate::cloud_vms::ChannelState>>,
     pub rebuilding_vm_bot_id: Option<String>,
     // v0.20.0 Multi-language i18n, calm hidden-by-default Bots sidebar & 5-step interactive onboarding
@@ -1231,6 +1264,7 @@ impl AppState {
             right_panel_takeover: false,
             expanded_sub_bot_ids: HashSet::new(),
             sidebar_create_menu_open: false,
+            sidebar_context_menu: None,
             create_group_modal_open: false,
             create_group_selected_bot_ids: Vec::new(),
             create_group_error: None,
@@ -1314,6 +1348,7 @@ impl AppState {
             channel_pairing_loading: false,
             channel_pairing_busy: false,
             channel_pairing_error: None,
+            channel_pairing_advanced_open: false,
             channel_pairing_states: HashMap::new(),
             rebuilding_vm_bot_id: None,
             language: AppLanguage::En,
@@ -1378,6 +1413,7 @@ impl AppState {
             self.company_switcher_open = false;
             self.user_menu_open = false;
             self.sidebar_create_menu_open = false;
+            self.sidebar_context_menu = None;
             self.effort_anim_from = None;
         }
     }
@@ -1409,6 +1445,7 @@ impl AppState {
             || self.user_menu_open
             || self.update_modal_open
             || self.sidebar_create_menu_open
+            || self.sidebar_context_menu.is_some()
             || self.create_group_modal_open
             || self.cloud_subscribe_modal_open
             || self.plugin_connect_modal_slug.is_some()
@@ -1426,6 +1463,7 @@ impl AppState {
         self.user_menu_open = false;
         self.update_modal_open = false;
         self.sidebar_create_menu_open = false;
+        self.sidebar_context_menu = None;
         self.create_group_modal_open = false;
         self.create_group_error = None;
         self.cloud_subscribe_modal_open = false;
@@ -1433,6 +1471,7 @@ impl AppState {
         self.plugin_connect_modal_slug = None;
         self.channel_pairing_modal_bot_id = None;
         self.channel_pairing_error = None;
+        self.channel_pairing_advanced_open = false;
         self.plugin_connect_busy = false;
         self.plugin_connect_status = None;
         self.plugin_connect_error = None;
@@ -5181,6 +5220,13 @@ impl AppState {
         {
             self.confirm_delete_bot_id = None;
         }
+        if self
+            .sidebar_context_menu
+            .as_ref()
+            .is_some_and(|m| remove_set.contains(&m.bot_id))
+        {
+            self.sidebar_context_menu = None;
+        }
 
         self.ensure_orchestrator_bot();
         if remove_set.contains(&self.selected_coworker_id) {
@@ -5375,6 +5421,38 @@ impl AppState {
         let cw = self.coworkers.iter_mut().find(|c| c.id == bot_id)?;
         cw.pinned = !cw.pinned;
         Some(cw.pinned)
+    }
+
+    /// Opens the floating right-click context menu for a sidebar Bot row, clamping `(x, y)` inside
+    /// the current window viewport and dismissing any competing popovers.
+    pub fn open_sidebar_bot_context_menu(
+        &mut self,
+        bot_id: &str,
+        x: f32,
+        y: f32,
+        viewport_w: f32,
+        viewport_h: f32,
+    ) -> bool {
+        if !self.coworkers.iter().any(|c| c.id == bot_id) {
+            return false;
+        }
+        self.sidebar_create_menu_open = false;
+        self.engine_picker_open = false;
+        self.composer_plus_menu_open = false;
+        self.company_switcher_open = false;
+        self.user_menu_open = false;
+        let (cx, cy) = clamp_context_menu_position(x, y, viewport_w, viewport_h);
+        self.sidebar_context_menu = Some(SidebarBotContextMenu {
+            bot_id: bot_id.to_string(),
+            x: cx,
+            y: cy,
+        });
+        true
+    }
+
+    /// Dismisses the floating sidebar Bot context menu, returning `true` if it was open.
+    pub fn close_sidebar_bot_context_menu(&mut self) -> bool {
+        self.sidebar_context_menu.take().is_some()
     }
 
     /// Lists pinned Bots in stable order for sidebar rendering.
@@ -7478,6 +7556,7 @@ mod tests {
             serving_state: None,
             protocol_uri: Some("eigna://org/eigna-labs/model/mod-coding-v1".into()),
             capabilities: None,
+            hardware: None,
         }];
 
         state.apply_eigna_sign_in(account.clone(), models);
@@ -7592,6 +7671,7 @@ mod tests {
             serving_state: Some("ready".into()),
             protocol_uri: Some("eigna://base/eigna-base".into()),
             capabilities: None,
+            hardware: None,
         });
         state.models.push(ModelItem {
             id: "mod-game-co".into(),
@@ -7610,6 +7690,7 @@ mod tests {
             serving_state: Some("ready".into()),
             protocol_uri: Some("eigna://org/game-co/model/mod-game-co".into()),
             capabilities: None,
+            hardware: None,
         });
 
         assert_eq!(
@@ -8262,6 +8343,7 @@ mod tests {
             serving_state: Some("ready".into()),
             protocol_uri: None,
             capabilities: None,
+            hardware: None,
         });
 
         // 1. Same-domain reuse spawns instantly with zero new specialist request
@@ -9219,6 +9301,7 @@ mod tests {
         // Populate Eigna Base (text-only), Eigna Media/Video, and Eigna Duplex Voice models.
         state.models = vec![
             ModelItem {
+                hardware: None,
                 id: "eigna-base".into(),
                 name: "Eigna Base".into(),
                 kind: "base".into(),
@@ -9241,6 +9324,7 @@ mod tests {
                 )),
             },
             ModelItem {
+                hardware: None,
                 id: "studio-video-v1".into(),
                 name: "Acme Video".into(),
                 kind: "media".into(),
@@ -9275,6 +9359,7 @@ mod tests {
                 serving_state: None,
                 protocol_uri: None,
                 capabilities: None,
+                hardware: None,
             },
         ];
         state.engine_accounts.push(EngineAccount {
@@ -9385,6 +9470,7 @@ mod tests {
 
         state.models = vec![
             ModelItem {
+                hardware: None,
                 id: "studio-media-v2".into(),
                 name: "Studio Media Video".into(),
                 kind: "media".into(),
@@ -9428,6 +9514,7 @@ mod tests {
                 serving_state: None,
                 protocol_uri: None,
                 capabilities: Some(ModelCapabilities::text_only()),
+                hardware: None,
             },
         ];
 
@@ -9504,8 +9591,10 @@ mod tests {
                 serving_state: None,
                 protocol_uri: None,
                 capabilities: None,
+                hardware: None,
             },
             ModelItem {
+                hardware: None,
                 id: "studio-video-v1".into(),
                 name: "Studio Video".into(),
                 kind: "media".into(),
@@ -9669,6 +9758,7 @@ mod tests {
             serving_state: None,
             protocol_uri: None,
             capabilities: caps,
+            hardware: None,
         };
 
         let video_caps = ModelCapabilities {
@@ -9999,6 +10089,7 @@ mod tests {
                 serving_state: None,
                 protocol_uri: None,
                 capabilities: None,
+                hardware: None,
             },
             ModelItem {
                 id: "mod-defense".into(),
@@ -10017,6 +10108,7 @@ mod tests {
                 serving_state: None,
                 protocol_uri: None,
                 capabilities: None,
+                hardware: None,
             },
             ModelItem {
                 id: "mod-media".into(),
@@ -10035,6 +10127,7 @@ mod tests {
                 serving_state: None,
                 protocol_uri: None,
                 capabilities: None,
+                hardware: None,
             },
         ];
 
@@ -10584,6 +10677,7 @@ mod tests {
         let mut state = AppState::bootstrap();
         state.models = vec![
             ModelItem {
+                hardware: None,
                 id: "eigna-base".into(),
                 name: "Eigna Base".into(),
                 kind: "base".into(),
@@ -10602,6 +10696,7 @@ mod tests {
                 protocol_uri: None,
             },
             ModelItem {
+                hardware: None,
                 id: "eigna-media-studio-video-v1".into(),
                 name: "Media Studio Video".into(),
                 kind: "media".into(),
@@ -11233,5 +11328,92 @@ Launching 3 Sub-Bots on our shared VM.
         assert!(state.active_canvas_artifact.is_none());
         assert_eq!(state.right_panel_tab, BotPanelTab::Screen);
         assert!(!BotPanelTab::GROUP_TABS.contains(&BotPanelTab::Canvas));
+    }
+
+    #[test]
+    fn sidebar_bot_context_menu_open_clamp_dismiss_pin_rename_delete_and_orchestrator_guard() {
+        let mut state = AppState::bootstrap();
+        let target_id = "cw-ctx-test".to_string();
+        let mut cw = state.coworker_by_id(ORCHESTRATOR_BOT_ID).unwrap().clone();
+        cw.id = target_id.clone();
+        cw.name = "Design Ops".into();
+        cw.role = "Product Design".into();
+        cw.pinned = false;
+        cw.is_orchestrator = false;
+        cw.parent_bot_id = None;
+        state.coworkers.push(cw);
+
+        // Unknown Bot ID does not open the menu.
+        assert!(!state.open_sidebar_bot_context_menu("cw-missing", 50.0, 50.0, 1280.0, 800.0));
+        assert!(state.sidebar_context_menu.is_none());
+
+        // Right-clicking near bottom-right clamps cleanly inside the viewport and closes competing popovers.
+        state.sidebar_create_menu_open = true;
+        assert!(state.open_sidebar_bot_context_menu(&target_id, 1260.0, 790.0, 1280.0, 800.0));
+        assert!(!state.sidebar_create_menu_open);
+        let menu = state
+            .sidebar_context_menu
+            .as_ref()
+            .expect("context menu should be open");
+        assert_eq!(menu.bot_id, target_id);
+        assert!(menu.x <= 1280.0 - 184.0 - 8.0 + f32::EPSILON);
+        assert!(menu.y <= 800.0 - 148.0 - 8.0 + f32::EPSILON);
+
+        // Escape / close_all_popovers dismisses the menu cleanly.
+        assert!(state.close_all_popovers());
+        assert!(state.sidebar_context_menu.is_none());
+        assert!(!state.close_sidebar_bot_context_menu());
+
+        // Pin/unpin toggles cleanly.
+        assert_eq!(state.toggle_bot_pin(&target_id), Some(true));
+        assert!(state.coworker_by_id(&target_id).unwrap().pinned);
+        assert_eq!(state.toggle_bot_pin(&target_id), Some(false));
+        assert!(!state.coworker_by_id(&target_id).unwrap().pinned);
+
+        // Rename updates cleanly.
+        assert_eq!(
+            state.update_coworker_name(&target_id, "Brand Studio"),
+            Ok(true)
+        );
+        assert_eq!(
+            state.coworker_by_id(&target_id).unwrap().name,
+            "Brand Studio"
+        );
+
+        // Deleting a Bot clears any open context menu targeting it.
+        assert!(state.open_sidebar_bot_context_menu(&target_id, 100.0, 200.0, 1280.0, 800.0));
+        assert!(state.delete_coworker(&target_id));
+        assert!(state.sidebar_context_menu.is_none());
+        assert!(state.coworker_by_id(&target_id).is_none());
+
+        // Orchestrator Bot can be opened in context menu, pinned/unpinned, and renamed, but never deleted.
+        let orch = state.coworker_by_id(ORCHESTRATOR_BOT_ID).unwrap();
+        assert!(is_immutable_orchestrator_bot(orch));
+        assert!(state.open_sidebar_bot_context_menu(
+            ORCHESTRATOR_BOT_ID,
+            120.0,
+            180.0,
+            1280.0,
+            800.0
+        ));
+        assert!(!state.delete_coworker(ORCHESTRATOR_BOT_ID));
+        assert!(state.coworker_by_id(ORCHESTRATOR_BOT_ID).is_some());
+    }
+
+    #[test]
+    fn sanitize_sidebar_preview_strips_think_tags_and_directives() {
+        assert_eq!(sanitize_sidebar_preview("<think> Okay, let's see."), None);
+        assert_eq!(
+            sanitize_sidebar_preview("<think>internal plan</think>\nShipped v0.21.1!\nNext step"),
+            Some("Shipped v0.21.1! Next step".into())
+        );
+        assert_eq!(
+            sanitize_sidebar_preview(
+                "<thinking>check tools</thinking> [SPAWN_BOT: QA Bot] Ready to review."
+            ),
+            Some("Ready to review.".into())
+        );
+        assert_eq!(sanitize_sidebar_preview("Ready when you are."), None);
+        assert_eq!(sanitize_sidebar_preview("   \n\t  "), None);
     }
 }

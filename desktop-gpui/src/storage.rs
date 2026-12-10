@@ -34,7 +34,7 @@ pub struct AutoLearningItem {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedAppState {
     #[serde(default = "default_schema_version")]

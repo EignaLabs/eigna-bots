@@ -43,7 +43,7 @@ data class SemverTriple(
 )
 
 object WhatsNewStore {
-    const val CURRENT_APP_VERSION: String = "0.21.0"
+    const val CURRENT_APP_VERSION: String = "0.21.1"
     const val PREF_KEY_LAST_SEEN: String = "last_seen_feature_modal_version"
 
     val FEATURE_SPOTLIGHTS: List<FeatureSpotlight> = listOf(
@@ -219,6 +219,17 @@ object WhatsNewStore {
     )
 
     val RELEASE_CHANGELOG: List<ReleaseChangelogEntry> = listOf(
+        ReleaseChangelogEntry(
+            version = "0.21.1",
+            date = "2026-12-10",
+            kind = ReleaseKind.FIX,
+            title = "QR-Only Channel Pairing, Bot Context Menu & Models GPU/VRAM Cards",
+            bullets = listOf(
+                "Redesigned Channels into a compact single-column QR-only pairing flow for WhatsApp, Signal, and Telegram with auto-generated QR codes, collapsible Advanced policy controls, and fixed pill wrapping overflow.",
+                "Added a long-press Bot context menu in Chats to Pin or Unpin, Rename, or Delete Bots while protecting Orchestrator Bot, and sanitized legacy <think> tags from sidebar previews.",
+                "Enhanced Models screen cards with GPU name, sanitized Machine ID, live color-coded VRAM usage bar, and precision/quantization badge (FP32, BF16, FP4, Sub-Quant).",
+            ),
+        ),
         ReleaseChangelogEntry(
             version = "0.21.0",
             date = "2026-12-10",

@@ -228,5 +228,13 @@
     "chipSimplify": "Vereinfachen",
     "chipAddRiskChecks": "Risiko-Checks ergänzen",
     "chipExplainDiff": "Änderungen erklären"
+  },
+  "botMenu": {
+    "pin": "Bot anheften",
+    "unpin": "Bot lösen",
+    "rename": "Umbenennen",
+    "delete": "Löschen",
+    "renameTitle": "Bot umbenennen",
+    "renamePlaceholder": "Bot-Name"
   }
 }

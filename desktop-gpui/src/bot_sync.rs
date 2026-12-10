@@ -2474,6 +2474,7 @@ mod tests {
                 serving_state: None,
                 capabilities: None,
                 protocol_uri: None,
+                hardware: None,
             },
             ModelItem {
                 id: "eigna-media-studio-video-v1".into(),
@@ -2492,6 +2493,7 @@ mod tests {
                 serving_state: None,
                 capabilities: None,
                 protocol_uri: None,
+                hardware: None,
             },
         ];
 

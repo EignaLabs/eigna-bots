@@ -1628,6 +1628,7 @@ mod tests {
             serving_state: Some("warm".into()),
             protocol_uri: None,
             capabilities: None,
+            hardware: None,
         }];
         state.selected_model_id = Some("eigna-markets-v1".into());
 

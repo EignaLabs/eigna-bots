@@ -243,6 +243,18 @@ pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
 
 pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
     ReleaseChangelogEntry {
+        version: "0.21.1",
+        date: "2026-12-10",
+        kind: ReleaseKind::Fix,
+        title: "QR-Only Channel Pairing, Bot Context Menu & Models GPU/VRAM Cards",
+        bullets: &[
+            "Redesigned Channels into a compact single-column QR-only pairing flow for WhatsApp, Signal, and Telegram with auto-generated QR codes, collapsible Advanced policy controls, and fixed pill wrapping overflow.",
+            "Added a local OpenClaw-style QR pairing bridge on Desktop so local Bots pair WhatsApp and Signal directly on your machine without calling Cloud microVM endpoints.",
+            "Added a right-click (Desktop) and long-press (iOS, Android) Bot context menu to Pin or Unpin, Rename, or Delete Bots while protecting Orchestrator Bot, and sanitized legacy <think> tags from sidebar previews.",
+            "Enhanced Models screen cards across Desktop, iOS, and Android with GPU name, sanitized Machine ID, live color-coded VRAM usage bar, and precision/quantization badge (FP32, BF16, FP4, Sub-Quant).",
+        ],
+    },
+    ReleaseChangelogEntry {
         version: "0.21.0",
         date: "2026-12-10",
         kind: ReleaseKind::Feature,
@@ -545,24 +557,26 @@ mod tests {
             true
         ));
         assert!(active_spotlight_for("0.20.1").is_none());
-        assert_eq!(RELEASE_CHANGELOG[0].version, "0.21.0");
-        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[1].version, "0.20.1");
-        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[2].version, "0.20.0");
-        assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[3].version, "0.19.0");
+        assert_eq!(RELEASE_CHANGELOG[0].version, "0.21.1");
+        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[1].version, "0.21.0");
+        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[2].version, "0.20.1");
+        assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[3].version, "0.20.0");
         assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[4].version, "0.18.1");
-        assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[5].version, "0.18.0");
-        assert_eq!(RELEASE_CHANGELOG[5].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[6].version, "0.17.1");
-        assert_eq!(RELEASE_CHANGELOG[6].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[7].version, "0.17.0");
-        assert_eq!(RELEASE_CHANGELOG[7].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[8].version, "0.16.1");
-        assert_eq!(RELEASE_CHANGELOG[8].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[4].version, "0.19.0");
+        assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[5].version, "0.18.1");
+        assert_eq!(RELEASE_CHANGELOG[5].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[6].version, "0.18.0");
+        assert_eq!(RELEASE_CHANGELOG[6].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[7].version, "0.17.1");
+        assert_eq!(RELEASE_CHANGELOG[7].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[8].version, "0.17.0");
+        assert_eq!(RELEASE_CHANGELOG[8].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[9].version, "0.16.1");
+        assert_eq!(RELEASE_CHANGELOG[9].kind, ReleaseKind::Fix);
         assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.21.0");
         assert!(active_spotlight_for("0.21.1").is_none());
         assert!(active_spotlight_for("0.19.1").is_none());

@@ -457,4 +457,64 @@ final class APIContractDecodingTests: XCTestCase {
         XCTAssertTrue(prompt.contains("Tighten spread to 1.8%"))
         XCTAssertFalse(prompt.contains("--"))
     }
+
+    func testModelsHardwareTelemetryDecodingWithAndWithoutVramUsed() throws {
+        let json = """
+        {
+          "object": "list",
+          "data": [
+            {
+              "id": "eigna-base",
+              "name": "Eigna Base",
+              "kind": "base",
+              "version": "v2.4",
+              "status": "ready",
+              "hardware": {
+                "gpu_name": "NVIDIA GB10 (DGX Spark)",
+                "machine_id": "eigna-node-spark-01",
+                "vram_used_gb": 15.3,
+                "vram_total_gb": 128.0,
+                "precision": "BF16",
+                "bits_per_weight": 16.0,
+                "quantization": "bf16"
+              }
+            },
+            {
+              "id": "eigna-coding-v1",
+              "name": "Eigna Coding Specialist",
+              "kind": "coding",
+              "version": "v3.1",
+              "status": "ready",
+              "hardware": {
+                "gpu_name": "NVIDIA L40S",
+                "machine_id": "eigna-pool-l40s",
+                "vram_used_gb": null,
+                "vram_total_gb": 48.0,
+                "precision": "Sub-Quant",
+                "bits_per_weight": 0.85,
+                "quantization": "sub-quant"
+              }
+            }
+          ]
+        }
+        """
+
+        let models = try EignaAPIClient.parseModelsResponse(from: Data(json.utf8))
+        XCTAssertEqual(models.count, 2)
+
+        let baseHw = try XCTUnwrap(models[0].hardware)
+        XCTAssertEqual(baseHw.gpuName, "NVIDIA GB10 (DGX Spark)")
+        XCTAssertEqual(baseHw.machineId, "eigna-node-spark-01")
+        XCTAssertEqual(baseHw.vramUsedGb, 15.3)
+        XCTAssertEqual(baseHw.vramTotalGb, 128.0)
+        XCTAssertEqual(baseHw.precisionBadge, "BF16 · 16-bit")
+        XCTAssertEqual(baseHw.vramReadout, "15.3 / 128 GB (12%)")
+
+        let codingHw = try XCTUnwrap(models[1].hardware)
+        XCTAssertEqual(codingHw.gpuName, "NVIDIA L40S")
+        XCTAssertNil(codingHw.vramUsedGb)
+        XCTAssertNil(codingHw.vramUsageRatio)
+        XCTAssertEqual(codingHw.precisionBadge, "Sub-Quant · 0.85-bit")
+        XCTAssertEqual(codingHw.vramReadout, "48 GB capacity")
+    }
 }
