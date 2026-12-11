@@ -18,6 +18,7 @@ pub mod handoff_callback;
 pub mod harness_icons;
 pub mod i18n;
 pub mod imports;
+pub mod joined_memory;
 pub mod local_channels;
 pub mod local_detect;
 pub mod local_sessions;
@@ -32,6 +33,7 @@ pub mod pq_vault;
 pub mod privacy_shield;
 pub mod router;
 pub mod routines;
+pub mod secretary_graph;
 pub mod state;
 pub mod storage;
 pub mod text_input;
@@ -49,7 +51,7 @@ pub mod zk_data;
 #[cfg(test)]
 mod tests {
     #[test]
-    fn crate_version_matches_release_v0_23_8() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.23.9");
+    fn crate_version_matches_release_v0_24_0() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.24.0");
     }
 }

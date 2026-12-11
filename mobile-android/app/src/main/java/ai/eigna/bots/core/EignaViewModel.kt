@@ -101,6 +101,7 @@ data class EignaUiState(
     val onePasswordRefs: List<OnePasswordReference> = emptyList(),
     val approvals: List<ApprovalRequestItem> = EignaViewModel.defaultApprovalsCatalog(),
     val vaultSecrets: List<VaultSecretItem> = emptyList(),
+    val secondBrain: SecondBrainState = SecondBrainState(),
     val activeWhatsNewSpotlight: FeatureSpotlight? = null,
     val showChangelogDialog: Boolean = false,
     val toastMessage: String? = null,
@@ -828,6 +829,14 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { st ->
             st.copy(bots = st.bots.map { if (it.id == botId) it.copy(pinned = !it.pinned) else it })
         }
+    }
+
+    fun toggleSecondBrainTask(taskId: String) {
+        _state.update { st -> st.copy(secondBrain = st.secondBrain.toggleTask(taskId)) }
+    }
+
+    fun addSecondBrainTask(title: String) {
+        _state.update { st -> st.copy(secondBrain = st.secondBrain.addTask(title)) }
     }
 
     fun renameBot(botId: String, newName: String) {

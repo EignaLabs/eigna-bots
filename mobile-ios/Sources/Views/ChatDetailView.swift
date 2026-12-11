@@ -776,6 +776,7 @@ private enum InspectorTab: String, CaseIterable, Identifiable {
     case routines = "Routines"
     case voice = "Voice"
     case skills = "Skills"
+    case secondBrain = "Brain"
     var id: String { rawValue }
 }
 
@@ -793,6 +794,7 @@ public struct BotInspectorSheet: View {
     @State private var routine247 = true
     @State private var cloneVoiceName = ""
     @State private var duplexPrompt = ""
+    @State private var secondBrainTaskDraft = ""
     @State private var inlineTapRingPoint: CGPoint?
     @State private var inlineTapRingTask: Task<Void, Never>?
 
@@ -823,6 +825,7 @@ public struct BotInspectorSheet: View {
                             case .routines: routinesTab
                             case .voice: voiceTab
                             case .skills: skillsTab
+                            case .secondBrain: secondBrainTab
                             }
                         }
                         .padding(16)
@@ -1406,6 +1409,147 @@ public struct BotInspectorSheet: View {
     }
 
     // MARK: Skills & Config Tab
+    private var secondBrainTab: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Tasks & Follow-Ups
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Second-Brain Follow-Ups")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.muted.swiftUIColor)
+                    Spacer()
+                    Text("\(store.secondBrain.tasks.filter { !$0.done }.count) open")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(palette.muted.swiftUIColor)
+                }
+
+                HStack(spacing: 8) {
+                    TextField("Quick-add follow-up or idea...", text: $secondBrainTaskDraft)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.subheadline)
+                    Button("Add") {
+                        store.addSecondBrainTask(title: secondBrainTaskDraft)
+                        secondBrainTaskDraft = ""
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(secondBrainTaskDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+
+                if store.secondBrain.tasks.isEmpty {
+                    Text("No follow-ups yet. Add one above or scan Telegram & calls on Desktop.")
+                        .font(.caption)
+                        .foregroundStyle(palette.muted.swiftUIColor)
+                } else {
+                    ForEach(store.secondBrain.tasks) { task in
+                        Button {
+                            store.toggleSecondBrainTask(id: task.id)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: task.done ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(task.done ? Color.green : palette.muted.swiftUIColor)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(task.title)
+                                        .font(.subheadline)
+                                        .strikethrough(task.done)
+                                        .foregroundStyle(task.done ? palette.muted.swiftUIColor : palette.ink.swiftUIColor)
+                                    HStack(spacing: 6) {
+                                        if let who = task.contactName {
+                                            Text(who)
+                                                .font(.caption2)
+                                                .foregroundStyle(palette.muted.swiftUIColor)
+                                        }
+                                        Text(task.source)
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(palette.muted.swiftUIColor)
+                                    }
+                                }
+                                Spacer()
+                            }
+                            .padding(10)
+                            .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // Contacts & Relationship Map Summary
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Contacts & Relationship Map (\(store.secondBrain.contacts.count))")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(palette.muted.swiftUIColor)
+                if store.secondBrain.contacts.isEmpty {
+                    Text("Pair Telegram and import LinkedIn Connections.csv on Desktop to populate your contact graph.")
+                        .font(.caption)
+                        .foregroundStyle(palette.muted.swiftUIColor)
+                } else {
+                    ForEach(store.secondBrain.contacts) { contact in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(contact.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(palette.ink.swiftUIColor)
+                                if contact.careerChanged {
+                                    Text("NEW ROLE")
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.orange.opacity(0.18), in: Capsule())
+                                        .foregroundStyle(Color.orange)
+                                }
+                                Spacer()
+                                Text(contact.category.label)
+                                    .font(.caption2)
+                                    .foregroundStyle(palette.muted.swiftUIColor)
+                            }
+                            if let company = contact.company {
+                                Text("\(contact.role ?? "Contact") @ \(company)")
+                                    .font(.caption)
+                                    .foregroundStyle(palette.muted.swiftUIColor)
+                            }
+                            if !contact.summary.isEmpty {
+                                Text(contact.summary)
+                                    .font(.caption)
+                                    .foregroundStyle(palette.ink.swiftUIColor)
+                            }
+                        }
+                        .padding(10)
+                        .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+            }
+
+            // Call Notes Summary (Granola-Style)
+            if !store.secondBrain.callNotes.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Call Notes (Granola-Style)")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(palette.muted.swiftUIColor)
+                    ForEach(store.secondBrain.callNotes) { note in
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text(note.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(palette.ink.swiftUIColor)
+                                Spacer()
+                                Text(note.appSource)
+                                    .font(.caption2)
+                                    .foregroundStyle(Color.green)
+                            }
+                            ForEach(note.keyPoints.prefix(3), id: \.self) { point in
+                                Text("• \(point)")
+                                    .font(.caption)
+                                    .foregroundStyle(palette.muted.swiftUIColor)
+                            }
+                        }
+                        .padding(10)
+                        .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+            }
+        }
+    }
+
     private var skillsTab: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 8) {

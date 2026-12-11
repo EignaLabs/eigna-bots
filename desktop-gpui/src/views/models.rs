@@ -119,6 +119,242 @@ fn render_hardware_strip(hw: &ModelHardwareTelemetry, theme: &EignaBotsTheme) ->
         .into_any_element()
 }
 
+fn format_token_count(tokens: usize) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M tokens", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k tokens", tokens as f64 / 1_000.0)
+    } else {
+        format!("{tokens} tokens")
+    }
+}
+
+fn render_own_model_vs_massive_context_card(
+    state: &crate::state::AppState,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    let stats = state.joined_memory_store.stats();
+    let joined_enabled = state.joined_memory_enabled;
+    let scanning = state.scanning_joined_memory;
+    let massive_tokens = if stats.estimated_massive_context_tokens > 0 {
+        format_token_count(stats.estimated_massive_context_tokens)
+    } else {
+        "~48.0k tokens".to_string()
+    };
+    let own_tokens = format!("~{} tokens", stats.own_model_prompt_tokens);
+    let harness_summary = if stats.total_turns > 0 {
+        format!(
+            "{} turns joined across {} ({})",
+            stats.total_turns,
+            stats.total_harnesses_joined,
+            stats.harnesses.join(", ")
+        )
+    } else {
+        "Scan local Claude Code, Codex, Antigravity, Gemini CLI, Cursor & ChatGPT exports."
+            .to_string()
+    };
+
+    div()
+        .p_4()
+        .rounded_xl()
+        .bg(theme.surface)
+        .border_1()
+        .border_color(theme.line_strong)
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .text_size(px(14.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ink)
+                                .child("Own Model vs. Massive Context"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.soft)
+                                .child(harness_summary),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .id("models-joined-memory-toggle")
+                                .px_2p5()
+                                .py(px(4.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if joined_enabled {
+                                    theme.ok_bg
+                                } else {
+                                    theme.sunk
+                                })
+                                .text_color(if joined_enabled {
+                                    theme.ok_ink
+                                } else {
+                                    theme.muted
+                                })
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.toggle_joined_memory(cx);
+                                }))
+                                .child(if joined_enabled {
+                                    "Joined Memory ON"
+                                } else {
+                                    "Joined Memory OFF"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("models-joined-memory-scan")
+                                .px_2p5()
+                                .py(px(4.0))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.sunk)
+                                .border_1()
+                                .border_color(theme.line)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .hover(|s| s.bg(theme.surface_3))
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.trigger_scan_joined_memory(cx);
+                                }))
+                                .child(if scanning { "Scanning…" } else { "Scan now" }),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(240.0))
+                        .p_3()
+                        .rounded_lg()
+                        .bg(theme.sunk)
+                        .border_1()
+                        .border_color(theme.hairline_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.soft)
+                                .child("Fresh Agent + Joined Context"),
+                        )
+                        .child(
+                            div()
+                                .font_family(ui_mono_font_family())
+                                .text_size(px(18.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.warn_ink)
+                                .child(massive_tokens),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .line_height(px(16.0))
+                                .text_color(theme.muted)
+                                .child("Stuffed into prompt every turn · higher token cost & context dilution."),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(240.0))
+                        .p_3()
+                        .rounded_lg()
+                        .bg(theme.ok_bg)
+                        .border_1()
+                        .border_color(theme.line)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ok_ink)
+                                .child("Your Own Trained Model"),
+                        )
+                        .child(
+                            div()
+                                .font_family(ui_mono_font_family())
+                                .text_size(px(18.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.ok_ink)
+                                .child(own_tokens),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .line_height(px(16.0))
+                                .text_color(theme.ink)
+                                .child("Knowledge baked into weights via Fisher WSP + NCM · faster TTFT."),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(theme.muted)
+                        .child("Test personal recall from your Joined Memory against your active model."),
+                )
+                .child(
+                    div()
+                        .id("models-try-teach-own-model-btn")
+                        .px_3p5()
+                        .py_2()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(theme.accent)
+                        .text_color(theme.accent_ink)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.start_joined_memory_recall_test(cx);
+                        }))
+                        .child("Try to teach your own model about you"),
+                ),
+        )
+        .into_any_element()
+}
+
 pub fn auto_learning_ratio(units: u32, target: u32) -> f32 {
     if target == 0 {
         return 0.0;
@@ -748,6 +984,7 @@ pub fn render_models(
                         ),
                 )
                 .when_some(company_switcher, |el, switcher| el.child(switcher))
+                .child(render_own_model_vs_massive_context_card(state, theme, cx))
                 // Grouped Eigna Models (Base / Company / Custom)
                 .child(if tier_sections.is_empty() {
                     div()

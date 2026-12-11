@@ -96,11 +96,11 @@ class WhatsNewStoreTest {
 
     @Test
     fun spotlightAndChangelog_includeAllRequiredVersionsInOrder() {
-        val v023 = WhatsNewStore.activeSpotlightFor("0.23.0")
-        assertNotNull(v023)
-        assertEquals("0.23.0", v023!!.version)
-        assertEquals("0.23.0", WhatsNewStore.CURRENT_APP_VERSION)
-        assertEquals("0.23.0", WhatsNewStore.FEATURE_SPOTLIGHTS.first().version)
+        val v024 = WhatsNewStore.activeSpotlightFor("0.24.0")
+        assertNotNull(v024)
+        assertEquals("0.24.0", v024!!.version)
+        assertEquals("0.24.0", WhatsNewStore.CURRENT_APP_VERSION)
+        assertEquals("0.24.0", WhatsNewStore.FEATURE_SPOTLIGHTS.first().version)
         assertNotNull(WhatsNewStore.activeSpotlightFor("0.22.0"))
         assertNull(WhatsNewStore.activeSpotlightFor("0.22.2"))
         assertNull(WhatsNewStore.activeSpotlightFor("0.22.1"))
@@ -112,7 +112,7 @@ class WhatsNewStoreTest {
         assertNull(WhatsNewStore.activeSpotlightFor("0.17.1"))
 
         val versions = WhatsNewStore.RELEASE_CHANGELOG.map { it.version }
-        assertEquals(listOf("0.23.0", "0.22.2", "0.22.1", "0.22.0", "0.21.2", "0.21.1", "0.21.0", "0.20.1", "0.20.0", "0.19.0", "0.18.1", "0.18.0", "0.17.1", "0.17.0", "0.16.1", "0.16.0"), versions)
+        assertEquals(listOf("0.24.0", "0.23.0", "0.22.2", "0.22.1", "0.22.0", "0.21.2", "0.21.1", "0.21.0", "0.20.1", "0.20.0", "0.19.0", "0.18.1", "0.18.0", "0.17.1", "0.17.0", "0.16.1", "0.16.0"), versions)
     }
 
     @Test

@@ -78,6 +78,8 @@ pub struct PersistedAppState {
     pub auto_router_enabled: bool,
     #[serde(default)]
     pub learn_from_external_harnesses: bool,
+    #[serde(default)]
+    pub joined_memory_enabled: bool,
     #[serde(default = "default_markets_mcp_url")]
     pub markets_mcp_url: String,
     #[serde(default)]
@@ -1222,6 +1224,7 @@ mod tests {
             eigna_only_mode: true,
             auto_router_enabled: true,
             learn_from_external_harnesses: false,
+            joined_memory_enabled: false,
             markets_mcp_url: DEFAULT_MARKETS_MCP_URL.into(),
             markets_mcp_url_customized: false,
             eigna_account: Some(EignaAccount {
@@ -1680,6 +1683,7 @@ mod tests {
             eigna_only_mode: false,
             auto_router_enabled: true,
             learn_from_external_harnesses: false,
+            joined_memory_enabled: false,
             markets_mcp_url: DEFAULT_MARKETS_MCP_URL.into(),
             markets_mcp_url_customized: false,
             eigna_account: None,

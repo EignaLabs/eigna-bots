@@ -2290,3 +2290,157 @@ public enum CanvasArtifactParser {
         }
     }
 }
+
+// MARK: - Secretary Bot Second-Brain & Relationship Map (Lockstep Mobile Parity)
+
+public enum SecondBrainContactCategory: String, Codable, CaseIterable, Sendable {
+    case investor
+    case client
+    case team
+    case partner
+    case other
+
+    public var label: String {
+        switch self {
+        case .investor: return "Investors"
+        case .client: return "Clients"
+        case .team: return "Team"
+        case .partner: return "Partners"
+        case .other: return "Other"
+        }
+    }
+}
+
+public struct SecondBrainContact: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public var name: String
+    public var telegramHandle: String?
+    public var company: String?
+    public var previousCompany: String?
+    public var role: String?
+    public var category: SecondBrainContactCategory
+    public var lastContactIso: String?
+    public var lastChannel: String?
+    public var summary: String
+    public var openFollowups: [String]
+    public var messageCount: Int
+    public var careerChanged: Bool
+
+    public init(
+        id: String,
+        name: String,
+        telegramHandle: String? = nil,
+        company: String? = nil,
+        previousCompany: String? = nil,
+        role: String? = nil,
+        category: SecondBrainContactCategory = .other,
+        lastContactIso: String? = nil,
+        lastChannel: String? = nil,
+        summary: String = "",
+        openFollowups: [String] = [],
+        messageCount: Int = 0,
+        careerChanged: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.telegramHandle = telegramHandle
+        self.company = company
+        self.previousCompany = previousCompany
+        self.role = role
+        self.category = category
+        self.lastContactIso = lastContactIso
+        self.lastChannel = lastChannel
+        self.summary = summary
+        self.openFollowups = openFollowups
+        self.messageCount = messageCount
+        self.careerChanged = careerChanged
+    }
+}
+
+public struct SecondBrainTaskItem: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public var title: String
+    public var contactName: String?
+    public var source: String
+    public var dueHint: String?
+    public var done: Bool
+
+    public init(
+        id: String,
+        title: String,
+        contactName: String? = nil,
+        source: String = "Manual",
+        dueHint: String? = nil,
+        done: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.contactName = contactName
+        self.source = source
+        self.dueHint = dueHint
+        self.done = done
+    }
+}
+
+public struct CallNoteSummary: Codable, Equatable, Identifiable, Sendable {
+    public let id: String
+    public var title: String
+    public var appSource: String
+    public var startedAt: String
+    public var keyPoints: [String]
+    public var commitments: [String]
+
+    public init(
+        id: String,
+        title: String,
+        appSource: String = "Mic",
+        startedAt: String = "",
+        keyPoints: [String] = [],
+        commitments: [String] = []
+    ) {
+        self.id = id
+        self.title = title
+        self.appSource = appSource
+        self.startedAt = startedAt
+        self.keyPoints = keyPoints
+        self.commitments = commitments
+    }
+}
+
+public struct SecondBrainState: Codable, Equatable, Sendable {
+    public var contacts: [SecondBrainContact]
+    public var tasks: [SecondBrainTaskItem]
+    public var callNotes: [CallNoteSummary]
+
+    public init(
+        contacts: [SecondBrainContact] = [],
+        tasks: [SecondBrainTaskItem] = [],
+        callNotes: [CallNoteSummary] = []
+    ) {
+        self.contacts = contacts
+        self.tasks = tasks
+        self.callNotes = callNotes
+    }
+
+    public mutating func toggleTask(id: String) {
+        guard let idx = tasks.firstIndex(where: { $0.id == id }) else { return }
+        tasks[idx].done.toggle()
+    }
+
+    public mutating func addTask(title: String, source: String = "Manual") {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard !tasks.contains(where: { $0.title.caseInsensitiveCompare(trimmed) == .orderedSame }) else { return }
+        tasks.insert(
+            SecondBrainTaskItem(id: "task-\(UUID().uuidString.prefix(8))", title: trimmed, source: source),
+            at: 0
+        )
+    }
+
+    public static let telegramGateMessage =
+        "Connect Telegram with our standard pairing first to unlock full-history scanning."
+
+    public static func canStartTelegramHistoryScan(telegramPaired: Bool) -> Bool {
+        telegramPaired
+    }
+}

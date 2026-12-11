@@ -805,6 +805,13 @@ pub fn render_canvas_panel(
     let lang = state.language;
     let pal = chart_palette(theme);
 
+    let show_second_brain = state.secretary_canvas_mode
+        || (state.active_canvas_artifact.is_none()
+            && (state.is_active_bot_secretary() || !state.secretary_graph.is_empty()));
+    if show_second_brain {
+        return render_secretary_second_brain_canvas(shell, theme, cx);
+    }
+
     let Some(artifact) = state.active_canvas_artifact.as_ref() else {
         let conv_id = state.selected_conversation_id.clone();
         let latest_in_chat = state
@@ -875,6 +882,26 @@ pub fn render_canvas_panel(
                         .child(t(lang, "canvas.loadLatest")),
                 )
             })
+            .child(
+                div()
+                    .id("canvas-open-second-brain")
+                    .mt_1()
+                    .px_3()
+                    .py(px(6.0))
+                    .rounded(px(9.0))
+                    .cursor_pointer()
+                    .bg(theme.surface_1)
+                    .border_1()
+                    .border_color(theme.line)
+                    .text_color(theme.ink)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .on_click(cx.listener(|this, _ev, _window, cx| {
+                        this.state.secretary_canvas_mode = true;
+                        cx.notify();
+                    }))
+                    .child("Open Second-Brain & Relationship Map"),
+            )
             .into_any_element();
     };
 
@@ -1482,5 +1509,973 @@ pub fn render_canvas_panel(
         .child(header)
         .child(body_section)
         .child(change_footer)
+        .into_any_element()
+}
+
+fn category_accent(cat: crate::secretary_graph::ContactCategory, theme: &EignaBotsTheme) -> Rgba {
+    let dark = theme.mode == ThemeMode::Dark;
+    match cat {
+        crate::secretary_graph::ContactCategory::Investor => {
+            if dark {
+                rgb(0x60a5fa)
+            } else {
+                rgb(0x2563eb)
+            }
+        }
+        crate::secretary_graph::ContactCategory::Client => {
+            if dark {
+                rgb(0x34d399)
+            } else {
+                rgb(0x059669)
+            }
+        }
+        crate::secretary_graph::ContactCategory::Team => {
+            if dark {
+                rgb(0xc084fc)
+            } else {
+                rgb(0x7c3aed)
+            }
+        }
+        crate::secretary_graph::ContactCategory::Partner => {
+            if dark {
+                rgb(0xfbbf24)
+            } else {
+                rgb(0xd97706)
+            }
+        }
+        crate::secretary_graph::ContactCategory::Other => theme.soft,
+    }
+}
+
+/// Renders the Secretary Bot Visual Contact & Relationship Map, Mandatory Telegram Full-History
+/// Scanner (with live progress bar), LinkedIn `Connections.csv` Cross-Mapper, Granola-style
+/// Call Listener & Notetaker, and Second-Brain Tasks Dashboard.
+pub fn render_secretary_second_brain_canvas(
+    shell: &EignaBotsShell,
+    theme: &EignaBotsTheme,
+    cx: &mut Context<EignaBotsShell>,
+) -> AnyElement {
+    use crate::secretary_graph::ContactCategory;
+
+    let state = &shell.state;
+    let graph = &state.secretary_graph;
+    let telegram_paired = state.is_telegram_paired(&state.selected_coworker_id);
+    let scan = &state.secretary_telegram_scan;
+    let dark = theme.mode == ThemeMode::Dark;
+    let well_bg = if dark { rgb(0x0b0e13) } else { theme.canvas };
+    let rec_red = if dark { rgb(0xf87171) } else { rgb(0xdc2626) };
+    let rec_bg = if dark {
+        rgba(0xef444424)
+    } else {
+        rgba(0xdc262616)
+    };
+    let amber = if dark { rgb(0xfbbf24) } else { rgb(0xb45309) };
+    let amber_bg = if dark {
+        rgba(0xf59e0b22)
+    } else {
+        rgba(0xd9770616)
+    };
+    let green = if dark { rgb(0x4ade80) } else { rgb(0x15803d) };
+    let green_bg = if dark {
+        rgba(0x22c55e22)
+    } else {
+        rgba(0x16a34a16)
+    };
+
+    // 1. Header + Granola-style Call Listener button
+    let call_btn_label = if state.secretary_call_summarizing {
+        "Summarizing..."
+    } else if state.secretary_call_recording {
+        "Stop & Summarize"
+    } else {
+        "Listen to call"
+    };
+
+    let header =
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .size(px(26.0))
+                            .rounded(px(8.0))
+                            .bg(theme.surface_1)
+                            .border_1()
+                            .border_color(theme.line)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                svg()
+                                    .path("icons/sparkles.svg")
+                                    .size(px(13.0))
+                                    .text_color(theme.ink),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.ink)
+                                    .child("Second Brain · Relationship Map"),
+                            )
+                            .child(div().text_size(px(10.5)).text_color(theme.soft).child(
+                                format!(
+                                    "{} contacts · {} open tasks · {} call notes",
+                                    graph.contacts.len(),
+                                    graph.open_task_count(),
+                                    graph.call_notes.len()
+                                ),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .when_some(
+                        state.secretary_detected_call_app.clone(),
+                        |row, app_name| {
+                            row.child(
+                                div()
+                                    .px_2()
+                                    .py(px(3.0))
+                                    .rounded_full()
+                                    .bg(green_bg)
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(green)
+                                    .child(format!("● {app_name}")),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .id("secretary-call-listen-btn")
+                            .px_2p5()
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .cursor_pointer()
+                            .bg(if state.secretary_call_recording {
+                                rec_bg
+                            } else {
+                                theme.accent
+                            })
+                            .border_1()
+                            .border_color(if state.secretary_call_recording {
+                                rec_red
+                            } else {
+                                theme.accent
+                            })
+                            .text_color(if state.secretary_call_recording {
+                                rec_red
+                            } else {
+                                theme.accent_ink
+                            })
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.trigger_secretary_call_listen(cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path(if state.secretary_call_recording {
+                                        "icons/audio-lines.svg"
+                                    } else {
+                                        "icons/mic.svg"
+                                    })
+                                    .size(px(12.0))
+                                    .text_color(if state.secretary_call_recording {
+                                        rec_red
+                                    } else {
+                                        theme.accent_ink
+                                    }),
+                            )
+                            .child(call_btn_label),
+                    ),
+            );
+
+    // 2. Telegram Gate + Full-History Scanner & LinkedIn Connections.csv Bar
+    let telegram_btn_label = if !telegram_paired {
+        "Pair Telegram to Scan History"
+    } else if scan.running {
+        "Scanning Telegram..."
+    } else {
+        "Scan Full Telegram History"
+    };
+
+    let actions_bar = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_1p5()
+        .child(
+            div()
+                .id("secretary-telegram-scan-btn")
+                .px_2p5()
+                .py(px(5.0))
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .bg(theme.surface_1)
+                .border_1()
+                .border_color(if telegram_paired { theme.line } else { amber })
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.ink)
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.trigger_secretary_telegram_scan(cx);
+                }))
+                .child(
+                    svg()
+                        .path(if telegram_paired {
+                            "icons/plugin-telegram.svg"
+                        } else {
+                            "icons/lock.svg"
+                        })
+                        .size(px(12.0))
+                        .text_color(if telegram_paired { theme.ink } else { amber }),
+                )
+                .child(telegram_btn_label),
+        )
+        .child(
+            div()
+                .id("secretary-linkedin-import-btn")
+                .px_2p5()
+                .py(px(5.0))
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .bg(theme.surface_1)
+                .border_1()
+                .border_color(theme.line)
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.ink)
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.trigger_secretary_linkedin_import(cx);
+                }))
+                .child(
+                    svg()
+                        .path("icons/globe.svg")
+                        .size(px(12.0))
+                        .text_color(theme.soft),
+                )
+                .child("Import LinkedIn Connections.csv"),
+        );
+
+    // Live Telegram scan progress bar
+    let progress_bar = if scan.running || scan.scanned_chats > 0 {
+        let pct = scan.progress_percent();
+        let frac = scan.progress_fraction();
+        Some(
+            div()
+                .w_full()
+                .p_2()
+                .rounded(px(10.0))
+                .bg(theme.surface_1)
+                .border_1()
+                .border_color(theme.hairline_subtle)
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .text_size(px(10.5))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .child(if scan.running {
+                                    "Telegram History Scan"
+                                } else {
+                                    "Telegram History Synced"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .font_family(ui_mono_font_family())
+                                .text_size(px(10.0))
+                                .text_color(theme.soft)
+                                .child(format!(
+                                    "{}/{} · {} msgs · {}%",
+                                    scan.scanned_chats,
+                                    scan.total_chats.max(scan.scanned_chats),
+                                    scan.scanned_messages,
+                                    pct
+                                )),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(well_bg)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(frac))
+                                .rounded_full()
+                                .bg(theme.accent),
+                        ),
+                ),
+        )
+    } else {
+        None
+    };
+
+    // 3. Visual Contact & Relationship Map (Clustered Node Map)
+    let filter_pills = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_1()
+        .child({
+            let active = state.secretary_selected_category.is_none();
+            div()
+                .id("sec-filter-all")
+                .px_2()
+                .py(px(3.0))
+                .rounded_full()
+                .cursor_pointer()
+                .bg(if active {
+                    theme.accent
+                } else {
+                    theme.surface_1
+                })
+                .text_color(if active { theme.accent_ink } else { theme.soft })
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .on_click(cx.listener(|this, _ev, _window, cx| {
+                    this.select_secretary_category(None, cx);
+                }))
+                .child(format!("All ({})", graph.contacts.len()))
+        })
+        .children(ContactCategory::CLUSTERS.iter().copied().map(|cat| {
+            let count = graph.contacts.iter().filter(|c| c.category == cat).count();
+            let active = state.secretary_selected_category == Some(cat);
+            let dot_col = category_accent(cat, theme);
+            div()
+                .id(SharedString::from(format!("sec-filter-{}", cat.label())))
+                .px_2()
+                .py(px(3.0))
+                .rounded_full()
+                .cursor_pointer()
+                .bg(if active {
+                    theme.accent
+                } else {
+                    theme.surface_1
+                })
+                .text_color(if active { theme.accent_ink } else { theme.soft })
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.select_secretary_category(Some(cat), cx);
+                }))
+                .child(div().size(px(6.0)).rounded_full().bg(dot_col))
+                .child(format!("{} ({count})", cat.label()))
+        }));
+
+    let visible_clusters: Vec<ContactCategory> = match state.secretary_selected_category {
+        Some(cat) => vec![cat],
+        None => ContactCategory::CLUSTERS.to_vec(),
+    };
+
+    let cluster_cards: Vec<AnyElement> = visible_clusters
+        .into_iter()
+        .map(|cat| {
+            let accent = category_accent(cat, theme);
+            let nodes: Vec<&crate::secretary_graph::ContactNode> = graph
+                .contacts
+                .iter()
+                .filter(|c| c.category == cat)
+                .collect();
+
+            div()
+                .flex_1()
+                .min_w(px(210.0))
+                .p_2p5()
+                .rounded(px(11.0))
+                .bg(well_bg)
+                .border_1()
+                .border_color(theme.hairline_subtle)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(div().size(px(7.0)).rounded_full().bg(accent))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink)
+                                        .child(cat.label()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_family(ui_mono_font_family())
+                                .text_color(theme.soft)
+                                .child(format!("{} nodes", nodes.len())),
+                        ),
+                )
+                .child(if nodes.is_empty() {
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(theme.soft)
+                        .child("No contacts in this cluster yet.")
+                        .into_any_element()
+                } else {
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .children(nodes.into_iter().map(|node| {
+                            let selected = state.secretary_selected_contact_id.as_deref()
+                                == Some(node.id.as_str());
+                            let node_id = node.id.clone();
+                            let company_sub = node.company.clone().unwrap_or_default();
+                            div()
+                                .id(SharedString::from(format!("sec-node-{}", node.id)))
+                                .px_2()
+                                .py(px(5.0))
+                                .rounded(px(9.0))
+                                .cursor_pointer()
+                                .bg(if selected {
+                                    theme.surface_2
+                                } else {
+                                    theme.surface_1
+                                })
+                                .border_1()
+                                .border_color(if selected { accent } else { theme.line })
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                    let next =
+                                        if this.state.secretary_selected_contact_id.as_deref()
+                                            == Some(node_id.as_str())
+                                        {
+                                            None
+                                        } else {
+                                            Some(node_id.clone())
+                                        };
+                                    this.select_secretary_contact(next, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .size(px(22.0))
+                                        .rounded_full()
+                                        .bg(accent)
+                                        .text_color(rgb(0xffffff))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(node.initials()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.ink)
+                                                        .child(node.name.clone()),
+                                                )
+                                                .when(node.career_changed, |r| {
+                                                    r.child(
+                                                        div()
+                                                            .px_1()
+                                                            .rounded_full()
+                                                            .bg(amber_bg)
+                                                            .text_size(px(8.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(amber)
+                                                            .child("NEW ROLE"),
+                                                    )
+                                                }),
+                                        )
+                                        .when(!company_sub.is_empty(), |col| {
+                                            col.child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .text_color(theme.soft)
+                                                    .child(format!(
+                                                        "{company_sub} · {} msgs",
+                                                        node.message_count
+                                                    )),
+                                            )
+                                        }),
+                                )
+                        }))
+                        .into_any_element()
+                })
+                .into_any_element()
+        })
+        .collect();
+
+    // Selected contact detail card
+    let selected_contact_card = state
+        .secretary_selected_contact_id
+        .as_deref()
+        .and_then(|cid| graph.contacts.iter().find(|c| c.id == cid))
+        .map(|contact| {
+            let accent = category_accent(contact.category, theme);
+            div()
+                .w_full()
+                .p_3()
+                .rounded(px(11.0))
+                .bg(theme.surface_1)
+                .border_1()
+                .border_color(accent)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .size(px(28.0))
+                                        .rounded_full()
+                                        .bg(accent)
+                                        .text_color(rgb(0xffffff))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .child(contact.initials()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink)
+                                                .child(contact.name.clone()),
+                                        )
+                                        .child(
+                                            div().text_size(px(10.5)).text_color(theme.soft).child(
+                                                format!(
+                                                    "{} @ {}",
+                                                    contact.role.as_deref().unwrap_or("Contact"),
+                                                    contact
+                                                        .company
+                                                        .as_deref()
+                                                        .unwrap_or("Independent")
+                                                ),
+                                            ),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .when_some(contact.telegram_handle.clone(), |r, handle| {
+                                    r.child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(2.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.surface_2)
+                                            .font_family(ui_mono_font_family())
+                                            .text_size(px(10.0))
+                                            .text_color(theme.soft)
+                                            .child(handle),
+                                    )
+                                })
+                                .when_some(contact.last_contact_iso.clone(), |r, date| {
+                                    r.child(div().text_size(px(10.0)).text_color(theme.soft).child(
+                                        format!(
+                                            "{} · {date}",
+                                            contact.last_channel.as_deref().unwrap_or("Telegram")
+                                        ),
+                                    ))
+                                }),
+                        ),
+                )
+                .when_some(contact.previous_company.clone(), |card, prev_co| {
+                    card.child(
+                        div()
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded(px(7.0))
+                            .bg(amber_bg)
+                            .text_size(px(10.5))
+                            .text_color(amber)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!(
+                                "Career move detected via LinkedIn: {prev_co} → {}",
+                                contact.company.as_deref().unwrap_or("Current")
+                            )),
+                    )
+                })
+                .when(!contact.summary.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .text_size(px(11.0))
+                            .line_height(px(16.0))
+                            .text_color(theme.ink)
+                            .child(contact.summary.clone()),
+                    )
+                })
+                .when(!contact.open_followups.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme.soft)
+                                    .child("FORGOTTEN FOLLOW-UPS"),
+                            )
+                            .children(contact.open_followups.iter().map(|fu| {
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.ink)
+                                    .child(format!("• {fu}"))
+                            })),
+                    )
+                })
+        });
+
+    // 4. Second-Brain Tasks & Ideas Dashboard
+    let tasks_section = div()
+        .w_full()
+        .p_2p5()
+        .rounded(px(11.0))
+        .bg(theme.surface_1)
+        .border_1()
+        .border_color(theme.hairline_subtle)
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.ink)
+                        .child("Second-Brain Tasks & Follow-Ups"),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.0))
+                        .font_family(ui_mono_font_family())
+                        .text_color(theme.soft)
+                        .child(format!("{} open", graph.open_task_count())),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .px_2()
+                        .py(px(2.0))
+                        .rounded(px(8.0))
+                        .bg(theme.surface_2)
+                        .border_1()
+                        .border_color(theme.line)
+                        .child(shell.secretary_task_input.clone()),
+                )
+                .child(
+                    div()
+                        .id("secretary-add-task-btn")
+                        .px_2p5()
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .bg(theme.accent)
+                        .text_color(theme.accent_ink)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.add_secretary_quick_task(cx);
+                        }))
+                        .child("Add"),
+                ),
+        )
+        .children(graph.tasks.iter().take(8).map(|task| {
+            let tid = task.id.clone();
+            let done = task.done;
+            div()
+                .id(SharedString::from(format!("sec-task-{}", task.id)))
+                .w_full()
+                .px_2()
+                .py(px(5.0))
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .bg(well_bg)
+                .border_1()
+                .border_color(theme.hairline_subtle)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    this.toggle_secretary_task(tid.clone(), cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .size(px(15.0))
+                                .rounded(px(4.0))
+                                .border_1()
+                                .border_color(if done { green } else { theme.line })
+                                .bg(if done { green_bg } else { theme.surface_1 })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.0))
+                                .text_color(green)
+                                .child(if done { "✓" } else { "" }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.0))
+                                .text_color(if done { theme.soft } else { theme.ink })
+                                .child(task.title.clone()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .when_some(task.contact_name.clone(), |r, who| {
+                            r.child(
+                                div()
+                                    .px_1p5()
+                                    .py(px(1.5))
+                                    .rounded(px(5.0))
+                                    .bg(theme.surface_2)
+                                    .text_size(px(9.5))
+                                    .text_color(theme.soft)
+                                    .child(who),
+                            )
+                        })
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.5))
+                                .rounded(px(5.0))
+                                .bg(theme.surface_2)
+                                .font_family(ui_mono_font_family())
+                                .text_size(px(9.0))
+                                .text_color(theme.soft)
+                                .child(task.source.clone()),
+                        ),
+                )
+        }));
+
+    // 5. Recent Granola-style Call Notes
+    let call_notes_section = if !graph.call_notes.is_empty() {
+        Some(
+            div()
+                .w_full()
+                .p_2p5()
+                .rounded(px(11.0))
+                .bg(theme.surface_1)
+                .border_1()
+                .border_color(theme.hairline_subtle)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.ink)
+                        .child("Call Notes (Granola-Style)"),
+                )
+                .children(graph.call_notes.iter().take(3).map(|note| {
+                    div()
+                        .w_full()
+                        .p_2()
+                        .rounded(px(9.0))
+                        .bg(well_bg)
+                        .border_1()
+                        .border_color(theme.hairline_subtle)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.ink)
+                                        .child(note.title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(green_bg)
+                                        .text_size(px(9.5))
+                                        .text_color(green)
+                                        .child(format!(
+                                            "{} · {}",
+                                            note.app_source, note.started_at
+                                        )),
+                                ),
+                        )
+                        .children(note.key_points.iter().take(2).map(|kp| {
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme.soft)
+                                .child(format!("• {kp}"))
+                        }))
+                        .children(note.decisions.iter().take(1).map(|d| {
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.ink)
+                                .child(format!("Decision: {d}"))
+                        }))
+                })),
+        )
+    } else {
+        None
+    };
+
+    div()
+        .w_full()
+        .p_3()
+        .rounded(px(14.0))
+        .bg(theme.surface_2)
+        .border_1()
+        .border_color(theme.line)
+        .flex()
+        .flex_col()
+        .gap_2p5()
+        .child(header)
+        .child(actions_bar)
+        .when_some(state.secretary_status_banner.clone(), |root, msg| {
+            root.child(
+                div()
+                    .w_full()
+                    .px_2p5()
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(amber_bg)
+                    .text_size(px(10.5))
+                    .text_color(amber)
+                    .child(msg),
+            )
+        })
+        .when_some(progress_bar, |root, pb| root.child(pb))
+        .child(filter_pills)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(cluster_cards),
+        )
+        .when_some(selected_contact_card, |root, card| root.child(card))
+        .child(tasks_section)
+        .when_some(call_notes_section, |root, notes| root.child(notes))
         .into_any_element()
 }

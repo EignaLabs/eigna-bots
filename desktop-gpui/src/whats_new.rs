@@ -7,7 +7,7 @@
 use crate::theme::{
     WHATS_NEW_V0_16_0_HERO_PATH, WHATS_NEW_V0_17_0_HERO_PATH, WHATS_NEW_V0_18_0_HERO_PATH,
     WHATS_NEW_V0_19_0_HERO_PATH, WHATS_NEW_V0_20_0_HERO_PATH, WHATS_NEW_V0_21_0_HERO_PATH,
-    WHATS_NEW_V0_22_0_HERO_PATH, WHATS_NEW_V0_23_0_HERO_PATH,
+    WHATS_NEW_V0_22_0_HERO_PATH, WHATS_NEW_V0_23_0_HERO_PATH, WHATS_NEW_V0_24_0_HERO_PATH,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +51,29 @@ pub struct ReleaseChangelogEntry {
     pub title: &'static str,
     pub bullets: &'static [&'static str],
 }
+
+const V0_24_0_HIGHLIGHTS: &[FeatureHighlight] = &[
+    FeatureHighlight {
+        icon_path: "icons/sparkles.svg",
+        title: "Joined Cross-Harness Memory & Founder Secretary Bot",
+        detail: "Auto-import your local Claude Code, Codex, AGY, Cursor, and ChatGPT history into a per-account encrypted Second Brain and benchmark Own Model vs Massive Context live.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/plugin-telegram.svg",
+        title: "Gated Telegram Full-History Scanner with Live Progress",
+        detail: "Pair Telegram with our standard pairing flow to unlock local sealed full-history scanning from day 1, extracting forgotten commitments and action items automatically.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/globe.svg",
+        title: "LinkedIn Contact Map & Second-Brain Task Dashboard",
+        detail: "Cross-map LinkedIn Connections.csv onto your Telegram contacts to flag career changes, browse clustered Investors, Clients, Team, and Partners nodes in Canvas, and check off follow-ups.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/mic.svg",
+        title: "Granola-Style Call Listener & Structured Notetaker",
+        detail: "Click Listen to call during Google Meet, Zoom, WhatsApp, or Telegram calls to transcribe and summarize Key Points, Decisions, Commitments, and Follow-Up Tasks automatically.",
+    },
+];
 
 const V0_23_0_HIGHLIGHTS: &[FeatureHighlight] = &[
     FeatureHighlight {
@@ -233,6 +256,15 @@ const V0_16_0_HIGHLIGHTS: &[FeatureHighlight] = &[
 
 pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
     FeatureSpotlight {
+        version: "0.24.0",
+        eyebrow: "v0.24.0 · What's new",
+        headline: "Secretary Bot: Second Brain, Contact Map & Call Notes",
+        summary: "Unify your cross-harness memory, scan full Telegram history locally after standard pairing, cross-map LinkedIn career moves on an interactive Relationship Map, and capture Granola-style structured call notes.",
+        hero_asset_path: WHATS_NEW_V0_24_0_HERO_PATH,
+        primary_cta_label: "Got it",
+        highlights: V0_24_0_HIGHLIGHTS,
+    },
+    FeatureSpotlight {
         version: "0.23.0",
         eyebrow: "v0.23.0 · What's new",
         headline: "Rich Clipboard Asset Paste & Full Conversation Selection",
@@ -307,6 +339,18 @@ pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
 ];
 
 pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
+    ReleaseChangelogEntry {
+        version: "0.24.0",
+        date: "2026-12-11",
+        kind: ReleaseKind::Feature,
+        title: "Secretary Bot (Founder & CEO): Joined Cross-Harness Memory, Contact Map & Call Notes",
+        bullets: &[
+            "Added per-account Joined Cross-Harness Memory auto-importing local Claude Code, Codex, AGY, Cursor, and ChatGPT sessions with an Own Model vs Massive Context benchmark proof card and Founder / CEO Secretary Bot template.",
+            "Added mandatory Telegram pairing gate unlocking a local sealed full-history scanner with a live progress bar and automatic commitment extraction.",
+            "Added LinkedIn Connections.csv cross-mapping with career-change detection, interactive clustered Contact & Relationship Map in Canvas, and checkable Second-Brain Follow-Ups across Desktop, iOS, and Android.",
+            "Added Granola-style Call Listener & Structured Notetaker transcribing calls and summarizing Key Points, Decisions, Commitments, and Action Items via eigna-base.",
+        ],
+    },
     ReleaseChangelogEntry {
         version: "0.23.9",
         date: "2026-12-11",
@@ -778,58 +822,33 @@ mod tests {
             true
         ));
         assert!(active_spotlight_for("0.20.1").is_none());
-        assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.23.0");
-        assert_eq!(RELEASE_CHANGELOG[0].version, "0.23.9");
-        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[1].version, "0.23.8");
+        assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.24.0");
+        assert_eq!(RELEASE_CHANGELOG[0].version, "0.24.0");
+        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[1].version, "0.23.9");
         assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[2].version, "0.23.7");
+        assert_eq!(RELEASE_CHANGELOG[2].version, "0.23.8");
         assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[3].version, "0.23.6");
+        assert_eq!(RELEASE_CHANGELOG[3].version, "0.23.7");
         assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[4].version, "0.23.5");
+        assert_eq!(RELEASE_CHANGELOG[4].version, "0.23.6");
         assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[5].version, "0.23.4");
+        assert_eq!(RELEASE_CHANGELOG[5].version, "0.23.5");
         assert_eq!(RELEASE_CHANGELOG[5].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[6].version, "0.23.3");
+        assert_eq!(RELEASE_CHANGELOG[6].version, "0.23.4");
         assert_eq!(RELEASE_CHANGELOG[6].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[7].version, "0.23.2");
+        assert_eq!(RELEASE_CHANGELOG[7].version, "0.23.3");
         assert_eq!(RELEASE_CHANGELOG[7].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[8].version, "0.23.1");
+        assert_eq!(RELEASE_CHANGELOG[8].version, "0.23.2");
         assert_eq!(RELEASE_CHANGELOG[8].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[9].version, "0.23.0");
-        assert_eq!(RELEASE_CHANGELOG[9].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[10].version, "0.22.2");
-        assert_eq!(RELEASE_CHANGELOG[10].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[11].version, "0.22.1");
-        assert_eq!(RELEASE_CHANGELOG[11].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[12].version, "0.22.0");
-        assert_eq!(RELEASE_CHANGELOG[12].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[13].version, "0.21.2");
-        assert_eq!(RELEASE_CHANGELOG[13].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[14].version, "0.21.1");
-        assert_eq!(RELEASE_CHANGELOG[14].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[15].version, "0.21.0");
-        assert_eq!(RELEASE_CHANGELOG[15].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[16].version, "0.20.1");
-        assert_eq!(RELEASE_CHANGELOG[16].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[17].version, "0.20.0");
-        assert_eq!(RELEASE_CHANGELOG[17].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[18].version, "0.19.0");
-        assert_eq!(RELEASE_CHANGELOG[18].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[19].version, "0.18.1");
-        assert_eq!(RELEASE_CHANGELOG[19].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[20].version, "0.18.0");
-        assert_eq!(RELEASE_CHANGELOG[20].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[21].version, "0.17.1");
-        assert_eq!(RELEASE_CHANGELOG[21].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[22].version, "0.17.0");
-        assert_eq!(RELEASE_CHANGELOG[22].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[23].version, "0.16.1");
-        assert_eq!(RELEASE_CHANGELOG[23].kind, ReleaseKind::Fix);
-        assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.23.0");
-        assert!(active_spotlight_for("0.23.8").is_none());
+        assert_eq!(RELEASE_CHANGELOG[9].version, "0.23.1");
+        assert_eq!(RELEASE_CHANGELOG[9].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[10].version, "0.23.0");
+        assert_eq!(RELEASE_CHANGELOG[10].kind, ReleaseKind::Feature);
+        assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.24.0");
+        assert!(active_spotlight_for("0.24.0").is_some());
         assert!(active_spotlight_for("0.23.9").is_none());
+        assert!(active_spotlight_for("0.23.8").is_none());
         assert!(active_spotlight_for("0.23.7").is_none());
         assert!(active_spotlight_for("0.23.6").is_none());
         assert!(active_spotlight_for("0.23.5").is_none());

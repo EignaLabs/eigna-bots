@@ -59,6 +59,7 @@ fun WhatsNewDialog(
     val summary = if (isV021) I18n.t(language, "spotlight.summary") else spotlight.summary
     val ctaLabel = if (isV021) I18n.t(language, "spotlight.gotIt") else spotlight.primaryCtaLabel
     val heroRes = when (spotlight.version) {
+        "0.24.0" -> R.drawable.whats_new_v0240_hero
         "0.23.0" -> R.drawable.whats_new_v0230_hero
         "0.22.0" -> R.drawable.whats_new_v0220_hero
         "0.21.0" -> R.drawable.whats_new_v0210_hero

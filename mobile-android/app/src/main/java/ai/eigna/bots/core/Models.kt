@@ -1532,3 +1532,76 @@ object CanvasArtifactParser {
         }
     }
 }
+
+// Secretary Bot Second-Brain & Relationship Map (Lockstep Mobile Parity)
+
+enum class SecondBrainContactCategory(val label: String) {
+    INVESTOR("Investors"),
+    CLIENT("Clients"),
+    TEAM("Team"),
+    PARTNER("Partners"),
+    OTHER("Other"),
+}
+
+data class SecondBrainContact(
+    val id: String,
+    val name: String,
+    val telegramHandle: String? = null,
+    val company: String? = null,
+    val previousCompany: String? = null,
+    val role: String? = null,
+    val category: SecondBrainContactCategory = SecondBrainContactCategory.OTHER,
+    val lastContactIso: String? = null,
+    val lastChannel: String? = null,
+    val summary: String = "",
+    val openFollowups: List<String> = emptyList(),
+    val messageCount: Int = 0,
+    val careerChanged: Boolean = false,
+)
+
+data class SecondBrainTaskItem(
+    val id: String,
+    val title: String,
+    val contactName: String? = null,
+    val source: String = "Manual",
+    val dueHint: String? = null,
+    val done: Boolean = false,
+)
+
+data class CallNoteSummary(
+    val id: String,
+    val title: String,
+    val appSource: String = "Mic",
+    val startedAt: String = "",
+    val keyPoints: List<String> = emptyList(),
+    val commitments: List<String> = emptyList(),
+)
+
+data class SecondBrainState(
+    val contacts: List<SecondBrainContact> = emptyList(),
+    val tasks: List<SecondBrainTaskItem> = emptyList(),
+    val callNotes: List<CallNoteSummary> = emptyList(),
+) {
+    fun toggleTask(id: String): SecondBrainState = copy(
+        tasks = tasks.map { if (it.id == id) it.copy(done = !it.done) else it },
+    )
+
+    fun addTask(title: String, source: String = "Manual"): SecondBrainState {
+        val clean = title.trim()
+        if (clean.isEmpty()) return this
+        if (tasks.any { it.title.equals(clean, ignoreCase = true) }) return this
+        val next = SecondBrainTaskItem(
+            id = "task-${tasks.size + 1}-${clean.hashCode().toUInt().toString(16)}",
+            title = clean,
+            source = source,
+        )
+        return copy(tasks = listOf(next) + tasks)
+    }
+
+    companion object {
+        const val TELEGRAM_GATE_MESSAGE =
+            "Connect Telegram with our standard pairing first to unlock full-history scanning."
+
+        fun canStartTelegramHistoryScan(telegramPaired: Boolean): Boolean = telegramPaired
+    }
+}

@@ -162,6 +162,47 @@ fun ModelsScreen(
             }
         }
 
+        item {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(colors.surface1)
+                    .border(1.dp, colors.hairline, RoundedCornerShape(16.dp))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    StatusPill(
+                        text = "Joined Memory · Cross-Harness",
+                        background = colors.okBg,
+                        foreground = colors.okInk,
+                    )
+                    Text(
+                        text = "~320 tok own weights",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.okInk,
+                    )
+                }
+                Text(
+                    text = "Own Model vs. Massive Context",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colors.ink,
+                )
+                Text(
+                    text = "Fresh agents stuff thousands of joined tokens into every turn. Your own trained model bakes knowledge into weights via Fisher WSP + NCM for faster TTFT.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.muted,
+                )
+            }
+        }
+
         if (baseModels.isNotEmpty()) {
             item {
                 Text("EIGNA BASE", style = MaterialTheme.typography.labelSmall, color = colors.muted)

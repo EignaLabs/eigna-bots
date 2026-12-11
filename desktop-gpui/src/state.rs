@@ -59,6 +59,9 @@ pub const EIGNA_ACCOUNT_ENGINE_ID: &str = "eng-eigna-account";
 pub const EIGNA_CLOUD_BILLING_URL: &str = "https://app.eigna.ai/billing/cloud";
 pub const ORCHESTRATOR_BOT_ID: &str = "cw-general";
 pub const ORCHESTRATOR_BOT_NAME: &str = "Orchestrator Bot";
+pub const SECRETARY_BOT_NAME: &str = "Secretary Bot";
+pub const SECRETARY_BOT_ROLE: &str = "Founder & CEO Second Brain — joined cross-harness memory, call notes, Telegram/LinkedIn relationship map, and daily tasks";
+pub const SECRETARY_BOT_INSTRUCTIONS: &str = "You are Secretary Bot, the Founder & CEO Second Brain. Maintain continuous cross-harness memory across Claude Code, Codex, Antigravity, Gemini CLI, Cursor, and ChatGPT exports; synthesize call notes, Telegram and LinkedIn relationship context, and daily executive priorities concisely.";
 pub const MAX_DELETED_BOT_TOMBSTONES: usize = 128;
 pub const ONBOARDING_TOTAL_STEPS: usize = 5;
 pub const ONBOARDING_HARNESS_KINDS: [EngineKind; 7] = [
@@ -926,6 +929,10 @@ pub struct AppState {
     pub learn_from_external_harnesses: bool,
     pub learning_observations: Vec<LearningObservation>,
     pub syncing_learning_bucket: bool,
+    // Per-Account Joined Cross-Harness Memory (Local RAG + Auto-Import)
+    pub joined_memory_enabled: bool,
+    pub joined_memory_store: crate::joined_memory::JoinedMemoryStore,
+    pub scanning_joined_memory: bool,
     // Multi-Device Presence ("Devices") & Peer-to-Peer Device Mesh
     pub current_device: WorkspaceDevice,
     pub workspace_devices: Vec<WorkspaceDevice>,
@@ -1059,6 +1066,16 @@ pub struct AppState {
     pub canvas_show_bid_ask: bool,
     pub canvas_show_spread_guard: bool,
     pub canvas_show_forecast: bool,
+    // Secretary Bot (Founder / CEO) Relationship Map, Telegram Scanner & Granola Call Notes
+    pub secretary_graph: crate::secretary_graph::SecretaryGraph,
+    pub secretary_selected_contact_id: Option<String>,
+    pub secretary_selected_category: Option<crate::secretary_graph::ContactCategory>,
+    pub secretary_telegram_scan: crate::secretary_graph::TelegramScanProgress,
+    pub secretary_status_banner: Option<String>,
+    pub secretary_call_recording: bool,
+    pub secretary_call_summarizing: bool,
+    pub secretary_detected_call_app: Option<String>,
+    pub secretary_canvas_mode: bool,
 }
 
 impl AppState {
@@ -1288,6 +1305,9 @@ impl AppState {
             learn_from_external_harnesses: false,
             learning_observations: Vec::new(),
             syncing_learning_bucket: false,
+            joined_memory_enabled: false,
+            joined_memory_store: crate::joined_memory::JoinedMemoryStore::default(),
+            scanning_joined_memory: false,
             current_device,
             workspace_devices,
             syncing_devices: false,
@@ -1405,6 +1425,15 @@ impl AppState {
             canvas_show_bid_ask: true,
             canvas_show_spread_guard: true,
             canvas_show_forecast: true,
+            secretary_graph: crate::secretary_graph::SecretaryGraph::default(),
+            secretary_selected_contact_id: None,
+            secretary_selected_category: None,
+            secretary_telegram_scan: crate::secretary_graph::TelegramScanProgress::default(),
+            secretary_status_banner: None,
+            secretary_call_recording: false,
+            secretary_call_summarizing: false,
+            secretary_detected_call_app: None,
+            secretary_canvas_mode: false,
         };
         state.normalize_vm_topology();
         state
@@ -1955,6 +1984,7 @@ impl AppState {
         self.eigna_only_mode = false;
         self.auto_router_enabled = saved.auto_router_enabled;
         self.learn_from_external_harnesses = saved.learn_from_external_harnesses;
+        self.joined_memory_enabled = saved.joined_memory_enabled;
         let saved_markets_url = saved.markets_mcp_url.trim().to_string();
         if !saved_markets_url.is_empty() {
             if !saved.markets_mcp_url_customized
@@ -2070,6 +2100,7 @@ impl AppState {
             eigna_only_mode: self.eigna_only_mode,
             auto_router_enabled: self.auto_router_enabled,
             learn_from_external_harnesses: self.learn_from_external_harnesses,
+            joined_memory_enabled: self.joined_memory_enabled,
             markets_mcp_url: self.markets_mcp_url.clone(),
             markets_mcp_url_customized: self.markets_mcp_url_customized,
             eigna_account: self.eigna_account.clone(),
@@ -2107,6 +2138,50 @@ impl AppState {
 
     pub fn save_to_dir(&self, dir: &Path) -> Result<(), String> {
         save_state_to_dir(dir, &self.to_persisted())
+    }
+
+    /// Returns the normalized account email used to isolate per-account Joined Memory on disk.
+    pub fn joined_memory_account_email(&self) -> String {
+        self.eigna_account
+            .as_ref()
+            .map(|a| a.email.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| "local-default@eigna.local".to_string())
+    }
+
+    /// Loads the per-account Joined Memory store for the currently signed-in email.
+    pub fn load_account_joined_memory_from_dir(&mut self, dir: &Path) {
+        let email = self.joined_memory_account_email();
+        self.joined_memory_store = crate::joined_memory::load_joined_memory(dir, &email);
+    }
+
+    /// Creates (or selects an existing) `Secretary Bot` using the `Founder / CEO · Secretary Bot`
+    /// preset, enables `joined_memory_enabled = true`, and opens its chat route.
+    pub fn create_secretary_bot(&mut self) -> CoWorker {
+        self.joined_memory_enabled = true;
+        if let Some(existing) = self
+            .coworkers
+            .iter()
+            .find(|c| !c.is_sub_bot() && c.name.eq_ignore_ascii_case(SECRETARY_BOT_NAME))
+            .cloned()
+        {
+            self.open_bot_workspace(&existing.id);
+            self.route = Route::Chat;
+            self.status_banner =
+                Some("Opened Secretary Bot · Joined cross-harness memory enabled.".into());
+            return existing;
+        }
+        let created = crate::views::forge::forge_coworker_with_binding(
+            self,
+            SECRETARY_BOT_NAME,
+            SECRETARY_BOT_ROLE,
+            SECRETARY_BOT_INSTRUCTIONS,
+        );
+        self.open_bot_workspace(&created.id);
+        self.route = Route::Chat;
+        self.status_banner =
+            Some("Created Secretary Bot · Scanning local harnesses for Joined Memory…".into());
+        created
     }
 
     pub fn coworker_by_id(&self, id: &str) -> Option<&CoWorker> {
@@ -2155,6 +2230,7 @@ impl AppState {
             .as_ref()
             .is_some_and(|cur| cur.title() == artifact.title());
         self.active_canvas_artifact = Some(artifact);
+        self.secretary_canvas_mode = false;
         self.canvas_revision = if same_target {
             self.canvas_revision.max(1)
         } else {
@@ -2164,6 +2240,42 @@ impl AppState {
         self.canvas_selected_line = None;
         self.right_panel_open = true;
         self.right_panel_tab = BotPanelTab::Canvas;
+    }
+
+    pub fn active_account_email(&self) -> String {
+        self.eigna_account
+            .as_ref()
+            .map(|a| a.email.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn is_telegram_paired(&self, bot_id: &str) -> bool {
+        let owner_id = self.vm_owner_bot_id(bot_id);
+        self.channel_pairing_states
+            .get(&owner_id)
+            .map(|channels| {
+                channels.iter().any(|c| {
+                    c.channel.eq_ignore_ascii_case("telegram")
+                        && matches!(
+                            c.status.trim().to_ascii_lowercase().as_str(),
+                            "connected" | "paired"
+                        )
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    pub fn is_active_bot_secretary(&self) -> bool {
+        self.coworker_by_id(&self.selected_coworker_id)
+            .map(|cw| {
+                let name_low = cw.name.to_ascii_lowercase();
+                let role_low = cw.role.to_ascii_lowercase();
+                name_low.contains("secretary")
+                    || role_low.contains("secretary")
+                    || role_low.contains("founder")
+                    || role_low.contains("chief of staff")
+            })
+            .unwrap_or(false)
     }
 
     pub fn close_canvas(&mut self) {

@@ -1930,6 +1930,74 @@ pub fn render_forge(
                                 .child("Pick a look, a role, and a model."),
                         ),
                 )
+                // 1-click Founder / CEO · Secretary Bot role template
+                .child(
+                    div()
+                        .p_3p5()
+                        .rounded(px(16.0))
+                        .bg(theme.surface)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(220.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ink)
+                                                .child("Founder / CEO · Secretary Bot"),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py(px(1.5))
+                                                .rounded_full()
+                                                .bg(theme.ok_bg)
+                                                .text_color(theme.ok_ink)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child("Joined Memory"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.soft)
+                                        .child(crate::state::SECRETARY_BOT_ROLE),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("forge-launch-secretary-bot-preset")
+                                .px_3p5()
+                                .py_2()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(theme.accent)
+                                .text_color(theme.accent_ink)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    this.launch_secretary_bot_preset(cx);
+                                }))
+                                .child("Launch Secretary Bot"),
+                        ),
+                )
                 // Look selector (Preview tile + single-row horizontal carousel with "Prompt yours")
                 .child(
                     div()

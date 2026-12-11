@@ -275,6 +275,9 @@ pub struct EignaBotsShell {
     pub bot_skill_name_input: Entity<TextInput>,
     pub bot_skill_body_input: Entity<TextInput>,
     pub canvas_change_input: Entity<TextInput>,
+    pub secretary_task_input: Entity<TextInput>,
+    secretary_call_recorder: Option<(std::process::Child, std::path::PathBuf)>,
+    secretary_scan_run_id: u64,
     pub(crate) bot_voice_player: crate::bot_voice::BotVoicePlayer,
     pub(crate) voice_recorder: crate::voice_recorder::VoiceRecorder,
     voice_play_run_id: u64,
@@ -429,6 +432,7 @@ impl EignaBotsShell {
         crate::pq_vault::install_pq_tls_provider();
         let config_dir = default_config_dir();
         let mut state = AppState::load_or_bootstrap_from(&config_dir);
+        state.load_account_joined_memory_from_dir(&config_dir);
         let (secrets, vault_status) = load_secrets_with_status(&config_dir);
         state.reconcile_plugins_with_secrets(&secrets);
         if vault_status.migrated_from_plaintext {
@@ -649,6 +653,21 @@ impl EignaBotsShell {
                 .compact(true)
                 .min_height(30.0)
         });
+        let secretary_task_input = cx.new(|cx| {
+            TextInput::new(
+                "secretary-task-input",
+                "Quick-add follow-up, idea, or reminder...",
+                cx,
+            )
+            .compact(true)
+            .min_height(30.0)
+        });
+
+        let account_email = state.active_account_email();
+        state.secretary_graph =
+            crate::secretary_graph::load_secretary_graph(&default_config_dir(), &account_email);
+        state.secretary_detected_call_app =
+            crate::secretary_graph::detect_running_call_app().map(str::to_string);
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe(
@@ -656,6 +675,14 @@ impl EignaBotsShell {
             |this, _entity, event: &TextInputEvent, cx| {
                 if matches!(event, TextInputEvent::Submit(_)) {
                     this.submit_canvas_change_request(cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &secretary_task_input,
+            |this, _entity, event: &TextInputEvent, cx| {
+                if matches!(event, TextInputEvent::Submit(_)) {
+                    this.add_secretary_quick_task(cx);
                 }
             },
         ));
@@ -1059,6 +1086,9 @@ impl EignaBotsShell {
             bot_skill_name_input,
             bot_skill_body_input,
             canvas_change_input,
+            secretary_task_input,
+            secretary_call_recorder: None,
+            secretary_scan_run_id: 0,
             bot_voice_player: crate::bot_voice::BotVoicePlayer::default(),
             voice_recorder: crate::voice_recorder::VoiceRecorder::new(),
             voice_play_run_id: 0,
@@ -1400,6 +1430,7 @@ impl EignaBotsShell {
             || scenario == "user-vault-tab"
             || scenario == "hover-unlimited"
             || scenario == "subbots-panel"
+            || scenario == "secretary-canvas"
         {
             if scenario == "cloud-screen"
                 || scenario == "cloud-terminal"
@@ -1409,6 +1440,7 @@ impl EignaBotsShell {
                 || scenario == "vm-expanded-modal"
                 || scenario == "clear-vm-files-modal"
                 || scenario == "user-vault-tab"
+                || scenario == "secretary-canvas"
             {
                 state.selected_coworker_id = "cw-cloud-fixture".into();
                 state.active_group_id = None;
@@ -1417,8 +1449,39 @@ impl EignaBotsShell {
                     "cloud-terminal" => BotPanelTab::Terminal,
                     "cloud-files" | "clear-vm-files-modal" => BotPanelTab::Files,
                     "user-vault-tab" => BotPanelTab::Vault,
+                    "secretary-canvas" => BotPanelTab::Canvas,
                     _ => BotPanelTab::Screen,
                 };
+                if scenario == "secretary-canvas" {
+                    state.secretary_graph = crate::secretary_graph::fixture_secretary_graph();
+                    state.secretary_selected_contact_id = Some("ct-elena-rostova".into());
+                    state.secretary_detected_call_app = Some("Google Meet".into());
+                    state.secretary_canvas_mode = true;
+                    state.secretary_telegram_scan = crate::secretary_graph::TelegramScanProgress {
+                        running: true,
+                        scanned_chats: 28,
+                        total_chats: 40,
+                        scanned_messages: 4210,
+                        cursor: Some("chat_28".into()),
+                        last_error: None,
+                    };
+                    state.channel_pairing_states.insert(
+                        "cw-cloud-fixture".into(),
+                        vec![crate::cloud_vms::ChannelState {
+                            channel: "telegram".into(),
+                            status: "connected".into(),
+                            qr: None,
+                            qr_version: 1,
+                            linked_identity: Some("@omar_founder".into()),
+                            dm_policy: "pairing".into(),
+                            allow_from: vec![],
+                            pairing_requests: vec![],
+                            last_error: None,
+                            updated_at: "2026-12-11T19:00:00Z".into(),
+                        }],
+                    );
+                    state.right_panel_takeover = true;
+                }
                 if scenario == "cloud-screen" || scenario == "vm-expanded-modal" {
                     state.right_panel_takeover = true;
                 }
@@ -3447,6 +3510,17 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                 .compact(true)
                 .min_height(30.0)
             }),
+            secretary_task_input: cx.new(|cx| {
+                TextInput::new(
+                    "fx-secretary-task-input",
+                    "Quick-add follow-up, idea, or reminder...",
+                    cx,
+                )
+                .compact(true)
+                .min_height(30.0)
+            }),
+            secretary_call_recorder: None,
+            secretary_scan_run_id: 0,
             bot_voice_player: crate::bot_voice::BotVoicePlayer::default(),
             voice_recorder: crate::voice_recorder::VoiceRecorder::new(),
             voice_play_run_id: 0,
@@ -3892,6 +3966,366 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             clean,
         );
         self.send_chat_message(prompt, cx);
+    }
+
+    pub fn persist_secretary_graph(&self) {
+        let email = self.state.active_account_email();
+        let _ = crate::secretary_graph::save_secretary_graph(
+            &default_config_dir(),
+            &email,
+            &self.state.secretary_graph,
+        );
+    }
+
+    pub fn select_secretary_contact(&mut self, contact_id: Option<String>, cx: &mut Context<Self>) {
+        self.state.secretary_selected_contact_id = contact_id;
+        cx.notify();
+    }
+
+    pub fn select_secretary_category(
+        &mut self,
+        category: Option<crate::secretary_graph::ContactCategory>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.secretary_selected_category = category;
+        cx.notify();
+    }
+
+    pub fn toggle_secretary_task(&mut self, task_id: String, cx: &mut Context<Self>) {
+        if self.state.secretary_graph.toggle_task(&task_id) {
+            self.persist_secretary_graph();
+            cx.notify();
+        }
+    }
+
+    pub fn add_secretary_quick_task(&mut self, cx: &mut Context<Self>) {
+        let title = self.secretary_task_input.read(cx).text().trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        self.secretary_task_input
+            .update(cx, |input, cx| input.clear(cx));
+        let contact_name = self
+            .state
+            .secretary_selected_contact_id
+            .as_deref()
+            .and_then(|cid| {
+                self.state
+                    .secretary_graph
+                    .contacts
+                    .iter()
+                    .find(|c| c.id == cid)
+                    .map(|c| c.name.clone())
+            });
+        if self
+            .state
+            .secretary_graph
+            .add_task_dedup(title, contact_name, "Manual", None)
+        {
+            self.persist_secretary_graph();
+        }
+        cx.notify();
+    }
+
+    /// Mandatory owner gate: full-history Telegram scanning is strictly locked until our
+    /// existing Telegram Channel pairing is connected first. If unpaired, routes straight
+    /// to our existing Telegram pairing modal with the clear gate message.
+    pub fn trigger_secretary_telegram_scan(&mut self, cx: &mut Context<Self>) {
+        let bot_id = self.state.selected_coworker_id.clone();
+        let paired = self.state.is_telegram_paired(&bot_id);
+        if let Err(gate_msg) = crate::secretary_graph::can_start_telegram_history_scan(paired) {
+            self.state.secretary_status_banner = Some(gate_msg.to_string());
+            self.open_channel_pairing_modal(bot_id, "telegram".into(), cx);
+            return;
+        }
+        if self.state.secretary_telegram_scan.running {
+            return;
+        }
+
+        let run_id = self.secretary_scan_run_id.wrapping_add(1);
+        self.secretary_scan_run_id = run_id;
+        self.state.secretary_telegram_scan = crate::secretary_graph::TelegramScanProgress {
+            running: true,
+            scanned_chats: 0,
+            total_chats: 0,
+            scanned_messages: 0,
+            cursor: self.state.secretary_telegram_scan.cursor.clone(),
+            last_error: None,
+        };
+        self.state.secretary_status_banner =
+            Some("Scanning Telegram history locally (session sealed on this device)...".into());
+        cx.notify();
+
+        let email = self.state.active_account_email();
+        let session_path = default_config_dir().join(format!(
+            "telegram-scan-{}",
+            crate::secretary_graph::account_email_sha256_16(&email)
+        ));
+        let cursor = self.state.secretary_telegram_scan.cursor.clone();
+
+        let (tx, rx) = std::sync::mpsc::channel::<crate::secretary_graph::TelegramScanEvent>();
+        std::thread::spawn(move || {
+            let script_path = std::path::PathBuf::from("scripts/telegram_history_scan.py");
+            let python = crate::local_detect::resolve_command_path("python3")
+                .unwrap_or_else(|| "python3".into());
+            let mut cmd = std::process::Command::new(python);
+            cmd.env("PATH", crate::local_detect::enriched_path_env())
+                .arg(&script_path)
+                .arg("--session")
+                .arg(&session_path)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            if let Some(cur) = cursor.filter(|c| !c.trim().is_empty()) {
+                cmd.arg("--cursor").arg(cur);
+            }
+            crate::permissions::configure_background_command(&mut cmd);
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(crate::secretary_graph::TelegramScanEvent::Error(format!(
+                        "Could not start local Telegram scanner: {e}"
+                    )));
+                    return;
+                }
+            };
+            if let Some(stdout) = child.stdout.take() {
+                use std::io::{BufRead, BufReader};
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if let Some(evt) =
+                        crate::secretary_graph::parse_telegram_scan_ndjson_line(&line)
+                    {
+                        if tx.send(evt).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = child.wait();
+        });
+
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
+            let mut drained = Vec::new();
+            let mut disconnected = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(evt) => drained.push(evt),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+            if drained.is_empty() && !disconnected {
+                continue;
+            }
+            let mut keep_going = !disconnected;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.secretary_scan_run_id != run_id {
+                    keep_going = false;
+                    return;
+                }
+                let mut dirty = false;
+                for evt in drained {
+                    let is_err = matches!(evt, crate::secretary_graph::TelegramScanEvent::Error(_));
+                    let is_done =
+                        matches!(evt, crate::secretary_graph::TelegramScanEvent::Done { .. });
+                    shell
+                        .state
+                        .secretary_graph
+                        .apply_telegram_scan_event(&mut shell.state.secretary_telegram_scan, evt);
+                    dirty = true;
+                    if is_err {
+                        shell.state.secretary_status_banner =
+                            shell.state.secretary_telegram_scan.last_error.clone();
+                        keep_going = false;
+                    } else if is_done {
+                        shell.state.secretary_status_banner = Some(format!(
+                            "Scanned {} chats ({} messages) locally.",
+                            shell.state.secretary_telegram_scan.scanned_chats,
+                            shell.state.secretary_telegram_scan.scanned_messages
+                        ));
+                        keep_going = false;
+                    }
+                }
+                if disconnected && shell.state.secretary_telegram_scan.running {
+                    shell.state.secretary_telegram_scan.running = false;
+                    dirty = true;
+                }
+                if dirty {
+                    shell.persist_secretary_graph();
+                    cx.notify();
+                }
+            });
+            if !keep_going {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    pub fn trigger_secretary_linkedin_import(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select LinkedIn Connections.csv".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let parsed = match receiver.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(path) => cx
+                        .background_executor()
+                        .spawn(async move {
+                            let csv_text = std::fs::read_to_string(&path)
+                                .map_err(|e| format!("Could not read CSV file: {e}"))?;
+                            crate::secretary_graph::parse_linkedin_connections_csv(&csv_text)
+                        })
+                        .await
+                        .map(Some),
+                    None => Ok(None),
+                },
+                Ok(Ok(None)) | Err(_) => Ok(None),
+                Ok(Err(err)) => Err(format!("Could not open file picker: {err}")),
+            };
+            let _ = this.update(cx, |shell, cx| {
+                match parsed {
+                    Ok(Some(rows)) => {
+                        let stats = shell
+                            .state
+                            .secretary_graph
+                            .cross_map_linkedin_connections(&rows);
+                        shell.persist_secretary_graph();
+                        shell.state.secretary_status_banner = Some(format!(
+                            "LinkedIn imported: {} contacts ({} enriched, {} new, {} career changes).",
+                            stats.total_rows,
+                            stats.matched_existing,
+                            stats.added_new,
+                            stats.career_changes
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        shell.state.secretary_status_banner = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Granola-style 1-click Call Listener: starts mic capture on first click; on second click
+    /// stops capture, transcribes via `/v1/audio/transcriptions`, summarizes via `eigna-base`,
+    /// and automatically adds extracted follow-ups into the Second-Brain Task Dashboard.
+    pub fn trigger_secretary_call_listen(&mut self, cx: &mut Context<Self>) {
+        if self.state.secretary_call_summarizing {
+            return;
+        }
+        if !self.state.secretary_call_recording {
+            self.state.secretary_detected_call_app =
+                crate::secretary_graph::detect_running_call_app().map(str::to_string);
+            match crate::secretary_graph::start_call_recording_process(&default_config_dir()) {
+                Ok(handle) => {
+                    self.secretary_call_recorder = Some(handle);
+                    self.state.secretary_call_recording = true;
+                    let src = self
+                        .state
+                        .secretary_detected_call_app
+                        .as_deref()
+                        .unwrap_or("Mic");
+                    self.state.secretary_status_banner = Some(format!(
+                        "Listening to {src} call... Click Stop & Summarize when finished."
+                    ));
+                    cx.notify();
+                }
+                Err(err) => {
+                    self.state.secretary_status_banner = Some(err);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+
+        // Stop recording and run transcription + eigna-base structured summary off the UI thread.
+        self.state.secretary_call_recording = false;
+        self.state.secretary_call_summarizing = true;
+        self.state.secretary_status_banner =
+            Some("Transcribing & summarizing call via eigna-base...".into());
+        cx.notify();
+
+        let Some((child, wav_path)) = self.secretary_call_recorder.take() else {
+            self.state.secretary_call_summarizing = false;
+            self.state.secretary_status_banner = Some("No active call recording found.".into());
+            cx.notify();
+            return;
+        };
+
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let auth = self.cloud_gateway_auth();
+        let app_source = self
+            .state
+            .secretary_detected_call_app
+            .clone()
+            .unwrap_or_else(|| "Mic".into());
+        let title = format!("{app_source} Call Note");
+        let started_at = format!(
+            "{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        );
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let wav_bytes =
+                        crate::secretary_graph::stop_call_recording_process(child, &wav_path)?;
+                    let transport = crate::cloud_vms::ReqwestCloudTransport::new()?;
+                    let transcript =
+                        crate::secretary_graph::transcribe_call_audio_with_transport(
+                            &gateway_url,
+                            &auth,
+                            &wav_bytes,
+                            &transport,
+                        )?;
+                    crate::secretary_graph::summarize_call_transcript_with_transport(
+                        &gateway_url,
+                        &auth,
+                        &transcript,
+                        title,
+                        app_source,
+                        started_at,
+                        &transport,
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.state.secretary_call_summarizing = false;
+                match outcome {
+                    Ok(note) => {
+                        let note_title = note.title.clone();
+                        let added_tasks = shell.state.secretary_graph.ingest_call_note(note);
+                        shell.persist_secretary_graph();
+                        shell.state.secretary_status_banner = Some(format!(
+                            "Saved call note \"{note_title}\" (+{added_tasks} follow-up tasks added)."
+                        ));
+                    }
+                    Err(err) => {
+                        shell.state.secretary_status_banner = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -5629,6 +6063,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             &self.bot_skill_name_input,
             &self.bot_skill_body_input,
             &self.canvas_change_input,
+            &self.secretary_task_input,
             &self.vm_url_input,
             &self.vm_terminal_input,
         ]
@@ -10314,6 +10749,15 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             } else if active_reply.is_some() || combined != bubble_content {
                 last_user.content = dispatched_prompt.clone();
             }
+            if self.state.joined_memory_enabled
+                && !self.state.joined_memory_store.entries.is_empty()
+            {
+                last_user.content = crate::joined_memory::prepend_joined_memory_to_prompt(
+                    &self.state.joined_memory_store,
+                    &last_user.content,
+                    5,
+                );
+            }
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -11435,6 +11879,85 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             "Cross-harness auto-learning paused.".into()
         });
         cx.notify();
+    }
+
+    pub fn toggle_joined_memory(&mut self, cx: &mut Context<Self>) {
+        self.state.joined_memory_enabled = !self.state.joined_memory_enabled;
+        self.persist_state();
+        if self.state.joined_memory_enabled {
+            if self.state.joined_memory_store.entries.is_empty() {
+                self.trigger_scan_joined_memory(cx);
+                return;
+            }
+            let stats = self.state.joined_memory_store.stats();
+            self.state.status_banner = Some(format!(
+                "Joined Memory ON · {} turns across {} harness(es).",
+                stats.total_turns, stats.total_harnesses_joined
+            ));
+        } else {
+            self.state.status_banner = Some("Joined cross-harness memory paused.".into());
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_scan_joined_memory(&mut self, cx: &mut Context<Self>) {
+        if self.state.scanning_joined_memory {
+            return;
+        }
+        let email = self.state.joined_memory_account_email();
+        let config_dir = crate::storage::default_config_dir();
+        self.state.scanning_joined_memory = true;
+        self.state.status_banner = Some(
+            "Scanning local harnesses (Claude Code, Codex, Antigravity, Gemini CLI, Cursor, ChatGPT)…"
+                .into(),
+        );
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let store = cx
+                .background_executor()
+                .spawn(async move {
+                    let scanned = crate::joined_memory::scan_default_local_harnesses(&email);
+                    let _ =
+                        crate::joined_memory::save_joined_memory(&config_dir, &email, &scanned);
+                    scanned
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                let stats = store.stats();
+                shell.state.joined_memory_store = store;
+                shell.state.scanning_joined_memory = false;
+                shell.state.status_banner = Some(if stats.total_turns == 0 {
+                    "Joined Memory scan complete · No local harness transcripts found yet.".into()
+                } else {
+                    format!(
+                        "Joined Memory ready · {} turns across {} ({} context tokens vs ~{} own-model tokens).",
+                        stats.total_turns,
+                        stats.harnesses.join(", "),
+                        stats.estimated_massive_context_tokens,
+                        stats.own_model_prompt_tokens
+                    )
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn launch_secretary_bot_preset(&mut self, cx: &mut Context<Self>) {
+        let _ = self.state.create_secretary_bot();
+        self.persist_state();
+        self.trigger_push_bots_sync(cx);
+        self.trigger_scan_joined_memory(cx);
+        cx.notify();
+    }
+
+    pub fn start_joined_memory_recall_test(&mut self, cx: &mut Context<Self>) {
+        let prompt =
+            crate::joined_memory::build_personal_recall_prompt(&self.state.joined_memory_store);
+        self.state.route = Route::Chat;
+        self.send_chat_message(prompt, cx);
     }
 
     pub fn set_learning_observation_feedback(

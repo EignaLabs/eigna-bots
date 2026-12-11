@@ -116,6 +116,29 @@ public struct BotForgeSheet: View {
                 palette.bg.swiftUIColor.ignoresSafeArea()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
+                        Button {
+                            name = "Secretary Bot"
+                            role = "Founder & CEO Second Brain — joined cross-harness memory, call notes, Telegram/LinkedIn relationship map, and daily tasks"
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "sparkles")
+                                    .foregroundStyle(palette.okInk.swiftUIColor)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Founder / CEO · Secretary Bot")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(palette.ink.swiftUIColor)
+                                    Text("Tap to apply template · Joined cross-harness memory")
+                                        .font(.caption)
+                                        .foregroundStyle(palette.muted.swiftUIColor)
+                                }
+                                Spacer()
+                                StatusPill("Template", bg: palette.okBg.swiftUIColor, fg: palette.okInk.swiftUIColor)
+                            }
+                            .padding(12)
+                            .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 12))
+                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.accent.swiftUIColor.opacity(0.4), lineWidth: 1))
+                        }
+
                         fieldSection("Bot name") {
                             TextField("e.g. Revenue Ops Bot", text: $name)
                                 .padding(12)

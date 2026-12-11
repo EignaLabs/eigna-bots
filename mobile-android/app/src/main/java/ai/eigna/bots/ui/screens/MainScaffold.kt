@@ -1,6 +1,7 @@
 package ai.eigna.bots.ui.screens
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -304,6 +305,44 @@ private fun BotForgeSheetContent(
         ) {
             Text("Create as Multi-Bot Group", style = MaterialTheme.typography.bodyMedium, color = colors.soft)
             Switch(checked = isGroup, onCheckedChange = { isGroup = it })
+        }
+
+        if (!isGroup) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.surface2)
+                    .border(1.dp, colors.hairline, RoundedCornerShape(12.dp))
+                    .clickable {
+                        name = "Secretary Bot"
+                        role = "Founder & CEO Second Brain — joined cross-harness memory, call notes, Telegram/LinkedIn relationship map, and daily tasks"
+                    }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "Founder / CEO · Secretary Bot",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.ink,
+                    )
+                    Text(
+                        text = "Tap to apply template · Joined cross-harness memory",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.muted,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(colors.okBg)
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Text("Template", style = MaterialTheme.typography.labelSmall, color = colors.okInk)
+                }
+            }
         }
 
         OutlinedTextField(

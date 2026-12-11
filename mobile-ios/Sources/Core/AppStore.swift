@@ -333,6 +333,9 @@ public final class AppStore {
     public var routines: [BotRoutine] = []
     public var routineRuns: [BotRoutineRun] = []
 
+    // Secretary Bot Second-Brain & Relationship Map
+    public var secondBrain = SecondBrainState()
+
     // Plugins, OAuth, MCP & 1Password
     public var oauthProviders: [PluginOAuthProviderInfo] = []
     public var connectedAccounts: [ConnectedPluginAccount] = []
@@ -1106,6 +1109,14 @@ public final class AppStore {
     public func toggleBotPin(botId: String) {
         guard let idx = bots.firstIndex(where: { $0.id == botId && !$0.isSubBot }) else { return }
         bots[idx].pinned.toggle()
+    }
+
+    public func toggleSecondBrainTask(id: String) {
+        secondBrain.toggleTask(id: id)
+    }
+
+    public func addSecondBrainTask(title: String) {
+        secondBrain.addTask(title: title, source: "Manual")
     }
 
     public func renameBot(botId: String, newName: String) {

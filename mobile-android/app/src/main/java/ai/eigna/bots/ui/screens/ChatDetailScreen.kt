@@ -874,6 +874,7 @@ private fun BotInspectorSheetContent(
             "Routines",
             "Voice",
             "Skills",
+            "Brain",
         )
     }
     val safeTab = selectedTab.coerceIn(0, tabs.lastIndex)
@@ -960,7 +961,186 @@ private fun BotInspectorSheetContent(
                     1 -> SubBotsInspectorTab(bot = bot, subBots = subBots, state = state)
                     2 -> BotRoutinesInspectorTab(bot = bot, state = state, viewModel = viewModel)
                     3 -> BotVoiceInspectorTab(bot = bot, state = state, viewModel = viewModel)
-                    else -> BotSkillsConfigTab(bot = bot, state = state, viewModel = viewModel)
+                    4 -> BotSkillsConfigTab(bot = bot, state = state, viewModel = viewModel)
+                    else -> SecondBrainInspectorTab(state = state, viewModel = viewModel)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SecondBrainInspectorTab(
+    state: EignaUiState,
+    viewModel: EignaViewModel,
+) {
+    val colors = LocalEignaColors.current
+    val brain = state.secondBrain
+    var draft by remember { mutableStateOf("") }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Second-Brain Follow-Ups",
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.ink,
+            )
+            Text(
+                text = "${brain.tasks.count { !it.done }} open",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.muted,
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            OutlinedTextField(
+                value = draft,
+                onValueChange = { draft = it },
+                placeholder = { Text("Quick-add follow-up or idea...") },
+                singleLine = true,
+                modifier = Modifier.weight(1f),
+            )
+            Button(
+                onClick = {
+                    viewModel.addSecondBrainTask(draft)
+                    draft = ""
+                },
+                enabled = draft.isNotBlank(),
+            ) {
+                Text("Add")
+            }
+        }
+
+        if (brain.tasks.isEmpty()) {
+            Text(
+                text = "No follow-ups yet. Add one above or scan Telegram & calls on Desktop.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.muted,
+            )
+        } else {
+            brain.tasks.forEach { task ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.surface2)
+                        .border(1.dp, colors.hairline, RoundedCornerShape(10.dp))
+                        .clickable { viewModel.toggleSecondBrainTask(task.id) }
+                        .padding(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = if (task.done) "✓" else "○",
+                        color = if (task.done) Color(0xFF16A34A) else colors.muted,
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = task.title,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = if (task.done) colors.muted else colors.ink,
+                        )
+                        val meta = listOfNotNull(task.contactName, task.source).joinToString(" · ")
+                        Text(
+                            text = meta,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.muted,
+                        )
+                    }
+                }
+            }
+        }
+
+        Text(
+            text = "Contacts & Relationship Map (${brain.contacts.size})",
+            style = MaterialTheme.typography.titleSmall,
+            color = colors.ink,
+        )
+        if (brain.contacts.isEmpty()) {
+            Text(
+                text = "Pair Telegram and import LinkedIn Connections.csv on Desktop to populate your contact graph.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.muted,
+            )
+        } else {
+            brain.contacts.forEach { contact ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.surface2)
+                        .border(1.dp, colors.hairline, RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = if (contact.careerChanged) "${contact.name} · NEW ROLE" else contact.name,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colors.ink,
+                        )
+                        Text(
+                            text = contact.category.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colors.muted,
+                        )
+                    }
+                    if (!contact.company.isNullOrBlank()) {
+                        Text(
+                            text = "${contact.role ?: "Contact"} @ ${contact.company}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.muted,
+                        )
+                    }
+                    if (contact.summary.isNotBlank()) {
+                        Text(
+                            text = contact.summary,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.ink,
+                        )
+                    }
+                }
+            }
+        }
+
+        if (brain.callNotes.isNotEmpty()) {
+            Text(
+                text = "Call Notes (Granola-Style)",
+                style = MaterialTheme.typography.titleSmall,
+                color = colors.ink,
+            )
+            brain.callNotes.forEach { note ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.surface2)
+                        .border(1.dp, colors.hairline, RoundedCornerShape(10.dp))
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(note.title, style = MaterialTheme.typography.labelLarge, color = colors.ink)
+                        Text(note.appSource, style = MaterialTheme.typography.labelSmall, color = Color(0xFF16A34A))
+                    }
+                    note.keyPoints.take(3).forEach { kp ->
+                        Text("• $kp", style = MaterialTheme.typography.bodySmall, color = colors.muted)
+                    }
                 }
             }
         }

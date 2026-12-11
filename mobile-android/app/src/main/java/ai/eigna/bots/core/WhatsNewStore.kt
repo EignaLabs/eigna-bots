@@ -43,10 +43,39 @@ data class SemverTriple(
 )
 
 object WhatsNewStore {
-    const val CURRENT_APP_VERSION: String = "0.23.0"
+    const val CURRENT_APP_VERSION: String = "0.24.0"
     const val PREF_KEY_LAST_SEEN: String = "last_seen_feature_modal_version"
 
     val FEATURE_SPOTLIGHTS: List<FeatureSpotlight> = listOf(
+        FeatureSpotlight(
+            version = "0.24.0",
+            eyebrow = "v0.24.0 · What's new",
+            headline = "Secretary Bot: Second Brain, Contact Map & Call Notes",
+            summary = "Unify your cross-harness memory, scan full Telegram history locally after standard pairing, cross-map LinkedIn career moves on an interactive Relationship Map, and capture Granola-style structured call notes.",
+            primaryCtaLabel = "Got it",
+            highlights = listOf(
+                FeatureHighlight(
+                    id = "joined-cross-harness-memory",
+                    title = "Joined Cross-Harness Memory & Secretary Bot",
+                    detail = "Auto-import local Claude Code, Codex, AGY, Cursor, and ChatGPT history into a per-account encrypted Second Brain with an Own Model vs Massive Context benchmark proof.",
+                ),
+                FeatureHighlight(
+                    id = "gated-telegram-history-scan",
+                    title = "Gated Telegram Full-History Scanner",
+                    detail = "Pair Telegram with our standard pairing flow to unlock local sealed full-history scanning with live progress and automatic commitment extraction.",
+                ),
+                FeatureHighlight(
+                    id = "linkedin-contact-map",
+                    title = "LinkedIn Contact Map & Second-Brain Tasks",
+                    detail = "Cross-map LinkedIn Connections.csv onto your Telegram contacts to flag career moves and check off follow-ups in the Brain tab.",
+                ),
+                FeatureHighlight(
+                    id = "granola-call-notes",
+                    title = "Granola-Style Call Listener & Notetaker",
+                    detail = "Record calls and summarize Key Points, Decisions, Commitments, and Follow-Up Tasks automatically via eigna-base.",
+                ),
+            ),
+        ),
         FeatureSpotlight(
             version = "0.23.0",
             eyebrow = "v0.23.0 · What's new",
@@ -277,6 +306,17 @@ object WhatsNewStore {
     )
 
     val RELEASE_CHANGELOG: List<ReleaseChangelogEntry> = listOf(
+        ReleaseChangelogEntry(
+            version = "0.24.0",
+            date = "2026-12-11",
+            kind = ReleaseKind.FEATURE,
+            title = "Secretary Bot (Founder & CEO): Joined Cross-Harness Memory, Contact Map & Call Notes",
+            bullets = listOf(
+                "Added per-account Joined Cross-Harness Memory with Own Model vs Massive Context benchmark proof and Founder / CEO Secretary Bot template.",
+                "Added mandatory Telegram pairing gate unlocking local full-history scanning with live progress and commitment extraction.",
+                "Added LinkedIn Connections.csv cross-mapping with career-change flags, visual Relationship Map, and checkable Second-Brain Follow-Ups & Call Notes in the Brain tab.",
+            ),
+        ),
         ReleaseChangelogEntry(
             version = "0.23.0",
             date = "2026-12-11",

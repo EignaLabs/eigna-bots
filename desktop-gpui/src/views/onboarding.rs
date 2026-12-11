@@ -1800,9 +1800,15 @@ pub fn render_interactive_onboarding_modal(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.accent_ink)
                                 .on_click(cx.listener(|this, _ev, _window, cx| {
+                                    let launch_secretary =
+                                        this.state.onboarding_focus.as_deref() == Some("founder");
                                     this.state.complete_onboarding();
-                                    this.persist_state();
-                                    cx.notify();
+                                    if launch_secretary {
+                                        this.launch_secretary_bot_preset(cx);
+                                    } else {
+                                        this.persist_state();
+                                        cx.notify();
+                                    }
                                 }))
                                 .child(t(lang, "onboarding.step5.startCta"))
                                 .into_any_element()

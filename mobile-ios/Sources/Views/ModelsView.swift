@@ -22,6 +22,8 @@ public struct ModelsView: View {
                 palette.bg.swiftUIColor.ignoresSafeArea()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
+                        joinedMemoryBenchmarkCard
+
                         if store.models.isEmpty {
                             VStack(spacing: 12) {
                                 EignaMarkView(height: 36, color: palette.muted.swiftUIColor)
@@ -149,6 +151,32 @@ public struct ModelsView: View {
                     )
             )
             .shadow(color: Color(red: 0.61, green: 0.48, blue: 1.0).opacity(0.42), radius: 5, y: 1)
+    }
+
+    private var joinedMemoryBenchmarkCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                StatusPill(
+                    "Joined Memory · Cross-Harness",
+                    bg: palette.okBg.swiftUIColor,
+                    fg: palette.okInk.swiftUIColor,
+                    icon: "brain.head.profile"
+                )
+                Spacer()
+                Text("~320 tok own weights")
+                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(palette.okInk.swiftUIColor)
+            }
+            Text("Own Model vs. Massive Context")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(palette.ink.swiftUIColor)
+            Text("Fresh agents stuff thousands of joined tokens into every turn. Your own trained model bakes knowledge into weights via Fisher WSP + NCM for faster TTFT.")
+                .font(.caption)
+                .foregroundStyle(palette.muted.swiftUIColor)
+        }
+        .padding(14)
+        .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.border.swiftUIColor, lineWidth: 1))
     }
 
     private func sectionLabel(_ text: String) -> some View {
