@@ -71,7 +71,10 @@ final class WhatsNewStoreTests: XCTestCase {
 
     func testChangelogIncludesCurrentAndRecentVersions() {
         let versions = WhatsNewStore.releaseChangelog.map(\.version)
-        XCTAssertEqual(versions.first, "0.22.0")
+        XCTAssertEqual(versions.first, "0.23.0")
+        XCTAssertTrue(versions.contains("0.22.2"))
+        XCTAssertTrue(versions.contains("0.22.1"))
+        XCTAssertTrue(versions.contains("0.22.0"))
         XCTAssertTrue(versions.contains("0.21.2"))
         XCTAssertTrue(versions.contains("0.21.1"))
         XCTAssertTrue(versions.contains("0.21.0"))
@@ -85,16 +88,31 @@ final class WhatsNewStoreTests: XCTestCase {
         XCTAssertTrue(versions.contains("0.16.1"))
         XCTAssertTrue(versions.contains("0.16.0"))
 
-        XCTAssertEqual(WhatsNewStore.currentAppVersion, "0.22.0")
-        XCTAssertEqual(WhatsNewStore.featureSpotlights.first?.version, "0.22.0")
+        XCTAssertEqual(WhatsNewStore.currentAppVersion, "0.23.0")
+        XCTAssertEqual(WhatsNewStore.featureSpotlights.first?.version, "0.23.0")
+        XCTAssertNotNil(WhatsNewStore.activeSpotlight(for: "0.23.0"))
         XCTAssertNotNil(WhatsNewStore.activeSpotlight(for: "0.22.0"))
+        XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.22.2"))
+        XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.22.1"))
         XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.21.2"))
         XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.21.1"))
         XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.20.1"))
         XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.19.1"))
         XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.18.1"))
 
-        let spotlight = WhatsNewStore.activeSpotlight(for: "0.22.0")
-        XCTAssertEqual(spotlight?.heroAssetName, "WhatsNewV0220Hero")
+        let spotlight = WhatsNewStore.activeSpotlight(for: "0.23.0")
+        XCTAssertEqual(spotlight?.heroAssetName, "WhatsNewV0230Hero")
+    }
+
+    func testClipboardAssetClassificationAndFormatting() {
+        XCTAssertEqual(ClipboardAssetClassifier.classify(filename: "photo.heic"), .image)
+        XCTAssertEqual(ClipboardAssetClassifier.classify(filename: "demo.mp4"), .video)
+        XCTAssertEqual(ClipboardAssetClassifier.classify(filename: "voice.m4a"), .audio)
+        XCTAssertEqual(ClipboardAssetClassifier.classify(filename: "quarterly.pdf"), .document)
+        XCTAssertEqual(ClipboardAssetClassifier.badgeLabel(filename: "quarterly.pdf"), "PDF")
+        XCTAssertEqual(ClipboardAssetClassifier.badgeLabel(filename: "README"), "FILE")
+        XCTAssertEqual(ClipboardAssetClassifier.formatByteSize(512), "512 B")
+        XCTAssertEqual(ClipboardAssetClassifier.formatByteSize(1536), "1.5 KB")
+        XCTAssertEqual(ClipboardAssetClassifier.formatByteSize(2 * 1024 * 1024), "2.0 MB")
     }
 }

@@ -1277,6 +1277,10 @@ pub fn merge_synced_bots_snapshot(
             continue;
         }
         if let Some(existing) = state.conversations.iter_mut().find(|c| c.id == rc.id) {
+            if existing.coworker_id != rc.coworker_id || existing.group_id != rc.group_id {
+                // Never merge a colliding conversation ID that belongs to a different Bot/Group.
+                continue;
+            }
             if existing.title == "New conversation" && rc.title != "New conversation" {
                 existing.title = rc.title.clone();
             }
@@ -1320,6 +1324,11 @@ pub fn merge_synced_bots_snapshot(
                 if local_deleted_groups.contains(gid)
                     || remote_deleted_groups.contains(gid.as_str())
                 {
+                    continue;
+                }
+            }
+            if let Some(local_conv) = state.conversations.iter().find(|c| &c.id == conv_id) {
+                if local_conv.coworker_id != rc.coworker_id || local_conv.group_id != rc.group_id {
                     continue;
                 }
             }
@@ -1459,37 +1468,9 @@ pub fn merge_synced_bots_snapshot(
         report.updated_bots += migrated_pins;
     }
 
-    // Ensure selected Bot & conversation remain valid if a remote tombstone removed them.
-    if !state
-        .coworkers
-        .iter()
-        .any(|c| c.id == state.selected_coworker_id)
-    {
-        state.selected_coworker_id = ORCHESTRATOR_BOT_ID.to_string();
-    }
-    if !state
-        .conversations
-        .iter()
-        .any(|c| c.id == state.selected_conversation_id)
-    {
-        let fallback_bot = state.selected_coworker_id.clone();
-        if let Some(existing) = state
-            .conversations
-            .iter()
-            .find(|c| c.coworker_id == fallback_bot && c.group_id.is_none())
-            .map(|c| c.id.clone())
-        {
-            state.selected_conversation_id = existing;
-        } else {
-            let fresh = state.create_conversation(&fallback_bot, None);
-            state.selected_conversation_id = fresh;
-        }
-    }
-    if let Some(ref active_gid) = state.active_group_id {
-        if !state.groups.iter().any(|g| &g.id == active_gid) {
-            state.active_group_id = None;
-        }
-    }
+    // Ensure selected Bot & conversation remain valid and aligned if a remote tombstone or
+    // sync reconciliation touched them.
+    state.ensure_active_conversation_matches_coworker();
     state.sync_cloud_quota_counts();
     state.refresh_local_device_hosted_bots();
 

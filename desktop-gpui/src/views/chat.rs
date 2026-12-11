@@ -8,8 +8,8 @@ use crate::bot_voice::{voice_playback_state_for, VoicePlaybackState};
 use crate::chat_selection::{
     format_full_conversation_text, hit_test_chat_text_position, markdown_table_column_weights,
     markdown_table_plain_text, message_display_text, parse_inline_markdown, parse_markdown_blocks,
-    word_char_bounds, ChatTextPos, InlineStyle, MarkdownBlock, MarkdownTable,
-    SelectableMessageText, TableColumnAlign,
+    sanitize_conversation_message_text, word_char_bounds, ChatTextPos, InlineStyle, MarkdownBlock,
+    MarkdownTable, SelectableMessageText, TableColumnAlign,
 };
 use crate::engines::{
     capabilities_for_model, composer_plus_menu_items, deduplicate_antigravity_models,
@@ -104,6 +104,8 @@ fn render_markdown_table(
     msg_id: &str,
     table_idx: usize,
     theme: &EignaBotsTheme,
+    selected: bool,
+    selection_bg: Hsla,
 ) -> AnyElement {
     let weights = markdown_table_column_weights(table);
     let col_count = table.headers.len().max(1);
@@ -119,10 +121,12 @@ fn render_markdown_table(
     };
 
     let build_row = |cells: &[String], is_header: bool, has_bottom_border: bool| -> AnyElement {
-        let mut row = div().w_full().min_w_0().flex().flex_row().bg(if is_header {
-            theme.surface_2
+        let mut row = div().w_full().min_w_0().flex().flex_row().bg(if selected {
+            selection_bg
+        } else if is_header {
+            theme.surface_2.into()
         } else {
-            theme.surface_1
+            theme.surface_1.into()
         });
         if has_bottom_border {
             row = row.border_b_1().border_color(if is_header {
@@ -1135,8 +1139,9 @@ pub fn render_composer_reply_bar(
     )
 }
 
-/// Shared composer attachment / clipboard image thumbnail preview rendered at the top of both
-/// the Chat and Home composer cards.
+/// Shared composer attachment / clipboard asset preview strip rendered at the top of both
+/// the Chat and Home composer cards (supports Image thumbnails, Video preview cards,
+/// Audio waveform chips, and Document type-badge chips with individual `×` remove buttons).
 pub fn render_composer_attachment_preview(
     scope: &str,
     state: &AppState,
@@ -1144,13 +1149,21 @@ pub fn render_composer_attachment_preview(
     theme: &EignaBotsTheme,
     cx: &mut Context<EignaBotsShell>,
 ) -> Option<AnyElement> {
-    let attach_is_image = state.ref_image_path.is_some()
+    use crate::clipboard_media::{
+        asset_badge_label, classify_clipboard_asset_extension, composer_image_display_label,
+        format_human_byte_size, ClipboardAssetKind,
+    };
+
+    // Build effective list from `staged_attachments`, falling back to legacy single-attachment fields.
+    let items: Vec<crate::state::StagedComposerAttachment> = if !state.staged_attachments.is_empty()
+    {
+        state.staged_attachments.clone()
+    } else if state.ref_image_path.is_some()
         || state
             .attached_file_meta
             .as_ref()
-            .is_some_and(|meta| meta.is_image);
-
-    if attach_is_image {
+            .is_some_and(|meta| meta.is_image)
+    {
         let preview_path = state.ref_image_path.clone().or_else(|| {
             state
                 .attached_file_meta
@@ -1162,44 +1175,149 @@ pub fn render_composer_attachment_preview(
             .ref_image_name
             .as_deref()
             .or_else(|| state.attached_file.as_ref().map(|(n, _)| n.as_str()))
-            .unwrap_or("pasted.png");
-        let display_label = crate::clipboard_media::composer_image_display_label(raw_name);
-        let role_pill: Option<&'static str> = match active_media_mode {
-            Some(MediaGenMode::Video | MediaGenMode::Motion | MediaGenMode::Swap) => {
-                Some("Used as video reference")
-            }
-            Some(MediaGenMode::Image) => Some("Ref image"),
-            None => None,
-        };
-        let has_preview_file = preview_path
+            .unwrap_or("pasted.png")
+            .to_string();
+        let byte_len = preview_path
             .as_ref()
-            .is_some_and(|p| p.metadata().map(|m| m.len() > 0).unwrap_or(false));
+            .and_then(|p| p.metadata().ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
+        vec![crate::state::StagedComposerAttachment {
+            id: "legacy-img".into(),
+            filename: raw_name,
+            snippet: state
+                .attached_file
+                .as_ref()
+                .map(|(_, s)| s.clone())
+                .unwrap_or_default(),
+            path: preview_path.map(|p| p.to_string_lossy().to_string()),
+            asset_kind: ClipboardAssetKind::Image,
+            byte_len,
+            duration_label: None,
+            route: AttachmentRoute::Direct,
+            reference_image_b64: state.ref_image_b64.clone(),
+        }]
+    } else if let Some((fname, snippet)) = state.attached_file.as_ref() {
+        let path = state
+            .attached_file_meta
+            .as_ref()
+            .and_then(|m| m.path.clone());
+        let byte_len = path
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .unwrap_or(snippet.len() as u64);
+        vec![crate::state::StagedComposerAttachment {
+            id: "legacy-file".into(),
+            filename: fname.clone(),
+            snippet: snippet.clone(),
+            path,
+            asset_kind: classify_clipboard_asset_extension(fname),
+            byte_len,
+            duration_label: None,
+            route: state
+                .attached_file_meta
+                .as_ref()
+                .map(|m| m.route)
+                .unwrap_or(AttachmentRoute::Direct),
+            reference_image_b64: None,
+        }]
+    } else {
+        return None;
+    };
 
-        let fallback_icon_color = theme.soft;
-        return Some(
-            div()
-                .w_full()
-                .min_w_0()
+    let role_pill: Option<&'static str> = match active_media_mode {
+        Some(MediaGenMode::Video | MediaGenMode::Motion | MediaGenMode::Swap) => Some("Video ref"),
+        Some(MediaGenMode::Image) => Some("Ref image"),
+        None => None,
+    };
+
+    let cards: Vec<AnyElement> = items
+        .into_iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let remove_id = item.id.clone();
+            let is_legacy = remove_id.starts_with("legacy-");
+            let size_label = (item.byte_len > 0).then(|| format_human_byte_size(item.byte_len));
+            let badge_text = asset_badge_label(&item.filename);
+            let remove_btn_id = SharedString::from(format!("{scope}-clear-attachment-{idx}"));
+
+            let remove_btn = div()
+                .id(remove_btn_id)
+                .size(px(20.0))
                 .flex_shrink_0()
+                .rounded_full()
+                .cursor_pointer()
+                .bg(theme.surface_2)
+                .border_1()
+                .border_color(theme.line)
+                .hover(|s| s.bg(theme.surface_3).text_color(theme.ink))
                 .flex()
                 .items_center()
-                .gap_3()
-                .child(
+                .justify_center()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.muted)
+                .on_click(cx.listener(move |this, _ev, _window, cx| {
+                    if is_legacy {
+                        this.state.clear_attachment();
+                    } else {
+                        this.state.remove_staged_attachment(&remove_id);
+                    }
+                    cx.notify();
+                }))
+                .child("×");
+
+            match item.asset_kind {
+                ClipboardAssetKind::Image => {
+                    let preview_path = item.path.as_deref().map(std::path::PathBuf::from);
+                    let has_preview_file = preview_path
+                        .as_ref()
+                        .is_some_and(|p| p.metadata().map(|m| m.len() > 0).unwrap_or(false));
+                    let display_label = composer_image_display_label(&item.filename);
+                    let fallback_icon_color = theme.soft;
+                    let meta_line = size_label.unwrap_or_else(|| badge_text.clone());
+
                     div()
-                        .relative()
-                        .size(px(64.0))
-                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .p(px(6.0))
+                        .pr_2()
+                        .max_w(px(240.0))
                         .rounded(px(12.0))
-                        .overflow_hidden()
                         .bg(theme.sunk)
                         .border_1()
                         .border_color(theme.line_strong)
-                        .child(if has_preview_file {
-                            img(preview_path.unwrap_or_default())
+                        .child(
+                            div()
                                 .size(px(64.0))
                                 .flex_shrink_0()
-                                .object_fit(ObjectFit::Cover)
-                                .with_fallback(move || {
+                                .rounded(px(10.0))
+                                .overflow_hidden()
+                                .bg(theme.surface_2)
+                                .border_1()
+                                .border_color(theme.line)
+                                .child(if has_preview_file {
+                                    img(preview_path.unwrap_or_default())
+                                        .size(px(64.0))
+                                        .object_fit(ObjectFit::Cover)
+                                        .with_fallback(move || {
+                                            div()
+                                                .size(px(64.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    svg()
+                                                        .path("icons/image.svg")
+                                                        .size(px(22.0))
+                                                        .text_color(fallback_icon_color),
+                                                )
+                                                .into_any_element()
+                                        })
+                                        .into_any_element()
+                                } else {
                                     div()
                                         .size(px(64.0))
                                         .flex()
@@ -1209,98 +1327,274 @@ pub fn render_composer_attachment_preview(
                                             svg()
                                                 .path("icons/image.svg")
                                                 .size(px(22.0))
-                                                .text_color(fallback_icon_color),
+                                                .text_color(theme.soft),
                                         )
                                         .into_any_element()
-                                })
-                                .into_any_element()
-                        } else {
+                                }),
+                        )
+                        .child(
                             div()
-                                .size(px(64.0))
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .child(display_label),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(theme.muted)
+                                                .child(meta_line),
+                                        )
+                                        .when_some(role_pill, |row, pill| {
+                                            row.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(theme.info_bg)
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.info_ink)
+                                                    .child(pill),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(remove_btn)
+                        .into_any_element()
+                }
+                ClipboardAssetKind::Video => {
+                    let sub_meta = match (item.duration_label.as_deref(), size_label.as_deref()) {
+                        (Some(dur), Some(sz)) => format!("{dur} · {sz}"),
+                        (Some(dur), None) => dur.to_string(),
+                        (None, Some(sz)) => format!("{badge_text} · {sz}"),
+                        (None, None) => badge_text.clone(),
+                    };
+                    let tools_pill = (item.route == AttachmentRoute::ViaTools).then_some("tools");
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .p(px(6.0))
+                        .pr_2()
+                        .max_w(px(240.0))
+                        .rounded(px(12.0))
+                        .bg(theme.sunk)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .child(
+                            div()
+                                .size(px(48.0))
+                                .flex_shrink_0()
+                                .rounded(px(8.0))
+                                .bg(gpui::rgb(0x181a1f))
+                                .border_1()
+                                .border_color(theme.line)
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .size(px(22.0))
+                                        .rounded_full()
+                                        .bg(gpui::rgba(0xffffff24))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            svg()
+                                                .path("icons/play.svg")
+                                                .size(px(11.0))
+                                                .text_color(gpui::rgb(0xffffff)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(8.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(gpui::rgba(0xffffffcc))
+                                        .child(badge_text.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .child(item.filename.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(theme.muted)
+                                                .child(sub_meta),
+                                        )
+                                        .when_some(tools_pill, |row, pill| {
+                                            row.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .py(px(1.0))
+                                                    .rounded_full()
+                                                    .bg(theme.info_bg)
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.info_ink)
+                                                    .child(pill),
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(remove_btn)
+                        .into_any_element()
+                }
+                ClipboardAssetKind::Audio => {
+                    let sub_meta = match (item.duration_label.as_deref(), size_label.as_deref()) {
+                        (Some(dur), Some(sz)) => format!("{dur} · {sz}"),
+                        (Some(dur), None) => dur.to_string(),
+                        (None, Some(sz)) => format!("{badge_text} · {sz}"),
+                        (None, None) => badge_text.clone(),
+                    };
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .p(px(6.0))
+                        .pr_2()
+                        .max_w(px(236.0))
+                        .rounded(px(12.0))
+                        .bg(theme.sunk)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .child(
+                            div()
+                                .size(px(40.0))
+                                .flex_shrink_0()
+                                .rounded(px(8.0))
+                                .bg(theme.info_bg)
+                                .border_1()
+                                .border_color(theme.line)
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .child(
                                     svg()
-                                        .path("icons/image.svg")
-                                        .size(px(22.0))
-                                        .text_color(theme.soft),
-                                )
-                                .into_any_element()
-                        })
+                                        .path("icons/audio-lines.svg")
+                                        .size(px(18.0))
+                                        .text_color(theme.info_ink),
+                                ),
+                        )
                         .child(
                             div()
-                                .id(SharedString::from(format!("{scope}-clear-attachment")))
-                                .absolute()
-                                .top(px(4.0))
-                                .right(px(4.0))
-                                .size(px(20.0))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .bg(gpui::rgba(0x0d0e10cc))
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .child(item.filename.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(theme.muted)
+                                        .child(sub_meta),
+                                ),
+                        )
+                        .child(remove_btn)
+                        .into_any_element()
+                }
+                ClipboardAssetKind::Document => {
+                    let sub_meta = size_label.unwrap_or_else(|| "Document".into());
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .p(px(6.0))
+                        .pr_2()
+                        .max_w(px(236.0))
+                        .rounded(px(12.0))
+                        .bg(theme.sunk)
+                        .border_1()
+                        .border_color(theme.line_strong)
+                        .child(
+                            div()
+                                .h(px(40.0))
+                                .min_w(px(40.0))
+                                .px_1p5()
+                                .flex_shrink_0()
+                                .rounded(px(8.0))
+                                .bg(theme.surface_2)
                                 .border_1()
-                                .border_color(gpui::rgba(0xffffff38))
-                                .hover(|s| s.bg(gpui::rgba(0x0d0e10f0)))
+                                .border_color(theme.line)
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(gpui::rgb(0xffffff))
-                                .on_click(cx.listener(|this, _ev, _window, cx| {
-                                    this.state.clear_attachment();
-                                    cx.notify();
-                                }))
-                                .child("×"),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .items_start()
-                        .gap_1()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(theme.accent)
+                                .child(badge_text),
+                        )
                         .child(
                             div()
-                                .w_full()
-                                .truncate()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.ink)
-                                .child(display_label),
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .child(item.filename.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(theme.muted)
+                                        .child(sub_meta),
+                                ),
                         )
-                        .when_some(role_pill, |col, pill| {
-                            col.child(
-                                div()
-                                    .px_2()
-                                    .py(px(2.0))
-                                    .rounded_full()
-                                    .bg(theme.info_bg)
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.info_ink)
-                                    .child(pill),
-                            )
-                        }),
-                )
-                .into_any_element(),
-        );
-    }
-
-    let (fname, _) = state.attached_file.as_ref()?;
-    let attach_is_video = state
-        .attached_file_meta
-        .as_ref()
-        .is_some_and(|meta| meta.is_video);
-    let attach_badge: Option<&'static str> = state.attached_file_meta.as_ref().and_then(|meta| {
-        if meta.is_video && meta.route == AttachmentRoute::ViaTools {
-            Some("Video · tools")
-        } else {
-            None
-        }
-    });
+                        .child(remove_btn)
+                        .into_any_element()
+                }
+            }
+        })
+        .collect();
 
     Some(
         div()
@@ -1308,67 +1602,10 @@ pub fn render_composer_attachment_preview(
             .min_w_0()
             .flex_shrink_0()
             .flex()
+            .flex_wrap()
             .items_center()
-            .justify_between()
             .gap_2()
-            .px_3()
-            .py_1()
-            .rounded_full()
-            .bg(theme.sunk)
-            .border_1()
-            .border_color(theme.line)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .when(attach_is_video, |row| {
-                        row.child(
-                            svg()
-                                .path("icons/film.svg")
-                                .size(px(12.5))
-                                .flex_shrink_0()
-                                .text_color(theme.soft),
-                        )
-                    })
-                    .child(div().truncate().text_xs().text_color(theme.ink).child(
-                        if attach_is_video {
-                            fname.clone()
-                        } else {
-                            format!("📎 {fname}")
-                        },
-                    ))
-                    .when_some(attach_badge, |row, badge| {
-                        row.child(
-                            div()
-                                .flex_shrink_0()
-                                .px_1p5()
-                                .py(px(1.0))
-                                .rounded_full()
-                                .bg(theme.info_bg)
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.info_ink)
-                                .child(badge),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("{scope}-clear-attachment")))
-                    .px_1p5()
-                    .cursor_pointer()
-                    .text_xs()
-                    .text_color(theme.muted)
-                    .hover(|s| s.text_color(theme.ink))
-                    .on_click(cx.listener(|this, _ev, _window, cx| {
-                        this.state.clear_attachment();
-                        cx.notify();
-                    }))
-                    .child("×"),
-            )
+            .children(cards)
             .into_any_element(),
     )
 }
@@ -3168,6 +3405,7 @@ fn render_generated_media_card(
     let model_label = asset.model_id.clone();
     let path_open = asset.path.clone();
     let path_reveal = asset.path.clone();
+    let path_copy = asset.path.clone();
     let (poster_path, preview_frames) = resolved_media_preview_paths(asset);
 
     if asset.kind == GeneratedMediaKind::Image {
@@ -3298,6 +3536,39 @@ fn render_generated_media_card(
                                 }
                             }))
                             .child("Open"),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("media-copy-{msg_id}")))
+                            .px_2p5()
+                            .py_1()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(theme.canvas)
+                            .border_1()
+                            .border_color(theme.line)
+                            .hover(|s| s.border_color(theme.line_strong))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.ink)
+                            .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                let p = std::path::PathBuf::from(&path_copy);
+                                match crate::clipboard_media::copy_file_to_system_clipboard(&p) {
+                                    Ok(()) => {
+                                        this.state.status_banner =
+                                            Some("Copied image to clipboard.".into());
+                                    }
+                                    Err(_) => {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            path_copy.clone(),
+                                        ));
+                                        this.state.status_banner =
+                                            Some("Copied image path to clipboard.".into());
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child("Copy"),
                     )
                     .child(
                         div()
@@ -3743,6 +4014,39 @@ fn render_generated_media_card(
                 )
                 .child(
                     div()
+                        .id(SharedString::from(format!("media-copy-vid-{msg_id}")))
+                        .px_2p5()
+                        .py_1()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .bg(theme.canvas)
+                        .border_1()
+                        .border_color(theme.line)
+                        .hover(|s| s.border_color(theme.line_strong))
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.ink)
+                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                            let p = std::path::PathBuf::from(&path_copy);
+                            match crate::clipboard_media::copy_file_to_system_clipboard(&p) {
+                                Ok(()) => {
+                                    this.state.status_banner =
+                                        Some("Copied video to clipboard.".into());
+                                }
+                                Err(_) => {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        path_copy.clone(),
+                                    ));
+                                    this.state.status_banner =
+                                        Some("Copied video path to clipboard.".into());
+                                }
+                            }
+                            cx.notify();
+                        }))
+                        .child("Copy"),
+                )
+                .child(
+                    div()
                         .id(SharedString::from(format!("media-reveal-{msg_id}")))
                         .px_2p5()
                         .py_1()
@@ -3876,21 +4180,21 @@ pub fn render_chat(
     let thread_copy_messages: Vec<(String, String)> = messages
         .iter()
         .map(|msg| {
+            let text = sanitize_conversation_message_text(
+                &msg.role,
+                &msg.content,
+                msg.reasoning_content.clone(),
+            );
             if msg.role == "user" {
-                ("You".to_string(), sanitize_markdown_links(&msg.content))
+                ("You".to_string(), text)
             } else {
-                let (clean_content, _) = crate::bot_spawner::sanitize_assistant_turn_output(
-                    &msg.content,
-                    msg.reasoning_content.clone(),
-                );
-                let safe = sanitize_markdown_links(&clean_content);
                 let speaker = msg
                     .sender_bot_id
                     .as_deref()
                     .and_then(|sid| state.coworker_by_id(sid).map(|b| b.name.as_str()))
                     .unwrap_or(cw_name)
                     .to_string();
-                (speaker, message_display_text(&safe, true))
+                (speaker, text)
             }
         })
         .collect();
@@ -3979,11 +4283,18 @@ pub fn render_chat(
                     .enumerate()
                     .map(|(img_idx, img_path)| {
                         let open_path = img_path.clone();
+                        let copy_path = img_path.clone();
+                        let copy_label = std::path::Path::new(img_path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("image")
+                            .to_string();
                         div()
                             .id(SharedString::from(format!(
                                 "user-attached-img-{}-{}",
                                 msg.id, img_idx
                             )))
+                            .relative()
                             .when(single_image_card, |el| {
                                 el.w(px(single_image_w)).max_w_full().h(px(single_image_h))
                             })
@@ -4005,6 +4316,49 @@ pub fn render_chat(
                                 img(std::path::PathBuf::from(img_path))
                                     .size_full()
                                     .object_fit(ObjectFit::Cover),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "copy-user-img-{}-{}",
+                                        msg.id, img_idx
+                                    )))
+                                    .absolute()
+                                    .top(px(6.0))
+                                    .right(px(6.0))
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(gpui::rgba(0x0d0e10cc))
+                                    .border_1()
+                                    .border_color(gpui::rgba(0xffffff38))
+                                    .hover(|s| s.bg(gpui::rgba(0x0d0e10f0)))
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(gpui::rgb(0xffffff))
+                                    .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                        cx.stop_propagation();
+                                        let p = std::path::PathBuf::from(&copy_path);
+                                        match crate::clipboard_media::copy_file_to_system_clipboard(
+                                            &p,
+                                        ) {
+                                            Ok(()) => {
+                                                this.state.status_banner = Some(format!(
+                                                    "Copied {copy_label} to clipboard."
+                                                ));
+                                            }
+                                            Err(_) => {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    copy_path.clone(),
+                                                ));
+                                                this.state.status_banner =
+                                                    Some(format!("Copied path for {copy_label}."));
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("Copy"),
                             )
                             .into_any_element()
                     })
@@ -4526,8 +4880,18 @@ pub fn render_chat(
                                     MarkdownBlock::Table(table) => {
                                         let table_len =
                                             markdown_table_plain_text(&table).chars().count();
+                                        let table_selected =
+                                            bot_sel_chars.is_some_and(|(lo, hi)| {
+                                                let seg_end = char_cursor + table_len;
+                                                hi.min(seg_end) > lo.max(char_cursor)
+                                            });
                                         block_elements.push(render_markdown_table(
-                                            &table, &msg.id, table_idx, theme,
+                                            &table,
+                                            &msg.id,
+                                            table_idx,
+                                            theme,
+                                            table_selected,
+                                            selection_bg,
                                         ));
                                         table_idx += 1;
                                         char_cursor += table_len;
@@ -6552,10 +6916,14 @@ pub fn render_chat(
                         if this.state.has_blocking_modal_open() {
                             return;
                         }
+                        // Always focus the chat thread container on click (text OR empty margin)
+                        // so focus leaves the composer and Ctrl+A / Cmd+A immediately selects the
+                        // conversation, and stop propagation so root click-outside does not clear.
+                        this.chat_selection_focus.focus(window);
+                        cx.stop_propagation();
                         let entries = this.chat_text_layouts.borrow().clone();
                         if let Some(pos) = hit_test_chat_text_position(&entries, ev.position, false)
                         {
-                            this.chat_selection_focus.focus(window);
                             let find_entry = || {
                                 entries
                                     .iter()
@@ -8752,7 +9120,8 @@ mod tests {
         let preview_start = chat_src
             .find("pub fn render_composer_attachment_preview(")
             .expect("render_composer_attachment_preview must exist");
-        let preview_slice = &chat_src[preview_start..preview_start + 3200];
+        let preview_end = (preview_start + 7000).min(chat_src.len());
+        let preview_slice = &chat_src[preview_start..preview_end];
         assert!(
             preview_slice.contains("img(preview_path.unwrap_or_default())")
                 && preview_slice.contains(".size(px(64.0))"),

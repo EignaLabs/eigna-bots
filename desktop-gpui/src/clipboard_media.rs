@@ -28,6 +28,22 @@ pub enum DroppedFileKind {
     Unsupported,
 }
 
+/// High-level asset category used for clipboard paste ingestion and inline composer/chat previews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardAssetKind {
+    Image,
+    Video,
+    Audio,
+    Document,
+}
+
+/// Rich clipboard payload captured from GPUI or the native OS clipboard (macOS, Windows, Linux).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardAssetPayload {
+    Image(ClipboardImagePayload),
+    Files(Vec<PathBuf>),
+}
+
 /// Raw image payload captured from the clipboard (GPUI `ClipboardEntry::Image`, Finder file copy,
 /// local image path paste, or macOS `NSPasteboard` fallback).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,19 +147,270 @@ pub fn is_pasteable_image_extension(name_or_path: &str) -> bool {
     )
 }
 
+/// Classifies any filename or path into `Image`, `Video`, `Audio`, or `Document`.
+pub fn classify_clipboard_asset_extension(name_or_path: &str) -> ClipboardAssetKind {
+    let trimmed = name_or_path
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    match crate::engines::normalized_file_extension(trimmed).as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "heic" | "heif" | "tif" | "tiff" => {
+            ClipboardAssetKind::Image
+        }
+        "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi" => ClipboardAssetKind::Video,
+        "mp3" | "wav" | "m4a" | "ogg" | "flac" | "aac" | "opus" | "aiff" | "wma" => {
+            ClipboardAssetKind::Audio
+        }
+        _ => ClipboardAssetKind::Document,
+    }
+}
+
+/// Returns a short uppercase badge label for an asset filename (e.g. `PDF`, `DOCX`, `MP3`, `MP4`).
+pub fn asset_badge_label(name_or_path: &str) -> String {
+    let trimmed = name_or_path
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let ext = Path::new(trimmed)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if ext.is_empty() {
+        return "FILE".to_string();
+    }
+    let upper = ext.to_ascii_uppercase();
+    if upper.len() > 6 {
+        upper.chars().take(6).collect()
+    } else {
+        upper
+    }
+}
+
+/// Formats a byte count into a concise human-readable label (`420 B`, `18.4 KB`, `3.2 MB`).
+pub fn format_human_byte_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        let kb = b / KB;
+        if kb >= 100.0 {
+            format!("{kb:.0} KB")
+        } else {
+            format!("{kb:.1} KB")
+        }
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
+}
+
+/// Returns true when `name_or_path` has a recognized asset extension (image, video, audio, or document/code).
+pub fn is_known_clipboard_asset_extension(name_or_path: &str) -> bool {
+    let trimmed = name_or_path
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let ext = crate::engines::normalized_file_extension(trimmed);
+    matches!(
+        ext.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "bmp"
+            | "heic"
+            | "heif"
+            | "tif"
+            | "tiff"
+            | "mp4"
+            | "mov"
+            | "m4v"
+            | "webm"
+            | "mkv"
+            | "avi"
+            | "mp3"
+            | "wav"
+            | "m4a"
+            | "ogg"
+            | "flac"
+            | "aac"
+            | "opus"
+            | "aiff"
+            | "pdf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "txt"
+            | "md"
+            | "csv"
+            | "json"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "rs"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "py"
+            | "go"
+            | "swift"
+            | "kt"
+            | "java"
+            | "c"
+            | "cpp"
+            | "h"
+            | "html"
+            | "css"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "xml"
+            | "sql"
+            | "sh"
+            | "rtf"
+            | "pages"
+            | "numbers"
+            | "key"
+    )
+}
+
+/// Returns true when `raw` looks like a Finder / Explorer / Linux file-manager plain-text copy
+/// of one or more filenames (e.g. `"quarterly.pdf"` or `"clip.mp4\nnotes.docx"`).
+pub fn looks_like_clipboard_asset_filename_list(raw: &str) -> bool {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() || lines.len() > 24 {
+        return false;
+    }
+    lines.iter().all(|line| {
+        if line.len() > 512 {
+            return false;
+        }
+        let unquoted = line
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| line.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(line)
+            .trim();
+        is_known_clipboard_asset_extension(unquoted)
+    })
+}
+
+/// Parses a single `file://` URI, `~/...`, POSIX absolute path, or Windows path string
+/// into a decoded filesystem path string (without touching the filesystem).
+pub fn parse_clipboard_file_uri_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.starts_with('#') {
+        return None;
+    }
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed)
+        .trim();
+
+    if let Some(after_scheme) = unquoted.strip_prefix("file://") {
+        let stripped_host = after_scheme
+            .strip_prefix("localhost")
+            .unwrap_or(after_scheme);
+        let decoded = percent_decode_file_url_path(stripped_host);
+        let b = decoded.as_bytes();
+        if b.len() >= 4
+            && b[0] == b'/'
+            && b[1].is_ascii_alphabetic()
+            && b[2] == b':'
+            && (b[3] == b'/' || b[3] == b'\\')
+        {
+            Some(decoded[1..].to_string())
+        } else if decoded.starts_with('/') {
+            Some(decoded)
+        } else {
+            None
+        }
+    } else if let Some(rest) = unquoted.strip_prefix("~/") {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+        Some(
+            PathBuf::from(home)
+                .join(rest)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    } else if unquoted.starts_with('/') || is_windows_absolute_path(unquoted) {
+        Some(unquoted.to_string())
+    } else {
+        None
+    }
+}
+
+/// Parses a single or multi-line `text/uri-list` or newline-separated local file paths into
+/// decoded path strings, ignoring empty lines and RFC 2483 `#` comments.
+pub fn parse_clipboard_file_uri_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(parsed) = parse_clipboard_file_uri_str(trimmed) {
+            if !out.contains(&parsed) {
+                out.push(parsed);
+            }
+        } else {
+            // If any non-comment line is plain prose rather than a path/URI, treat the whole
+            // clipboard text as normal text instead of a file list.
+            return Vec::new();
+        }
+    }
+    out
+}
+
+/// Resolves a pasted local file path or `text/uri-list` into existing regular files on disk.
+pub fn parse_local_asset_paths(raw: &str) -> Vec<PathBuf> {
+    let candidates = parse_clipboard_file_uri_list(raw);
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    candidates
+        .into_iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file())
+        .collect()
+}
+
 /// Classifies a dropped filesystem path into `Image`, `Video`, `Other`, or `Unsupported`
 /// (directories, non-regular files, or missing paths).
 pub fn classify_dropped_path(path: &Path) -> DroppedFileKind {
     if !path.is_file() {
         return DroppedFileKind::Unsupported;
     }
-    let ext = crate::engines::normalized_file_extension(&path.to_string_lossy());
-    match ext.as_str() {
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "heic" | "heif" | "tiff" | "tif" => {
-            DroppedFileKind::Image
-        }
-        "mp4" | "mov" | "m4v" | "webm" => DroppedFileKind::Video,
-        _ => DroppedFileKind::Other,
+    match classify_clipboard_asset_extension(&path.to_string_lossy()) {
+        ClipboardAssetKind::Image => DroppedFileKind::Image,
+        ClipboardAssetKind::Video => DroppedFileKind::Video,
+        ClipboardAssetKind::Audio | ClipboardAssetKind::Document => DroppedFileKind::Other,
     }
 }
 
@@ -273,6 +540,122 @@ pub fn extract_clipboard_image_from_gpui(item: &ClipboardItem) -> Option<Clipboa
         }
     }
     None
+}
+
+/// Reads any rich asset (image bitmap OR copied image/video/audio/document file paths) from a
+/// GPUI [`ClipboardItem`], local file path / `text/uri-list`, or native OS clipboard fallback
+/// (macOS `NSPasteboard`, Windows PowerShell `Get-Clipboard`, Linux `wl-paste` / `xclip`).
+pub fn read_clipboard_asset(
+    clipboard_item: Option<&ClipboardItem>,
+) -> Option<ClipboardAssetPayload> {
+    if let Some(item) = clipboard_item {
+        if let Some(img) = extract_clipboard_image_from_gpui(item) {
+            return Some(ClipboardAssetPayload::Image(img));
+        }
+        if let Some(text) = item.text() {
+            let paths = parse_local_asset_paths(&text);
+            if !paths.is_empty() {
+                return Some(ClipboardAssetPayload::Files(paths));
+            }
+            if text.trim().is_empty()
+                || looks_like_image_filename_or_url(&text)
+                || looks_like_clipboard_asset_filename_list(&text)
+            {
+                if let Some(native) = read_os_clipboard_asset() {
+                    return Some(native);
+                }
+            }
+            return None;
+        }
+    }
+
+    read_os_clipboard_asset()
+}
+
+fn read_os_clipboard_asset() -> Option<ClipboardAssetPayload> {
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        read_macos_pasteboard_asset()
+    }
+    #[cfg(all(target_os = "windows", not(test)))]
+    {
+        read_windows_clipboard_asset()
+    }
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        read_linux_clipboard_asset()
+    }
+    #[cfg(any(
+        test,
+        not(any(target_os = "macos", target_os = "windows", target_os = "linux"))
+    ))]
+    {
+        None
+    }
+}
+
+/// Copies a local asset file onto the OS clipboard so the user can paste it into Finder,
+/// Explorer, Slack, Messages, or back into Eigna Bots. For images on macOS, writes both the
+/// file URL and raw image data.
+pub fn copy_file_to_system_clipboard(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!("File not found: {}", path.display()));
+    }
+    #[cfg(all(target_os = "macos", not(test)))]
+    {
+        let p_str = path.to_string_lossy().to_string();
+        let status = run_osascript_jxa_bounded(MACOS_PASTEBOARD_WRITE_FILE_JXA, &[&p_str], 4);
+        if status.as_deref() == Some("OK") {
+            return Ok(());
+        }
+        Err("Could not copy file to macOS clipboard.".into())
+    }
+    #[cfg(all(target_os = "windows", not(test)))]
+    {
+        let escaped = path.to_string_lossy().replace('\'', "''");
+        let script = format!("Set-Clipboard -LiteralPath '{escaped}'");
+        let mut cmd = std::process::Command::new("powershell");
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+        if run_command_bounded(&mut cmd, 4).is_some() {
+            return Ok(());
+        }
+        Err("Could not copy file to Windows clipboard.".into())
+    }
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        let uri = format!("file://{}\n", path.to_string_lossy());
+        for (bin, args) in [
+            ("wl-copy", &["--type", "text/uri-list"][..]),
+            (
+                "xclip",
+                &["-selection", "clipboard", "-t", "text/uri-list"][..],
+            ),
+        ] {
+            if let Ok(mut child) = std::process::Command::new(bin)
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write as _;
+                    let _ = stdin.write_all(uri.as_bytes());
+                }
+                if child.wait().map(|s| s.success()).unwrap_or(false) {
+                    return Ok(());
+                }
+            }
+        }
+        Err("Could not copy file to Linux clipboard (install wl-copy or xclip).".into())
+    }
+    #[cfg(any(
+        test,
+        not(any(target_os = "macos", target_os = "windows", target_os = "linux"))
+    ))]
+    {
+        Ok(())
+    }
 }
 
 /// Reads an image from a GPUI [`ClipboardItem`], local image path string, or (on macOS) the
@@ -700,10 +1083,6 @@ const MACOS_PASTEBOARD_READ_JXA: &str = r#"
 ObjC.import("Foundation");
 ObjC.import("AppKit");
 
-function isImagePath(p) {
-  return /\.(png|jpe?g|webp|gif|bmp|heic|heif|tiff?)$/i.test(p);
-}
-
 function writePngFromImage(nsImg, outPath) {
   if (!nsImg || nsImg.isNil()) return false;
   var tiff = nsImg.TIFFRepresentation;
@@ -719,22 +1098,31 @@ function run(argv) {
   var outPath = argv[0];
   var pb = $.NSPasteboard.generalPasteboard;
 
-  var fileUrlStr = pb.stringForType($.NSPasteboardTypeFileURL);
-  if (fileUrlStr && !fileUrlStr.isNil()) {
-    var url = $.NSURL.URLWithString(fileUrlStr);
-    if (url && !url.isNil()) {
-      var filePath = ObjC.unwrap(url.path);
-      if (filePath && isImagePath(filePath)) {
-        if (/\.(heic|heif|tiff?)$/i.test(filePath)) {
-          var loaded = $.NSImage.alloc.initWithContentsOfFile($(filePath));
-          if (writePngFromImage(loaded, outPath)) {
-            var base = ObjC.unwrap($(filePath).lastPathComponent);
-            return "PNG:" + base.replace(/\.(heic|heif|tiff?)$/i, ".png");
-          }
-        }
-        return "FILE:" + filePath;
+  var filePaths = [];
+  var filenamesProp = pb.propertyListForType($("NSFilenamesPboardType"));
+  if (filenamesProp && !filenamesProp.isNil()) {
+    var fcount = filenamesProp.count ? filenamesProp.count : 0;
+    for (var fi = 0; fi < fcount; fi++) {
+      var fp = ObjC.unwrap(filenamesProp.objectAtIndex(fi));
+      if (fp && typeof fp === "string" && fp.length > 0) {
+        filePaths.push(fp);
       }
     }
+  }
+  if (filePaths.length === 0) {
+    var fileUrlStr = pb.stringForType($.NSPasteboardTypeFileURL);
+    if (fileUrlStr && !fileUrlStr.isNil()) {
+      var url = $.NSURL.URLWithString(fileUrlStr);
+      if (url && !url.isNil()) {
+        var filePath = ObjC.unwrap(url.path);
+        if (filePath && filePath.length > 0) {
+          filePaths.push(filePath);
+        }
+      }
+    }
+  }
+  if (filePaths.length > 0) {
+    return "FILES:" + filePaths.join("\n");
   }
 
   var pngData = pb.dataForType($("public.png"));
@@ -773,6 +1161,28 @@ function run(argv) {
 "#;
 
 #[cfg(all(target_os = "macos", not(test)))]
+const MACOS_PASTEBOARD_WRITE_FILE_JXA: &str = r#"
+ObjC.import("Foundation");
+ObjC.import("AppKit");
+
+function run(argv) {
+  var filePath = argv[0];
+  var url = $.NSURL.fileURLWithPath($(filePath));
+  if (!url || url.isNil()) return "ERR";
+  var pb = $.NSPasteboard.generalPasteboard;
+  pb.clearContents;
+  var objs = $.NSMutableArray.arrayWithObject(url);
+  if (/\.(png|jpe?g|webp|gif|bmp|heic|heif|tiff?)$/i.test(filePath)) {
+    var img = $.NSImage.alloc.initWithContentsOfFile($(filePath));
+    if (img && !img.isNil()) {
+      objs.addObject(img);
+    }
+  }
+  return pb.writeObjects(objs) ? "OK" : "ERR";
+}
+"#;
+
+#[cfg(all(target_os = "macos", not(test)))]
 const MACOS_CONVERT_TO_PNG_JXA: &str = r#"
 ObjC.import("Foundation");
 ObjC.import("AppKit");
@@ -792,7 +1202,7 @@ function run(argv) {
 }
 "#;
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(not(test))]
 fn run_command_bounded(cmd: &mut std::process::Command, timeout_secs: u64) -> Option<Vec<u8>> {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
@@ -878,7 +1288,7 @@ fn convert_macos_file_to_png_via_sips(src: &Path) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
-fn read_macos_pasteboard_image() -> Option<ClipboardImagePayload> {
+fn read_macos_pasteboard_asset() -> Option<ClipboardAssetPayload> {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -892,9 +1302,19 @@ fn read_macos_pasteboard_image() -> Option<ClipboardImagePayload> {
 
     let result = run_osascript_jxa_bounded(MACOS_PASTEBOARD_READ_JXA, &[&tmp_str], 4);
     let payload = match result.as_deref() {
-        Some(line) if line.starts_with("FILE:") => {
-            let file_path = PathBuf::from(&line["FILE:".len()..]);
-            read_local_image_payload(&file_path)
+        Some(line) if line.starts_with("FILES:") => {
+            let paths: Vec<PathBuf> = line["FILES:".len()..]
+                .lines()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .collect();
+            if paths.is_empty() {
+                None
+            } else {
+                Some(ClipboardAssetPayload::Files(paths))
+            }
         }
         Some(line) if line.starts_with("PNG:") => {
             let fname_raw = line["PNG:".len()..].trim();
@@ -902,10 +1322,12 @@ fn read_macos_pasteboard_image() -> Option<ClipboardImagePayload> {
             std::fs::read(&tmp_out)
                 .ok()
                 .filter(|b| !b.is_empty() && b.len() <= MAX_CLIPBOARD_IMAGE_BYTES)
-                .map(|bytes| ClipboardImagePayload {
-                    bytes,
-                    mime: "image/png".into(),
-                    filename,
+                .map(|bytes| {
+                    ClipboardAssetPayload::Image(ClipboardImagePayload {
+                        bytes,
+                        mime: "image/png".into(),
+                        filename,
+                    })
                 })
         }
         Some(line) if line.starts_with("JPG:") => {
@@ -914,10 +1336,12 @@ fn read_macos_pasteboard_image() -> Option<ClipboardImagePayload> {
             std::fs::read(&tmp_out)
                 .ok()
                 .filter(|b| !b.is_empty() && b.len() <= MAX_CLIPBOARD_IMAGE_BYTES)
-                .map(|bytes| ClipboardImagePayload {
-                    bytes,
-                    mime: "image/jpeg".into(),
-                    filename,
+                .map(|bytes| {
+                    ClipboardAssetPayload::Image(ClipboardImagePayload {
+                        bytes,
+                        mime: "image/jpeg".into(),
+                        filename,
+                    })
                 })
         }
         _ => None,
@@ -925,6 +1349,118 @@ fn read_macos_pasteboard_image() -> Option<ClipboardImagePayload> {
 
     let _ = std::fs::remove_file(&tmp_out);
     payload
+}
+
+#[cfg(all(target_os = "macos", not(test)))]
+fn read_macos_pasteboard_image() -> Option<ClipboardImagePayload> {
+    match read_macos_pasteboard_asset()? {
+        ClipboardAssetPayload::Image(img) => Some(img),
+        ClipboardAssetPayload::Files(paths) => paths
+            .into_iter()
+            .find(|p| is_pasteable_image_extension(&p.to_string_lossy()))
+            .and_then(|p| read_local_image_payload(&p)),
+    }
+}
+
+#[cfg(all(target_os = "windows", not(test)))]
+fn read_windows_clipboard_asset() -> Option<ClipboardAssetPayload> {
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Get-Clipboard -Format FileDropList | ForEach-Object { $_.FullName }",
+    ]);
+    if let Some(stdout) = run_command_bounded(&mut cmd, 3) {
+        let text = String::from_utf8_lossy(&stdout);
+        let paths: Vec<PathBuf> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .collect();
+        if !paths.is_empty() {
+            return Some(ClipboardAssetPayload::Files(paths));
+        }
+    }
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = PASTE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_out = std::env::temp_dir().join(format!(
+        "eigna-win-clip-{}-{ts}-{seq}.png",
+        std::process::id()
+    ));
+    let escaped = tmp_out.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$img = Get-Clipboard -Format Image; if ($null -ne $img) {{ $img.Save('{escaped}', [System.Drawing.Imaging.ImageFormat]::Png); Write-Output 'OK' }}"
+    );
+    let mut img_cmd = std::process::Command::new("powershell");
+    img_cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    let res = run_command_bounded(&mut img_cmd, 4).and_then(|out| {
+        if String::from_utf8_lossy(&out).trim() != "OK" {
+            return None;
+        }
+        std::fs::read(&tmp_out)
+            .ok()
+            .filter(|b| !b.is_empty() && b.len() <= MAX_CLIPBOARD_IMAGE_BYTES)
+            .map(|bytes| {
+                ClipboardAssetPayload::Image(ClipboardImagePayload {
+                    bytes,
+                    mime: "image/png".into(),
+                    filename: None,
+                })
+            })
+    });
+    let _ = std::fs::remove_file(&tmp_out);
+    res
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn read_linux_clipboard_asset() -> Option<ClipboardAssetPayload> {
+    for (bin, args) in [
+        ("wl-paste", &["--no-newline", "--type", "text/uri-list"][..]),
+        (
+            "xclip",
+            &["-o", "-selection", "clipboard", "-t", "text/uri-list"][..],
+        ),
+    ] {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(args);
+        if let Some(stdout) = run_command_bounded(&mut cmd, 2) {
+            let text = String::from_utf8_lossy(&stdout);
+            let paths = parse_local_asset_paths(&text);
+            if !paths.is_empty() {
+                return Some(ClipboardAssetPayload::Files(paths));
+            }
+        }
+    }
+    for (bin, args) in [
+        ("wl-paste", &["--type", "image/png"][..]),
+        (
+            "xclip",
+            &["-o", "-selection", "clipboard", "-t", "image/png"][..],
+        ),
+    ] {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(args);
+        if let Some(bytes) = run_command_bounded(&mut cmd, 3) {
+            if !bytes.is_empty()
+                && bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES
+                && detect_image_mime_from_bytes(&bytes).is_some()
+            {
+                return Some(ClipboardAssetPayload::Image(ClipboardImagePayload {
+                    bytes,
+                    mime: "image/png".into(),
+                    filename: None,
+                }));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
@@ -1212,6 +1748,119 @@ mod tests {
                 .expect("decode video b64"),
             mp4_bytes
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classifies_all_four_clipboard_asset_kinds_and_formats_preview_metadata() {
+        assert_eq!(
+            classify_clipboard_asset_extension("hero.png"),
+            ClipboardAssetKind::Image
+        );
+        assert_eq!(
+            classify_clipboard_asset_extension("/tmp/photo.HEIC?v=1"),
+            ClipboardAssetKind::Image
+        );
+        assert_eq!(
+            classify_clipboard_asset_extension("demo.mp4"),
+            ClipboardAssetKind::Video
+        );
+        assert_eq!(
+            classify_clipboard_asset_extension("screen.mkv"),
+            ClipboardAssetKind::Video
+        );
+        assert_eq!(
+            classify_clipboard_asset_extension("voice-note.mp3"),
+            ClipboardAssetKind::Audio
+        );
+        assert_eq!(
+            classify_clipboard_asset_extension("podcast.flac"),
+            ClipboardAssetKind::Audio
+        );
+        assert_eq!(
+            classify_clipboard_asset_extension("quarterly.pdf"),
+            ClipboardAssetKind::Document
+        );
+        assert_eq!(
+            classify_clipboard_asset_extension("budget.xlsx"),
+            ClipboardAssetKind::Document
+        );
+
+        assert_eq!(asset_badge_label("quarterly.pdf"), "PDF");
+        assert_eq!(asset_badge_label("deck.pptx"), "PPTX");
+        assert_eq!(asset_badge_label("README"), "FILE");
+
+        assert_eq!(format_human_byte_size(512), "512 B");
+        assert_eq!(format_human_byte_size(1536), "1.5 KB");
+        assert_eq!(format_human_byte_size(240 * 1024), "240 KB");
+        assert_eq!(
+            format_human_byte_size(3 * 1024 * 1024 + 512 * 1024),
+            "3.5 MB"
+        );
+    }
+
+    #[test]
+    fn parses_file_uri_lists_with_percent_decoding_comments_and_windows_paths() {
+        let uri_list = "# KDE/GTK clipboard list\nfile:///Users/omar/My%20Docs/q4%20report.pdf\nfile://localhost/tmp/voice%20memo.m4a\n\n";
+        let parsed = parse_clipboard_file_uri_list(uri_list);
+        assert_eq!(
+            parsed,
+            vec![
+                "/Users/omar/My Docs/q4 report.pdf".to_string(),
+                "/tmp/voice memo.m4a".to_string(),
+            ]
+        );
+
+        assert_eq!(
+            parse_clipboard_file_uri_str("file:///C:/Users/Omar/Videos/demo%20cut.mp4"),
+            Some("C:/Users/Omar/Videos/demo cut.mp4".to_string())
+        );
+        assert_eq!(
+            parse_clipboard_file_uri_str(r"C:\Users\Omar\Documents\spec.docx"),
+            Some(r"C:\Users\Omar\Documents\spec.docx".to_string())
+        );
+
+        // Plain prose must never be misclassified as a file list.
+        assert!(parse_clipboard_file_uri_list("Please summarize quarterly.pdf for me").is_empty());
+        assert!(looks_like_clipboard_asset_filename_list(
+            "quarterly.pdf\nvoice.mp3"
+        ));
+        assert!(!looks_like_clipboard_asset_filename_list(
+            "Hello world, how are you?"
+        ));
+    }
+
+    #[test]
+    fn read_clipboard_asset_ingests_gpui_image_and_existing_local_files() {
+        let png = make_mock_png(24, 24);
+        let gpui_img = GpuiImage::from_bytes(GpuiImageFormat::Png, png.clone());
+        let img_item = ClipboardItem::new_image(&gpui_img);
+        match read_clipboard_asset(Some(&img_item)) {
+            Some(ClipboardAssetPayload::Image(p)) => assert_eq!(p.bytes, png),
+            other => panic!("expected image payload, got {other:?}"),
+        }
+
+        let root = std::env::temp_dir().join(format!("eigna-clip-assets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let pdf_path = root.join("q4 report.pdf");
+        let mp3_path = root.join("memo.mp3");
+        std::fs::write(&pdf_path, b"%PDF-1.4\nhello").unwrap();
+        std::fs::write(&mp3_path, b"ID3\x03\x00\x00\x00\x00\x00\x00").unwrap();
+
+        let uri_text = format!(
+            "file://{}\nfile://{}",
+            pdf_path.to_string_lossy().replace(' ', "%20"),
+            mp3_path.to_string_lossy()
+        );
+        let files_item = ClipboardItem::new_string(uri_text);
+        match read_clipboard_asset(Some(&files_item)) {
+            Some(ClipboardAssetPayload::Files(paths)) => {
+                assert_eq!(paths, vec![pdf_path.clone(), mp3_path.clone()]);
+            }
+            other => panic!("expected files payload, got {other:?}"),
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

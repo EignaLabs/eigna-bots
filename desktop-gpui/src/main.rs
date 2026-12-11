@@ -1,5 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use eigna_bots_desktop::chat_selection::{
+    chat_selection_key_bindings, ClearConversationSelection, CopyConversationSelection,
+    SelectAllConversation,
+};
 use eigna_bots_desktop::pq_vault::install_pq_tls_provider;
 use eigna_bots_desktop::theme::{load_brand_fonts, EmbeddedAssets};
 use eigna_bots_desktop::views::shell::EignaBotsShell;
@@ -79,6 +83,7 @@ fn main() {
                     items: vec![MenuItem::action("Quit Eigna Bots", Quit)],
                 }]);
             }
+            cx.bind_keys(chat_selection_key_bindings());
 
             #[cfg(debug_assertions)]
             let fixture_mode = std::env::var("EIGNA_BOTS_FIXTURE_MODE").as_deref() == Ok("1");
@@ -107,28 +112,50 @@ fn main() {
             #[cfg(not(target_os = "macos"))]
             let window_background = WindowBackgroundAppearance::Opaque;
 
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_background,
-                    focus: !fixture_mode,
-                    show: true,
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Eigna Bots".into()),
-                        appears_transparent: cfg!(target_os = "macos"),
+            let window_handle = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        window_background,
+                        focus: !fixture_mode,
+                        show: true,
+                        titlebar: Some(TitlebarOptions {
+                            title: Some("Eigna Bots".into()),
+                            appears_transparent: cfg!(target_os = "macos"),
+                            ..Default::default()
+                        }),
                         ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                |_window, cx| {
-                    #[cfg(debug_assertions)]
-                    if fixture_mode {
-                        return cx.new(EignaBotsShell::new_acp_fixture);
-                    }
-                    cx.new(EignaBotsShell::new)
-                },
-            )
-            .expect("open Eigna Bots GPUI window");
+                    },
+                    |_window, cx| {
+                        #[cfg(debug_assertions)]
+                        if fixture_mode {
+                            return cx.new(EignaBotsShell::new_acp_fixture);
+                        }
+                        cx.new(EignaBotsShell::new)
+                    },
+                )
+                .expect("open Eigna Bots GPUI window");
+
+            // Fallback app-level handlers ensure Ctrl+A / Cmd+A / Ctrl+C / Cmd+C / Escape
+            // still work even when no element in the window currently holds focus.
+            let wh_select = window_handle;
+            cx.on_action(move |_: &SelectAllConversation, cx: &mut App| {
+                let _ = wh_select.update(cx, |shell, window, cx| {
+                    shell.handle_select_all_conversation(window, cx);
+                });
+            });
+            let wh_copy = window_handle;
+            cx.on_action(move |_: &CopyConversationSelection, cx: &mut App| {
+                let _ = wh_copy.update(cx, |shell, _window, cx| {
+                    shell.handle_copy_conversation_selection(cx);
+                });
+            });
+            let wh_clear = window_handle;
+            cx.on_action(move |_: &ClearConversationSelection, cx: &mut App| {
+                let _ = wh_clear.update(cx, |shell, _window, cx| {
+                    shell.handle_clear_conversation_selection(cx);
+                });
+            });
             if !fixture_mode {
                 cx.activate(true);
             }

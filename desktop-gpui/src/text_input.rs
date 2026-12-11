@@ -1,4 +1,4 @@
-use crate::clipboard_media::{read_clipboard_image_bytes, ClipboardImagePayload};
+use crate::clipboard_media::{read_clipboard_asset, ClipboardAssetPayload, ClipboardImagePayload};
 use crate::theme::{EignaBotsTheme, ThemeMode};
 use gpui::{
     div, fill, point, prelude::*, px, relative, rgba, size, App, AvailableSpace, Bounds,
@@ -15,6 +15,7 @@ pub enum TextInputEvent {
     Changed(String),
     Submit(String),
     ImagePasted(ClipboardImagePayload),
+    FilesPasted(Vec<std::path::PathBuf>),
     HistoryUp,
     HistoryDown,
     Blur,
@@ -911,8 +912,15 @@ impl TextInput {
                 cx.stop_propagation();
                 let clip = cx.read_from_clipboard();
                 if self.accepts_image_paste {
-                    if let Some(payload) = read_clipboard_image_bytes(clip.as_ref()) {
-                        cx.emit(TextInputEvent::ImagePasted(payload));
+                    if let Some(asset) = read_clipboard_asset(clip.as_ref()) {
+                        match asset {
+                            ClipboardAssetPayload::Image(payload) => {
+                                cx.emit(TextInputEvent::ImagePasted(payload));
+                            }
+                            ClipboardAssetPayload::Files(paths) => {
+                                cx.emit(TextInputEvent::FilesPasted(paths));
+                            }
+                        }
                         cx.notify();
                         return;
                     }

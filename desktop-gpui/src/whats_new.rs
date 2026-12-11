@@ -7,7 +7,7 @@
 use crate::theme::{
     WHATS_NEW_V0_16_0_HERO_PATH, WHATS_NEW_V0_17_0_HERO_PATH, WHATS_NEW_V0_18_0_HERO_PATH,
     WHATS_NEW_V0_19_0_HERO_PATH, WHATS_NEW_V0_20_0_HERO_PATH, WHATS_NEW_V0_21_0_HERO_PATH,
-    WHATS_NEW_V0_22_0_HERO_PATH,
+    WHATS_NEW_V0_22_0_HERO_PATH, WHATS_NEW_V0_23_0_HERO_PATH,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +51,29 @@ pub struct ReleaseChangelogEntry {
     pub title: &'static str,
     pub bullets: &'static [&'static str],
 }
+
+const V0_23_0_HIGHLIGHTS: &[FeatureHighlight] = &[
+    FeatureHighlight {
+        icon_path: "icons/image.svg",
+        title: "Rich Clipboard Asset Paste with Inline Previews",
+        detail: "Paste images, videos, audio clips, and documents straight from the clipboard on macOS, Windows, Linux, iOS, and Android with crisp inline thumbnails, play/audio badges, file sizes, and 1-click removal.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/paperclip.svg",
+        title: "Copy Media & Files Straight from Chat",
+        detail: "Copy attached images and generated media right back to your OS clipboard with one click so assets move seamlessly between Eigna Bots and your other apps.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/message-square.svg",
+        title: "Full Conversation Selection & Sanitized Copy",
+        detail: "Select and copy across every message, code block, and table with Cmd/Ctrl+A and Cmd/Ctrl+C on Desktop or 1-tap Copy conversation on iOS and Android.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/bot.svg",
+        title: "Instant Create-Bot-From-Model Switching",
+        detail: "Creating a new Bot from Models now switches the active thread, chat header, composer, and Devices panel atomically to your new Bot.",
+    },
+];
 
 const V0_22_0_HIGHLIGHTS: &[FeatureHighlight] = &[
     FeatureHighlight {
@@ -210,6 +233,15 @@ const V0_16_0_HIGHLIGHTS: &[FeatureHighlight] = &[
 
 pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
     FeatureSpotlight {
+        version: "0.23.0",
+        eyebrow: "v0.23.0 · What's new",
+        headline: "Rich Clipboard Asset Paste & Full Conversation Selection",
+        summary: "Copy and paste images, videos, audio, and documents from the clipboard on any device with crisp inline previews, copy assets straight out of chat, and enjoy reliable full-thread selection and instant Bot creation switching.",
+        hero_asset_path: WHATS_NEW_V0_23_0_HERO_PATH,
+        primary_cta_label: "Got it",
+        highlights: V0_23_0_HIGHLIGHTS,
+    },
+    FeatureSpotlight {
         version: "0.22.0",
         eyebrow: "v0.22.0 · What's new",
         headline: "Mobile Tailscale Computer Bridge, Unified Bots & NCM Badges",
@@ -275,6 +307,38 @@ pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
 ];
 
 pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
+    ReleaseChangelogEntry {
+        version: "0.23.0",
+        date: "2026-12-11",
+        kind: ReleaseKind::Feature,
+        title: "Rich Clipboard Asset Copy & Paste with Inline Previews + Create-Bot Thread Fix",
+        bullets: &[
+            "Extended Cmd+V / Ctrl+V across macOS, Windows, and Linux to paste images, videos, audio clips, and documents (raw bitmaps, Finder/Explorer/Linux file copies, and file:// URI lists) with crisp inline composer preview cards showing thumbnails, play/audio/document badges, file sizes, and individual remove controls.",
+            "Added 1-click Copy buttons on attached images and generated media cards in chat to place files directly back onto the OS clipboard, plus lockstep Paste from Clipboard support with inline previews on iOS SwiftUI and Android Jetpack Compose.",
+            "Fixed a thread desync bug when creating a Bot from the Models screen so the chat header, empty thread, composer placeholder, and right Devices panel all switch atomically to the new Bot and stay pinned across background Bot sync.",
+        ],
+    },
+    ReleaseChangelogEntry {
+        version: "0.22.2",
+        date: "2026-12-11",
+        kind: ReleaseKind::Fix,
+        title: "Conversation Text Selection, Universal Ctrl+A / Cmd+A Select-All & Mobile Parity",
+        bullets: &[
+            "Registered global Ctrl+A and Ctrl+C keybindings on macOS, Linux, and Windows (plus Cmd+A and Cmd+C on macOS) so selecting and copying the entire active conversation works reliably without hijacking text input editing.",
+            "Sanitized selected and full-conversation clipboard copies to strip internal thinking traces and Sub-Bot spawn directives, highlighted Markdown tables during selection, and cleared selection cleanly on Escape or clicking outside.",
+            "Enabled native text selection across all conversation messages on iOS (.textSelection(.enabled)) and Android (SelectionContainer) alongside a 1-tap Copy conversation menu action.",
+        ],
+    },
+    ReleaseChangelogEntry {
+        version: "0.22.1",
+        date: "2026-12-11",
+        kind: ReleaseKind::Fix,
+        title: "Base Model Family Logos on Every Model Card & Settings Tailscale Card Polish",
+        bullets: &[
+            "Added brand-family base model logo pills on every model card across Desktop GPUI, iOS SwiftUI, and Android Jetpack Compose (Qwen, Gemma, TimesFM, DeepSeek, Kimi, Ergo, GLM, Muse, Mistral, NVIDIA, Microsoft).",
+            "Prevented text and button overflow inside the Connect Mobile (Tailscale) card in Desktop Settings.",
+        ],
+    },
     ReleaseChangelogEntry {
         version: "0.22.0",
         date: "2026-12-11",
@@ -615,31 +679,41 @@ mod tests {
             true
         ));
         assert!(active_spotlight_for("0.20.1").is_none());
-        assert_eq!(RELEASE_CHANGELOG[0].version, "0.22.0");
+        assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.23.0");
+        assert_eq!(RELEASE_CHANGELOG[0].version, "0.23.0");
         assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[1].version, "0.21.2");
+        assert_eq!(RELEASE_CHANGELOG[1].version, "0.22.2");
         assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[2].version, "0.21.1");
+        assert_eq!(RELEASE_CHANGELOG[2].version, "0.22.1");
         assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[3].version, "0.21.0");
+        assert_eq!(RELEASE_CHANGELOG[3].version, "0.22.0");
         assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[4].version, "0.20.1");
+        assert_eq!(RELEASE_CHANGELOG[4].version, "0.21.2");
         assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[5].version, "0.20.0");
-        assert_eq!(RELEASE_CHANGELOG[5].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[6].version, "0.19.0");
+        assert_eq!(RELEASE_CHANGELOG[5].version, "0.21.1");
+        assert_eq!(RELEASE_CHANGELOG[5].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[6].version, "0.21.0");
         assert_eq!(RELEASE_CHANGELOG[6].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[7].version, "0.18.1");
+        assert_eq!(RELEASE_CHANGELOG[7].version, "0.20.1");
         assert_eq!(RELEASE_CHANGELOG[7].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[8].version, "0.18.0");
+        assert_eq!(RELEASE_CHANGELOG[8].version, "0.20.0");
         assert_eq!(RELEASE_CHANGELOG[8].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[9].version, "0.17.1");
-        assert_eq!(RELEASE_CHANGELOG[9].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[10].version, "0.17.0");
-        assert_eq!(RELEASE_CHANGELOG[10].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[11].version, "0.16.1");
-        assert_eq!(RELEASE_CHANGELOG[11].kind, ReleaseKind::Fix);
-        assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.22.0");
+        assert_eq!(RELEASE_CHANGELOG[9].version, "0.19.0");
+        assert_eq!(RELEASE_CHANGELOG[9].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[10].version, "0.18.1");
+        assert_eq!(RELEASE_CHANGELOG[10].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[11].version, "0.18.0");
+        assert_eq!(RELEASE_CHANGELOG[11].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[12].version, "0.17.1");
+        assert_eq!(RELEASE_CHANGELOG[12].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[13].version, "0.17.0");
+        assert_eq!(RELEASE_CHANGELOG[13].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[14].version, "0.16.1");
+        assert_eq!(RELEASE_CHANGELOG[14].kind, ReleaseKind::Fix);
+        assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.23.0");
+        assert!(active_spotlight_for("0.23.0").is_some());
+        assert!(active_spotlight_for("0.22.2").is_none());
+        assert!(active_spotlight_for("0.22.1").is_none());
         assert!(active_spotlight_for("0.22.0").is_some());
         assert!(active_spotlight_for("0.21.2").is_none());
         assert!(active_spotlight_for("0.21.1").is_none());

@@ -747,6 +747,20 @@ pub struct AttachedFileMeta {
     pub is_video: bool,
 }
 
+/// Rich inline attachment staged in the composer (image, video, audio, or document).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedComposerAttachment {
+    pub id: String,
+    pub filename: String,
+    pub snippet: String,
+    pub path: Option<String>,
+    pub asset_kind: crate::clipboard_media::ClipboardAssetKind,
+    pub byte_len: u64,
+    pub duration_label: Option<String>,
+    pub route: AttachmentRoute,
+    pub reference_image_b64: Option<String>,
+}
+
 pub struct AppState {
     pub user_name: String,
     pub company: String,
@@ -767,6 +781,7 @@ pub struct AppState {
     pub copied_message_seq: u64,
     pub attached_file: Option<(String, String)>, // (filename, content snippet)
     pub attached_file_meta: Option<AttachedFileMeta>,
+    pub staged_attachments: Vec<StagedComposerAttachment>,
     pub ref_image_path: Option<std::path::PathBuf>,
     pub ref_image_name: Option<String>,
     pub ref_image_b64: Option<String>,
@@ -1132,6 +1147,7 @@ impl AppState {
             copied_message_seq: 0,
             attached_file: None,
             attached_file_meta: None,
+            staged_attachments: Vec::new(),
             ref_image_path: None,
             ref_image_name: None,
             ref_image_b64: None,
@@ -2149,11 +2165,26 @@ impl AppState {
 
     /// Creates a brand-new conversation for `coworker_id`, selects it, and returns its id.
     pub fn create_conversation(&mut self, coworker_id: &str, title: Option<String>) -> String {
-        let mut num = self.conversations.len() + 1;
-        let mut id = format!("conv-{num}");
+        let slug: String = coworker_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(24)
+            .collect();
+        let prefix = if slug.is_empty() {
+            "conv".to_string()
+        } else {
+            format!("conv-{slug}")
+        };
+        let mut num = self
+            .conversations
+            .iter()
+            .filter(|c| c.coworker_id == coworker_id)
+            .count()
+            + 1;
+        let mut id = format!("{prefix}-{num}");
         while self.conversations.iter().any(|c| c.id == id) {
             num += 1;
-            id = format!("conv-{num}");
+            id = format!("{prefix}-{num}");
         }
         let summary = ConversationSummary {
             id: id.clone(),
@@ -2181,6 +2212,49 @@ impl AppState {
         let caps = self.active_capabilities_for_conversation(&id);
         self.sync_composer_for_capabilities(&caps);
         id
+    }
+
+    /// Guarantees `selected_coworker_id` and `selected_conversation_id` stay atomically aligned
+    /// (for non-group chats) so the chat header, thread messages, composer placeholder, and right
+    /// Devices panel never desync after Bot creation or background `bots_sync` reconciliation.
+    pub fn ensure_active_conversation_matches_coworker(&mut self) {
+        if !self
+            .coworkers
+            .iter()
+            .any(|c| c.id == self.selected_coworker_id)
+        {
+            self.selected_coworker_id = ORCHESTRATOR_BOT_ID.to_string();
+        }
+        if let Some(ref active_gid) = self.active_group_id {
+            if !self.groups.iter().any(|g| &g.id == active_gid) {
+                self.active_group_id = None;
+            }
+        }
+        if self.active_group_id.is_some() {
+            return;
+        }
+        let active_matches = self.conversations.iter().any(|c| {
+            c.id == self.selected_conversation_id
+                && c.group_id.is_none()
+                && c.coworker_id == self.selected_coworker_id
+        });
+        if !active_matches {
+            let target_bot = self.selected_coworker_id.clone();
+            if let Some(existing) = self
+                .conversations
+                .iter()
+                .find(|c| c.coworker_id == target_bot && c.group_id.is_none())
+                .map(|c| c.id.clone())
+            {
+                self.selected_conversation_id = existing;
+            } else {
+                let fresh = self.create_conversation(&target_bot, None);
+                self.selected_conversation_id = fresh;
+            }
+        }
+        if let Some(cw) = self.coworker_by_id(&self.selected_coworker_id) {
+            self.computer.active_coworker = cw.name.clone();
+        }
     }
 
     pub fn mark_conversation_unread(&mut self, conv_id: &str) {
@@ -2681,9 +2755,61 @@ impl AppState {
     pub fn clear_attachment(&mut self) {
         self.attached_file = None;
         self.attached_file_meta = None;
+        self.staged_attachments.clear();
         self.ref_image_path = None;
         self.ref_image_name = None;
         self.ref_image_b64 = None;
+    }
+
+    /// Removes a single staged attachment chip by `id` and syncs legacy single-attachment fields.
+    pub fn remove_staged_attachment(&mut self, id: &str) {
+        self.staged_attachments.retain(|a| a.id != id);
+        if self.staged_attachments.is_empty() {
+            self.clear_attachment();
+            return;
+        }
+        // Sync primary image preview & legacy attached_file from remaining staged attachments.
+        if let Some(img) = self
+            .staged_attachments
+            .iter()
+            .rev()
+            .find(|a| a.asset_kind == crate::clipboard_media::ClipboardAssetKind::Image)
+        {
+            self.ref_image_path = img.path.as_deref().map(std::path::PathBuf::from);
+            self.ref_image_name = Some(img.filename.clone());
+            self.ref_image_b64 = img.reference_image_b64.clone();
+        } else {
+            self.ref_image_path = None;
+            self.ref_image_name = None;
+            self.ref_image_b64 = None;
+        }
+        if let Some(last) = self.staged_attachments.last() {
+            self.attached_file = Some((last.filename.clone(), last.snippet.clone()));
+            self.attached_file_meta = Some(AttachedFileMeta {
+                path: last.path.clone(),
+                route: last.route,
+                reference_image_b64: last.reference_image_b64.clone(),
+                is_image: last.asset_kind == crate::clipboard_media::ClipboardAssetKind::Image,
+                is_video: last.asset_kind == crate::clipboard_media::ClipboardAssetKind::Video,
+            });
+        }
+    }
+
+    fn push_staged_attachment(&mut self, item: StagedComposerAttachment) {
+        if let Some(ref path) = item.path {
+            if let Some(existing) = self
+                .staged_attachments
+                .iter_mut()
+                .find(|a| a.path.as_deref() == Some(path.as_str()))
+            {
+                *existing = item;
+                return;
+            }
+        }
+        if self.staged_attachments.len() >= 8 {
+            self.staged_attachments.remove(0);
+        }
+        self.staged_attachments.push(item);
     }
 
     /// Stages a message reply quote in the composer (transient, cleared on send/Esc/switch).
@@ -2698,7 +2824,8 @@ impl AppState {
 
     /// Returns true when any file or clipboard/reference image is staged in the composer.
     pub fn has_composer_attachment(&self) -> bool {
-        self.attached_file.is_some()
+        !self.staged_attachments.is_empty()
+            || self.attached_file.is_some()
             || self.ref_image_path.is_some()
             || self.ref_image_b64.is_some()
     }
@@ -2713,16 +2840,28 @@ impl AppState {
         caps: &ModelCapabilities,
     ) {
         let path_str = prepared.path.to_string_lossy().to_string();
+        let next_idx = self.staged_attachments.len() + 1;
         self.ref_image_path = Some(prepared.path);
         self.ref_image_name = Some(prepared.filename.clone());
         self.ref_image_b64 = Some(prepared.reference_image_b64.clone());
-        self.attached_file = Some((prepared.filename, prepared.snippet));
+        self.attached_file = Some((prepared.filename.clone(), prepared.snippet.clone()));
         self.attached_file_meta = Some(AttachedFileMeta {
-            path: Some(path_str),
+            path: Some(path_str.clone()),
             route: AttachmentRoute::Direct,
-            reference_image_b64: Some(prepared.reference_image_b64),
+            reference_image_b64: Some(prepared.reference_image_b64.clone()),
             is_image: true,
             is_video: false,
+        });
+        self.push_staged_attachment(StagedComposerAttachment {
+            id: format!("att-img-{next_idx}-{}", prepared.byte_len),
+            filename: prepared.filename,
+            snippet: prepared.snippet,
+            path: Some(path_str),
+            asset_kind: crate::clipboard_media::ClipboardAssetKind::Image,
+            byte_len: prepared.byte_len as u64,
+            duration_label: None,
+            route: AttachmentRoute::Direct,
+            reference_image_b64: Some(prepared.reference_image_b64),
         });
         if caps.accepts_images() {
             self.composer_notice = None;
@@ -2814,25 +2953,39 @@ impl AppState {
     ) -> Result<AttachmentRoute, String> {
         match caps.validate_attachment(&name) {
             Ok(route) => {
+                let asset_kind = crate::clipboard_media::classify_clipboard_asset_extension(&name);
                 let is_img = is_image_attachment(&name);
                 let is_vid = is_video_attachment(&name);
                 let ref_b64 = if is_img { reference_image_b64 } else { None };
+                let byte_len = path
+                    .as_deref()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .map(|m| m.len())
+                    .unwrap_or_else(|| snippet.len() as u64);
                 if is_img {
                     self.ref_image_path = path.as_deref().map(std::path::PathBuf::from);
                     self.ref_image_name = Some(name.clone());
                     self.ref_image_b64 = ref_b64.clone();
-                } else {
-                    self.ref_image_path = None;
-                    self.ref_image_name = None;
-                    self.ref_image_b64 = None;
                 }
-                self.attached_file = Some((name, snippet));
+                self.attached_file = Some((name.clone(), snippet.clone()));
                 self.attached_file_meta = Some(AttachedFileMeta {
-                    path,
+                    path: path.clone(),
                     route,
-                    reference_image_b64: ref_b64,
+                    reference_image_b64: ref_b64.clone(),
                     is_image: is_img,
                     is_video: is_vid,
+                });
+                let next_idx = self.staged_attachments.len() + 1;
+                self.push_staged_attachment(StagedComposerAttachment {
+                    id: format!("att-{next_idx}-{byte_len}"),
+                    filename: name,
+                    snippet,
+                    path,
+                    asset_kind,
+                    byte_len,
+                    duration_label: None,
+                    route,
+                    reference_image_b64: ref_b64,
                 });
                 self.composer_notice = None;
                 Ok(route)

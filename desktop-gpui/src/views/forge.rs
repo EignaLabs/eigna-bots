@@ -750,7 +750,9 @@ pub fn forge_coworker_with_binding(
 
     let mut num = state.coworkers.len() + 1;
     let mut new_id = format!("cw-forged-{num}");
-    while state.coworkers.iter().any(|c| c.id == new_id) {
+    while state.coworkers.iter().any(|c| c.id == new_id)
+        || state.deleted_bot_ids.iter().any(|id| id == &new_id)
+    {
         num += 1;
         new_id = format!("cw-forged-{num}");
     }
@@ -2666,12 +2668,12 @@ pub fn render_forge(
 
                                             this.state.status_banner =
                                                 Some(format!("Created {}.", created.name));
-                                            this.trigger_push_bots_sync(cx);
                                             this.start_new_conversation(
                                                 Some(created.id),
                                                 window,
                                                 cx,
                                             );
+                                            this.trigger_push_bots_sync(cx);
                                         }))
                                         .child("Create Bot"),
                                 ),
@@ -2908,5 +2910,77 @@ mod tests {
         }
         assert_eq!(back_path, vec![9, 7, 5, 3, 1, 0, 0, 0]);
         assert_eq!(idx, 0);
+    }
+
+    #[test]
+    fn create_bot_from_model_and_bots_sync_keeps_active_thread_and_coworker_in_sync() {
+        let mut state = AppState::bootstrap();
+        // Simulate a previously deleted forged bot ID that would have collided with cw-forged-N.
+        let next_num = state.coworkers.len() + 1;
+        state.deleted_bot_ids.push(format!("cw-forged-{next_num}"));
+
+        // Snapshot remote state before the new Bot is created (simulating an in-flight pull / 409 merge).
+        let remote_before = crate::bot_sync::BotSyncSnapshot::from_state(&state);
+
+        let test_model = build_queued_specialist_model_item(
+            "finance",
+            "Finance Specialist",
+            Some("eigna"),
+            "ready",
+        );
+        let model_id = test_model.id.clone();
+        state.models.push(test_model);
+        let (suggested_name, suggested_role) = state
+            .open_forge_for_model(&model_id)
+            .expect("open_forge_for_model returns prefill");
+
+        let created = forge_coworker_with_binding(&mut state, &suggested_name, &suggested_role, "");
+        assert_ne!(
+            created.id,
+            format!("cw-forged-{next_num}"),
+            "forged bot must skip tombstoned deleted_bot_ids"
+        );
+
+        let conv_id = state.create_conversation(&created.id, None);
+        assert_eq!(state.selected_coworker_id, created.id);
+        assert_eq!(state.selected_conversation_id, conv_id);
+        assert_eq!(state.computer.active_coworker, created.name);
+        assert!(state
+            .composer_placeholder_for_conversation(&conv_id)
+            .contains(&created.name));
+
+        // Even after merging an older remote snapshot that only knows about Orchestrator Bot,
+        // active selection must stay pinned to the newly created Bot and its empty thread.
+        let _ = crate::bot_sync::merge_synced_bots_snapshot(&mut state, &remote_before);
+        assert_eq!(state.selected_coworker_id, created.id);
+        assert_eq!(state.selected_conversation_id, conv_id);
+        let active_conv = state
+            .conversations
+            .iter()
+            .find(|c| c.id == state.selected_conversation_id)
+            .expect("active conversation exists");
+        assert_eq!(active_conv.coworker_id, created.id);
+        assert_eq!(state.computer.active_coworker, created.name);
+        assert!(state
+            .messages_by_conversation
+            .get(&conv_id)
+            .is_some_and(Vec::is_empty));
+
+        // Also verify ensure_active_conversation_matches_coworker repairs an intentional desync.
+        state.selected_conversation_id = state
+            .conversations
+            .iter()
+            .find(|c| c.coworker_id == crate::state::ORCHESTRATOR_BOT_ID)
+            .expect("orchestrator conv")
+            .id
+            .clone();
+        state.ensure_active_conversation_matches_coworker();
+        assert_eq!(state.selected_coworker_id, created.id);
+        let repaired = state
+            .conversations
+            .iter()
+            .find(|c| c.id == state.selected_conversation_id)
+            .expect("repaired conv");
+        assert_eq!(repaired.coworker_id, created.id);
     }
 }

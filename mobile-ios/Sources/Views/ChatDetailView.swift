@@ -1,6 +1,65 @@
 import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
+
+public enum ClipboardAssetKind: String, Equatable, Sendable {
+    case image
+    case video
+    case audio
+    case document
+}
+
+public struct PendingClipboardFile: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let filename: String
+    public let kind: ClipboardAssetKind
+    public let byteCount: Int
+    public let badge: String
+
+    public init(id: String = UUID().uuidString, filename: String, kind: ClipboardAssetKind, byteCount: Int, badge: String) {
+        self.id = id
+        self.filename = filename
+        self.kind = kind
+        self.byteCount = byteCount
+        self.badge = badge
+    }
+}
+
+public enum ClipboardAssetClassifier {
+    public static func classify(filename: String, mimeType: String? = nil) -> ClipboardAssetKind {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        let mime = (mimeType ?? "").lowercased()
+        if ["png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif", "tif", "tiff"].contains(ext) || mime.hasPrefix("image/") {
+            return .image
+        }
+        if ["mp4", "mov", "m4v", "webm", "mkv", "avi"].contains(ext) || mime.hasPrefix("video/") {
+            return .video
+        }
+        if ["mp3", "wav", "m4a", "ogg", "flac", "aac", "opus", "aiff"].contains(ext) || mime.hasPrefix("audio/") {
+            return .audio
+        }
+        return .document
+    }
+
+    public static func badgeLabel(filename: String, fallback: String = "FILE") -> String {
+        let ext = (filename as NSString).pathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ext.isEmpty else { return fallback }
+        return String(ext.uppercased().prefix(6))
+    }
+
+    public static func formatByteSize(_ bytes: Int) -> String {
+        if bytes < 1024 {
+            return "\(max(0, bytes)) B"
+        }
+        let kb = Double(bytes) / 1024.0
+        if kb < 1024.0 {
+            return kb >= 100.0 ? String(format: "%.0f KB", kb) : String(format: "%.1f KB", kb)
+        }
+        let mb = kb / 1024.0
+        return String(format: "%.1f MB", mb)
+    }
+}
 
 public struct ChatDetailView: View {
     @Bindable var store: AppStore
@@ -10,9 +69,11 @@ public struct ChatDetailView: View {
     @State private var draftText = ""
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var pendingAttachments: [ChatImageAttachment] = []
+    @State private var pendingClipboardFiles: [PendingClipboardFile] = []
     @State private var showInspectorSheet = false
     @State private var activeCanvasArtifact: CanvasArtifact? = nil
     @State private var canvasRevision: Int = 1
+    @State private var copiedConversation = false
 
     public init(store: AppStore, botId: String) {
         self.store = store
@@ -25,6 +86,30 @@ public struct ChatDetailView: View {
 
     private var messages: [ChatMessage] {
         store.messagesByBot[botId] ?? []
+    }
+
+    private func copyFullConversation() {
+        let sections: [String] = messages.compactMap { msg in
+            let isUser = msg.role == "user"
+            let cleaned = isUser
+                ? msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                : CanvasArtifactParser.extract(
+                    from: AssistantTurnSanitizer.sanitize(
+                        rawContent: msg.content,
+                        existingReasoning: msg.reasoningContent
+                    ).content
+                ).displayText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { return nil }
+            let speaker = isUser ? "You" : (msg.senderBotName ?? bot.name)
+            return "\(speaker):\n\(cleaned)"
+        }
+        guard !sections.isEmpty else { return }
+        UIPasteboard.general.string = sections.joined(separator: "\n\n")
+        copiedConversation = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            copiedConversation = false
+        }
     }
 
     public var body: some View {
@@ -111,28 +196,89 @@ public struct ChatDetailView: View {
                     }
                 }
 
-                // Pending image attachments strip
-                if !pendingAttachments.isEmpty {
+                // Pending attachments strip (images + pasted videos, audio, and documents)
+                if !pendingAttachments.isEmpty || !pendingClipboardFiles.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
                             ForEach(pendingAttachments) { att in
                                 ZStack(alignment: .topTrailing) {
-                                    RoundedRectangle(cornerRadius: 10)
-                                        .fill(palette.elevated.swiftUIColor)
-                                        .frame(width: 58, height: 58)
-                                        .overlay(
-                                            Image(systemName: "photo.fill")
-                                                .foregroundStyle(palette.muted.swiftUIColor)
-                                        )
+                                    if let uiImage = decodeAttachmentImage(att.dataUri) {
+                                        Image(uiImage: uiImage)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 58, height: 58)
+                                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 10)
+                                                    .stroke(palette.border.swiftUIColor, lineWidth: 1)
+                                            )
+                                    } else {
+                                        RoundedRectangle(cornerRadius: 10)
+                                            .fill(palette.elevated.swiftUIColor)
+                                            .frame(width: 58, height: 58)
+                                            .overlay(
+                                                Image(systemName: "photo.fill")
+                                                    .foregroundStyle(palette.muted.swiftUIColor)
+                                            )
+                                    }
                                     Button {
                                         pendingAttachments.removeAll { $0.id == att.id }
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
                                             .font(.caption)
                                             .foregroundStyle(palette.ink.swiftUIColor)
+                                            .background(Circle().fill(palette.surface.swiftUIColor))
                                     }
                                     .offset(x: 4, y: -4)
                                 }
+                            }
+
+                            ForEach(pendingClipboardFiles) { file in
+                                HStack(spacing: 8) {
+                                    ZStack {
+                                        RoundedRectangle(cornerRadius: 8)
+                                            .fill(file.kind == .video ? Color.black.opacity(0.85) : palette.elevated.swiftUIColor)
+                                            .frame(width: 40, height: 40)
+                                        switch file.kind {
+                                        case .video:
+                                            Image(systemName: "play.fill")
+                                                .font(.caption.weight(.bold))
+                                                .foregroundStyle(.white)
+                                        case .audio:
+                                            Image(systemName: "waveform")
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(palette.accent.swiftUIColor)
+                                        case .document, .image:
+                                            Text(file.badge)
+                                                .font(.system(size: 9, weight: .bold))
+                                                .foregroundStyle(palette.accent.swiftUIColor)
+                                        }
+                                    }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(file.filename)
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(palette.ink.swiftUIColor)
+                                            .lineLimit(1)
+                                        Text("\(file.badge) · \(ClipboardAssetClassifier.formatByteSize(file.byteCount))")
+                                            .font(.caption2)
+                                            .foregroundStyle(palette.muted.swiftUIColor)
+                                    }
+                                    .frame(maxWidth: 130, alignment: .leading)
+                                    Button {
+                                        pendingClipboardFiles.removeAll { $0.id == file.id }
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(palette.muted.swiftUIColor)
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .background(palette.bg.swiftUIColor, in: RoundedRectangle(cornerRadius: 12))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12)
+                                        .stroke(palette.border.swiftUIColor, lineWidth: 1)
+                                )
                             }
                         }
                         .padding(.horizontal, 14)
@@ -144,7 +290,7 @@ public struct ChatDetailView: View {
                 // Composer bar
                 let pickerFg = palette.muted.swiftUIColor
                 let pickerBg = palette.elevated.swiftUIColor
-                HStack(alignment: .bottom, spacing: 10) {
+                HStack(alignment: .bottom, spacing: 8) {
                     PhotosPicker(
                         selection: $selectedPhotoItems,
                         maxSelectionCount: 4,
@@ -160,6 +306,17 @@ public struct ChatDetailView: View {
                         Task { await loadSelectedPhotos(items) }
                     }
 
+                    Button {
+                        pasteFromClipboard()
+                    } label: {
+                        Image(systemName: "doc.on.clipboard")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(pickerFg)
+                            .frame(width: 36, height: 36)
+                            .background(pickerBg, in: Circle())
+                    }
+                    .accessibilityLabel("Paste from clipboard")
+
                     TextField("Message \(bot.name)...", text: $draftText, axis: .vertical)
                         .lineLimit(1...5)
                         .font(.subheadline)
@@ -170,13 +327,20 @@ public struct ChatDetailView: View {
                         .overlay(RoundedRectangle(cornerRadius: 18).stroke(palette.border.swiftUIColor, lineWidth: 1))
 
                     Button {
-                        let text = draftText
+                        let baseText = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let fileNotes = pendingClipboardFiles.map { file in
+                            "[Attached file: \(file.filename) (\(ClipboardAssetClassifier.formatByteSize(file.byteCount)))]"
+                        }
+                        let combinedText = ([baseText] + fileNotes)
+                            .filter { !$0.isEmpty }
+                            .joined(separator: "\n\n")
                         let attachments = pendingAttachments
                         draftText = ""
                         pendingAttachments = []
+                        pendingClipboardFiles = []
                         selectedPhotoItems = []
                         Task {
-                            await store.sendChatMessage(botId: bot.id, text: text, attachments: attachments)
+                            await store.sendChatMessage(botId: bot.id, text: combinedText, attachments: attachments)
                         }
                     } label: {
                         Image(systemName: "arrow.up")
@@ -185,7 +349,11 @@ public struct ChatDetailView: View {
                             .frame(width: 36, height: 36)
                             .background(palette.accent.swiftUIColor, in: Circle())
                     }
-                    .disabled(draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && pendingAttachments.isEmpty)
+                    .disabled(
+                        draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            && pendingAttachments.isEmpty
+                            && pendingClipboardFiles.isEmpty
+                    )
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
@@ -200,17 +368,36 @@ public struct ChatDetailView: View {
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showInspectorSheet = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(palette.okInk.swiftUIColor)
-                            .frame(width: 7, height: 7)
-                        Text("Inspect")
-                            .font(.caption.weight(.semibold))
+                HStack(spacing: 12) {
+                    if !messages.isEmpty {
+                        Menu {
+                            Button {
+                                copyFullConversation()
+                            } label: {
+                                Label(
+                                    copiedConversation ? "Copied conversation" : "Copy conversation",
+                                    systemImage: copiedConversation ? "checkmark" : "doc.on.doc"
+                                )
+                            }
+                        } label: {
+                            Image(systemName: copiedConversation ? "checkmark.circle.fill" : "ellipsis.circle")
+                                .font(.body)
+                                .foregroundStyle(copiedConversation ? palette.okInk.swiftUIColor : palette.ink.swiftUIColor)
+                        }
+                        .accessibilityLabel("Chat actions")
                     }
-                    .foregroundStyle(palette.ink.swiftUIColor)
+                    Button {
+                        showInspectorSheet = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(palette.okInk.swiftUIColor)
+                                .frame(width: 7, height: 7)
+                            Text("Inspect")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(palette.ink.swiftUIColor)
+                    }
                 }
             }
         }
@@ -300,6 +487,7 @@ public struct ChatDetailView: View {
                             .foregroundStyle(palette.muted.swiftUIColor)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.top, 4)
+                            .textSelection(.enabled)
                     }
                     .font(.caption.weight(.medium))
                     .foregroundStyle(palette.muted.swiftUIColor)
@@ -388,6 +576,73 @@ public struct ChatDetailView: View {
                     .stroke(isUser ? Color.clear : palette.border.swiftUIColor, lineWidth: 1)
             )
             if !isUser { Spacer(minLength: 18) }
+        }
+    }
+
+    private func decodeAttachmentImage(_ dataUri: String) -> UIImage? {
+        guard let comma = dataUri.firstIndex(of: ",") else { return nil }
+        let b64 = String(dataUri[dataUri.index(after: comma)...])
+        guard let data = Data(base64Encoded: b64) else { return nil }
+        return UIImage(data: data)
+    }
+
+    private func pasteFromClipboard() {
+        let pb = UIPasteboard.general
+        if pb.hasImages, let image = pb.image, let jpegData = image.jpegData(compressionQuality: 0.85) {
+            let uri = "data:image/jpeg;base64,\(jpegData.base64EncodedString())"
+            pendingAttachments.append(ChatImageAttachment(dataUri: uri, mimeType: "image/jpeg"))
+            return
+        }
+
+        let utiCandidates: [(String, String, ClipboardAssetKind, String)] = [
+            (UTType.mpeg4Movie.identifier, "clipboard-video.mp4", .video, "MP4"),
+            (UTType.quickTimeMovie.identifier, "clipboard-video.mov", .video, "MOV"),
+            (UTType.movie.identifier, "clipboard-video.mp4", .video, "VIDEO"),
+            (UTType.mp3.identifier, "clipboard-audio.mp3", .audio, "MP3"),
+            (UTType.wav.identifier, "clipboard-audio.wav", .audio, "WAV"),
+            (UTType.audio.identifier, "clipboard-audio.m4a", .audio, "AUDIO"),
+            (UTType.pdf.identifier, "clipboard-document.pdf", .document, "PDF"),
+        ]
+        for (uti, defaultName, kind, badge) in utiCandidates {
+            if let data = pb.data(forPasteboardType: uti), !data.isEmpty {
+                pendingClipboardFiles.append(
+                    PendingClipboardFile(
+                        filename: defaultName,
+                        kind: kind,
+                        byteCount: data.count,
+                        badge: badge
+                    )
+                )
+                return
+            }
+        }
+
+        if let url = pb.url, url.isFileURL {
+            let filename = url.lastPathComponent.isEmpty ? "clipboard-file" : url.lastPathComponent
+            let kind = ClipboardAssetClassifier.classify(filename: filename)
+            let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
+            if kind == .image, let data = try? Data(contentsOf: url), !data.isEmpty {
+                let uri = "data:image/jpeg;base64,\(data.base64EncodedString())"
+                pendingAttachments.append(ChatImageAttachment(dataUri: uri, mimeType: "image/jpeg"))
+            } else {
+                pendingClipboardFiles.append(
+                    PendingClipboardFile(
+                        filename: filename,
+                        kind: kind,
+                        byteCount: size,
+                        badge: ClipboardAssetClassifier.badgeLabel(filename: filename)
+                    )
+                )
+            }
+            return
+        }
+
+        if let text = pb.string?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+            if draftText.isEmpty {
+                draftText = text
+            } else {
+                draftText += "\n" + text
+            }
         }
     }
 

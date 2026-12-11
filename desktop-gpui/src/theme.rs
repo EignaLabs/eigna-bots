@@ -139,8 +139,11 @@ const WHATS_NEW_V0_21_0_HERO_JPG: &[u8] =
 pub const WHATS_NEW_V0_22_0_HERO_PATH: &str = "whats-new/v0220-mobile-bridge-hero.jpg";
 const WHATS_NEW_V0_22_0_HERO_JPG: &[u8] =
     include_bytes!("../assets/whats-new/v0220-mobile-bridge-hero.jpg");
+pub const WHATS_NEW_V0_23_0_HERO_PATH: &str = "whats-new/v0230-clipboard-assets-hero.jpg";
+const WHATS_NEW_V0_23_0_HERO_JPG: &[u8] =
+    include_bytes!("../assets/whats-new/v0230-clipboard-assets-hero.jpg");
 
-pub const EMBEDDED_MEDIA_ASSETS: [(&str, &[u8]); 7] = [
+pub const EMBEDDED_MEDIA_ASSETS: [(&str, &[u8]); 8] = [
     (WHATS_NEW_V0_16_0_HERO_PATH, WHATS_NEW_V0_16_0_HERO_PNG),
     (WHATS_NEW_V0_17_0_HERO_PATH, WHATS_NEW_V0_17_0_HERO_PNG),
     (WHATS_NEW_V0_18_0_HERO_PATH, WHATS_NEW_V0_18_0_HERO_PNG),
@@ -148,6 +151,7 @@ pub const EMBEDDED_MEDIA_ASSETS: [(&str, &[u8]); 7] = [
     (WHATS_NEW_V0_20_0_HERO_PATH, WHATS_NEW_V0_20_0_HERO_PNG),
     (WHATS_NEW_V0_21_0_HERO_PATH, WHATS_NEW_V0_21_0_HERO_JPG),
     (WHATS_NEW_V0_22_0_HERO_PATH, WHATS_NEW_V0_22_0_HERO_JPG),
+    (WHATS_NEW_V0_23_0_HERO_PATH, WHATS_NEW_V0_23_0_HERO_JPG),
 ];
 
 /// Embedded vector SVG icons served to GPUI `svg().path(...)` without filesystem dependencies.

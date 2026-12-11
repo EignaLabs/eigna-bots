@@ -21,6 +21,7 @@ public struct MarkdownMessageView: View {
                         .foregroundStyle(textColor)
                         .font(.subheadline)
                         .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
 
                 case .codeBlock(let language, let code):
                     VStack(alignment: .leading, spacing: 6) {
@@ -80,10 +81,12 @@ public struct MarkdownMessageView: View {
                         }
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                         .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border.swiftUIColor, lineWidth: 1))
+                        .textSelection(.enabled)
                     }
                 }
             }
         }
+        .textSelection(.enabled)
     }
 
     private func inlineMarkdownText(_ raw: String) -> Text {

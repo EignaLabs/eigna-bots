@@ -43,10 +43,39 @@ data class SemverTriple(
 )
 
 object WhatsNewStore {
-    const val CURRENT_APP_VERSION: String = "0.22.0"
+    const val CURRENT_APP_VERSION: String = "0.23.0"
     const val PREF_KEY_LAST_SEEN: String = "last_seen_feature_modal_version"
 
     val FEATURE_SPOTLIGHTS: List<FeatureSpotlight> = listOf(
+        FeatureSpotlight(
+            version = "0.23.0",
+            eyebrow = "v0.23.0 · What's new",
+            headline = "Rich Clipboard Asset Paste & Full Conversation Selection",
+            summary = "Paste images, videos, audio clips, and documents straight from the clipboard with crisp inline previews, select across every message, and copy full conversations in one tap.",
+            primaryCtaLabel = "Got it",
+            highlights = listOf(
+                FeatureHighlight(
+                    id = "clipboard-asset-paste",
+                    title = "Rich Clipboard Asset Paste",
+                    detail = "Tap Paste in the chat composer to attach images, videos, audio clips, PDFs, and documents from the Android clipboard with inline thumbnails, badges, and sizes.",
+                ),
+                FeatureHighlight(
+                    id = "inline-media-previews",
+                    title = "Crisp Inline Composer Previews",
+                    detail = "Inspect image thumbnails, video play badges, audio waveform chips, and document type badges with 1-tap removal before sending.",
+                ),
+                FeatureHighlight(
+                    id = "full-conversation-copy",
+                    title = "Full Conversation Selection & Copy",
+                    detail = "Select text across any message bubble or copy the full sanitized conversation straight from the chat menu.",
+                ),
+                FeatureHighlight(
+                    id = "instant-bot-creation-sync",
+                    title = "Instant Bot Creation Switching",
+                    detail = "New Bots created from Models stay synced and aligned across Desktop, iOS, and Android.",
+                ),
+            ),
+        ),
         FeatureSpotlight(
             version = "0.22.0",
             eyebrow = "v0.22.0 · What's new",
@@ -248,6 +277,34 @@ object WhatsNewStore {
     )
 
     val RELEASE_CHANGELOG: List<ReleaseChangelogEntry> = listOf(
+        ReleaseChangelogEntry(
+            version = "0.23.0",
+            date = "2026-12-11",
+            kind = ReleaseKind.FEATURE,
+            title = "Rich Clipboard Asset Paste with Inline Previews & Create-Bot Thread Sync",
+            bullets = listOf(
+                "Added 1-tap Paste from Clipboard in the Android chat composer reading images, videos, audio clips, PDFs, and content:// URIs from ClipboardManager with crisp inline thumbnails, play/audio/document badges, file sizes, and remove controls.",
+                "Synced with Desktop v0.23.0 cross-OS clipboard copy/paste and atomic Create-Bot-From-Model active thread switching.",
+            ),
+        ),
+        ReleaseChangelogEntry(
+            version = "0.22.2",
+            date = "2026-12-11",
+            kind = ReleaseKind.FIX,
+            title = "Conversation Text Selection & 1-Tap Copy Conversation",
+            bullets = listOf(
+                "Wrapped chat bubbles in SelectionContainer for native text selection alongside a 1-tap Copy conversation menu action.",
+            ),
+        ),
+        ReleaseChangelogEntry(
+            version = "0.22.1",
+            date = "2026-12-11",
+            kind = ReleaseKind.FIX,
+            title = "Base Model Family Logos on Every Model Card",
+            bullets = listOf(
+                "Rendered brand-family base model logo pills on every model card across Desktop, iOS, and Android.",
+            ),
+        ),
         ReleaseChangelogEntry(
             version = "0.22.0",
             date = "2026-12-11",

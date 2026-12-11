@@ -7,13 +7,56 @@
 
 use crate::theme::ui_mono_font_family;
 use gpui::{
-    font as gpui_font, point, px, relative, size, App, AvailableSpace, Bounds, ContentMask,
-    Element, ElementId, Font, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId,
-    Pixels, Point, SharedString, Style, TextAlign, TextRun, Window, WrappedLine,
+    actions, font as gpui_font, point, px, relative, size, App, AvailableSpace, Bounds,
+    ContentMask, Element, ElementId, Font, GlobalElementId, Hsla, InspectorElementId, IntoElement,
+    KeyBinding, LayoutId, Pixels, Point, SharedString, Style, TextAlign, TextRun, Window,
+    WrappedLine,
 };
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
+
+actions!(
+    eigna_chat_selection,
+    [
+        SelectAllConversation,
+        CopyConversationSelection,
+        ClearConversationSelection,
+    ]
+);
+
+/// Pure shortcut specification for conversation selection across macOS, Linux, and Windows.
+///
+/// `ctrl-a` and `ctrl-c` are ALWAYS registered on every OS (including macOS) so `Ctrl+A` /
+/// `Ctrl+C` select and copy the active conversation consistently on macOS, Linux, and Windows,
+/// alongside native `cmd-a` / `cmd-c` on macOS.
+pub fn chat_selection_shortcut_specs_for_os(is_macos: bool) -> Vec<(&'static str, &'static str)> {
+    let mut specs = vec![
+        ("ctrl-a", "SelectAllConversation"),
+        ("ctrl-c", "CopyConversationSelection"),
+        ("escape", "ClearConversationSelection"),
+    ];
+    if is_macos {
+        specs.push(("cmd-a", "SelectAllConversation"));
+        specs.push(("cmd-c", "CopyConversationSelection"));
+    }
+    specs
+}
+
+/// Builds GPUI [`KeyBinding`]s for conversation select-all, copy, and clear.
+pub fn chat_selection_key_bindings() -> Vec<KeyBinding> {
+    let mut bindings = vec![
+        KeyBinding::new("ctrl-a", SelectAllConversation, None),
+        KeyBinding::new("ctrl-c", CopyConversationSelection, None),
+        KeyBinding::new("escape", ClearConversationSelection, None),
+    ];
+    #[cfg(target_os = "macos")]
+    {
+        bindings.push(KeyBinding::new("cmd-a", SelectAllConversation, None));
+        bindings.push(KeyBinding::new("cmd-c", CopyConversationSelection, None));
+    }
+    bindings
+}
 
 /// Inline style classification for parsed chat message runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -504,6 +547,24 @@ pub fn message_display_text(raw: &str, parse_markdown: bool) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// Produces the exact sanitized visible text used both for rendering `SelectableMessageText`
+/// and for copying selected / full-conversation text, stripping internal `<think>` blocks,
+/// `[SPAWN_BOT: ...]` directives, and raw canvas artifact envelopes.
+pub fn sanitize_conversation_message_text(
+    role: &str,
+    raw_content: &str,
+    reasoning_content: Option<String>,
+) -> String {
+    if role == "user" {
+        return crate::turns::sanitize_markdown_links(raw_content);
+    }
+    let (cleaned_body, _) =
+        crate::bot_spawner::sanitize_assistant_turn_output(raw_content, reasoning_content);
+    let safe_text = crate::turns::sanitize_markdown_links(&cleaned_body);
+    let extracted = crate::canvas_artifacts::extract_chat_artifacts(&safe_text);
+    message_display_text(&extracted.display_text, true)
 }
 
 /// Character position inside a conversation's message list.
@@ -1639,5 +1700,87 @@ Confirm margin clearance on `WSI-2041` before sign-out.
         // The real table's separator row was stripped while the fenced code block stayed literal.
         assert!(!flat.contains("| :--- | :--- | :---: | :---: | ---: |"));
         assert!(flat.contains("| stay | literal | text |"));
+    }
+
+    #[test]
+    fn sanitize_conversation_message_text_strips_think_and_spawn_bot_tags_for_clipboard() {
+        let raw_assistant = "<think>Internal chain of thought that must never copy.</think>\n\
+            [SPAWN_BOT: name=\"Researcher\" task=\"Audit logs\"]\n\
+            ### Audit Result\n\
+            All **PQ envelopes** verified cleanly with `eigna://`.";
+        let clean = sanitize_conversation_message_text("assistant", raw_assistant, None);
+        assert!(!clean.contains("<think>"));
+        assert!(!clean.contains("Internal chain of thought"));
+        assert!(!clean.contains("SPAWN_BOT"));
+        assert!(clean.contains("Audit Result"));
+        assert!(clean.contains("All PQ envelopes verified cleanly with eigna://."));
+
+        let messages = vec![
+            (
+                "You".to_string(),
+                sanitize_conversation_message_text("user", "Run the audit", None),
+            ),
+            ("Orchestrator Bot".to_string(), clean),
+        ];
+        let full = format_full_conversation_text(&messages);
+        assert!(full.starts_with("You:\nRun the audit\n\nOrchestrator Bot:\n"));
+        assert!(!full.contains("<think>"));
+        assert!(!full.contains("SPAWN_BOT"));
+    }
+
+    #[test]
+    fn select_all_copy_and_clear_state_transitions() {
+        let messages = vec![
+            ("You".to_string(), "First message".to_string()),
+            ("Orchestrator Bot".to_string(), "Second message".to_string()),
+        ];
+        let mut sel = ChatSelectionState::default();
+        assert!(!sel.has_selection_for("conv-1"));
+
+        // Select-All highlights the entire active conversation.
+        let (start, end) = select_all_conversation_bounds(&messages).expect("bounds");
+        sel.select_range("conv-1", start, end);
+        assert!(sel.has_selection_for("conv-1"));
+        assert_eq!(sel.char_range_for_message("conv-1", 0, 13), Some((0, 13)));
+        assert_eq!(sel.char_range_for_message("conv-1", 1, 14), Some((0, 14)));
+
+        // Copy extracts the full formatted conversation.
+        let copied = extract_selected_conversation_text(&messages, &sel, "conv-1").expect("copied");
+        assert_eq!(
+            copied,
+            "You:\nFirst message\n\nOrchestrator Bot:\nSecond message"
+        );
+
+        // Escape / clicking outside clears the selection cleanly.
+        sel.clear();
+        assert!(!sel.has_selection_for("conv-1"));
+        assert_eq!(sel.char_range_for_message("conv-1", 0, 13), None);
+        assert_eq!(
+            extract_selected_conversation_text(&messages, &sel, "conv-1"),
+            None
+        );
+    }
+
+    #[test]
+    fn chat_selection_key_bindings_register_ctrl_a_and_ctrl_c_on_all_platforms_plus_cmd_on_macos() {
+        let mac_specs = chat_selection_shortcut_specs_for_os(true);
+        assert!(mac_specs.contains(&("ctrl-a", "SelectAllConversation")));
+        assert!(mac_specs.contains(&("cmd-a", "SelectAllConversation")));
+        assert!(mac_specs.contains(&("ctrl-c", "CopyConversationSelection")));
+        assert!(mac_specs.contains(&("cmd-c", "CopyConversationSelection")));
+        assert!(mac_specs.contains(&("escape", "ClearConversationSelection")));
+
+        let non_mac_specs = chat_selection_shortcut_specs_for_os(false);
+        assert!(non_mac_specs.contains(&("ctrl-a", "SelectAllConversation")));
+        assert!(non_mac_specs.contains(&("ctrl-c", "CopyConversationSelection")));
+        assert!(non_mac_specs.contains(&("escape", "ClearConversationSelection")));
+        assert!(!non_mac_specs.iter().any(|(k, _)| k.starts_with("cmd-")));
+
+        // Verify actual GPUI KeyBinding construction succeeds without panicking.
+        let bindings = chat_selection_key_bindings();
+        #[cfg(target_os = "macos")]
+        assert_eq!(bindings.len(), 5);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(bindings.len(), 3);
     }
 }

@@ -1,7 +1,11 @@
 package ai.eigna.bots.ui.screens
 
 import android.Manifest
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -34,24 +38,31 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -95,6 +106,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
@@ -139,6 +151,7 @@ fun ChatDetailScreen(
 
     var composerText by remember { mutableStateOf("") }
     val pendingImages = remember { mutableStateListOf<String>() }
+    val pendingClipboardAssets = remember { mutableStateListOf<PendingClipboardAsset>() }
     var showInspector by remember { mutableStateOf(false) }
     var showFullscreenVm by remember { mutableStateOf(false) }
     var activeCanvasArtifact by remember { mutableStateOf<CanvasArtifact?>(null) }
@@ -225,6 +238,63 @@ fun ChatDetailScreen(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            val clipboard = LocalClipboardManager.current
+            var showChatMenu by remember { mutableStateOf(false) }
+            var copiedConversation by remember { mutableStateOf(false) }
+            if (messages.isNotEmpty()) {
+                Box {
+                    IconButton(onClick = { showChatMenu = true }) {
+                        Icon(
+                            imageVector = if (copiedConversation) Icons.Rounded.Check else Icons.Rounded.MoreVert,
+                            contentDescription = "Chat actions",
+                            tint = if (copiedConversation) colors.okInk else colors.ink,
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = showChatMenu,
+                        onDismissRequest = { showChatMenu = false },
+                        containerColor = colors.surface2,
+                    ) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (copiedConversation) "Copied conversation" else "Copy conversation",
+                                    color = colors.ink,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (copiedConversation) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                    contentDescription = null,
+                                    tint = if (copiedConversation) colors.okInk else colors.ink,
+                                )
+                            },
+                            onClick = {
+                                showChatMenu = false
+                                val sections = messages.mapNotNull { msg ->
+                                    val isUserMsg = msg.role == "user"
+                                    val cleaned = if (isUserMsg) {
+                                        msg.content.trim()
+                                    } else {
+                                        val s = AssistantTurnSanitizer.sanitize(msg.content, msg.reasoningContent)
+                                        CanvasArtifactParser.extract(s.content).displayText.trim()
+                                    }
+                                    if (cleaned.isEmpty()) {
+                                        null
+                                    } else {
+                                        val speaker = if (isUserMsg) "You" else bot.name
+                                        "$speaker:\n$cleaned"
+                                    }
+                                }
+                                if (sections.isNotEmpty()) {
+                                    clipboard.setText(AnnotatedString(sections.joinToString("\n\n")))
+                                    copiedConversation = true
+                                }
+                            },
+                        )
+                    }
+                }
+            }
             IconButton(onClick = { viewModel.toggleBotDuplexVoice(bot.id) }) {
                 Icon(
                     imageVector = Icons.Rounded.GraphicEq,
@@ -264,8 +334,8 @@ fun ChatDetailScreen(
             }
         }
 
-        // Pending image attachments strip
-        if (pendingImages.isNotEmpty()) {
+        // Pending attachments strip (images + pasted videos, audio, and documents)
+        if (pendingImages.isNotEmpty() || pendingClipboardAssets.isNotEmpty()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -273,6 +343,7 @@ fun ChatDetailScreen(
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 pendingImages.forEachIndexed { idx, dataUri ->
                     val bmp = remember(dataUri) { decodeDataUriBitmap(dataUri) }
@@ -307,6 +378,80 @@ fun ChatDetailScreen(
                         }
                     }
                 }
+                pendingClipboardAssets.forEachIndexed { idx, asset ->
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.surface2)
+                            .border(1.dp, colors.hairlineStrong, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(
+                                    if (asset.kind == ClipboardAssetKind.VIDEO) {
+                                        Color(0xFF181A1F)
+                                    } else {
+                                        colors.surface1
+                                    },
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            when (asset.kind) {
+                                ClipboardAssetKind.VIDEO -> Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = "Video",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                ClipboardAssetKind.AUDIO -> Icon(
+                                    imageVector = Icons.Rounded.GraphicEq,
+                                    contentDescription = "Audio",
+                                    tint = colors.accent,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                ClipboardAssetKind.DOCUMENT, ClipboardAssetKind.IMAGE -> Text(
+                                    text = asset.badge,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = colors.accent,
+                                )
+                            }
+                        }
+                        Column(
+                            modifier = Modifier.widthIn(max = 140.dp),
+                        ) {
+                            Text(
+                                text = asset.filename,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.ink,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = "${asset.badge} · ${ClipboardAssetClassifier.formatByteSize(asset.byteCount)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.muted,
+                                maxLines = 1,
+                            )
+                        }
+                        IconButton(
+                            onClick = { pendingClipboardAssets.removeAt(idx) },
+                            modifier = Modifier.size(22.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Remove attachment",
+                                tint = colors.muted,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -319,7 +464,7 @@ fun ChatDetailScreen(
                 .navigationBarsPadding()
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             IconButton(
                 onClick = {
@@ -331,6 +476,47 @@ fun ChatDetailScreen(
                 Icon(
                     imageVector = Icons.Rounded.AddPhotoAlternate,
                     contentDescription = "Attach image",
+                    tint = colors.soft,
+                )
+            }
+            IconButton(
+                onClick = {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    val clip = cm?.primaryClip
+                    if (clip != null && clip.itemCount > 0) {
+                        val item = clip.getItemAt(0)
+                        val uri = item.uri
+                        if (uri != null) {
+                            val mime = context.contentResolver.getType(uri)
+                            val (name, size) = queryClipboardUriMeta(context, uri)
+                            val kind = ClipboardAssetClassifier.classify(name, mime)
+                            if (kind == ClipboardAssetKind.IMAGE) {
+                                scope.launch {
+                                    val dataUri = viewModel.encodeImageUriToDataUri(context, uri)
+                                    if (dataUri != null && pendingImages.size < 4) {
+                                        pendingImages += dataUri
+                                    }
+                                }
+                            } else if (pendingClipboardAssets.size < 6) {
+                                pendingClipboardAssets += PendingClipboardAsset(
+                                    filename = name,
+                                    kind = kind,
+                                    byteCount = size,
+                                    badge = ClipboardAssetClassifier.badgeLabel(name),
+                                )
+                            }
+                        } else {
+                            val pasted = item.coerceToText(context)?.toString()?.trim().orEmpty()
+                            if (pasted.isNotEmpty()) {
+                                composerText = if (composerText.isEmpty()) pasted else "$composerText\n$pasted"
+                            }
+                        }
+                    }
+                },
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.ContentPaste,
+                    contentDescription = "Paste from clipboard",
                     tint = colors.soft,
                 )
             }
@@ -357,12 +543,19 @@ fun ChatDetailScreen(
             )
             IconButton(
                 onClick = {
-                    val text = composerText
+                    val baseText = composerText.trim()
+                    val fileNotes = pendingClipboardAssets.map { asset ->
+                        "[Attached file: ${asset.filename} (${ClipboardAssetClassifier.formatByteSize(asset.byteCount)})]"
+                    }
+                    val combinedText = (listOf(baseText) + fileNotes)
+                        .filter { it.isNotEmpty() }
+                        .joinToString("\n\n")
                     val imgs = pendingImages.toList()
-                    if (text.isNotBlank() || imgs.isNotEmpty()) {
+                    if (combinedText.isNotBlank() || imgs.isNotEmpty()) {
                         composerText = ""
                         pendingImages.clear()
-                        viewModel.sendMessage(bot.id, text, imgs)
+                        pendingClipboardAssets.clear()
+                        viewModel.sendMessage(bot.id, combinedText, imgs)
                     }
                 },
                 modifier = Modifier
@@ -510,21 +703,25 @@ private fun MessageBubble(
                         color = colors.muted,
                     )
                     if (showThinking) {
-                        Text(
-                            text = reasoningText,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.muted,
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = reasoningText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.muted,
+                            )
+                        }
                     }
                 }
             }
 
             if (isUser) {
-                Text(
-                    text = message.content,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = colors.accentInk,
-                )
+                SelectionContainer {
+                    Text(
+                        text = message.content,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.accentInk,
+                    )
+                }
             } else {
                 val cleanedContent = sanitized?.content.orEmpty()
                 val extracted = remember(cleanedContent) {
@@ -2333,4 +2530,69 @@ private fun CanvasToggleChip(
             .clickable(onClick = onClick)
             .padding(horizontal = 11.dp, vertical = 6.dp),
     )
+}
+
+enum class ClipboardAssetKind {
+    IMAGE,
+    VIDEO,
+    AUDIO,
+    DOCUMENT,
+}
+
+data class PendingClipboardAsset(
+    val filename: String,
+    val kind: ClipboardAssetKind,
+    val byteCount: Long,
+    val badge: String,
+)
+
+object ClipboardAssetClassifier {
+    private val imageExts = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif", "tif", "tiff")
+    private val videoExts = setOf("mp4", "mov", "m4v", "webm", "mkv", "avi")
+    private val audioExts = setOf("mp3", "wav", "m4a", "ogg", "flac", "aac", "opus", "aiff")
+
+    fun classify(filename: String, mimeType: String? = null): ClipboardAssetKind {
+        val ext = filename.substringAfterLast('.', "").lowercase()
+        val mime = mimeType.orEmpty().lowercase()
+        return when {
+            ext in imageExts || mime.startsWith("image/") -> ClipboardAssetKind.IMAGE
+            ext in videoExts || mime.startsWith("video/") -> ClipboardAssetKind.VIDEO
+            ext in audioExts || mime.startsWith("audio/") -> ClipboardAssetKind.AUDIO
+            else -> ClipboardAssetKind.DOCUMENT
+        }
+    }
+
+    fun badgeLabel(filename: String, fallback: String = "FILE"): String {
+        val ext = filename.substringAfterLast('.', "").trim()
+        if (ext.isEmpty() || !filename.contains('.')) return fallback
+        return ext.uppercase().take(6)
+    }
+
+    fun formatByteSize(bytes: Long): String {
+        if (bytes < 1024L) return "${bytes.coerceAtLeast(0L)} B"
+        val kb = bytes.toDouble() / 1024.0
+        if (kb < 1024.0) {
+            return if (kb >= 100.0) String.format(java.util.Locale.US, "%.0f KB", kb) else String.format(java.util.Locale.US, "%.1f KB", kb)
+        }
+        val mb = kb / 1024.0
+        return String.format(java.util.Locale.US, "%.1f MB", mb)
+    }
+}
+
+private fun queryClipboardUriMeta(context: Context, uri: Uri): Pair<String, Long> {
+    var name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "clipboard-file"
+    var size = 0L
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+            if (nameIdx >= 0) {
+                cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { name = it }
+            }
+            if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                size = cursor.getLong(sizeIdx).coerceAtLeast(0L)
+            }
+        }
+    }
+    return name to size
 }

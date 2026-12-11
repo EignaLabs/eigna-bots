@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -188,10 +189,11 @@ fun MarkdownView(
     val colors = LocalEignaColors.current
     val blocks = parseMarkdownBlocks(markdown)
 
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
+    SelectionContainer {
+        Column(
+            modifier = modifier,
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
         blocks.forEach { block ->
             when (block) {
                 is MarkdownBlock.Heading -> {
@@ -292,6 +294,7 @@ fun MarkdownView(
                     }
                 }
             }
+        }
         }
     }
 }

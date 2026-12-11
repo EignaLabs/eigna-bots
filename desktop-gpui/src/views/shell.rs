@@ -20,8 +20,10 @@ use crate::bot_sync::{
     push_bot_sync_with_retry, BotSyncSnapshot,
 };
 use crate::chat_selection::{
-    extract_selected_conversation_text, hit_test_chat_text_position, message_display_text,
-    select_all_conversation_bounds, ChatSelectionState, ChatTextLayoutRegistry,
+    extract_selected_conversation_text, hit_test_chat_text_position,
+    sanitize_conversation_message_text, select_all_conversation_bounds, ChatSelectionState,
+    ChatTextLayoutRegistry, ClearConversationSelection, CopyConversationSelection,
+    SelectAllConversation,
 };
 use crate::cloud_vms::{
     clear_cloud_vm_files, decode_screen_base64_to_render_image, delete_cloud_vm_if_exists,
@@ -672,6 +674,9 @@ impl EignaBotsShell {
                 TextInputEvent::ImagePasted(payload) => {
                     this.handle_composer_image_pasted(payload.clone(), cx);
                 }
+                TextInputEvent::FilesPasted(paths) => {
+                    this.handle_pasted_paths(paths.clone(), cx);
+                }
                 TextInputEvent::HistoryUp => {
                     if this.state.composer_draft.trim_start().starts_with('/') {
                         this.state.slash_palette_selected_idx =
@@ -701,6 +706,9 @@ impl EignaBotsShell {
                 }
                 TextInputEvent::ImagePasted(payload) => {
                     this.handle_composer_image_pasted(payload.clone(), cx);
+                }
+                TextInputEvent::FilesPasted(paths) => {
+                    this.handle_pasted_paths(paths.clone(), cx);
                 }
                 TextInputEvent::Blur | TextInputEvent::HistoryUp | TextInputEvent::HistoryDown => {}
             }),
@@ -737,6 +745,7 @@ impl EignaBotsShell {
                 }
                 TextInputEvent::Blur
                 | TextInputEvent::ImagePasted(_)
+                | TextInputEvent::FilesPasted(_)
                 | TextInputEvent::HistoryUp
                 | TextInputEvent::HistoryDown => {}
             }),
@@ -959,6 +968,7 @@ impl EignaBotsShell {
                 }
                 TextInputEvent::Changed(_)
                 | TextInputEvent::ImagePasted(_)
+                | TextInputEvent::FilesPasted(_)
                 | TextInputEvent::Blur => {}
             }
         }));
@@ -1616,6 +1626,7 @@ impl EignaBotsShell {
             || scenario == "v0190-spotlight-modal"
             || scenario == "v0200-spotlight-modal"
             || scenario == "v0210-spotlight-modal"
+            || scenario == "v0230-spotlight-modal"
         {
             state.route = Route::Chat;
             state.right_panel_open = false;
@@ -1624,6 +1635,71 @@ impl EignaBotsShell {
             state.whats_new_modal_open = true;
             state.changelog_modal_open = false;
             fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+        } else if scenario == "v0230-clipboard-assets" {
+            state.route = Route::Chat;
+            state.sidebar_open = true;
+            state.right_panel_open = false;
+            state.status_banner = Some("Pasted 4 clipboard assets ready to send.".into());
+            state.onboarding_completed = true;
+            state.onboarding_modal_open = false;
+            state.last_seen_feature_modal_version = Some(env!("CARGO_PKG_VERSION").into());
+            state.whats_new_modal_open = false;
+            fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
+            let thumb_path = std::env::temp_dir().join("eigna-v0230-fixture-thumb.jpg");
+            let _ = std::fs::write(
+                &thumb_path,
+                include_bytes!("../../assets/whats-new/v0230-clipboard-assets-hero.jpg"),
+            );
+            let thumb_str = thumb_path.to_string_lossy().to_string();
+            state.staged_attachments = vec![
+                crate::state::StagedComposerAttachment {
+                    id: "fx-img-1".into(),
+                    filename: "product-hero.jpg".into(),
+                    snippet: "(Image 1280x720)".into(),
+                    path: Some(thumb_str.clone()),
+                    asset_kind: crate::clipboard_media::ClipboardAssetKind::Image,
+                    byte_len: 115_840,
+                    duration_label: None,
+                    route: AttachmentRoute::Direct,
+                    reference_image_b64: None,
+                },
+                crate::state::StagedComposerAttachment {
+                    id: "fx-vid-2".into(),
+                    filename: "demo-walkthrough.mp4".into(),
+                    snippet: "(Video clip)".into(),
+                    path: None,
+                    asset_kind: crate::clipboard_media::ClipboardAssetKind::Video,
+                    byte_len: 6_420_000,
+                    duration_label: Some("0:18".into()),
+                    route: AttachmentRoute::Direct,
+                    reference_image_b64: None,
+                },
+                crate::state::StagedComposerAttachment {
+                    id: "fx-aud-3".into(),
+                    filename: "voice-briefing.mp3".into(),
+                    snippet: "(Audio clip)".into(),
+                    path: None,
+                    asset_kind: crate::clipboard_media::ClipboardAssetKind::Audio,
+                    byte_len: 1_280_000,
+                    duration_label: Some("0:42".into()),
+                    route: AttachmentRoute::Direct,
+                    reference_image_b64: None,
+                },
+                crate::state::StagedComposerAttachment {
+                    id: "fx-doc-4".into(),
+                    filename: "Q4-Launch-Plan.pdf".into(),
+                    snippet: "(PDF document)".into(),
+                    path: None,
+                    asset_kind: crate::clipboard_media::ClipboardAssetKind::Document,
+                    byte_len: 482_500,
+                    duration_label: None,
+                    route: AttachmentRoute::Direct,
+                    reference_image_b64: None,
+                },
+            ];
+            state.ref_image_path = Some(thumb_path);
+            state.ref_image_name = Some("product-hero.jpg".into());
+            state.attached_file = Some(("Q4-Launch-Plan.pdf".into(), "(PDF document)".into()));
         } else if scenario == "v0200-onboarding" {
             state.route = Route::Home;
             state.right_panel_open = false;
@@ -3031,6 +3107,31 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                     },
                 ],
             );
+        }
+
+        if std::env::var("EIGNA_BOTS_FIXTURE_SELECT_ALL").as_deref() == Ok("1") {
+            let active_conv = state.selected_conversation_id.clone();
+            let active_msgs: Vec<(String, String)> = state
+                .active_messages()
+                .iter()
+                .map(|msg| {
+                    (
+                        if msg.role == "user" {
+                            "You".to_string()
+                        } else {
+                            ORCHESTRATOR_BOT_NAME.to_string()
+                        },
+                        sanitize_conversation_message_text(
+                            &msg.role,
+                            &msg.content,
+                            msg.reasoning_content.clone(),
+                        ),
+                    )
+                })
+                .collect();
+            if let Some((start, end)) = select_all_conversation_bounds(&active_msgs) {
+                chat_selection.select_range(&active_conv, start, end);
+            }
         }
 
         let root_focus = cx.focus_handle();
@@ -6364,9 +6465,13 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             .active_messages()
             .iter()
             .map(|msg| {
-                let safe = crate::turns::sanitize_markdown_links(&msg.content);
+                let text = sanitize_conversation_message_text(
+                    &msg.role,
+                    &msg.content,
+                    msg.reasoning_content.clone(),
+                );
                 if msg.role == "user" {
-                    ("You".to_string(), safe)
+                    ("You".to_string(), text)
                 } else {
                     let speaker = msg
                         .sender_bot_id
@@ -6374,7 +6479,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                         .and_then(|sid| self.state.coworker_by_id(sid).map(|b| b.name.as_str()))
                         .unwrap_or(active_cw_name)
                         .to_string();
-                    (speaker, message_display_text(&safe, true))
+                    (speaker, text)
                 }
             })
             .collect()
@@ -6407,6 +6512,44 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         self.chat_selection.select_range(&conv_id, start, end);
         cx.notify();
         true
+    }
+
+    pub fn handle_select_all_conversation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.state.is_hq_approved()
+            || self.state.route != Route::Chat
+            || self.state.has_blocking_modal_open()
+            || self.any_text_input_focused(window, cx)
+        {
+            return false;
+        }
+        self.select_all_active_chat(cx)
+    }
+
+    pub fn handle_copy_conversation_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.state.is_hq_approved()
+            || self.state.route != Route::Chat
+            || self.state.has_blocking_modal_open()
+        {
+            return false;
+        }
+        self.copy_active_chat_selection(cx)
+    }
+
+    pub fn handle_clear_conversation_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        if self
+            .chat_selection
+            .has_selection_for(&self.state.selected_conversation_id)
+            || self.chat_selection.dragging
+        {
+            self.chat_selection.clear();
+            cx.notify();
+            return true;
+        }
+        false
     }
 
     // ── Background company model readiness polling (after transparent Eigna Base fallback) ──
@@ -8780,16 +8923,33 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             }
         }
 
+        let staged_attachments = std::mem::take(&mut self.state.staged_attachments);
         let attached_meta = self.state.attached_file_meta.take();
         let staged_ref_image_path = self.state.ref_image_path.take();
         let staged_ref_image_name = self.state.ref_image_name.take();
         let staged_ref_image_b64 = self.state.ref_image_b64.take();
-        let effective_ref_image_b64 = staged_ref_image_b64.or_else(|| {
-            attached_meta
-                .as_ref()
-                .and_then(|m| m.reference_image_b64.clone())
-        });
+        let effective_ref_image_b64 = staged_ref_image_b64
+            .or_else(|| {
+                staged_attachments
+                    .iter()
+                    .rev()
+                    .find_map(|a| a.reference_image_b64.clone())
+            })
+            .or_else(|| {
+                attached_meta
+                    .as_ref()
+                    .and_then(|m| m.reference_image_b64.clone())
+            });
         let mut attached_image_paths = Vec::new();
+        for att in &staged_attachments {
+            if att.asset_kind == crate::clipboard_media::ClipboardAssetKind::Image {
+                if let Some(ref p) = att.path {
+                    if !p.trim().is_empty() && !attached_image_paths.contains(p) {
+                        attached_image_paths.push(p.clone());
+                    }
+                }
+            }
+        }
         if let Some(p) = staged_ref_image_path
             .as_ref()
             .map(|pb| pb.to_string_lossy().to_string())
@@ -8800,7 +8960,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                     .and_then(|m| m.path.clone())
             })
         {
-            if !p.trim().is_empty() {
+            if !p.trim().is_empty() && !attached_image_paths.contains(&p) {
                 attached_image_paths.push(p);
             }
         }
@@ -8830,7 +8990,57 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             attached_meta.as_ref().is_some_and(|m| m.is_image) || !attached_image_paths.is_empty();
         let mut combined = raw_prompt.clone();
         let mut bubble_content = raw_prompt.clone();
-        if let Some((filename, snippet)) = self.state.attached_file.take() {
+        let legacy_attached_file = self.state.attached_file.take();
+        if !staged_attachments.is_empty() {
+            let mut non_image_blocks = Vec::new();
+            let mut image_notes = Vec::new();
+            for att in &staged_attachments {
+                if att.asset_kind == crate::clipboard_media::ClipboardAssetKind::Image {
+                    let note = att
+                        .path
+                        .as_deref()
+                        .map(|p| format!("[Attached image: {} ({p})]", att.filename))
+                        .unwrap_or_else(|| format!("[Attached image: {}]", att.filename));
+                    image_notes.push(note);
+                } else {
+                    non_image_blocks.push(format!(
+                        "[Attached file: {}]\n{}",
+                        att.filename, att.snippet
+                    ));
+                }
+            }
+            for note in &image_notes {
+                if combined.is_empty() {
+                    combined = note.clone();
+                } else {
+                    combined = format!("{combined}\n\n{note}");
+                }
+            }
+            for block in &non_image_blocks {
+                if combined.is_empty() {
+                    combined = block.clone();
+                } else {
+                    combined = format!("{combined}\n\n{block}");
+                }
+                if bubble_content.is_empty() {
+                    bubble_content = block.clone();
+                } else {
+                    bubble_content = format!("{bubble_content}\n\n{block}");
+                }
+            }
+            if bubble_content.is_empty() && !attached_image_paths.is_empty() {
+                let first_img_name = staged_attachments
+                    .iter()
+                    .find(|a| a.asset_kind == crate::clipboard_media::ClipboardAssetKind::Image)
+                    .map(|a| a.filename.as_str())
+                    .unwrap_or("pasted.png");
+                bubble_content = if pre_media_mode.is_some() {
+                    "Reference image".to_string()
+                } else {
+                    crate::clipboard_media::composer_image_display_label(first_img_name)
+                };
+            }
+        } else if let Some((filename, snippet)) = legacy_attached_file {
             if attached_is_image {
                 let path_note = attached_image_paths
                     .first()
@@ -11372,15 +11582,51 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         .detach();
     }
 
-    /// Handles native OS drag-and-drop (`gpui::ExternalPaths`) onto Home or Chat:
-    /// normalizes dropped Apple/raster images (including `.heic`/`.heif`/`.tiff` via macOS `sips`),
-    /// stages dropped driving videos for Motion/Swap, or attaches regular files cleanly.
+    /// Handles native OS drag-and-drop (`gpui::ExternalPaths`) onto Home or Chat.
     pub fn handle_external_paths_drop(
         &mut self,
         paths: &gpui::ExternalPaths,
         cx: &mut Context<Self>,
     ) {
-        let dropped: Vec<std::path::PathBuf> = paths.paths().to_vec();
+        self.handle_ingested_paths(paths.paths().to_vec(), cx);
+    }
+
+    /// Handles clipboard-pasted local file paths (images, videos, audio, and documents) from
+    /// Finder, Windows Explorer, Linux file managers, or pasted `file://` URI lists.
+    pub fn handle_pasted_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        self.handle_ingested_paths(paths, cx);
+    }
+
+    /// Handles global `Cmd+V` / `Ctrl+V` anywhere in Chat or Home when no other input is focused
+    /// so pasting an image, video, audio, or document from the OS clipboard attaches it directly.
+    pub fn handle_paste_clipboard_asset(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.state.is_hq_approved()
+            || !matches!(self.state.route, Route::Chat | Route::Home)
+            || self.state.has_blocking_modal_open()
+            || self.any_text_input_focused(window, cx)
+        {
+            return false;
+        }
+        let clip = cx.read_from_clipboard();
+        let Some(asset) = crate::clipboard_media::read_clipboard_asset(clip.as_ref()) else {
+            return false;
+        };
+        match asset {
+            crate::clipboard_media::ClipboardAssetPayload::Image(payload) => {
+                self.handle_composer_image_pasted(payload, cx);
+            }
+            crate::clipboard_media::ClipboardAssetPayload::Files(paths) => {
+                self.handle_pasted_paths(paths, cx);
+            }
+        }
+        true
+    }
+
+    fn handle_ingested_paths(&mut self, dropped: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
         if dropped.is_empty() {
             return;
         }
@@ -13796,21 +14042,16 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             self.state.open_settings(SettingsTab::General);
             cx.notify();
         } else if cmd_or_ctrl
-            && self.state.route == Route::Chat
-            && ((ks.key.eq_ignore_ascii_case("c") && self.copy_active_chat_selection(cx))
+            && ((ks.key.eq_ignore_ascii_case("c") && self.handle_copy_conversation_selection(cx))
                 || (ks.key.eq_ignore_ascii_case("a")
-                    && !self.any_text_input_focused(window, cx)
-                    && self.select_all_active_chat(cx)))
+                    && self.handle_select_all_conversation(window, cx))
+                || (ks.key.eq_ignore_ascii_case("v")
+                    && self.handle_paste_clipboard_asset(window, cx)))
         {
             cx.stop_propagation();
         } else if ks.key.eq_ignore_ascii_case("escape") {
             let mut dismissed = self.state.close_all_popovers() || self.state.clear_pending_reply();
-            if self
-                .chat_selection
-                .has_selection_for(&self.state.selected_conversation_id)
-                || self.chat_selection.dragging
-            {
-                self.chat_selection.clear();
+            if self.handle_clear_conversation_selection(cx) {
                 dismissed = true;
             }
             if dismissed {
@@ -14770,7 +15011,24 @@ impl Render for EignaBotsShell {
         div()
             .id("eigna-bots-shell-root")
             .track_focus(&self.root_focus)
+            .on_action(cx.listener(|this, _: &SelectAllConversation, window, cx| {
+                this.handle_select_all_conversation(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyConversationSelection, _window, cx| {
+                this.handle_copy_conversation_selection(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ClearConversationSelection, _window, cx| {
+                this.handle_clear_conversation_selection(cx);
+            }))
             .on_key_down(cx.listener(Self::on_global_key_down))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev: &gpui::MouseDownEvent, _window, cx| {
+                    if !this.chat_selection.dragging {
+                        this.handle_clear_conversation_selection(cx);
+                    }
+                }),
+            )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
                 if !this.chat_selection.dragging {
                     return;
