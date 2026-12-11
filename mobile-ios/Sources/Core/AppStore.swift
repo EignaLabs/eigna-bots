@@ -521,6 +521,11 @@ public final class AppStore {
         showWhatsNewModal = false
     }
 
+    public func setBotAutoApprovePermissions(botId: String, enabled: Bool) {
+        guard let idx = bots.firstIndex(where: { $0.id == botId }) else { return }
+        bots[idx].autoApprovePermissions = enabled
+    }
+
     // MARK: - Auth Actions
 
     public func requestEmailCode(email: String) async {

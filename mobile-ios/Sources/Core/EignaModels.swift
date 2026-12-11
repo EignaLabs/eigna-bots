@@ -553,6 +553,7 @@ public struct BotProfile: Codable, Equatable, Identifiable, Sendable {
     public var unreadCount: Int
     public var voiceId: String
     public var reasoningEffort: ReasoningEffort
+    public var autoApprovePermissions: Bool
     public var skills: [String]
     public var avatarSymbol: String
     public var parentBotId: String?
@@ -588,6 +589,7 @@ public struct BotProfile: Codable, Equatable, Identifiable, Sendable {
         case unreadCount
         case voiceId
         case reasoningEffort
+        case autoApprovePermissions
         case skills
         case avatarSymbol
         case parentBotId = "parent_bot_id"
@@ -605,6 +607,7 @@ public struct BotProfile: Codable, Equatable, Identifiable, Sendable {
         case is_orchestrator
         case voice_id
         case reasoning_effort
+        case auto_approve_permissions
     }
 
     public init(
@@ -621,6 +624,7 @@ public struct BotProfile: Codable, Equatable, Identifiable, Sendable {
         unreadCount: Int = 0,
         voiceId: String = "eigna-aria",
         reasoningEffort: ReasoningEffort = .medium,
+        autoApprovePermissions: Bool = true,
         skills: [String] = [],
         avatarSymbol: String = "sparkles",
         parentBotId: String? = nil,
@@ -641,6 +645,7 @@ public struct BotProfile: Codable, Equatable, Identifiable, Sendable {
         self.unreadCount = unreadCount
         self.voiceId = voiceId
         self.reasoningEffort = reasoningEffort
+        self.autoApprovePermissions = autoApprovePermissions
         self.skills = skills
         self.avatarSymbol = avatarSymbol
         self.parentBotId = parentBotId
@@ -679,6 +684,9 @@ public struct BotProfile: Codable, Equatable, Identifiable, Sendable {
         self.reasoningEffort = (try? c.decode(ReasoningEffort.self, forKey: .reasoningEffort))
             ?? (try? alt.decode(ReasoningEffort.self, forKey: .reasoning_effort))
             ?? .medium
+        self.autoApprovePermissions = (try? c.decode(Bool.self, forKey: .autoApprovePermissions))
+            ?? (try? alt.decode(Bool.self, forKey: .auto_approve_permissions))
+            ?? true
         self.skills = (try? c.decode([String].self, forKey: .skills)) ?? []
         self.avatarSymbol = (try? c.decode(String.self, forKey: .avatarSymbol)) ?? "sparkles"
         let rawParent = (try? c.decodeIfPresent(String.self, forKey: .parentBotId))

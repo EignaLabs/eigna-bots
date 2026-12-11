@@ -1874,6 +1874,7 @@ private fun BotSkillsConfigTab(
 ) {
     val colors = LocalEignaColors.current
     var selectedModel by remember(bot.id) { mutableStateOf(bot.modelId) }
+    var autoApprove by remember(bot.id, bot.autoApprovePermissions) { mutableStateOf(bot.autoApprovePermissions) }
     var prompt by remember(bot.id) { mutableStateOf(bot.systemPrompt) }
     var skillsRaw by remember(bot.id) { mutableStateOf(bot.skills.joinToString(", ")) }
 
@@ -1893,6 +1894,44 @@ private fun BotSkillsConfigTab(
             ) {
                 Text(model.name, style = MaterialTheme.typography.labelSmall, color = if (active) colors.accentInk else colors.soft)
             }
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(colors.surface2)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+            Text("Auto-approve", style = MaterialTheme.typography.bodyMedium, color = colors.ink)
+            Text(
+                "Skip tool permission prompts",
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(if (autoApprove) colors.accent else colors.surface1)
+                .border(1.dp, if (autoApprove) colors.accent else colors.hairline, RoundedCornerShape(999.dp))
+                .clickable {
+                    autoApprove = !autoApprove
+                    viewModel.setBotAutoApprovePermissions(bot.id, autoApprove)
+                }
+                .padding(horizontal = 12.dp, vertical = 5.dp),
+        ) {
+            Text(
+                text = if (autoApprove) "• Auto" else "Ask",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (autoApprove) colors.accentInk else colors.muted,
+            )
         }
     }
 
@@ -1920,7 +1959,7 @@ private fun BotSkillsConfigTab(
     Button(
         onClick = {
             val skills = skillsRaw.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-            viewModel.updateBotConfig(bot.id, selectedModel, prompt, skills)
+            viewModel.updateBotConfig(bot.id, selectedModel, prompt, skills, autoApprove)
         },
         modifier = Modifier.fillMaxWidth(),
         colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.accentInk),

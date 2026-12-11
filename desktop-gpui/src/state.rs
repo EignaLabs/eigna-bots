@@ -1903,10 +1903,16 @@ impl AppState {
                 } else {
                     cw.speed_tier = binding.speed_tier;
                 }
+                if !cw.auto_approve_permissions && binding.auto_approve_permissions {
+                    binding.auto_approve_permissions = cw.auto_approve_permissions;
+                } else {
+                    cw.auto_approve_permissions = binding.auto_approve_permissions;
+                }
             } else if cw.model_id.is_some()
                 || cw.harness_id.is_some()
                 || cw.reasoning_effort != ReasoningEffort::default()
                 || cw.speed_tier != SpeedTier::default()
+                || !cw.auto_approve_permissions
             {
                 self.coworker_engine_bindings.push(AgentEngineBinding {
                     agent_id: cw.id.clone(),
@@ -1914,6 +1920,7 @@ impl AppState {
                     model_override: cw.model_id.clone(),
                     reasoning_effort: cw.reasoning_effort,
                     speed_tier: cw.speed_tier,
+                    auto_approve_permissions: cw.auto_approve_permissions,
                     updated_at: None,
                 });
             }
@@ -2496,6 +2503,7 @@ impl AppState {
             cw.model_id = binding.model_override.clone();
             cw.reasoning_effort = binding.reasoning_effort;
             cw.speed_tier = binding.speed_tier;
+            cw.auto_approve_permissions = binding.auto_approve_permissions;
         }
         if let Some(existing) = self
             .coworker_engine_bindings
@@ -2604,6 +2612,10 @@ impl AppState {
                 model_override: existing.as_ref().and_then(|b| b.model_override.clone()),
                 reasoning_effort: clamped_effort,
                 speed_tier: clamped_speed,
+                auto_approve_permissions: existing
+                    .as_ref()
+                    .map(|b| b.auto_approve_permissions)
+                    .unwrap_or_else(|| self.raw_coworker_auto_approve_permissions(&cw_id)),
                 updated_at: Some("Just now".into()),
             };
             self.upsert_coworker_engine_binding(binding);
@@ -3379,6 +3391,30 @@ impl AppState {
             .unwrap_or_default()
     }
 
+    fn raw_coworker_auto_approve_permissions(&self, agent_id: &str) -> bool {
+        self.engine_binding_for(agent_id)
+            .map(|b| b.auto_approve_permissions)
+            .or_else(|| {
+                self.coworker_by_id(agent_id)
+                    .map(|c| c.auto_approve_permissions)
+            })
+            .unwrap_or(true)
+    }
+
+    /// Returns whether `agent_id` auto-approves external harness permissions (default `true`).
+    pub fn coworker_auto_approve_permissions(&self, agent_id: &str) -> bool {
+        self.raw_coworker_auto_approve_permissions(agent_id)
+    }
+
+    /// Returns whether the active conversation's Bot auto-approves external harness permissions (default `true`).
+    pub fn coworker_auto_approve_permissions_for_conversation(&self, conv_id: &str) -> bool {
+        let agent_id = self
+            .conversation_by_id(conv_id)
+            .map(|c| c.coworker_id.as_str())
+            .unwrap_or(&self.selected_coworker_id);
+        self.raw_coworker_auto_approve_permissions(agent_id)
+    }
+
     /// Returns the persisted reasoning effort for `agent_id`, clamped to its active harness/model
     /// scale (never returning legacy `"Off"`).
     pub fn coworker_reasoning_effort(&self, agent_id: &str) -> ReasoningEffort {
@@ -3447,6 +3483,10 @@ impl AppState {
                 .as_ref()
                 .map(|b| b.speed_tier)
                 .unwrap_or_else(|| self.raw_coworker_speed_tier(agent_id)),
+            auto_approve_permissions: existing
+                .as_ref()
+                .map(|b| b.auto_approve_permissions)
+                .unwrap_or_else(|| self.raw_coworker_auto_approve_permissions(agent_id)),
             updated_at: Some("Just now".into()),
         };
         self.upsert_coworker_engine_binding(binding.clone());
@@ -3483,6 +3523,10 @@ impl AppState {
                 .as_ref()
                 .map(|b| b.speed_tier)
                 .unwrap_or_else(|| self.raw_coworker_speed_tier(&agent_id)),
+            auto_approve_permissions: existing
+                .as_ref()
+                .map(|b| b.auto_approve_permissions)
+                .unwrap_or_else(|| self.raw_coworker_auto_approve_permissions(&agent_id)),
             updated_at: Some("Just now".into()),
         };
         self.upsert_coworker_engine_binding(binding.clone());
@@ -3508,6 +3552,10 @@ impl AppState {
                 .map(|b| b.reasoning_effort)
                 .unwrap_or_else(|| self.raw_coworker_reasoning_effort(agent_id)),
             speed_tier: clamped,
+            auto_approve_permissions: existing
+                .as_ref()
+                .map(|b| b.auto_approve_permissions)
+                .unwrap_or_else(|| self.raw_coworker_auto_approve_permissions(agent_id)),
             updated_at: Some("Just now".into()),
         };
         self.upsert_coworker_engine_binding(binding.clone());
@@ -3537,10 +3585,53 @@ impl AppState {
                 .map(|b| b.reasoning_effort)
                 .unwrap_or_else(|| self.raw_coworker_reasoning_effort(&agent_id)),
             speed_tier: clamped,
+            auto_approve_permissions: existing
+                .as_ref()
+                .map(|b| b.auto_approve_permissions)
+                .unwrap_or_else(|| self.raw_coworker_auto_approve_permissions(&agent_id)),
             updated_at: Some("Just now".into()),
         };
         self.upsert_coworker_engine_binding(binding.clone());
         binding
+    }
+
+    /// Updates `agent_id`'s external harness auto-approve permissions toggle.
+    pub fn set_coworker_auto_approve_permissions(
+        &mut self,
+        agent_id: &str,
+        enabled: bool,
+    ) -> AgentEngineBinding {
+        let existing = self.engine_binding_for(agent_id).cloned();
+        let binding = AgentEngineBinding {
+            agent_id: agent_id.to_string(),
+            engine_account_id: existing.as_ref().and_then(|b| b.engine_account_id.clone()),
+            model_override: existing.as_ref().and_then(|b| b.model_override.clone()),
+            reasoning_effort: existing
+                .as_ref()
+                .map(|b| b.reasoning_effort)
+                .unwrap_or_else(|| self.raw_coworker_reasoning_effort(agent_id)),
+            speed_tier: existing
+                .as_ref()
+                .map(|b| b.speed_tier)
+                .unwrap_or_else(|| self.raw_coworker_speed_tier(agent_id)),
+            auto_approve_permissions: enabled,
+            updated_at: Some("Just now".into()),
+        };
+        self.upsert_coworker_engine_binding(binding.clone());
+        binding
+    }
+
+    /// Updates external harness auto-approve permissions for `conv_id`'s active Bot.
+    pub fn set_conversation_auto_approve_permissions(
+        &mut self,
+        conv_id: &str,
+        enabled: bool,
+    ) -> AgentEngineBinding {
+        let agent_id = self
+            .conversation_by_id(conv_id)
+            .map(|c| c.coworker_id.clone())
+            .unwrap_or_else(|| self.selected_coworker_id.clone());
+        self.set_coworker_auto_approve_permissions(&agent_id, enabled)
     }
 
     /// Returns the explicit per-Bot model ID override if set.
@@ -3685,6 +3776,7 @@ impl AppState {
             model_override: normalized_override,
             reasoning_effort,
             speed_tier,
+            auto_approve_permissions: self.raw_coworker_auto_approve_permissions(agent_id),
             updated_at: Some("Just now".into()),
         };
         self.upsert_coworker_engine_binding(binding.clone());
@@ -6120,6 +6212,7 @@ impl AppState {
                 pinned: false,
                 voice_id: None,
                 inherit_host_skills: true,
+                auto_approve_permissions: true,
                 parent_bot_id: Some(root_parent_id.clone()),
             };
             self.coworkers.push(coworker.clone());
@@ -7004,6 +7097,7 @@ impl AppState {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            auto_approve_permissions: true,
             parent_bot_id: None,
         };
         self.coworkers.push(coworker.clone());
@@ -7407,6 +7501,7 @@ fn default_coworkers() -> Vec<CoWorker> {
         pinned: true,
         voice_id: None,
         inherit_host_skills: true,
+        auto_approve_permissions: true,
         parent_bot_id: None,
     }]
 }
@@ -8243,6 +8338,7 @@ mod tests {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            auto_approve_permissions: true,
             parent_bot_id: None,
         });
         persisted.conversations.push(ConversationSummary {
@@ -8821,6 +8917,7 @@ mod tests {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            auto_approve_permissions: true,
             parent_bot_id: None,
         };
 
@@ -10382,6 +10479,7 @@ mod tests {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            auto_approve_permissions: true,
             parent_bot_id: None,
         });
 
@@ -10756,6 +10854,7 @@ mod tests {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            auto_approve_permissions: true,
             parent_bot_id: None,
         };
         state.coworkers.push(bot);
@@ -10910,6 +11009,7 @@ mod tests {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            auto_approve_permissions: true,
             parent_bot_id: None,
         });
         state.set_coworker_engine(
@@ -10986,6 +11086,7 @@ mod tests {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            auto_approve_permissions: true,
             parent_bot_id: None,
         });
         state.route = Route::Chat;
@@ -11103,6 +11204,7 @@ mod tests {
             pinned: true,
             voice_id: Some("eigna-aria".into()),
             inherit_host_skills: true,
+            auto_approve_permissions: true,
             parent_bot_id: None,
         });
 
@@ -11589,5 +11691,52 @@ Launching 3 Sub-Bots on our shared VM.
         );
         assert_eq!(sanitize_sidebar_preview("Ready when you are."), None);
         assert_eq!(sanitize_sidebar_preview("   \n\t  "), None);
+    }
+
+    #[test]
+    fn auto_approve_permissions_defaults_true_for_legacy_records_and_toggles_per_bot() {
+        let legacy_cw: CoWorker = serde_json::from_str(
+            r#"{
+                "id": "cw-legacy",
+                "name": "Legacy Bot",
+                "role": "Engineer",
+                "status": "idle",
+                "responsibilities": []
+            }"#,
+        )
+        .unwrap();
+        assert!(legacy_cw.auto_approve_permissions);
+
+        let legacy_binding: AgentEngineBinding = serde_json::from_str(
+            r#"{
+                "agentId": "cw-legacy"
+            }"#,
+        )
+        .unwrap();
+        assert!(legacy_binding.auto_approve_permissions);
+
+        let mut state = AppState::bootstrap();
+        let conv_id = state.selected_conversation_id.clone();
+        assert!(state.coworker_auto_approve_permissions_for_conversation(&conv_id));
+        state.set_conversation_auto_approve_permissions(&conv_id, false);
+        assert!(!state.coworker_auto_approve_permissions_for_conversation(&conv_id));
+        let agent_id = state
+            .conversation_by_id(&conv_id)
+            .map(|c| c.coworker_id.clone())
+            .unwrap();
+        assert!(
+            !state
+                .coworker_by_id(&agent_id)
+                .unwrap()
+                .auto_approve_permissions
+        );
+        assert!(
+            !state
+                .engine_binding_for(&agent_id)
+                .unwrap()
+                .auto_approve_permissions
+        );
+        state.set_conversation_auto_approve_permissions(&conv_id, true);
+        assert!(state.coworker_auto_approve_permissions_for_conversation(&conv_id));
     }
 }

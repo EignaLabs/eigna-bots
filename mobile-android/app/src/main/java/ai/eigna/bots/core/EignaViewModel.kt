@@ -869,12 +869,23 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
         return newBot
     }
 
-    fun updateBotConfig(botId: String, modelId: String, systemPrompt: String, skills: List<String>) {
+    fun updateBotConfig(
+        botId: String,
+        modelId: String,
+        systemPrompt: String,
+        skills: List<String>,
+        autoApprovePermissions: Boolean? = null,
+    ) {
         _state.update { st ->
             st.copy(
                 bots = st.bots.map {
                     if (it.id == botId) {
-                        it.copy(modelId = modelId, systemPrompt = systemPrompt, skills = skills)
+                        it.copy(
+                            modelId = modelId,
+                            systemPrompt = systemPrompt,
+                            skills = skills,
+                            autoApprovePermissions = autoApprovePermissions ?: it.autoApprovePermissions,
+                        )
                     } else {
                         it
                     }
@@ -882,6 +893,16 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         showToast("Bot configuration saved.")
+    }
+
+    fun setBotAutoApprovePermissions(botId: String, enabled: Boolean) {
+        _state.update { st ->
+            st.copy(
+                bots = st.bots.map {
+                    if (it.id == botId) it.copy(autoApprovePermissions = enabled) else it
+                },
+            )
+        }
     }
 
     fun sendMessage(

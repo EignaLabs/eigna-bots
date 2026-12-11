@@ -139,6 +139,7 @@ object BotSyncCrypto {
                 cloudEnabled = true,
                 cloudPowerState = obj.str("cloudVmState", "cloud_vm_state").ifEmpty { "awake" },
                 voiceId = obj.str("voiceId", "voice_id").ifEmpty { "eigna-aria" },
+                autoApprovePermissions = obj.bool("autoApprovePermissions", "auto_approve_permissions") ?: true,
                 parentBotId = obj.str("parentBotId", "parent_bot_id").takeIf { it.isNotEmpty() },
             )
         }

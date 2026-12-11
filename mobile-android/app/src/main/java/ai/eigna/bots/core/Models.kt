@@ -334,6 +334,7 @@ data class BotProfile(
     val cloudPowerState: String = "sleeping",
     val voiceId: String = "eigna-aria",
     val duplexEnabled: Boolean = false,
+    @SerialName("auto_approve_permissions") val autoApprovePermissions: Boolean = true,
     val skills: List<String> = emptyList(),
     val unreadCount: Int = 0,
     val lastPreview: String = "",

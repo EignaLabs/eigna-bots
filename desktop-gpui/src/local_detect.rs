@@ -937,6 +937,7 @@ mod tests {
             routing_receipt: Some(route.receipt_pill),
             reasoning_effort: ReasoningEffort::Medium,
             speed_tier: SpeedTier::Standard,
+            auto_approve_permissions: true,
             coworker_id: Some("cw-general".into()),
             workspace_cwd: None,
             plugin_mcp_servers: Vec::new(),

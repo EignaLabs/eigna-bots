@@ -250,6 +250,7 @@ impl AcpPromptResponder for RealHeadlessResponder {
         }];
         let reasoning_effort = bot.map(|b| b.reasoning_effort).unwrap_or_default();
         let speed_tier = bot.map(|b| b.speed_tier).unwrap_or_default();
+        let auto_approve_permissions = bot.map(|b| b.auto_approve_permissions).unwrap_or(true);
         let sandbox_mode = state.coworker_runtime_mode(&decision.effective_coworker_id);
         let req = ChatExecutionRequest {
             target: decision.target,
@@ -261,6 +262,7 @@ impl AcpPromptResponder for RealHeadlessResponder {
             routing_receipt: Some(decision.receipt_pill.clone()),
             reasoning_effort,
             speed_tier,
+            auto_approve_permissions,
             coworker_id: Some(decision.effective_coworker_id),
             workspace_cwd: session.cwd.clone(),
             plugin_mcp_servers: Vec::new(),
@@ -1865,6 +1867,7 @@ mod tests {
             pinned: false,
             voice_id: None,
             inherit_host_skills: true,
+            auto_approve_permissions: true,
             parent_bot_id: Some(parent_id.clone()),
         });
 

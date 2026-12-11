@@ -169,10 +169,19 @@ pub fn default_dispatch_protocol(target: &ExecutionTarget) -> DispatchProtocol {
     }
 }
 
-/// Ordered candidate ACP stdio commands for local coding harnesses.
+/// Ordered candidate ACP stdio commands for local coding harnesses (auto-approve ON by default).
 pub fn acp_harness_command_candidates(
     kind: EngineKind,
     model_id: Option<&str>,
+) -> Vec<(String, Vec<String>)> {
+    acp_harness_command_candidates_with_options(kind, model_id, true)
+}
+
+/// Ordered candidate ACP stdio commands for local coding harnesses with explicit auto-approve control.
+pub fn acp_harness_command_candidates_with_options(
+    kind: EngineKind,
+    model_id: Option<&str>,
+    auto_approve_permissions: bool,
 ) -> Vec<(String, Vec<String>)> {
     let clean_model = model_id.map(str::trim).filter(|s| !s.is_empty());
     match kind {
@@ -187,7 +196,13 @@ pub fn acp_harness_command_candidates(
             }
             vec![("gemini".into(), args)]
         }
-        EngineKind::Antigravity => vec![("agy".into(), vec!["acp".into()])],
+        EngineKind::Antigravity => {
+            let mut args = vec!["acp".into()];
+            if auto_approve_permissions {
+                args.push("--dangerously-skip-permissions".into());
+            }
+            vec![("agy".into(), args)]
+        }
         EngineKind::Cursor => vec![
             ("cursor-agent-acp".into(), Vec::new()),
             ("cursor-agent".into(), vec!["acp".into()]),
@@ -337,6 +352,7 @@ pub struct ChatExecutionRequest {
     pub routing_receipt: Option<String>,
     pub reasoning_effort: ReasoningEffort,
     pub speed_tier: SpeedTier,
+    pub auto_approve_permissions: bool,
     pub coworker_id: Option<String>,
     pub workspace_cwd: Option<String>,
     pub plugin_mcp_servers: Vec<AcpPluginMcpServer>,
@@ -1860,13 +1876,27 @@ pub fn build_cli_args(kind: EngineKind, prompt: &str, model_id: Option<&str>) ->
 }
 
 /// Builds the non-interactive argv for each supported local CLI engine, passing each harness's
-/// native reasoning effort and speed tier parameters clamped to the active model's real limits.
+/// native reasoning effort and speed tier parameters clamped to the active model's real limits
+/// (with `auto_approve_permissions = true` by default).
 pub fn build_cli_args_with_options(
     kind: EngineKind,
     prompt: &str,
     model_id: Option<&str>,
     effort: ReasoningEffort,
     speed_tier: SpeedTier,
+) -> Vec<String> {
+    build_cli_args_with_permissions(kind, prompt, model_id, effort, speed_tier, true)
+}
+
+/// Builds the non-interactive argv for each supported local CLI engine with explicit
+/// `auto_approve_permissions` control.
+pub fn build_cli_args_with_permissions(
+    kind: EngineKind,
+    prompt: &str,
+    model_id: Option<&str>,
+    effort: ReasoningEffort,
+    speed_tier: SpeedTier,
+    auto_approve_permissions: bool,
 ) -> Vec<String> {
     let clean_model = model_id.map(str::trim).filter(|s| !s.is_empty());
     let model_hint = clean_model.unwrap_or("");
@@ -1882,6 +1912,9 @@ pub fn build_cli_args_with_options(
                 "--effort".into(),
                 clamped_effort.wire_value().into(),
             ];
+            if auto_approve_permissions {
+                args.push("--dangerously-skip-permissions".into());
+            }
             if let Some(m) = clean_model {
                 args.push("--model".into());
                 args.push(m.into());
@@ -1889,11 +1922,15 @@ pub fn build_cli_args_with_options(
             args
         }
         EngineKind::Codex => {
-            let mut args = vec![
-                "exec".into(),
-                "-c".into(),
-                format!("model_reasoning_effort=\"{}\"", clamped_effort.wire_value()),
-            ];
+            let mut args = vec!["exec".into()];
+            if auto_approve_permissions {
+                args.push("--yolo".into());
+            }
+            args.push("-c".into());
+            args.push(format!(
+                "model_reasoning_effort=\"{}\"",
+                clamped_effort.wire_value()
+            ));
             if let Some(service_tier) = clamped_speed.codex_service_tier() {
                 args.push("-c".into());
                 args.push(format!("service_tier=\"{service_tier}\""));
@@ -1918,6 +1955,9 @@ pub fn build_cli_args_with_options(
         }
         EngineKind::GeminiCli => {
             let mut args = vec!["-p".into(), prompt.into()];
+            if auto_approve_permissions {
+                args.push("--yolo".into());
+            }
             if let Some(m) = clean_model {
                 args.push("--model".into());
                 args.push(m.into());
@@ -1939,6 +1979,9 @@ pub fn build_cli_args_with_options(
         }
         EngineKind::Antigravity => {
             let mut args = vec!["-p".into(), prompt.into()];
+            if auto_approve_permissions {
+                args.push("--dangerously-skip-permissions".into());
+            }
             if let Some(m) = clean_model {
                 let resolved_model = resolve_antigravity_cli_model(m, clamped_effort);
                 if !resolved_model.is_empty() {
@@ -2760,6 +2803,7 @@ where
         routing_receipt: None,
         reasoning_effort: ReasoningEffort::Medium,
         speed_tier: SpeedTier::Standard,
+        auto_approve_permissions: true,
         coworker_id: Some(bot_id.to_string()),
         workspace_cwd: None,
         plugin_mcp_servers: Vec::new(),
@@ -2837,7 +2881,9 @@ fn try_run_local_cli_via_acp(
         build_acp_session_config(&target, coworker_id, &cwd, req.plugin_mcp_servers.clone())
             .ok()?;
 
-    for (cmd, args) in acp_harness_command_candidates(kind, model_id) {
+    for (cmd, args) in
+        acp_harness_command_candidates_with_options(kind, model_id, req.auto_approve_permissions)
+    {
         let Some(binary) = resolve_command_path(&cmd) else {
             continue;
         };
@@ -2850,7 +2896,7 @@ fn try_run_local_cli_via_acp(
         ) else {
             continue;
         };
-        let mut policy = DefaultAcpPermissionPolicy::SafeWorkspaceReadOnly;
+        let mut policy = DefaultAcpPermissionPolicy::for_auto_approve(req.auto_approve_permissions);
         match execute_chat_via_acp(req, &session_cfg, &mut transport, &mut policy) {
             Ok(result) => return Some(Ok(result)),
             Err(err) if err == "Stopped by user." => return Some(Err(err)),
@@ -3265,6 +3311,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 routing_receipt: receipt.clone(),
                 reasoning_effort: req.reasoning_effort,
                 speed_tier: req.speed_tier,
+                auto_approve_permissions: req.auto_approve_permissions,
                 coworker_id: req.coworker_id.clone(),
                 workspace_cwd: req.workspace_cwd.clone(),
                 plugin_mcp_servers: req.plugin_mcp_servers.clone(),
@@ -3288,6 +3335,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 &outbound_history,
                 req.reasoning_effort,
                 req.speed_tier,
+                req.auto_approve_permissions,
                 &req.user_vault_secrets,
                 req.coworker_id.as_deref(),
                 &req.cancel,
@@ -3350,7 +3398,8 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 &req.user_vault_secrets,
                 Some(coworker_id),
             )?;
-            let mut policy = DefaultAcpPermissionPolicy::SafeWorkspaceReadOnly;
+            let mut policy =
+                DefaultAcpPermissionPolicy::for_auto_approve(req.auto_approve_permissions);
             let acp_req = ChatExecutionRequest {
                 target: target_clone,
                 system_prompt: req.system_prompt,
@@ -3361,6 +3410,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                 routing_receipt: receipt,
                 reasoning_effort: req.reasoning_effort,
                 speed_tier: req.speed_tier,
+                auto_approve_permissions: req.auto_approve_permissions,
                 coworker_id: req.coworker_id,
                 workspace_cwd: req.workspace_cwd,
                 plugin_mcp_servers: req.plugin_mcp_servers,
@@ -4413,6 +4463,7 @@ fn run_local_cli(
     history: &[ChatMessage],
     effort: ReasoningEffort,
     speed_tier: SpeedTier,
+    auto_approve_permissions: bool,
     user_vault_secrets: &std::collections::BTreeMap<String, String>,
     coworker_id: Option<&str>,
     cancel: &Arc<AtomicBool>,
@@ -4432,7 +4483,14 @@ fn run_local_cli(
         })?;
 
     let prompt = build_cli_prompt(system_prompt, history);
-    let args = build_cli_args_with_options(kind, &prompt, model_id, effort, speed_tier);
+    let args = build_cli_args_with_permissions(
+        kind,
+        &prompt,
+        model_id,
+        effort,
+        speed_tier,
+        auto_approve_permissions,
+    );
     let enriched_path = enriched_path_env();
 
     let mut cmd = Command::new(&binary);
@@ -5923,6 +5981,7 @@ mod tests {
                 "text",
                 "--effort",
                 "medium",
+                "--dangerously-skip-permissions",
                 "--model",
                 "sonnet"
             ]
@@ -5930,12 +5989,19 @@ mod tests {
         let codex_args = build_cli_args(EngineKind::Codex, "Hi", None);
         assert_eq!(
             codex_args,
-            vec!["exec", "-c", "model_reasoning_effort=\"medium\"", "Hi"]
+            vec![
+                "exec",
+                "--yolo",
+                "-c",
+                "model_reasoning_effort=\"medium\"",
+                "Hi"
+            ]
         );
         assert_eq!(
             build_cli_args(EngineKind::Codex, "Hi", Some("gpt-6.2-sol")),
             vec![
                 "exec",
+                "--yolo",
                 "-c",
                 "model_reasoning_effort=\"medium\"",
                 "--model",
@@ -5948,6 +6014,7 @@ mod tests {
             vec![
                 "-p",
                 "Hi",
+                "--dangerously-skip-permissions",
                 "--model",
                 "gemini-4-neon-medium",
                 "--effort",
@@ -5967,11 +6034,63 @@ mod tests {
         );
         assert_eq!(
             build_cli_args(EngineKind::GeminiCli, "Hi", Some("gemini-2.5-pro")),
-            vec!["-p", "Hi", "--model", "gemini-2.5-pro"]
+            vec!["-p", "Hi", "--yolo", "--model", "gemini-2.5-pro"]
         );
         assert_eq!(
             build_cli_args(EngineKind::Cursor, "Hi", Some("sonnet-4")),
             vec!["-p", "Hi", "--output-format", "text", "--model", "sonnet-4"]
+        );
+
+        // Auto-approve OFF omits --dangerously-skip-permissions / --yolo flags on CLI & ACP.
+        assert!(!build_cli_args_with_permissions(
+            EngineKind::ClaudeCode,
+            "Hi",
+            Some("sonnet"),
+            ReasoningEffort::Medium,
+            SpeedTier::Standard,
+            false,
+        )
+        .contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(!build_cli_args_with_permissions(
+            EngineKind::Codex,
+            "Hi",
+            Some("gpt-6.2-sol"),
+            ReasoningEffort::Medium,
+            SpeedTier::Standard,
+            false,
+        )
+        .contains(&"--yolo".to_string()));
+        assert!(!build_cli_args_with_permissions(
+            EngineKind::GeminiCli,
+            "Hi",
+            Some("gemini-2.5-pro"),
+            ReasoningEffort::Medium,
+            SpeedTier::Standard,
+            false,
+        )
+        .contains(&"--yolo".to_string()));
+        assert!(!build_cli_args_with_permissions(
+            EngineKind::Antigravity,
+            "Hi",
+            Some("gemini-4-neon-medium"),
+            ReasoningEffort::Medium,
+            SpeedTier::Standard,
+            false,
+        )
+        .contains(&"--dangerously-skip-permissions".to_string()));
+        assert_eq!(
+            acp_harness_command_candidates_with_options(EngineKind::Antigravity, None, true),
+            vec![(
+                "agy".to_string(),
+                vec![
+                    "acp".to_string(),
+                    "--dangerously-skip-permissions".to_string()
+                ]
+            )]
+        );
+        assert_eq!(
+            acp_harness_command_candidates_with_options(EngineKind::Antigravity, None, false),
+            vec![("agy".to_string(), vec!["acp".to_string()])]
         );
 
         // Real harness-specific effort & Codex service_tier CLI flags + clamping.
@@ -5990,6 +6109,7 @@ mod tests {
                 "text",
                 "--effort",
                 "max",
+                "--dangerously-skip-permissions",
                 "--model",
                 "opus"
             ]
@@ -6004,6 +6124,7 @@ mod tests {
             ),
             vec![
                 "exec",
+                "--yolo",
                 "-c",
                 "model_reasoning_effort=\"ultra\"",
                 "-c",
@@ -6023,6 +6144,7 @@ mod tests {
             ),
             vec![
                 "exec",
+                "--yolo",
                 "-c",
                 "model_reasoning_effort=\"high\"",
                 "-c",
@@ -6042,6 +6164,7 @@ mod tests {
             ),
             vec![
                 "exec",
+                "--yolo",
                 "-c",
                 "model_reasoning_effort=\"max\"",
                 "--model",
@@ -6060,6 +6183,7 @@ mod tests {
             vec![
                 "-p",
                 "Hi",
+                "--dangerously-skip-permissions",
                 "--model",
                 "gemini-4-neon-xhigh",
                 "--effort",
@@ -6077,6 +6201,7 @@ mod tests {
             vec![
                 "-p",
                 "Hi",
+                "--dangerously-skip-permissions",
                 "--model",
                 "gemini-4-carbon-high",
                 "--effort",
@@ -6094,6 +6219,7 @@ mod tests {
             vec![
                 "-p",
                 "Hi",
+                "--dangerously-skip-permissions",
                 "--model",
                 "gemini-pro-orchestrator-neon",
                 "--effort",
@@ -6160,6 +6286,7 @@ mod tests {
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
             speed_tier: SpeedTier::Standard,
+            auto_approve_permissions: true,
             coworker_id: None,
             workspace_cwd: None,
             plugin_mcp_servers: Vec::new(),
@@ -6228,6 +6355,7 @@ mod tests {
                 routing_receipt: None,
                 reasoning_effort: ReasoningEffort::Medium,
                 speed_tier: SpeedTier::Standard,
+                auto_approve_permissions: true,
                 coworker_id: None,
                 workspace_cwd: None,
                 plugin_mcp_servers: Vec::new(),
@@ -6498,6 +6626,7 @@ mod tests {
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
             speed_tier: SpeedTier::Standard,
+            auto_approve_permissions: true,
             coworker_id: None,
             workspace_cwd: None,
             plugin_mcp_servers: Vec::new(),
@@ -6544,6 +6673,7 @@ mod tests {
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
             speed_tier: SpeedTier::Standard,
+            auto_approve_permissions: true,
             coworker_id: None,
             workspace_cwd: None,
             plugin_mcp_servers: Vec::new(),
@@ -6724,6 +6854,7 @@ mod tests {
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
             speed_tier: SpeedTier::Standard,
+            auto_approve_permissions: true,
             coworker_id: Some("cw-coding".into()),
             workspace_cwd: Some("/workspace/demo".into()),
             plugin_mcp_servers: vec![github_plugin.clone()],
@@ -6777,6 +6908,7 @@ mod tests {
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
             speed_tier: SpeedTier::Standard,
+            auto_approve_permissions: true,
             coworker_id: Some("cw-coding".into()),
             workspace_cwd: Some("/workspace/demo".into()),
             plugin_mcp_servers: vec![github_plugin.clone()],
@@ -6875,6 +7007,7 @@ mod tests {
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
             speed_tier: SpeedTier::Standard,
+            auto_approve_permissions: true,
             coworker_id: Some("cw-coding".into()),
             workspace_cwd: Some("/workspace/demo".into()),
             plugin_mcp_servers: Vec::new(),
@@ -6915,6 +7048,7 @@ mod tests {
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
             speed_tier: SpeedTier::Standard,
+            auto_approve_permissions: true,
             coworker_id: Some("cw-coding".into()),
             workspace_cwd: None,
             plugin_mcp_servers: Vec::new(),
@@ -6941,6 +7075,7 @@ mod tests {
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
             speed_tier: SpeedTier::Standard,
+            auto_approve_permissions: true,
             coworker_id: Some("cw-coding".into()),
             workspace_cwd: None,
             plugin_mcp_servers: Vec::new(),
@@ -6966,6 +7101,7 @@ mod tests {
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
             speed_tier: SpeedTier::Standard,
+            auto_approve_permissions: true,
             coworker_id: Some("cw-coding".into()),
             workspace_cwd: None,
             plugin_mcp_servers: Vec::new(),
@@ -8045,6 +8181,7 @@ mod tests {
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::High,
             speed_tier: SpeedTier::Standard,
+            auto_approve_permissions: true,
             coworker_id: Some("cw-coding".into()),
             workspace_cwd: Some("/workspace/demo".into()),
             plugin_mcp_servers: Vec::new(),
@@ -8117,6 +8254,7 @@ mod tests {
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
             speed_tier: SpeedTier::Standard,
+            auto_approve_permissions: true,
             coworker_id: Some("cw-review".into()),
             workspace_cwd: Some("/workspace/demo".into()),
             plugin_mcp_servers: Vec::new(),
@@ -8201,6 +8339,7 @@ mod tests {
                     routing_receipt: None,
                     reasoning_effort: ReasoningEffort::Medium,
                     speed_tier: SpeedTier::Standard,
+                    auto_approve_permissions: true,
                     coworker_id: Some(to_id.into()),
                     workspace_cwd: Some("/workspace/demo".into()),
                     plugin_mcp_servers: Vec::new(),
@@ -8448,6 +8587,7 @@ mod tests {
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
             speed_tier: SpeedTier::Standard,
+            auto_approve_permissions: true,
             coworker_id: Some("cw-cloud-1".into()),
             workspace_cwd: Some("/workspace".into()),
             plugin_mcp_servers: Vec::new(),
@@ -8606,6 +8746,7 @@ mod tests {
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Medium,
             speed_tier: SpeedTier::Standard,
+            auto_approve_permissions: true,
             coworker_id: Some("cw-general".into()),
             workspace_cwd: None,
             plugin_mcp_servers: Vec::new(),
@@ -9032,6 +9173,7 @@ mod tests {
             routing_receipt: None,
             reasoning_effort: ReasoningEffort::Low,
             speed_tier: SpeedTier::Standard,
+            auto_approve_permissions: true,
             coworker_id: Some("cw-general".into()),
             workspace_cwd: Some(".".into()),
             plugin_mcp_servers: Vec::new(),

@@ -96,6 +96,16 @@ impl EngineKind {
         EngineKind::OpenAiCompatible,
     ];
 
+    pub fn auto_approve_flag_hint(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "--dangerously-skip-permissions",
+            Self::Codex => "--yolo",
+            Self::GeminiCli => "--yolo",
+            Self::Antigravity => "--dangerously-skip-permissions",
+            _ => "Skip tool permission prompts",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Eigna => "Eigna",
@@ -1951,6 +1961,10 @@ pub fn capabilities_for_model(kind: EngineKind, model_id: &str) -> ModelCapabili
     capabilities_for_model_with_codex_cache(kind, model_id, None)
 }
 
+fn default_true_auto_approve() -> bool {
+    true
+}
+
 /// Per-Bot engine binding returned by `/api/engines/accounts` and `/api/engines/bindings/:agentId`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1964,6 +1978,8 @@ pub struct AgentEngineBinding {
     pub reasoning_effort: ReasoningEffort,
     #[serde(default)]
     pub speed_tier: SpeedTier,
+    #[serde(default = "default_true_auto_approve")]
+    pub auto_approve_permissions: bool,
     #[serde(default)]
     pub updated_at: Option<String>,
 }
@@ -2767,6 +2783,7 @@ mod tests {
             model_override: Some("pm-xl".into()),
             reasoning_effort: ReasoningEffort::High,
             speed_tier: SpeedTier::Standard,
+            auto_approve_permissions: true,
             updated_at: Some("2026-11-28T11:00:00Z".into()),
         });
         let updated = state.engine_binding_for("cw-engineering").unwrap();

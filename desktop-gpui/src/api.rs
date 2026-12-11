@@ -1159,6 +1159,8 @@ pub struct CoWorker {
     pub voice_id: Option<String>,
     #[serde(default = "default_true_pinned")]
     pub inherit_host_skills: bool,
+    #[serde(default = "default_true_pinned", alias = "autoApprovePermissions")]
+    pub auto_approve_permissions: bool,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

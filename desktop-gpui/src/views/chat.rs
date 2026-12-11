@@ -4142,6 +4142,8 @@ pub fn render_chat(
     let active_effort = state.coworker_reasoning_effort_for_conversation(conv_id);
     let active_speed_support = supported_speed_tiers_for(active_engine_kind, &active_model_id);
     let active_speed_tier = state.coworker_speed_tier_for_conversation(conv_id);
+    let active_auto_approve = state.coworker_auto_approve_permissions_for_conversation(conv_id);
+    let auto_approve_hint = active_engine_kind.auto_approve_flag_hint();
     let active_harness_palette =
         harness_effort_palette_for_model(active_engine_kind, &active_model_id, state.theme_mode);
     let active_placement = state.bot_device_placement(cw_id);
@@ -6332,6 +6334,101 @@ pub fn render_chat(
                         )
                         // Per-model Speed Tier section (Codex Fast/Ultrafast or Eigna Dedicated GPU)
                         .when_some(speed_section, |el, speed| el.child(speed))
+                        // Auto-approve permissions toggle for external harnesses & ACP tools
+                        .child({
+                            let conv_for_auto = conv_id.to_string();
+                            let auto_pill_border = if active_auto_approve {
+                                with_alpha(active_accent, 0.45)
+                            } else {
+                                theme.line
+                            };
+                            div()
+                                .pt_2p5()
+                                .border_t_1()
+                                .border_color(theme.line)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.0))
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.soft)
+                                                .child("Auto-approve"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(theme.muted)
+                                                .truncate()
+                                                .child(auto_approve_hint),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("picker-auto-approve-toggle")
+                                        .flex_shrink_0()
+                                        .cursor_pointer()
+                                        .px_2()
+                                        .py(px(2.5))
+                                        .rounded_full()
+                                        .bg(if active_auto_approve {
+                                            active_harness_palette.badge_bg
+                                        } else {
+                                            theme.sunk
+                                        })
+                                        .border_1()
+                                        .border_color(auto_pill_border)
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
+                                            let next = !this
+                                                .state
+                                                .coworker_auto_approve_permissions_for_conversation(
+                                                    &conv_for_auto,
+                                                );
+                                            this.state.set_conversation_auto_approve_permissions(
+                                                &conv_for_auto,
+                                                next,
+                                            );
+                                            this.persist_state();
+                                            cx.notify();
+                                        }))
+                                        .when(active_auto_approve, |el| {
+                                            el.child(
+                                                div()
+                                                    .w(px(5.0))
+                                                    .h(px(5.0))
+                                                    .rounded_full()
+                                                    .bg(active_accent),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(if active_auto_approve {
+                                                    active_harness_palette.badge_ink
+                                                } else {
+                                                    theme.muted
+                                                })
+                                                .child(if active_auto_approve {
+                                                    "Auto"
+                                                } else {
+                                                    "Ask"
+                                                }),
+                                        ),
+                                )
+                        })
                         // Manage Harnesses link
                         .child(
                             div()

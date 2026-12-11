@@ -3637,6 +3637,7 @@ mod tests {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            auto_approve_permissions: true,
             parent_bot_id: None,
         }
     }

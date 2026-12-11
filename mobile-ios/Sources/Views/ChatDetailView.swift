@@ -1307,6 +1307,48 @@ public struct BotInspectorSheet: View {
                 infoRow("Runtime", bot.runtimeMode == .cloud ? "Isolated Eigna Cloud microVM" : "Local Device")
                 infoRow("Voice", bot.voiceId)
                 infoRow("Reasoning", bot.reasoningEffort.label)
+                Divider()
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Auto-approve")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(palette.ink.swiftUIColor)
+                        Text("Skip tool permission prompts")
+                            .font(.caption)
+                            .foregroundStyle(palette.muted.swiftUIColor)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    let isAutoApprove = store.bots.first(where: { $0.id == bot.id })?.autoApprovePermissions
+                        ?? bot.autoApprovePermissions
+                    Button {
+                        store.setBotAutoApprovePermissions(botId: bot.id, enabled: !isAutoApprove)
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isAutoApprove {
+                                Circle()
+                                    .fill(palette.accent.swiftUIColor)
+                                    .frame(width: 6, height: 6)
+                            }
+                            Text(isAutoApprove ? "Auto" : "Ask")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            isAutoApprove ? palette.infoBg.swiftUIColor : palette.bg.swiftUIColor,
+                            in: Capsule()
+                        )
+                        .overlay(
+                            Capsule().stroke(
+                                isAutoApprove ? palette.accent.swiftUIColor.opacity(0.45) : palette.border.swiftUIColor,
+                                lineWidth: 1
+                            )
+                        )
+                        .foregroundStyle(isAutoApprove ? palette.ink.swiftUIColor : palette.muted.swiftUIColor)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
             .padding(14)
             .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 16))

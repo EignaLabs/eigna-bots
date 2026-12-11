@@ -147,6 +147,9 @@ public enum BotSyncCrypto {
                     ?? "eigna-aria"
                 let effortRaw = ((item["reasoningEffort"] as? String) ?? (item["reasoning_effort"] as? String) ?? "medium").lowercased()
                 let effort = ReasoningEffort(rawValue: effortRaw) ?? .medium
+                let autoApprove = (item["autoApprovePermissions"] as? Bool)
+                    ?? (item["auto_approve_permissions"] as? Bool)
+                    ?? true
 
                 bots.append(BotProfile(
                     id: id,
@@ -162,6 +165,7 @@ public enum BotSyncCrypto {
                     unreadCount: 0,
                     voiceId: voiceId,
                     reasoningEffort: effort,
+                    autoApprovePermissions: autoApprove,
                     skills: (item["skills"] as? [String]) ?? [],
                     avatarSymbol: isOrchestrator ? "circle.hexagongrid.fill" : "sparkles",
                     parentBotId: cleanParent

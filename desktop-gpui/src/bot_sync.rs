@@ -380,6 +380,7 @@ fn sanitize_synced_binding(binding: &AgentEngineBinding) -> Option<AgentEngineBi
             .map(str::to_string),
         reasoning_effort: binding.reasoning_effort,
         speed_tier: binding.speed_tier,
+        auto_approve_permissions: binding.auto_approve_permissions,
         updated_at: binding.updated_at.clone(),
     })
 }
@@ -1129,6 +1130,10 @@ pub fn merge_synced_bots_snapshot(
                 local_cw.speed_tier = remote_cw.speed_tier;
                 changed = true;
             }
+            if local_cw.auto_approve_permissions != remote_cw.auto_approve_permissions {
+                local_cw.auto_approve_permissions = remote_cw.auto_approve_permissions;
+                changed = true;
+            }
             if local_cw.runtime_mode != remote_cw.runtime_mode {
                 local_cw.runtime_mode = remote_cw.runtime_mode;
                 local_cw.cloud_vm_state = remote_cw.cloud_vm_state;
@@ -1254,6 +1259,7 @@ pub fn merge_synced_bots_snapshot(
                 existing.model_override = clean.model_override;
                 existing.reasoning_effort = clean.reasoning_effort;
                 existing.speed_tier = clean.speed_tier;
+                existing.auto_approve_permissions = clean.auto_approve_permissions;
                 existing.updated_at = clean.updated_at;
             }
         } else {
@@ -1873,6 +1879,7 @@ mod tests {
             pinned: true,
             voice_id: Some("eigna-atlas".into()),
             inherit_host_skills: true,
+            auto_approve_permissions: true,
             parent_bot_id: None,
         }
     }
@@ -1994,6 +2001,7 @@ mod tests {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            auto_approve_permissions: true,
             parent_bot_id: None,
         });
         let mba_snap = BotSyncSnapshot::from_state(&mba);
@@ -2102,6 +2110,7 @@ mod tests {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            auto_approve_permissions: true,
             parent_bot_id: None,
         });
         let group_res = mba
@@ -2543,6 +2552,7 @@ mod tests {
                     pinned: true,
                     voice_id: None,
                     inherit_host_skills: true,
+                    auto_approve_permissions: true,
                     parent_bot_id: None,
                 },
                 CoWorker {
@@ -2566,6 +2576,7 @@ mod tests {
                     pinned: true,
                     voice_id: Some("eigna-atlas".into()),
                     inherit_host_skills: true,
+                    auto_approve_permissions: true,
                     parent_bot_id: None,
                 },
             ],
@@ -2576,6 +2587,7 @@ mod tests {
                 model_override: Some("wl-31-video-v2.1".into()),
                 reasoning_effort: ReasoningEffort::Medium,
                 speed_tier: SpeedTier::Standard,
+                auto_approve_permissions: true,
                 updated_at: Some("Now".into()),
             }],
             conversations: vec![SyncedConversationSummary {

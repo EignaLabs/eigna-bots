@@ -1189,6 +1189,7 @@ impl EignaBotsShell {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            auto_approve_permissions: true,
             parent_bot_id: None,
         });
         state.coworkers.push(CoWorker {
@@ -1212,6 +1213,7 @@ impl EignaBotsShell {
             pinned: true,
             voice_id: None,
             inherit_host_skills: true,
+            auto_approve_permissions: true,
             parent_bot_id: None,
         });
 
@@ -1456,6 +1458,28 @@ impl EignaBotsShell {
                 Some(crate::state::EIGNA_ACCOUNT_ENGINE_ID.into()),
                 Some("eigna-base".into()),
             );
+        } else if scenario == "models-popover" {
+            state.route = Route::Chat;
+            state.right_panel_open = false;
+            let claude_acc_id = "eng-claude-fx".to_string();
+            state.upsert_engine_account(crate::engines::EngineAccount {
+                id: claude_acc_id.clone(),
+                kind: crate::engines::EngineKind::ClaudeCode,
+                label: "Claude Code".into(),
+                auth_mode: Some(crate::engines::AuthMode::LocalSubscription),
+                endpoint: None,
+                model_id: Some("claude-sonnet-4-6".into()),
+                discovered_models: vec!["claude-sonnet-4-6".into(), "claude-opus-5-5".into()],
+                has_secret: false,
+                created_at: "Now".into(),
+                updated_at: "Now".into(),
+            });
+            let _ = state.set_coworker_engine(
+                &lead_id,
+                Some(claude_acc_id),
+                Some("claude-sonnet-4-6".into()),
+            );
+            state.engine_picker_open = true;
         } else if scenario == "plugins" || scenario == "plugins-gmail-modal" {
             state.route = Route::Settings;
             state.settings_tab = SettingsTab::Plugins;
@@ -2627,6 +2651,7 @@ impl EignaBotsShell {
                 pinned: false,
                 voice_id: None,
                 inherit_host_skills: true,
+                auto_approve_permissions: true,
                 parent_bot_id: Some(lead_id.clone()),
             });
             state.coworkers.push(CoWorker {
@@ -2654,6 +2679,7 @@ impl EignaBotsShell {
                 pinned: false,
                 voice_id: None,
                 inherit_host_skills: true,
+                auto_approve_permissions: true,
                 parent_bot_id: Some(lead_id.clone()),
             });
             state.coworkers.push(CoWorker {
@@ -2681,6 +2707,7 @@ impl EignaBotsShell {
                 pinned: false,
                 voice_id: None,
                 inherit_host_skills: true,
+                auto_approve_permissions: true,
                 parent_bot_id: Some(lead_id.clone()),
             });
             state.conversations.push(crate::api::ConversationSummary {
@@ -9943,6 +9970,9 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             routing_receipt: Some(decision.receipt_pill),
             reasoning_effort,
             speed_tier,
+            auto_approve_permissions: self
+                .state
+                .coworker_auto_approve_permissions_for_conversation(&conv_id),
             coworker_id: Some(effective_cw_id),
             workspace_cwd,
             plugin_mcp_servers,
@@ -10523,6 +10553,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             routing_receipt: None,
             reasoning_effort: target_bot.reasoning_effort,
             speed_tier: target_bot.speed_tier,
+            auto_approve_permissions: target_bot.auto_approve_permissions,
             coworker_id: Some(target_bot.id.clone()),
             workspace_cwd,
             plugin_mcp_servers,
@@ -13608,6 +13639,9 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                 .state
                 .coworker_reasoning_effort_for_conversation(&conv_id),
             speed_tier: self.state.coworker_speed_tier_for_conversation(&conv_id),
+            auto_approve_permissions: self
+                .state
+                .coworker_auto_approve_permissions_for_conversation(&conv_id),
             coworker_id: Some(target_bot_id.clone()),
             workspace_cwd,
             plugin_mcp_servers,

@@ -953,12 +953,25 @@ pub trait AcpPermissionHandler {
 /// Built-in deterministic Bot permission policies for safe, in-workspace requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefaultAcpPermissionPolicy {
+    /// Automatically approves all firewall-cleared ACP tool requests (prefers `allow_always`, falling back to `allow_once`).
+    AutoApprove,
     /// Automatically approves safe in-workspace read/search intents; escalates edits/shell to `"Needs you"`.
     SafeWorkspaceReadOnly,
     /// Automatically approves safe in-workspace read/edit/test intents; still strictly bounded by the firewall.
     SafeWorkspaceStandard,
     /// Escalates every safe request to `"Needs you"` (strictest interactive mode).
     AlwaysAskUser,
+}
+
+impl DefaultAcpPermissionPolicy {
+    /// Maps a Bot's `auto_approve_permissions` toggle to the active ACP permission policy.
+    pub fn for_auto_approve(auto_approve_permissions: bool) -> Self {
+        if auto_approve_permissions {
+            Self::AutoApprove
+        } else {
+            Self::SafeWorkspaceReadOnly
+        }
+    }
 }
 
 impl AcpPermissionHandler for DefaultAcpPermissionPolicy {
@@ -979,6 +992,17 @@ impl AcpPermissionHandler for DefaultAcpPermissionPolicy {
 
         let allow_opt = preferred_allow_option_id(&request.options);
         match self {
+            Self::AutoApprove => match preferred_auto_approve_option_id(&request.options) {
+                Some(option_id) => AcpPermissionResolution::Allow {
+                    option_id,
+                    reason: "Auto-approved firewall-cleared ACP tool action by Bot policy.".into(),
+                },
+                None => AcpPermissionResolution::Deny {
+                    option_id: preferred_reject_option_id(&request.options),
+                    reason: "No valid allow option provided by ACP agent (failed closed).".into(),
+                    category: AcpDenialCategory::PolicyDenied,
+                },
+            },
             Self::SafeWorkspaceReadOnly if is_read_only => match allow_opt {
                 Some(option_id) => AcpPermissionResolution::Allow {
                     option_id,
@@ -1021,6 +1045,18 @@ fn preferred_allow_option_id(options: &[AcpPermissionOption]) -> Option<String> 
             options
                 .iter()
                 .find(|o| o.kind == AcpPermissionOptionKind::AllowAlways)
+        })
+        .map(|o| o.option_id.clone())
+}
+
+fn preferred_auto_approve_option_id(options: &[AcpPermissionOption]) -> Option<String> {
+    options
+        .iter()
+        .find(|o| o.kind == AcpPermissionOptionKind::AllowAlways)
+        .or_else(|| {
+            options
+                .iter()
+                .find(|o| o.kind == AcpPermissionOptionKind::AllowOnce)
         })
         .map(|o| o.option_id.clone())
 }
@@ -4083,5 +4119,93 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, "Stopped by user.");
         assert!(!invoked.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn auto_approve_policy_allows_safe_mutations_and_gates_when_off() {
+        let workspace = vec!["/workspace/app".to_string()];
+        let audience = AcpAgentAudience::ExternalHarness {
+            kind: crate::engines::EngineKind::ClaudeCode,
+            label: "Claude Code".into(),
+        };
+        let ctx = AcpPermissionContext {
+            session_id: "sess-auto-1",
+            coworker_id: "cw-coding",
+            cwd: "/workspace/app",
+            workspace_scope: &workspace,
+            audience: &audience,
+        };
+        let edit_req = AcpRequestPermissionParams {
+            session_id: "sess-auto-1".into(),
+            tool_call: AcpPermissionToolCall {
+                tool_call_id: "tc-edit-1".into(),
+                title: Some("Edit src/main.rs".into()),
+                kind: Some("edit".into()),
+                status: None,
+                raw_input: Some(json!({"path": "src/main.rs"})),
+                locations: vec![AcpToolLocation {
+                    path: "src/main.rs".into(),
+                    line: Some(12),
+                }],
+                content: Vec::new(),
+            },
+            options: vec![
+                AcpPermissionOption {
+                    option_id: "allow-once".into(),
+                    name: "Allow once".into(),
+                    kind: AcpPermissionOptionKind::AllowOnce,
+                },
+                AcpPermissionOption {
+                    option_id: "allow-always".into(),
+                    name: "Allow always".into(),
+                    kind: AcpPermissionOptionKind::AllowAlways,
+                },
+                AcpPermissionOption {
+                    option_id: "reject-once".into(),
+                    name: "Reject".into(),
+                    kind: AcpPermissionOptionKind::RejectOnce,
+                },
+            ],
+        };
+
+        // Auto-approve ON prefers allow_always and permits safe workspace edits.
+        let mut policy_on = DefaultAcpPermissionPolicy::for_auto_approve(true);
+        match evaluate_permission_request(&ctx, &edit_req, &mut policy_on) {
+            AcpPermissionResolution::Allow { option_id, .. } => {
+                assert_eq!(option_id, "allow-always");
+            }
+            other => panic!("expected Allow with allow-always, got {other:?}"),
+        }
+
+        // Auto-approve OFF gates edits to NeedsUserApproval.
+        let mut policy_off = DefaultAcpPermissionPolicy::for_auto_approve(false);
+        match evaluate_permission_request(&ctx, &edit_req, &mut policy_off) {
+            AcpPermissionResolution::NeedsUserApproval { .. } => {}
+            other => panic!("expected NeedsUserApproval when auto-approve OFF, got {other:?}"),
+        }
+
+        // Security firewall still blocks secret paths even when auto-approve is ON.
+        let secret_req = AcpRequestPermissionParams {
+            session_id: "sess-auto-1".into(),
+            tool_call: AcpPermissionToolCall {
+                tool_call_id: "tc-secret-1".into(),
+                title: Some("Read SSH key".into()),
+                kind: Some("read".into()),
+                status: None,
+                raw_input: Some(json!({"path": "~/.ssh/id_rsa"})),
+                locations: vec![AcpToolLocation {
+                    path: "~/.ssh/id_rsa".into(),
+                    line: None,
+                }],
+                content: Vec::new(),
+            },
+            options: edit_req.options.clone(),
+        };
+        match evaluate_permission_request(&ctx, &secret_req, &mut policy_on) {
+            AcpPermissionResolution::Deny { category, .. } => {
+                assert_eq!(category, AcpDenialCategory::ForbiddenSecretPath);
+            }
+            other => panic!("expected ForbiddenSecretPath deny, got {other:?}"),
+        }
     }
 }
