@@ -43,10 +43,39 @@ data class SemverTriple(
 )
 
 object WhatsNewStore {
-    const val CURRENT_APP_VERSION: String = "0.21.2"
+    const val CURRENT_APP_VERSION: String = "0.22.0"
     const val PREF_KEY_LAST_SEEN: String = "last_seen_feature_modal_version"
 
     val FEATURE_SPOTLIGHTS: List<FeatureSpotlight> = listOf(
+        FeatureSpotlight(
+            version = "0.22.0",
+            eyebrow = "v0.22.0 · What's new",
+            headline = "Tailscale Computer Bridge, Unified Bots & NCM Badges",
+            summary = "Pair your Mac or Windows computer over Tailscale to control local Bots right from Android, keep all your personal Bots synced across organizations, onboard in 3 mobile-native steps, and spot NCM models with a metallic purple badge.",
+            primaryCtaLabel = "Got it",
+            highlights = listOf(
+                FeatureHighlight(
+                    id = "tailscale-computer-bridge",
+                    title = "Tailscale Computer Bridge",
+                    detail = "Connect directly to your Mac or Windows running Eigna Bots over Tailscale and chat with local Bots alongside Eigna Cloud Bots.",
+                ),
+                FeatureHighlight(
+                    id = "unified-per-person-bots",
+                    title = "Unified Per-Person Bots",
+                    detail = "All of your Bots sync from Desktop to Mobile and stay intact whenever you switch organizations.",
+                ),
+                FeatureHighlight(
+                    id = "mobile-native-onboarding",
+                    title = "Dedicated 3-Step Mobile Onboarding",
+                    detail = "Choose your language, pick Eigna Cloud Bots or pair your computer over Tailscale, and open your Bots immediately.",
+                ),
+                FeatureHighlight(
+                    id = "ncm-metallic-badge",
+                    title = "Metallic Purple NCM Model Badge",
+                    detail = "NCM architecture models now feature a signature holographic metallic purple badge on the Models screen.",
+                ),
+            ),
+        ),
         FeatureSpotlight(
             version = "0.21.0",
             eyebrow = "v0.21.0 · What's new",
@@ -219,6 +248,19 @@ object WhatsNewStore {
     )
 
     val RELEASE_CHANGELOG: List<ReleaseChangelogEntry> = listOf(
+        ReleaseChangelogEntry(
+            version = "0.22.0",
+            date = "2026-12-11",
+            kind = ReleaseKind.FEATURE,
+            title = "Tailscale Computer Bridge, Dedicated Mobile Onboarding, Unified Per-Person Bots & NCM Badges",
+            bullets = listOf(
+                "Added RemoteComputerClient over Tailscale/LAN TCP JSON-RPC and Connected Computers in Settings so you can view and chat with your Mac or Windows local Bots alongside Eigna Cloud Bots.",
+                "Fixed organization switching on Android by enforcing NO_COOKIES on OkHttp, sending explicit Origin and protocol headers, preserving valid session cookies and memberships, and keeping personal Bots intact across org switches.",
+                "Added encrypted EGS1 Bot Sync decryption so every personal Bot created on Desktop appears automatically on Android.",
+                "Replaced Desktop-copied onboarding with a dedicated 3-step Mobile-native flow (Language, Cloud Bots or Tailscale Computer Pairing, Ready).",
+                "Added a metallic holographic purple NCM badge on NCM architecture model cards.",
+            ),
+        ),
         ReleaseChangelogEntry(
             version = "0.21.2",
             date = "2026-12-10",

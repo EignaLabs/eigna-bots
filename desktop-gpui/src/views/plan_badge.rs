@@ -237,6 +237,24 @@ pub fn spec_for_material(
     }
 }
 
+/// Metallic holographic purple badge specification for NCM architecture models (`✦ NCM`),
+/// echoing the iridescent metallic craft of the `Unlimited` plan badge in deep royal violet.
+pub fn metallic_spec_for_ncm(_mode: ThemeMode) -> MetallicBadgeSpec {
+    MetallicBadgeSpec {
+        material: MetallicMaterial::AnodizedRoyalViolet,
+        rank: 5,
+        label: "✦ NCM",
+        has_infinity_emblem: false,
+        has_sheen: true,
+        has_iridescence: true,
+        glow_alpha: 0.36,
+        metal_bands: [0xF0E6FF, 0x9B7BFF, 0x3A1D7A, 0xD8C4FF],
+        border_hex: 0xC8B2FF,
+        ink_hex: 0xFDFBFF,
+        glow_hex: 0x9B7BFF,
+    }
+}
+
 /// Resolves a [`CloudPlanTier`] to its strictly progressive [`MetallicBadgeSpec`].
 ///
 /// Rank ordering is strictly increasing with plan tier:

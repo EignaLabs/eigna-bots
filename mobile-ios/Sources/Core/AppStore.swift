@@ -282,7 +282,11 @@ public final class AppStore {
     public var pendingChallengeId: String?
     public var pendingEmail: String = ""
     public var isAuthenticating = false
+    public var isSwitchingOrg = false
     private var pendingAuthHandoff: (handoffId: String, codeVerifier: String)?
+
+    // Connected Computers (Tailscale / Direct ACP Bridge)
+    public var connectedComputers: [ConnectedComputer] = []
 
     // Billing (B18)
     public var billingStatus: CloudBillingStatus?
@@ -359,13 +363,7 @@ public final class AppStore {
             self.language = AppLanguage.fromCode(savedLang)
         }
         self.onboardingCompleted = UserDefaults.standard.bool(forKey: I18nStore.onboardingCompletedStorageKey)
-        if let savedFocus = UserDefaults.standard.string(forKey: I18nStore.onboardingFocusStorageKey),
-           !savedFocus.isEmpty {
-            self.onboardingState.selectedFocus = savedFocus
-        }
-        if let savedHarnesses = UserDefaults.standard.stringArray(forKey: I18nStore.onboardingHarnessesStorageKey) {
-            self.onboardingState.enabledHarnesses = Set(savedHarnesses)
-        }
+        restoreConnectedComputers()
 
         // Check explicit Simulator visual verification launch arguments ONLY.
         if let fixtureArg = launchArguments.first(where: { $0.hasPrefix("--eigna-fixture-screen=") }) {
@@ -416,14 +414,33 @@ public final class AppStore {
         }
     }
 
-    private func persistSession(account: EignaAccount, cookie: String?) {
-        self.account = account
-        if let cookie, !cookie.isEmpty {
+    public func persistSession(account: EignaAccount, cookie: String?) {
+        // Never collapse memberships if a partial response omitted the full list.
+        let preservedMemberships: [EignaMembership]
+        if let existing = self.account, existing.memberships.count > account.memberships.count, account.memberships.count <= 1 {
+            preservedMemberships = existing.memberships
+        } else {
+            preservedMemberships = account.memberships
+        }
+        let mergedAccount = EignaAccount(
+            userId: account.userId,
+            email: account.email,
+            name: account.name,
+            role: account.role,
+            orgId: account.orgId,
+            orgSlug: account.orgSlug,
+            orgName: account.orgName,
+            approved: account.approved,
+            memberships: preservedMemberships
+        )
+        self.account = mergedAccount
+        // Never overwrite an existing valid sessionCookie when the server did not rotate Set-Cookie.
+        if let cookie = cookie?.trimmingCharacters(in: .whitespacesAndNewlines), !cookie.isEmpty {
             self.sessionCookie = cookie
             try? secrets.set(cookie, forKey: KeychainKey.sessionCookie.rawValue)
         }
-        try? secrets.set(account.orgId, forKey: KeychainKey.orgId.rawValue)
-        if let encoded = try? JSONEncoder().encode(account),
+        try? secrets.set(mergedAccount.orgId, forKey: KeychainKey.orgId.rawValue)
+        if let encoded = try? JSONEncoder().encode(mergedAccount),
            let str = String(data: encoded, encoding: .utf8) {
             try? secrets.set(str, forKey: KeychainKey.cachedAccountJSON.rawValue)
         }
@@ -474,14 +491,8 @@ public final class AppStore {
         showOnboardingSheet = false
         showWhatsNewModal = false
         UserDefaults.standard.set(true, forKey: I18nStore.onboardingCompletedStorageKey)
-        UserDefaults.standard.set(onboardingState.selectedFocus ?? "", forKey: I18nStore.onboardingFocusStorageKey)
-        UserDefaults.standard.set(Array(onboardingState.enabledHarnesses).sorted(), forKey: I18nStore.onboardingHarnessesStorageKey)
         // Mark Spotlight seen so a brand-new user never sees both Onboarding and Spotlight collide.
         UserDefaults.standard.set(WhatsNewStore.currentAppVersion, forKey: WhatsNewStore.lastSeenStorageKey)
-        if onboardingState.pendingPluginSlug != nil {
-            selectedTab = .plugins
-            onboardingState.pendingPluginSlug = nil
-        }
         onboardingState.step = 0
     }
 
@@ -667,13 +678,18 @@ public final class AppStore {
             }
             return
         }
+        guard !isSwitchingOrg else { return }
+        isSwitchingOrg = true
+        defer { isSwitchingOrg = false }
         do {
             let (updated, rotatedCookie) = try await api.switchOrg(auth: authCredentials, orgSlug: membership.orgSlug)
+            // Bots belong to the person, NEVER per-organization: persistSession & refreshWorkspace
+            // update active org models/billing/theme while preserving all personal Bots.
             persistSession(account: updated, cookie: rotatedCookie)
             await refreshWorkspace()
             showToast("Switched to \(updated.orgName)")
         } catch {
-            showToast(error.localizedDescription)
+            showToast("Switch failed: \(error.localizedDescription)")
         }
     }
 
@@ -713,6 +729,7 @@ public final class AppStore {
         async let vmsTask = try? api.listCloudVMs(auth: creds)
         async let providersTask = try? api.fetchPluginOAuthProviders(auth: creds)
         async let voicesTask = try? api.fetchBotVoices(auth: creds)
+        async let botSyncTask = try? api.fetchBotSync(auth: creds)
 
         if let loadedModels = await modelsTask { self.models = loadedModels }
         if let loadedBilling = await billingTask { self.billingStatus = loadedBilling }
@@ -724,6 +741,119 @@ public final class AppStore {
         }
         if let loadedProviders = await providersTask { self.oauthProviders = loadedProviders }
         if let loadedVoices = await voicesTask { self.voices = loadedVoices }
+        if let envelope = await botSyncTask, envelope.exists,
+           let ct = envelope.ciphertextB64, !ct.isEmpty,
+           let acct = self.account,
+           let decoded = BotSyncCrypto.openSnapshot(
+               primaryOrgId: acct.orgId,
+               fallbackOrgIds: acct.memberships.map(\.orgId),
+               email: acct.email,
+               ciphertextB64: ct
+           ) {
+            mergeSyncedPersonalBots(decoded)
+        }
+        await refreshRemoteComputerBots()
+    }
+
+    public func mergeSyncedPersonalBots(_ snapshot: DecodedBotSyncSnapshot) {
+        var mergedBots = bots.filter { bot in
+            bot.isRemoteComputerBot || !snapshot.deletedBotIds.contains(bot.id) || bot.id == "cw-general"
+        }
+        for incoming in snapshot.bots {
+            if snapshot.deletedBotIds.contains(incoming.id), incoming.id != "cw-general" { continue }
+            if let idx = mergedBots.firstIndex(where: { $0.id == incoming.id }) {
+                mergedBots[idx] = incoming
+            } else {
+                mergedBots.append(incoming)
+            }
+        }
+        if !mergedBots.contains(where: { $0.id == "cw-general" }) {
+            mergedBots.insert(Self.defaultOrchestratorBot(), at: 0)
+        }
+        self.bots = mergedBots
+
+        var mergedGroups = groups.filter { !snapshot.deletedGroupIds.contains($0.id) }
+        for g in snapshot.groups {
+            if snapshot.deletedGroupIds.contains(g.id) { continue }
+            if let idx = mergedGroups.firstIndex(where: { $0.id == g.id }) {
+                mergedGroups[idx] = g
+            } else {
+                mergedGroups.append(g)
+            }
+        }
+        self.groups = mergedGroups
+    }
+
+    // MARK: - Connected Computers (Tailscale / Direct ACP Bridge)
+
+    private func restoreConnectedComputers() {
+        guard let raw = secrets.string(forKey: KeychainKey.connectedComputersJSON.rawValue),
+              let data = raw.data(using: .utf8),
+              let saved = try? JSONDecoder().decode([ConnectedComputer].self, from: data) else {
+            return
+        }
+        self.connectedComputers = saved
+    }
+
+    private func persistConnectedComputers() {
+        if let data = try? JSONEncoder().encode(connectedComputers),
+           let str = String(data: data, encoding: .utf8) {
+            try? secrets.set(str, forKey: KeychainKey.connectedComputersJSON.rawValue)
+        }
+    }
+
+    public func addConnectedComputer(_ computer: ConnectedComputer) async {
+        var updated = computer
+        updated.isOnline = true
+        if let idx = connectedComputers.firstIndex(where: { $0.id == updated.id || $0.hostPort == updated.hostPort }) {
+            connectedComputers[idx] = updated
+        } else {
+            connectedComputers.append(updated)
+        }
+        persistConnectedComputers()
+        await refreshRemoteComputerBots()
+        showToast("Connected \(updated.name)")
+    }
+
+    public func removeConnectedComputer(id: String) {
+        connectedComputers.removeAll { $0.id == id }
+        bots.removeAll { $0.remoteComputerId == id }
+        persistConnectedComputers()
+        showToast("Disconnected computer")
+    }
+
+    public func testConnectedComputer(id: String) async {
+        guard let idx = connectedComputers.firstIndex(where: { $0.id == id }) else { return }
+        let comp = connectedComputers[idx]
+        do {
+            let status = try await RemoteComputerClient.testConnection(computer: comp)
+            connectedComputers[idx].isOnline = true
+            connectedComputers[idx].lastStatus = status
+            persistConnectedComputers()
+            await refreshRemoteComputerBots()
+            showToast(status)
+        } catch {
+            connectedComputers[idx].isOnline = false
+            connectedComputers[idx].lastStatus = error.localizedDescription
+            persistConnectedComputers()
+            showToast(error.localizedDescription)
+        }
+    }
+
+    public func refreshRemoteComputerBots() async {
+        guard !connectedComputers.isEmpty else { return }
+        for idx in connectedComputers.indices {
+            let comp = connectedComputers[idx]
+            do {
+                let remoteBots = try await RemoteComputerClient.listBots(computer: comp)
+                connectedComputers[idx].isOnline = true
+                bots.removeAll { $0.remoteComputerId == comp.id }
+                bots.append(contentsOf: remoteBots)
+            } catch {
+                connectedComputers[idx].isOnline = false
+            }
+        }
+        persistConnectedComputers()
     }
 
     // MARK: - Chat & SSE Streaming
@@ -763,6 +893,35 @@ public final class AppStore {
                 reasoning: nil,
                 finished: true
             )
+            return
+        }
+
+        // Route directly over Tailscale/LAN to the user's paired computer for Computer Bots.
+        if let bot, bot.isRemoteComputerBot,
+           let compId = bot.remoteComputerId,
+           let comp = connectedComputers.first(where: { $0.id == compId }) {
+            do {
+                let res = try await RemoteComputerClient.sendMessage(
+                    computer: comp,
+                    remoteBotId: bot.remoteBotId ?? bot.id,
+                    text: trimmed
+                )
+                updateStreamingMessage(
+                    botId: botId,
+                    messageId: assistantId,
+                    delta: res.reply.isEmpty ? "Completed on \(comp.name)." : res.reply,
+                    reasoning: res.reasoningContent,
+                    finished: true
+                )
+            } catch {
+                updateStreamingMessage(
+                    botId: botId,
+                    messageId: assistantId,
+                    delta: "Could not reach \(comp.name): \(error.localizedDescription)",
+                    reasoning: nil,
+                    finished: true
+                )
+            }
             return
         }
 

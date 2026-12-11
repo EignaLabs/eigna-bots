@@ -1425,6 +1425,35 @@ impl ModelItem {
             )
         })
     }
+
+    /// Returns `true` when this model uses Eigna's NCM architecture (detected case-insensitively
+    /// from `id`, `name`, `version`, `kind`, `variant`, `pack_kind`, or hardware precision/quantization).
+    pub fn is_ncm_model(&self) -> bool {
+        is_ncm_model(self)
+    }
+}
+
+pub fn is_ncm_model(model: &ModelItem) -> bool {
+    let contains_ncm = |s: &str| {
+        s.to_ascii_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == "ncm")
+    };
+    if contains_ncm(&model.id)
+        || contains_ncm(&model.name)
+        || contains_ncm(&model.version)
+        || contains_ncm(&model.kind)
+        || model.variant.as_deref().is_some_and(contains_ncm)
+        || model.pack_kind.as_deref().is_some_and(contains_ncm)
+    {
+        return true;
+    }
+    if let Some(hw) = model.hardware.as_ref() {
+        if contains_ncm(&hw.precision) || contains_ncm(&hw.quantization) {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -3379,5 +3408,45 @@ mod tests {
         )
         .is_err());
         assert!(build_provider_handoff_url("   ", Some("google")).is_err());
+    }
+
+    #[test]
+    fn is_ncm_model_detects_ncm_identifiers_versions_and_metadata_without_false_positives() {
+        let mut base = ModelItem {
+            id: "eigna-base".into(),
+            name: "Eigna Base".into(),
+            kind: "base".into(),
+            status: "ready".into(),
+            version: "v1".into(),
+            auto_learning_units: 0,
+            auto_learning_target: 100,
+            tier: EignaModelTier::Base,
+            business: None,
+            variant: None,
+            pack_kind: None,
+            readiness: None,
+            missing: Vec::new(),
+            serving_state: None,
+            protocol_uri: None,
+            capabilities: None,
+            hardware: None,
+        };
+        assert!(!is_ncm_model(&base));
+
+        let mut by_id = base.clone();
+        by_id.id = "eigna-edel-mm-ncm-v1".into();
+        assert!(is_ncm_model(&by_id));
+
+        let mut by_version = base.clone();
+        by_version.version = "v1-ncm-wsp-timesfm25".into();
+        assert!(is_ncm_model(&by_version));
+
+        let mut by_name = base.clone();
+        by_name.name = "Edel NCM Specialist".into();
+        assert!(is_ncm_model(&by_name));
+
+        base.id = "eigna-finance-v1".into();
+        base.name = "Finance Specialist".into();
+        assert!(!is_ncm_model(&base));
     }
 }

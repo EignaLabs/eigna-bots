@@ -2,13 +2,10 @@ package ai.eigna.bots
 
 import ai.eigna.bots.core.AppLanguage
 import ai.eigna.bots.core.I18n
+import ai.eigna.bots.core.MobileRuntimeChoice
 import ai.eigna.bots.core.OnboardingFlowState
-import ai.eigna.bots.core.OnboardingFocusItem
-import ai.eigna.bots.core.OnboardingHarnessItem
-import ai.eigna.bots.core.OnboardingQuickPluginItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -122,39 +119,24 @@ class I18nAndOnboardingTest {
     }
 
     @Test
-    fun onboardingFlowState_stepsHarnessesQuickPluginsAndFocusTransitions() {
-        assertEquals(5, OnboardingFlowState.TOTAL_STEPS)
-        assertEquals(6, OnboardingHarnessItem.ALL.size)
-        assertEquals(4, OnboardingQuickPluginItem.ALL.size)
-        assertEquals(4, OnboardingFocusItem.ALL.size)
+    fun onboardingFlowState_threeStepMobileRuntimeTransitions() {
+        assertEquals(3, OnboardingFlowState.TOTAL_STEPS)
 
         var flow = OnboardingFlowState()
         assertEquals(0, flow.step)
-
-        flow = flow.nextStep().nextStep().nextStep()
-        assertEquals(3, flow.step)
-
-        flow = flow.toggleEnableHarness("codex")
-        assertTrue(flow.enabledHarnesses.contains("codex"))
-        assertFalse(flow.skippedHarnesses.contains("codex"))
-
-        flow = flow.toggleSkipHarness("codex")
-        assertFalse(flow.enabledHarnesses.contains("codex"))
-        assertTrue(flow.skippedHarnesses.contains("codex"))
-
-        flow = flow.toggleQuickPlugin("figma")
-        assertEquals("figma", flow.pendingPluginSlug)
-        flow = flow.toggleQuickPlugin("figma")
-        assertNull(flow.pendingPluginSlug)
+        assertEquals(MobileRuntimeChoice.CLOUD, flow.selectedRuntime)
 
         flow = flow.nextStep()
-        assertEquals(4, flow.step)
-        flow = flow.nextStep() // clamped
-        assertEquals(4, flow.step)
+        assertEquals(1, flow.step)
+        flow = flow.selectRuntime(MobileRuntimeChoice.COMPUTER)
+        assertEquals(MobileRuntimeChoice.COMPUTER, flow.selectedRuntime)
 
-        flow = flow.selectFocus("developer")
-        assertEquals("developer", flow.selectedFocus)
+        flow = flow.nextStep()
+        assertEquals(2, flow.step)
+        flow = flow.nextStep() // clamped
+        assertEquals(2, flow.step)
+
         flow = flow.prevStep()
-        assertEquals(3, flow.step)
+        assertEquals(1, flow.step)
     }
 }

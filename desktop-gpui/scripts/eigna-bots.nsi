@@ -37,6 +37,9 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_LANGUAGE "English"
 
 Section "Eigna Bots" SecMain
+  ; Close any running instance so in-place upgrades never fail with a locked .exe.
+  nsExec::ExecToLog 'taskkill /F /IM eigna-bots-desktop.exe'
+  Sleep 500
   SetOutPath "$INSTDIR"
   File "${BIN_PATH}"
   File "/oname=eigna-bots.ico" "${ICON_PATH}"

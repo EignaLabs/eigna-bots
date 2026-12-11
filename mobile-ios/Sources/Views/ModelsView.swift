@@ -62,7 +62,81 @@ public struct ModelsView: View {
             }
             .navigationTitle("Models")
             .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if let account = store.account {
+                        Menu {
+                            ForEach(account.memberships) { membership in
+                                Button {
+                                    Task { await store.switchOrg(to: membership) }
+                                } label: {
+                                    if membership.orgId == account.orgId {
+                                        Label(membership.orgDisplayName, systemImage: "checkmark")
+                                    } else {
+                                        Text(membership.orgDisplayName)
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                EignaMarkView(height: 14, color: palette.ink.swiftUIColor)
+                                Text(account.orgName)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(palette.ink.swiftUIColor)
+                                if store.isSwitchingOrg {
+                                    ProgressView().scaleEffect(0.65)
+                                } else {
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(palette.muted.swiftUIColor)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(palette.surface.swiftUIColor, in: Capsule())
+                            .overlay(Capsule().stroke(palette.border.swiftUIColor, lineWidth: 1))
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    private var ncmMetallicBadge: some View {
+        Text("✦ NCM")
+            .font(.system(size: 10, weight: .bold))
+            .tracking(0.4)
+            .foregroundStyle(Color(red: 0.99, green: 0.98, blue: 1.0))
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.94, green: 0.90, blue: 1.0),
+                        Color(red: 0.61, green: 0.48, blue: 1.0),
+                        Color(red: 0.23, green: 0.11, blue: 0.48),
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule()
+                    .stroke(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.90, green: 0.93, blue: 0.98),
+                                Color(red: 0.78, green: 0.70, blue: 1.0),
+                                Color(red: 0.37, green: 0.66, blue: 1.0),
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        ),
+                        lineWidth: 1
+                    )
+            )
+            .shadow(color: Color(red: 0.61, green: 0.48, blue: 1.0).opacity(0.42), radius: 5, y: 1)
     }
 
     private func sectionLabel(_ text: String) -> some View {
@@ -85,9 +159,14 @@ public struct ModelsView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(model.name)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(palette.ink.swiftUIColor)
+                    HStack(spacing: 6) {
+                        Text(model.name)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(palette.ink.swiftUIColor)
+                        if model.isNcmModel {
+                            ncmMetallicBadge
+                        }
+                    }
                     Text("\(model.kind.capitalized) · \(model.version)")
                         .font(.caption)
                         .foregroundStyle(palette.muted.swiftUIColor)

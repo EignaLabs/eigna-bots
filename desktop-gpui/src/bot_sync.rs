@@ -629,6 +629,42 @@ pub fn open_bot_sync_snapshot(
         .map_err(|e| format!("Invalid JSON inside decrypted bot sync snapshot: {e}"))
 }
 
+/// Opens a person's `EGS1` bot sync snapshot by trying `primary_org_id` first, then each
+/// fallback organization ID from their memberships, then `"person"`. This keeps a user's
+/// personal Bots seamlessly readable across organization switches without breaking existing
+/// single-org `EGS1` ciphertexts.
+pub fn open_bot_sync_snapshot_for_candidates(
+    primary_org_id: &str,
+    fallback_org_ids: &[String],
+    email: &str,
+    ciphertext_b64: &str,
+) -> Result<BotSyncSnapshot, String> {
+    let mut tried: HashSet<String> = HashSet::new();
+    let mut candidates: Vec<&str> = Vec::with_capacity(fallback_org_ids.len() + 2);
+    if !primary_org_id.trim().is_empty() {
+        candidates.push(primary_org_id);
+    }
+    for org in fallback_org_ids {
+        if !org.trim().is_empty() {
+            candidates.push(org.as_str());
+        }
+    }
+    candidates.push("person");
+
+    let mut last_err = String::from("Failed authenticating/decrypting bot sync snapshot.");
+    for org in candidates {
+        let norm = org.trim().to_ascii_lowercase();
+        if !tried.insert(norm) {
+            continue;
+        }
+        match open_bot_sync_snapshot(org, email, ciphertext_b64) {
+            Ok(snap) => return Ok(snap),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BotSyncMergeReport {
     pub added_bots: usize,
@@ -2771,5 +2807,20 @@ mod tests {
         assert_eq!(synced_sub.runtime_mode, SandboxRuntimeMode::EignaCloud);
         assert_eq!(synced_sub.cloud_vm_state, CloudVmPowerState::Awake);
         assert_eq!(device_b.cloud_quota.active_cloud_vms, 1);
+    }
+
+    #[test]
+    fn open_bot_sync_snapshot_for_candidates_decrypts_across_org_switch() {
+        let state = AppState::bootstrap();
+        let snap = BotSyncSnapshot::from_state(&state);
+        let sealed = seal_bot_sync_snapshot("org-a", "alex@acme.example", &snap).unwrap();
+        let opened = open_bot_sync_snapshot_for_candidates(
+            "org-b",
+            &["org-a".to_string(), "org-c".to_string()],
+            "alex@acme.example",
+            &sealed,
+        )
+        .expect("switching active org must still decrypt the person's synced Bots");
+        assert_eq!(opened.coworkers.len(), snap.coworkers.len());
     }
 }

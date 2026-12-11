@@ -92,42 +92,25 @@ final class I18nAndOnboardingTests: XCTestCase {
         XCTAssertEqual(AppLanguage.fromCode("ja"), .en)
     }
 
-    func testFiveStepOnboardingStateTransitionsAndHarnessToggles() {
+    func testThreeStepMobileOnboardingStateTransitionsAndRuntimeChoice() {
         var flow = OnboardingState()
-        XCTAssertEqual(OnboardingState.totalSteps, 5)
-        XCTAssertEqual(OnboardingHarnessItem.all.count, 6)
-        XCTAssertEqual(OnboardingFocusItem.all.count, 4)
-        XCTAssertEqual(OnboardingQuickPluginItem.all.count, 4)
+        XCTAssertEqual(OnboardingState.totalSteps, 3)
         XCTAssertEqual(flow.step, 0)
+        XCTAssertEqual(flow.selectedRuntime, .cloud)
 
         flow.nextStep()
         XCTAssertEqual(flow.step, 1)
+        flow.selectRuntime(.computer)
+        XCTAssertEqual(flow.selectedRuntime, .computer)
+
         flow.nextStep()
+        XCTAssertEqual(flow.step, 2)
+        // Clamped at final step
         flow.nextStep()
-        XCTAssertEqual(flow.step, 3)
+        XCTAssertEqual(flow.step, 2)
 
-        // Step 4: enable and skip harnesses + quick-jump plugin
-        flow.toggleEnableHarness("claude-code")
-        XCTAssertTrue(flow.enabledHarnesses.contains("claude-code"))
-        XCTAssertFalse(flow.skippedHarnesses.contains("claude-code"))
-
-        flow.toggleSkipHarness("claude-code")
-        XCTAssertFalse(flow.enabledHarnesses.contains("claude-code"))
-        XCTAssertTrue(flow.skippedHarnesses.contains("claude-code"))
-
-        flow.toggleQuickPlugin("figma")
-        XCTAssertEqual(flow.pendingPluginSlug, "figma")
-
-        // Step 5: select focus & clamp bounds
-        flow.nextStep()
-        XCTAssertEqual(flow.step, 4)
-        flow.nextStep()
-        XCTAssertEqual(flow.step, 4)
-
-        flow.selectFocus("designer")
-        XCTAssertEqual(flow.selectedFocus, "designer")
         flow.prevStep()
-        XCTAssertEqual(flow.step, 3)
+        XCTAssertEqual(flow.step, 1)
     }
 
     @MainActor
@@ -171,16 +154,14 @@ final class I18nAndOnboardingTests: XCTestCase {
         XCTAssertEqual(store.language, .es)
         XCTAssertEqual(store.t("nav.settings"), "Configuración")
 
-        // Completing onboarding with a quick-jump plugin switches to Plugins tab & marks Spotlight seen
-        store.onboardingState.toggleQuickPlugin("blender")
+        // Completing onboarding marks Spotlight seen
         store.completeOnboarding()
         XCTAssertTrue(store.onboardingCompleted)
         XCTAssertFalse(store.showOnboardingSheet)
-        XCTAssertEqual(store.selectedTab, .plugins)
         XCTAssertEqual(suite.string(forKey: WhatsNewStore.lastSeenStorageKey), WhatsNewStore.currentAppVersion)
 
         // Settings replay opens onboarding at step 0
-        store.onboardingState.step = 3
+        store.onboardingState.step = 2
         store.openOnboardingReplay()
         XCTAssertTrue(store.showOnboardingSheet)
         XCTAssertEqual(store.onboardingState.step, 0)

@@ -79,6 +79,12 @@ class SecureStore(context: Context) : KeyValueStorage {
             if (value.isNullOrBlank()) remove(KEY_CACHED_ACCOUNT) else putString(KEY_CACHED_ACCOUNT, value)
         }
 
+    var connectedComputersJson: String?
+        get() = getString("connected_computers_json")
+        set(value) {
+            if (value.isNullOrBlank()) remove("connected_computers_json") else putString("connected_computers_json", value)
+        }
+
     var lastSeenFeatureModalVersion: String?
         get() = getString(WhatsNewStore.PREF_KEY_LAST_SEEN)
         set(value) {

@@ -1,8 +1,12 @@
 use crate::api::{
-    format_precision_badge, vram_usage_ratio, EignaModelTier, ModelHardwareTelemetry, ModelItem,
+    format_precision_badge, is_ncm_model, vram_usage_ratio, EignaModelTier, ModelHardwareTelemetry,
+    ModelItem,
 };
 use crate::state::Route;
 use crate::theme::{ui_mono_font_family, EignaBotsTheme, EIGNA_MARK_ICON_PATH};
+use crate::views::plan_badge::{
+    metallic_spec_for_ncm, render_metallic_badge_static, PlanBadgeHoverState, PlanBadgeSize,
+};
 use crate::views::shell::EignaBotsShell;
 use gpui::{
     div, prelude::*, px, relative, rgb, svg, AnyElement, Context, FontWeight, SharedString,
@@ -196,6 +200,14 @@ fn render_model_card(
                                                 .child(model.name.clone()),
                                         ),
                                 )
+                                .when(is_ncm_model(model), |row| {
+                                    row.child(render_metallic_badge_static(
+                                        SharedString::from(format!("model-ncm-badge-{}", model.id)),
+                                        metallic_spec_for_ncm(theme.mode),
+                                        PlanBadgeSize::Compact,
+                                        PlanBadgeHoverState::default(),
+                                    ))
+                                })
                                 .child(
                                     div()
                                         .px_2()

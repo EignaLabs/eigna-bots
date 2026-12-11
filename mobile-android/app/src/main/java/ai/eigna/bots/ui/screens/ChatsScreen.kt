@@ -358,7 +358,13 @@ private fun BotConversationRow(
                             foreground = colors.infoInk,
                         )
                     }
-                    if (bot.cloudEnabled) {
+                    if (bot.isRemoteComputerBot) {
+                        StatusPill(
+                            text = "Computer · ${bot.remoteComputerName ?: "Desktop"}",
+                            background = colors.infoBg,
+                            foreground = colors.infoInk,
+                        )
+                    } else if (bot.cloudEnabled) {
                         val awake = bot.cloudPowerState == "awake"
                         StatusPill(
                             text = if (awake) "Cloud Awake" else "Cloud",

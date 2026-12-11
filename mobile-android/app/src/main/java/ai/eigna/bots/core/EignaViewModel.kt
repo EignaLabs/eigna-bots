@@ -101,6 +101,8 @@ data class EignaUiState(
     val activeWhatsNewSpotlight: FeatureSpotlight? = null,
     val showChangelogDialog: Boolean = false,
     val toastMessage: String? = null,
+    val connectedComputers: List<ConnectedComputer> = emptyList(),
+    val isSwitchingOrg: Boolean = false,
 ) {
     val pendingApprovalsCount: Int
         get() = approvals.count { it.status == "pending" }
@@ -126,14 +128,10 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
         val isDark = secureStore.themeMode != "light"
         val savedLanguage = AppLanguage.fromCode(secureStore.language)
         val onboardingDone = secureStore.onboardingCompleted
-        val savedFocus = secureStore.onboardingFocus?.takeIf { it.isNotBlank() }
-        val savedHarnesses = secureStore.onboardingHarnessesCsv
-            ?.split(',')
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }
-            ?.toSet()
-            .orEmpty()
         val hideOrch = secureStore.hideOrchestratorBot
+        val savedComputers = secureStore.connectedComputersJson?.let { raw ->
+            runCatching { EignaApiClient.EignaJson.decodeFromString<List<ConnectedComputer>>(raw) }.getOrNull()
+        }.orEmpty()
         val cachedAccount = secureStore.cachedAccountJson?.let { raw ->
             runCatching { EignaApiClient.EignaJson.decodeFromString<EignaAccount>(raw) }.getOrNull()
         }
@@ -162,11 +160,9 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                 language = savedLanguage,
                 onboardingCompleted = onboardingDone,
                 showOnboardingDialog = signedIn && !onboardingDone,
-                onboardingFlow = OnboardingFlowState(
-                    enabledHarnesses = savedHarnesses,
-                    selectedFocus = savedFocus,
-                ),
+                onboardingFlow = OnboardingFlowState(),
                 hideOrchestratorBot = hideOrch,
+                connectedComputers = savedComputers,
                 vaultSecrets = savedVault,
                 customMcps = savedMcps,
                 onePasswordRefs = savedOpUris,
@@ -222,42 +218,69 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(onboardingFlow = it.onboardingFlow.prevStep()) }
     }
 
-    fun onboardingToggleEnableHarness(id: String) {
-        _state.update { it.copy(onboardingFlow = it.onboardingFlow.toggleEnableHarness(id)) }
+    fun onboardingSelectRuntime(choice: MobileRuntimeChoice) {
+        _state.update { it.copy(onboardingFlow = it.onboardingFlow.selectRuntime(choice)) }
     }
 
-    fun onboardingToggleSkipHarness(id: String) {
-        _state.update { it.copy(onboardingFlow = it.onboardingFlow.toggleSkipHarness(id)) }
+    fun onboardingUpdateComputerDraft(name: String, hostPort: String, token: String) {
+        _state.update {
+            it.copy(
+                onboardingFlow = it.onboardingFlow.copy(
+                    computerNameDraft = name,
+                    computerHostPortDraft = hostPort,
+                    computerTokenDraft = token,
+                ),
+            )
+        }
     }
 
-    fun onboardingToggleQuickPlugin(slug: String) {
-        _state.update { it.copy(onboardingFlow = it.onboardingFlow.toggleQuickPlugin(slug)) }
+    fun onboardingToggleBiometric(enabled: Boolean) {
+        _state.update { it.copy(onboardingFlow = it.onboardingFlow.copy(biometricLockEnabled = enabled)) }
     }
 
-    fun onboardingSelectFocus(focusId: String) {
-        _state.update { it.copy(onboardingFlow = it.onboardingFlow.selectFocus(focusId)) }
+    fun onboardingToggleNotifications(enabled: Boolean) {
+        _state.update { it.copy(onboardingFlow = it.onboardingFlow.copy(notificationsEnabled = enabled)) }
     }
 
-    /**
-     * Completes onboarding, marks Spotlight seen so modals never collide on a fresh install,
-     * and returns any selected quick-jump plugin slug so the scaffold can navigate directly to Plugins.
-     */
-    fun completeOnboarding(): String? {
+    fun onboardingTestAndPairComputer() {
+        val flow = _state.value.onboardingFlow
+        val comp = ConnectedComputer(
+            name = flow.computerNameDraft.trim().ifEmpty { "My Computer" },
+            hostPort = flow.computerHostPortDraft.trim(),
+            token = flow.computerTokenDraft.trim(),
+        )
+        viewModelScope.launch {
+            runCatching { RemoteComputerClient.testConnection(comp) }
+                .onSuccess { okMsg ->
+                    _state.update {
+                        it.copy(onboardingFlow = it.onboardingFlow.copy(computerTestStatus = okMsg))
+                    }
+                    addConnectedComputer(comp)
+                }
+                .onFailure { err ->
+                    _state.update {
+                        it.copy(
+                            onboardingFlow = it.onboardingFlow.copy(
+                                computerTestStatus = err.message ?: "Connection failed.",
+                            ),
+                        )
+                    }
+                }
+        }
+    }
+
+    fun completeOnboarding() {
         val flow = _state.value.onboardingFlow
         secureStore.onboardingCompleted = true
-        secureStore.onboardingFocus = flow.selectedFocus
-        secureStore.onboardingHarnessesCsv = flow.enabledHarnesses.sorted().joinToString(",")
         secureStore.lastSeenFeatureModalVersion = WhatsNewStore.CURRENT_APP_VERSION
-        val jumpSlug = flow.pendingPluginSlug
         _state.update {
             it.copy(
                 onboardingCompleted = true,
                 showOnboardingDialog = false,
                 activeWhatsNewSpotlight = null,
-                onboardingFlow = flow.copy(step = 0, pendingPluginSlug = null),
+                onboardingFlow = flow.copy(step = 0),
             )
         }
-        return jumpSlug
     }
 
     fun dismissWhatsNewModal() {
@@ -455,21 +478,37 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun switchOrganization(orgSlug: String) {
-        val cookie = secureStore.sessionCookie ?: return
+        val cookie = secureStore.sessionCookie
+        if (cookie.isNullOrBlank()) {
+            showToast("Sign in to switch organizations.")
+            return
+        }
+        if (_state.value.isSwitchingOrg) return
         viewModelScope.launch {
+            _state.update { it.copy(isSwitchingOrg = true) }
             runCatching { api.switchOrg(cookie, orgSlug) }
                 .onSuccess { bundle ->
+                    // Never overwrite a valid sessionCookie with null/blank if server didn't rotate Set-Cookie.
                     if (!bundle.sessionCookie.isNullOrBlank()) {
                         secureStore.sessionCookie = bundle.sessionCookie
                     }
-                    secureStore.activeOrgSlug = bundle.account.orgSlug
-                    secureStore.cachedAccountJson = EignaApiClient.EignaJson.encodeToString(bundle.account)
-                    _state.update { it.copy(account = bundle.account) }
-                    showToast("Switched workspace to ${bundle.account.orgName}")
+                    // Preserve memberships if a partial response omitted the full list.
+                    val existingMemberships = _state.value.account?.memberships.orEmpty()
+                    val mergedAccount = if (existingMemberships.size > bundle.account.memberships.size && bundle.account.memberships.size <= 1) {
+                        bundle.account.copy(memberships = existingMemberships)
+                    } else {
+                        bundle.account
+                    }
+                    secureStore.activeOrgSlug = mergedAccount.orgSlug
+                    secureStore.cachedAccountJson = EignaApiClient.EignaJson.encodeToString(mergedAccount)
+                    // Bots belong to the person, NEVER per-organization: keep state.bots intact!
+                    _state.update { it.copy(account = mergedAccount, isSwitchingOrg = false) }
+                    showToast("Switched workspace to ${mergedAccount.orgName}")
                     refreshWorkspaceData()
                 }
                 .onFailure { err ->
-                    showToast(err.message ?: "Could not switch workspace.")
+                    _state.update { it.copy(isSwitchingOrg = false) }
+                    showToast("Switch failed: ${err.message ?: "Could not switch workspace."}")
                 }
         }
     }
@@ -553,6 +592,25 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                     }
             }
             launch {
+                runCatching { api.getBotSync(cookie, apiKey) }
+                    .onSuccess { envelope ->
+                        val ct = envelope.ciphertextB64
+                        val acct = _state.value.account
+                        if (envelope.exists && !ct.isNullOrBlank() && acct != null) {
+                            val decoded = BotSyncCrypto.openSnapshot(
+                                primaryOrgId = acct.orgId,
+                                fallbackOrgIds = acct.memberships.map { it.orgId },
+                                email = acct.email,
+                                ciphertextB64 = ct,
+                            )
+                            if (decoded != null) {
+                                mergeSyncedPersonalBots(decoded)
+                            }
+                        }
+                    }
+            }
+            launch { refreshRemoteComputerBots() }
+            launch {
                 runCatching { api.listCloudVms(cookie, apiKey) }
                     .onSuccess { vms ->
                         val byBot = vms.associateBy { it.botId }
@@ -567,6 +625,99 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
             }
+        }
+    }
+
+    fun mergeSyncedPersonalBots(snapshot: DecodedBotSyncSnapshot) {
+        _state.update { st ->
+            val merged = st.bots.filter { bot ->
+                bot.isRemoteComputerBot || !snapshot.deletedBotIds.contains(bot.id) || bot.id == "cw-general"
+            }.toMutableList()
+            for (incoming in snapshot.bots) {
+                if (snapshot.deletedBotIds.contains(incoming.id) && incoming.id != "cw-general") continue
+                val idx = merged.indexOfFirst { it.id == incoming.id }
+                if (idx >= 0) merged[idx] = incoming else merged.add(incoming)
+            }
+            st.copy(bots = BotTopology.normalizeVmTopology(merged))
+        }
+    }
+
+    fun addConnectedComputer(computer: ConnectedComputer) {
+        val online = computer.copy(isOnline = true)
+        _state.update { st ->
+            val list = st.connectedComputers.filterNot { it.id == online.id || it.hostPort == online.hostPort } + online
+            secureStore.connectedComputersJson = EignaApiClient.EignaJson.encodeToString(list)
+            st.copy(connectedComputers = list)
+        }
+        showToast("Connected ${online.name}")
+        viewModelScope.launch { refreshRemoteComputerBots() }
+    }
+
+    fun removeConnectedComputer(id: String) {
+        _state.update { st ->
+            val list = st.connectedComputers.filterNot { it.id == id }
+            secureStore.connectedComputersJson = EignaApiClient.EignaJson.encodeToString(list)
+            st.copy(
+                connectedComputers = list,
+                bots = st.bots.filterNot { it.remoteComputerId == id },
+            )
+        }
+        showToast("Disconnected computer")
+    }
+
+    fun testConnectedComputer(id: String) {
+        val comp = _state.value.connectedComputers.firstOrNull { it.id == id } ?: return
+        viewModelScope.launch {
+            runCatching { RemoteComputerClient.testConnection(comp) }
+                .onSuccess { status ->
+                    _state.update { st ->
+                        val updated = st.connectedComputers.map {
+                            if (it.id == id) it.copy(isOnline = true, lastStatus = status) else it
+                        }
+                        secureStore.connectedComputersJson = EignaApiClient.EignaJson.encodeToString(updated)
+                        st.copy(connectedComputers = updated)
+                    }
+                    showToast(status)
+                    refreshRemoteComputerBots()
+                }
+                .onFailure { err ->
+                    _state.update { st ->
+                        val updated = st.connectedComputers.map {
+                            if (it.id == id) it.copy(isOnline = false, lastStatus = err.message) else it
+                        }
+                        secureStore.connectedComputersJson = EignaApiClient.EignaJson.encodeToString(updated)
+                        st.copy(connectedComputers = updated)
+                    }
+                    showToast(err.message ?: "Could not reach ${comp.name}.")
+                }
+        }
+    }
+
+    suspend fun refreshRemoteComputerBots() {
+        val computers = _state.value.connectedComputers
+        if (computers.isEmpty()) return
+        for (comp in computers) {
+            runCatching { RemoteComputerClient.listBots(comp) }
+                .onSuccess { remoteBots ->
+                    _state.update { st ->
+                        val kept = st.bots.filterNot { it.remoteComputerId == comp.id }
+                        st.copy(
+                            bots = kept + remoteBots,
+                            connectedComputers = st.connectedComputers.map {
+                                if (it.id == comp.id) it.copy(isOnline = true) else it
+                            },
+                        )
+                    }
+                }
+                .onFailure {
+                    _state.update { st ->
+                        st.copy(
+                            connectedComputers = st.connectedComputers.map {
+                                if (it.id == comp.id) it.copy(isOnline = false) else it
+                            },
+                        )
+                    }
+                }
         }
     }
 
@@ -786,6 +937,45 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         viewModelScope.launch {
+            if (bot.isRemoteComputerBot) {
+                val comp = _state.value.connectedComputers.firstOrNull { it.id == bot.remoteComputerId }
+                if (comp != null) {
+                    runCatching {
+                        RemoteComputerClient.sendMessage(
+                            computer = comp,
+                            remoteBotId = bot.remoteBotId ?: bot.id,
+                            text = safeUserText,
+                        )
+                    }.onSuccess { res ->
+                        val clean = AssistantTurnSanitizer.sanitize(res.reply, res.reasoningContent)
+                        _state.update { st ->
+                            val msgs = st.messagesByBot[botId].orEmpty().map { m ->
+                                if (m.id == assistantMsgId) {
+                                    m.copy(
+                                        content = clean.content.ifBlank { "Completed on ${comp.name}." },
+                                        reasoningContent = clean.reasoningContent,
+                                        isStreaming = false,
+                                    )
+                                } else m
+                            }
+                            st.copy(streamingBotId = null, messagesByBot = st.messagesByBot + (botId to msgs))
+                        }
+                    }.onFailure { err ->
+                        _state.update { st ->
+                            val msgs = st.messagesByBot[botId].orEmpty().map { m ->
+                                if (m.id == assistantMsgId) {
+                                    m.copy(
+                                        content = "Could not reach ${comp.name}: ${err.message ?: "Connection failed."}",
+                                        isStreaming = false,
+                                    )
+                                } else m
+                            }
+                            st.copy(streamingBotId = null, messagesByBot = st.messagesByBot + (botId to msgs))
+                        }
+                    }
+                    return@launch
+                }
+            }
             if (bot.duplexEnabled) {
                 runCatching {
                     api.runDuplexVoiceTurn(

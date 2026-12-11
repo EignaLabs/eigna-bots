@@ -71,7 +71,8 @@ final class WhatsNewStoreTests: XCTestCase {
 
     func testChangelogIncludesCurrentAndRecentVersions() {
         let versions = WhatsNewStore.releaseChangelog.map(\.version)
-        XCTAssertEqual(versions.first, "0.21.2")
+        XCTAssertEqual(versions.first, "0.22.0")
+        XCTAssertTrue(versions.contains("0.21.2"))
         XCTAssertTrue(versions.contains("0.21.1"))
         XCTAssertTrue(versions.contains("0.21.0"))
         XCTAssertTrue(versions.contains("0.20.1"))
@@ -84,15 +85,16 @@ final class WhatsNewStoreTests: XCTestCase {
         XCTAssertTrue(versions.contains("0.16.1"))
         XCTAssertTrue(versions.contains("0.16.0"))
 
-        XCTAssertEqual(WhatsNewStore.currentAppVersion, "0.21.2")
-        XCTAssertEqual(WhatsNewStore.featureSpotlights.first?.version, "0.21.0")
+        XCTAssertEqual(WhatsNewStore.currentAppVersion, "0.22.0")
+        XCTAssertEqual(WhatsNewStore.featureSpotlights.first?.version, "0.22.0")
+        XCTAssertNotNil(WhatsNewStore.activeSpotlight(for: "0.22.0"))
         XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.21.2"))
         XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.21.1"))
         XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.20.1"))
         XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.19.1"))
         XCTAssertNil(WhatsNewStore.activeSpotlight(for: "0.18.1"))
 
-        let spotlight = WhatsNewStore.activeSpotlight(for: "0.21.0")
-        XCTAssertEqual(spotlight?.heroAssetName, "WhatsNewV0210Hero")
+        let spotlight = WhatsNewStore.activeSpotlight(for: "0.22.0")
+        XCTAssertEqual(spotlight?.heroAssetName, "WhatsNewV0220Hero")
     }
 }

@@ -28,6 +28,7 @@ use std::thread;
 
 pub const ACP_PROTOCOL_VERSION: u32 = 1;
 pub const ACP_TOKEN_HEADER: &str = "X-Eigna-Acp-Token";
+pub const DEFAULT_REMOTE_ACP_PORT: u16 = 17945;
 pub const JSONRPC_PARSE_ERROR: i64 = -32700;
 pub const JSONRPC_INVALID_REQUEST: i64 = -32600;
 pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
@@ -37,12 +38,96 @@ pub const JSONRPC_UNAUTHORIZED: i64 = -32001;
 
 pub const EIGNA_INSPECTION_METHODS: &[&str] = &[
     "eigna/status",
+    "app.state",
     "eigna/bots",
+    "bots.list",
+    "bots.messages",
+    "chat.send",
     "eigna/plugins",
     "eigna/canvas",
     "eigna/canvas/requestChange",
     "eigna/approvals",
 ];
+
+/// Returns `true` when `ip` falls inside Tailscale's CGNAT range (`100.64.0.0/10`: `100.64.x.x`..`100.127.x.x`).
+pub fn is_tailscale_ipv4(ip: &str) -> bool {
+    let mut parts = ip.trim().split('.');
+    let Some(a) = parts.next().and_then(|s| s.parse::<u8>().ok()) else {
+        return false;
+    };
+    let Some(b) = parts.next().and_then(|s| s.parse::<u8>().ok()) else {
+        return false;
+    };
+    let Some(_) = parts.next().and_then(|s| s.parse::<u8>().ok()) else {
+        return false;
+    };
+    let Some(_) = parts.next().and_then(|s| s.parse::<u8>().ok()) else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    a == 100 && (64..=127).contains(&b)
+}
+
+/// Extracts the first valid Tailscale IPv4 (`100.64.0.0/10`) from raw command output.
+pub fn parse_tailscale_ipv4(raw: &str) -> Option<String> {
+    raw.split_whitespace()
+        .map(str::trim)
+        .find(|tok| is_tailscale_ipv4(tok))
+        .map(str::to_string)
+}
+
+/// Best-effort local Tailscale IPv4 lookup (`tailscale ip -4`). Never panics or blocks on missing CLI.
+pub fn detect_tailscale_ipv4() -> Option<String> {
+    let candidates = [
+        "tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/usr/local/bin/tailscale",
+        "/opt/homebrew/bin/tailscale",
+    ];
+    for bin in candidates {
+        if let Ok(out) = std::process::Command::new(bin).args(["ip", "-4"]).output() {
+            if out.status.success() {
+                if let Some(ip) = parse_tailscale_ipv4(&String::from_utf8_lossy(&out.stdout)) {
+                    return Some(ip);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the opt-in Remote Mobile ACP TCP bind address (`EIGNA_ACP_BIND` env override, or
+/// `0.0.0.0:17945` when `enabled == true`). Returns `None` when disabled.
+pub fn resolve_remote_acp_bind(enabled: bool) -> Option<String> {
+    if let Ok(raw) = std::env::var("EIGNA_ACP_BIND") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if enabled {
+        Some(format!("0.0.0.0:{DEFAULT_REMOTE_ACP_PORT}"))
+    } else {
+        None
+    }
+}
+
+/// Formats the user-facing `host:port` pairing endpoint shown in Desktop Settings for Mobile Tailscale pairing.
+pub fn format_mobile_pairing_endpoint(
+    bound_addr: &str,
+    detected_tailscale_ip: Option<&str>,
+) -> String {
+    let port = bound_addr
+        .rsplit_once(':')
+        .map(|(_, p)| p)
+        .unwrap_or("17945");
+    if let Some(ts_ip) = detected_tailscale_ip.filter(|ip| is_tailscale_ipv4(ip)) {
+        return format!("{ts_ip}:{port}");
+    }
+    bound_addr.to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -410,6 +495,50 @@ pub fn build_bots_value(state: &AppState) -> Value {
         "topLevelBots": top_level_bots,
         "subBots": sub_bots,
         "groups": groups,
+    })
+}
+
+pub fn build_bot_messages_value(state: &AppState, params: &Value) -> Value {
+    let requested_bot_id = params
+        .get("botId")
+        .or_else(|| params.get("bot_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(state.selected_coworker_id.as_str());
+
+    let conv = state
+        .conversations
+        .iter()
+        .find(|c| c.coworker_id == requested_bot_id && c.group_id.is_none());
+
+    let messages: Vec<Value> = conv
+        .and_then(|c| state.messages_by_conversation.get(&c.id))
+        .map(|list| {
+            list.iter()
+                .rev()
+                .take(80)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|m| {
+                    json!({
+                        "id": m.id,
+                        "role": m.role,
+                        "content": m.content,
+                        "reasoningContent": m.reasoning_content,
+                        "timestamp": m.timestamp,
+                        "senderBotId": m.sender_bot_id,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    json!({
+        "botId": requested_bot_id,
+        "conversationId": conv.map(|c| c.id.clone()),
+        "messages": messages,
     })
 }
 
@@ -880,18 +1009,24 @@ impl AcpServerHandler {
                     Err(err) => (Vec::new(), make_error(id, JSONRPC_INVALID_PARAMS, err)),
                 }
             }
-            "session/prompt" => self.handle_session_prompt(id, &params),
+            "session/prompt" | "chat.send" => self.handle_session_prompt(id, &params),
             "session/cancel" => {
                 if let Some(flag) = self.active_cancel.take() {
                     flag.store(true, Ordering::Relaxed);
                 }
                 (Vec::new(), make_response(id, json!({ "cancelled": true })))
             }
-            "eigna/status" => (
+            "eigna/status" | "app.state" => (
                 Vec::new(),
                 make_response(id, build_status_value(&self.state, self.live_ui_bridge)),
             ),
-            "eigna/bots" => (Vec::new(), make_response(id, build_bots_value(&self.state))),
+            "eigna/bots" | "bots.list" => {
+                (Vec::new(), make_response(id, build_bots_value(&self.state)))
+            }
+            "bots.messages" => (
+                Vec::new(),
+                make_response(id, build_bot_messages_value(&self.state, &params)),
+            ),
             "eigna/plugins" => (
                 Vec::new(),
                 make_response(id, build_plugins_value(&self.state, &self.secrets)),
@@ -1165,6 +1300,72 @@ pub struct LiveAcpBridgeRequest {
 pub enum LiveAcpBridgeEvent {
     Notification(Value),
     Response(Value),
+}
+
+/// Opt-in TCP listener for Herdr-style Mobile remote access over Tailscale/LAN.
+/// Always enforces the per-session 256-bit random ACP bearer token on every TCP connection.
+pub struct RemoteAcpTcpListener {
+    bound_addr: String,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl RemoteAcpTcpListener {
+    pub fn bound_addr(&self) -> &str {
+        &self.bound_addr
+    }
+
+    pub fn start(
+        bind_addr: &str,
+        token: String,
+        request_tx: mpsc::Sender<LiveAcpBridgeRequest>,
+    ) -> Result<Self, String> {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind(bind_addr)
+            .or_else(|_| TcpListener::bind("0.0.0.0:0"))
+            .map_err(|err| {
+                format!("Failed binding remote mobile ACP TCP listener ({bind_addr}): {err}")
+            })?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|err| format!("Failed reading remote mobile ACP TCP address: {err}"))?;
+        let _ = listener.set_nonblocking(true);
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&shutdown);
+        thread::Builder::new()
+            .name("eigna-acp-remote-tcp".into())
+            .spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _addr)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let tx = request_tx.clone();
+                            let tok = token.clone();
+                            let _ = thread::Builder::new()
+                                .name("eigna-acp-remote-conn".into())
+                                .spawn(move || handle_bridge_stream(stream, tok, tx));
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .map_err(|err| format!("Failed spawning remote mobile ACP thread: {err}"))?;
+
+        Ok(Self {
+            bound_addr: local_addr.to_string(),
+            shutdown,
+        })
+    }
+}
+
+impl Drop for RemoteAcpTcpListener {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Background local-only socket/loopback listener owned by `EignaBotsShell` with RAII cleanup.
@@ -1981,5 +2182,45 @@ Here is the NVDA 15m candle snapshot:
             "jsonrpc": "2.0", "id": 99, "method": "eigna/doesNotExist"
         }));
         assert_eq!(resp["error"]["code"], JSONRPC_METHOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn tailscale_ipv4_detection_and_mobile_acp_aliases_work_cleanly() {
+        assert!(is_tailscale_ipv4("100.64.0.10"));
+        assert!(is_tailscale_ipv4("100.64.0.1"));
+        assert!(is_tailscale_ipv4("100.127.255.254"));
+        assert!(!is_tailscale_ipv4("192.0.2.10"));
+        assert!(!is_tailscale_ipv4("100.128.0.1"));
+        assert_eq!(
+            parse_tailscale_ipv4("100.64.0.10\nfd7a:115c:a1e0::1\n"),
+            Some("100.64.0.10".to_string())
+        );
+        assert_eq!(
+            format_mobile_pairing_endpoint("0.0.0.0:17945", Some("100.64.0.10")),
+            "100.64.0.10:17945"
+        );
+        assert_eq!(
+            format_mobile_pairing_endpoint("0.0.0.0:17945", None),
+            "0.0.0.0:17945"
+        );
+
+        let (state, secrets) = sample_state_and_secrets();
+        let mut handler = AcpServerHandler::new(state, secrets, true);
+        let (_, st) = handler.handle_request(&json!({
+            "jsonrpc": "2.0", "id": 10, "method": "app.state"
+        }));
+        assert_eq!(st["result"]["version"], env!("CARGO_PKG_VERSION"));
+
+        let (_, bots) = handler.handle_request(&json!({
+            "jsonrpc": "2.0", "id": 11, "method": "bots.list"
+        }));
+        assert!(bots["result"]["topLevelBots"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()));
+
+        let (_, msgs) = handler.handle_request(&json!({
+            "jsonrpc": "2.0", "id": 12, "method": "bots.messages", "params": { "botId": "cw-general" }
+        }));
+        assert!(msgs["result"]["messages"].is_array());
     }
 }

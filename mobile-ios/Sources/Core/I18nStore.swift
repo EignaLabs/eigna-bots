@@ -36,95 +36,43 @@ public enum AppLanguage: String, CaseIterable, Identifiable, Codable, Sendable {
     }
 }
 
-public struct OnboardingHarnessItem: Identifiable, Equatable, Sendable {
-    public let id: String
-    public let name: String
-    public let icon: String
-
-    public init(id: String, name: String, icon: String) {
-        self.id = id
-        self.name = name
-        self.icon = icon
-    }
-
-    public static let all: [OnboardingHarnessItem] = [
-        OnboardingHarnessItem(id: "claude-code", name: "Claude Code", icon: "terminal.fill"),
-        OnboardingHarnessItem(id: "codex", name: "Codex", icon: "chevron.left.forwardslash.chevron.right"),
-        OnboardingHarnessItem(id: "antigravity", name: "Antigravity (AGY)", icon: "sparkles"),
-        OnboardingHarnessItem(id: "cursor", name: "Cursor", icon: "cursorarrow.rays"),
-        OnboardingHarnessItem(id: "gemini-cli", name: "Gemini CLI", icon: "command.square.fill"),
-        OnboardingHarnessItem(id: "ollama-lmstudio", name: "Ollama / LM Studio", icon: "desktopcomputer"),
-    ]
+public enum MobileRuntimeChoice: String, Codable, Equatable, Sendable {
+    case cloud
+    case computer
 }
 
-public struct OnboardingQuickPluginItem: Identifiable, Equatable, Sendable {
-    public let id: String
-    public let label: String
-
-    public static let all: [OnboardingQuickPluginItem] = [
-        OnboardingQuickPluginItem(id: "gmail", label: "Gmail"),
-        OnboardingQuickPluginItem(id: "figma", label: "Figma"),
-        OnboardingQuickPluginItem(id: "blender", label: "Blender"),
-        OnboardingQuickPluginItem(id: "whatsapp-business", label: "WhatsApp / Telegram"),
-    ]
-}
-
-public struct OnboardingFocusItem: Identifiable, Equatable, Sendable {
-    public let id: String
-    public let icon: String
-    public let titleKey: String
-    public let bodyKey: String
-
-    public static let all: [OnboardingFocusItem] = [
-        OnboardingFocusItem(
-            id: "designer",
-            icon: "paintbrush.pointed.fill",
-            titleKey: "onboarding.step5.focusDesignerTitle",
-            bodyKey: "onboarding.step5.focusDesignerBody"
-        ),
-        OnboardingFocusItem(
-            id: "founder",
-            icon: "bolt.fill",
-            titleKey: "onboarding.step5.focusFounderTitle",
-            bodyKey: "onboarding.step5.focusFounderBody"
-        ),
-        OnboardingFocusItem(
-            id: "developer",
-            icon: "chevron.left.forwardslash.chevron.right",
-            titleKey: "onboarding.step5.focusDeveloperTitle",
-            bodyKey: "onboarding.step5.focusDeveloperBody"
-        ),
-        OnboardingFocusItem(
-            id: "personal",
-            icon: "sparkles",
-            titleKey: "onboarding.step5.focusPersonalTitle",
-            bodyKey: "onboarding.step5.focusPersonalBody"
-        ),
-    ]
-}
-
-/// Pure 5-step onboarding state machine (Sendable & directly unit-testable).
+/// Pure 3-step Mobile-native onboarding state machine (Language -> Cloud/Tailscale Runtime -> Ready).
+/// Mobile Bots run exclusively via Eigna Cloud Bots or a direct Tailscale/LAN bridge to the user's computer.
 public struct OnboardingState: Equatable, Sendable {
-    public static let totalSteps: Int = 5
+    public static let totalSteps: Int = 3
 
     public var step: Int = 0
-    public var enabledHarnesses: Set<String> = []
-    public var skippedHarnesses: Set<String> = []
-    public var pendingPluginSlug: String?
-    public var selectedFocus: String?
+    public var selectedRuntime: MobileRuntimeChoice = .cloud
+    public var computerNameDraft: String = ""
+    public var computerHostPortDraft: String = ""
+    public var computerTokenDraft: String = ""
+    public var computerTestStatus: String?
+    public var biometricLockEnabled: Bool = true
+    public var notificationsEnabled: Bool = true
 
     public init(
         step: Int = 0,
-        enabledHarnesses: Set<String> = [],
-        skippedHarnesses: Set<String> = [],
-        pendingPluginSlug: String? = nil,
-        selectedFocus: String? = nil
+        selectedRuntime: MobileRuntimeChoice = .cloud,
+        computerNameDraft: String = "",
+        computerHostPortDraft: String = "",
+        computerTokenDraft: String = "",
+        computerTestStatus: String? = nil,
+        biometricLockEnabled: Bool = true,
+        notificationsEnabled: Bool = true
     ) {
         self.step = step
-        self.enabledHarnesses = enabledHarnesses
-        self.skippedHarnesses = skippedHarnesses
-        self.pendingPluginSlug = pendingPluginSlug
-        self.selectedFocus = selectedFocus
+        self.selectedRuntime = selectedRuntime
+        self.computerNameDraft = computerNameDraft
+        self.computerHostPortDraft = computerHostPortDraft
+        self.computerTokenDraft = computerTokenDraft
+        self.computerTestStatus = computerTestStatus
+        self.biometricLockEnabled = biometricLockEnabled
+        self.notificationsEnabled = notificationsEnabled
     }
 
     public mutating func nextStep() {
@@ -137,30 +85,8 @@ public struct OnboardingState: Equatable, Sendable {
         step = max(0, step - 1)
     }
 
-    public mutating func toggleEnableHarness(_ id: String) {
-        if enabledHarnesses.contains(id) {
-            enabledHarnesses.remove(id)
-        } else {
-            enabledHarnesses.insert(id)
-            skippedHarnesses.remove(id)
-        }
-    }
-
-    public mutating func toggleSkipHarness(_ id: String) {
-        if skippedHarnesses.contains(id) {
-            skippedHarnesses.remove(id)
-        } else {
-            skippedHarnesses.insert(id)
-            enabledHarnesses.remove(id)
-        }
-    }
-
-    public mutating func toggleQuickPlugin(_ slug: String) {
-        pendingPluginSlug = (pendingPluginSlug == slug) ? nil : slug
-    }
-
-    public mutating func selectFocus(_ focusId: String) {
-        selectedFocus = (selectedFocus == focusId) ? nil : focusId
+    public mutating func selectRuntime(_ choice: MobileRuntimeChoice) {
+        selectedRuntime = choice
     }
 }
 

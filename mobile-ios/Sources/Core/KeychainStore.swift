@@ -8,6 +8,7 @@ public enum KeychainKey: String, Sendable {
     case vaultSecretsJSON = "eigna.vault.secrets_json"
     case pluginTokensJSON = "eigna.plugins.oauth_tokens_json"
     case cachedAccountJSON = "eigna.session.account_json"
+    case connectedComputersJSON = "eigna.remote.connected_computers_json"
 }
 
 public protocol SecretStoring: Sendable {

@@ -7,6 +7,10 @@ public struct SettingsView: View {
     @State private var newVaultKey = ""
     @State private var newVaultValue = ""
     @State private var showChangelogSheet = false
+    @State private var newComputerName = ""
+    @State private var newComputerHostPort = ""
+    @State private var newComputerToken = ""
+    @State private var addingComputer = false
 
     public init(store: AppStore) {
         self.store = store
@@ -75,6 +79,9 @@ public struct SettingsView: View {
 
                         // Cloud Plan, Zero-Card Trial Banner & Stripe Customer Portal (B18)
                         billingCard
+
+                        // Connected Computers (Tailscale / Direct ACP Bridge)
+                        connectedComputersCard
 
                         // Appearance & Dynamic Org Brand Theme
                         appearanceCard
@@ -160,6 +167,133 @@ public struct SettingsView: View {
                     .environment(\.eignaPalette, palette)
             }
         }
+    }
+
+    private var connectedComputersCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Connected Computers (Tailscale)")
+                        .font(.caption.weight(.semibold))
+                        .textCase(.uppercase)
+                        .tracking(0.6)
+                        .foregroundStyle(palette.muted.swiftUIColor)
+                    Text("Control your Mac or Windows local Bots directly over Tailscale.")
+                        .font(.caption)
+                        .foregroundStyle(palette.muted.swiftUIColor)
+                }
+                Spacer()
+                StatusPill(
+                    "\(store.connectedComputers.count)",
+                    bg: palette.elevated.swiftUIColor,
+                    fg: palette.ink.swiftUIColor
+                )
+            }
+
+            if !store.connectedComputers.isEmpty {
+                VStack(spacing: 8) {
+                    ForEach(store.connectedComputers) { comp in
+                        HStack(spacing: 10) {
+                            Image(systemName: "desktopcomputer")
+                                .font(.subheadline)
+                                .foregroundStyle(comp.isOnline ? palette.okInk.swiftUIColor : palette.muted.swiftUIColor)
+                                .frame(width: 32, height: 32)
+                                .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 8))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(comp.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(palette.ink.swiftUIColor)
+                                Text(comp.hostPort)
+                                    .font(.system(.caption2, design: .monospaced))
+                                    .foregroundStyle(palette.muted.swiftUIColor)
+                            }
+                            Spacer()
+                            Button("Test") {
+                                Task { await store.testConnectedComputer(id: comp.id) }
+                            }
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(palette.elevated.swiftUIColor, in: Capsule())
+                            .foregroundStyle(palette.ink.swiftUIColor)
+
+                            Button {
+                                store.removeConnectedComputer(id: comp.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption)
+                                    .foregroundStyle(palette.dangerInk.swiftUIColor)
+                            }
+                        }
+                        .padding(10)
+                        .background(palette.elevated.swiftUIColor.opacity(0.6), in: RoundedRectangle(cornerRadius: 12))
+                    }
+                }
+            }
+
+            VStack(spacing: 8) {
+                TextField("Computer Name (e.g. MacBook Pro)", text: $newComputerName)
+                    .textFieldStyle(.plain)
+                    .font(.subheadline)
+                    .padding(10)
+                    .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                    .foregroundStyle(palette.ink.swiftUIColor)
+
+                TextField("Tailscale Host:Port (e.g. 100.64.0.10:17945)", text: $newComputerHostPort)
+                    .textFieldStyle(.plain)
+                    .font(.system(.subheadline, design: .monospaced))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .padding(10)
+                    .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                    .foregroundStyle(palette.ink.swiftUIColor)
+
+                SecureField("256-bit ACP Token", text: $newComputerToken)
+                    .textFieldStyle(.plain)
+                    .font(.system(.subheadline, design: .monospaced))
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .padding(10)
+                    .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                    .foregroundStyle(palette.ink.swiftUIColor)
+
+                Button {
+                    Task {
+                        addingComputer = true
+                        defer { addingComputer = false }
+                        let cleanName = newComputerName.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let comp = ConnectedComputer(
+                            name: cleanName.isEmpty ? "My Computer" : cleanName,
+                            hostPort: newComputerHostPort.trimmingCharacters(in: .whitespacesAndNewlines),
+                            token: newComputerToken.trimmingCharacters(in: .whitespacesAndNewlines)
+                        )
+                        do {
+                            _ = try await RemoteComputerClient.testConnection(computer: comp)
+                            await store.addConnectedComputer(comp)
+                            newComputerName = ""
+                            newComputerHostPort = ""
+                            newComputerToken = ""
+                        } catch {
+                            store.showToast(error.localizedDescription)
+                        }
+                    }
+                } label: {
+                    HStack {
+                        if addingComputer { ProgressView().scaleEffect(0.8) }
+                        Text("Test & Connect Computer")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 11)
+                    .background(palette.accent.swiftUIColor, in: RoundedRectangle(cornerRadius: 12))
+                    .foregroundStyle(palette.accentInk.swiftUIColor)
+                }
+                .disabled(addingComputer || newComputerHostPort.trimmingCharacters(in: .whitespaces).isEmpty || newComputerToken.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(16)
+        .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.border.swiftUIColor, lineWidth: 1))
     }
 
     private var billingCard: some View {

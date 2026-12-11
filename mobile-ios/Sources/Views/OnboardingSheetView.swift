@@ -1,9 +1,11 @@
 import SwiftUI
 
-/// 5-step Language-First Interactive Eigna Bots Onboarding sheet (lockstep parity with Desktop & Android).
+/// Dedicated 3-step Mobile-native Eigna Bots Onboarding:
+/// Step 1: Language -> Step 2: Cloud Bots or Tailscale Computer Bridge -> Step 3: Ready.
 public struct OnboardingSheetView: View {
     @Bindable var store: AppStore
     @Environment(\.eignaPalette) private var palette
+    @State private var testingComputer = false
 
     public init(store: AppStore) {
         self.store = store
@@ -61,13 +63,9 @@ public struct OnboardingSheetView: View {
                             case 0:
                                 step1LanguageView
                             case 1:
-                                step2MeetBotsView
-                            case 2:
-                                step3NeedsYouView
-                            case 3:
-                                step4HarnessesView
+                                step2MobileRuntimeView
                             default:
-                                step5FocusView
+                                step3ReadyView
                             }
                         }
                         .padding(18)
@@ -106,7 +104,7 @@ public struct OnboardingSheetView: View {
                             Button {
                                 store.completeOnboarding()
                             } label: {
-                                Text(store.t("onboarding.step5.startCta"))
+                                Text("Open My Bots")
                                     .font(.subheadline.weight(.semibold))
                                     .padding(.horizontal, 22)
                                     .padding(.vertical, 12)
@@ -196,331 +194,217 @@ public struct OnboardingSheetView: View {
         }
     }
 
-    // MARK: - Step 2: Meet Eigna Bots
+    // MARK: - Step 2: How Your Bots Run on Mobile
 
-    private var step2MeetBotsView: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(store.t("onboarding.step2.badge"))
+    private var step2MobileRuntimeView: some View {
+        let isCloud = store.onboardingState.selectedRuntime == .cloud
+        let isComputer = store.onboardingState.selectedRuntime == .computer
+        return VStack(alignment: .leading, spacing: 14) {
+            Label("Mobile Runtime", systemImage: "iphone.radiowaves.left.and.right")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(palette.infoInk.swiftUIColor)
 
-            Text(store.t("onboarding.step2.title"))
+            Text("How your Bots run on Mobile")
                 .font(.title2.weight(.bold))
                 .foregroundStyle(palette.ink.swiftUIColor)
 
-            Text(store.t("onboarding.step2.subtitle"))
+            Text("Run always-on Eigna Cloud Bots or connect directly to your Mac or Windows computer over Tailscale.")
+                .font(.subheadline)
+                .foregroundStyle(palette.muted.swiftUIColor)
+
+            // Option 1: Eigna Cloud Bots
+            Button {
+                store.onboardingState.selectRuntime(.cloud)
+            } label: {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: "cloud.fill")
+                        .font(.title3)
+                        .foregroundStyle(isCloud ? palette.accentInk.swiftUIColor : palette.ink.swiftUIColor)
+                        .frame(width: 40, height: 40)
+                        .background(isCloud ? palette.accent.swiftUIColor : palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 12))
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text("Eigna Cloud Bots")
+                                .font(.headline)
+                                .foregroundStyle(palette.ink.swiftUIColor)
+                            StatusPill("Ready", bg: palette.okBg.swiftUIColor, fg: palette.okInk.swiftUIColor)
+                        }
+                        Text("24/7 always-on Cloud Bots and isolated microVMs on your account. Ready right away with zero setup.")
+                            .font(.caption)
+                            .foregroundStyle(palette.muted.swiftUIColor)
+                            .multilineTextAlignment(.leading)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: isCloud ? "checkmark.circle.fill" : "circle")
+                        .font(.title3)
+                        .foregroundStyle(isCloud ? palette.accent.swiftUIColor : palette.muted.swiftUIColor)
+                }
+                .padding(14)
+                .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 16))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16)
+                        .stroke(isCloud ? palette.accent.swiftUIColor : palette.border.swiftUIColor, lineWidth: isCloud ? 1.5 : 1)
+                )
+            }
+            .buttonStyle(.plain)
+
+            // Option 2: Connect to Your Computer (Tailscale / Direct)
+            VStack(alignment: .leading, spacing: 12) {
+                Button {
+                    store.onboardingState.selectRuntime(.computer)
+                } label: {
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: "desktopcomputer")
+                            .font(.title3)
+                            .foregroundStyle(isComputer ? palette.accentInk.swiftUIColor : palette.ink.swiftUIColor)
+                            .frame(width: 40, height: 40)
+                            .background(isComputer ? palette.accent.swiftUIColor : palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 12))
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Connect to Your Computer")
+                                .font(.headline)
+                                .foregroundStyle(palette.ink.swiftUIColor)
+                            Text("Direct Tailscale or LAN connection to your Mac or Windows running Eigna Bots to view and control local Bots.")
+                                .font(.caption)
+                                .foregroundStyle(palette.muted.swiftUIColor)
+                                .multilineTextAlignment(.leading)
+                        }
+                        Spacer(minLength: 0)
+                        Image(systemName: isComputer ? "checkmark.circle.fill" : "circle")
+                            .font(.title3)
+                            .foregroundStyle(isComputer ? palette.accent.swiftUIColor : palette.muted.swiftUIColor)
+                    }
+                }
+                .buttonStyle(.plain)
+
+                if isComputer {
+                    Divider().overlay(palette.border.swiftUIColor)
+                    VStack(alignment: .leading, spacing: 8) {
+                        TextField("Computer Name (e.g. MacBook Pro)", text: $store.onboardingState.computerNameDraft)
+                            .textFieldStyle(.plain)
+                            .font(.subheadline)
+                            .padding(10)
+                            .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                            .foregroundStyle(palette.ink.swiftUIColor)
+
+                        TextField("Tailscale Host:Port (e.g. 100.64.0.10:17945)", text: $store.onboardingState.computerHostPortDraft)
+                            .textFieldStyle(.plain)
+                            .font(.system(.subheadline, design: .monospaced))
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .padding(10)
+                            .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                            .foregroundStyle(palette.ink.swiftUIColor)
+
+                        SecureField("256-bit ACP Token from Desktop Settings", text: $store.onboardingState.computerTokenDraft)
+                            .textFieldStyle(.plain)
+                            .font(.system(.subheadline, design: .monospaced))
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .padding(10)
+                            .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                            .foregroundStyle(palette.ink.swiftUIColor)
+
+                        if let status = store.onboardingState.computerTestStatus {
+                            Text(status)
+                                .font(.caption)
+                                .foregroundStyle(status.hasPrefix("Connected") ? palette.okInk.swiftUIColor : palette.warnInk.swiftUIColor)
+                        }
+
+                        HStack(spacing: 10) {
+                            Button {
+                                Task {
+                                    testingComputer = true
+                                    defer { testingComputer = false }
+                                    let name = store.onboardingState.computerNameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    let comp = ConnectedComputer(
+                                        name: name.isEmpty ? "My Computer" : name,
+                                        hostPort: store.onboardingState.computerHostPortDraft.trimmingCharacters(in: .whitespacesAndNewlines),
+                                        token: store.onboardingState.computerTokenDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    )
+                                    do {
+                                        let okMsg = try await RemoteComputerClient.testConnection(computer: comp)
+                                        store.onboardingState.computerTestStatus = okMsg
+                                        await store.addConnectedComputer(comp)
+                                    } catch {
+                                        store.onboardingState.computerTestStatus = error.localizedDescription
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if testingComputer { ProgressView().scaleEffect(0.75) }
+                                    Text("Test & Pair")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(palette.accent.swiftUIColor, in: Capsule())
+                                .foregroundStyle(palette.accentInk.swiftUIColor)
+                            }
+                            .disabled(testingComputer)
+
+                            Button("Skip for now · Use Cloud Bots") {
+                                store.onboardingState.selectRuntime(.cloud)
+                                store.onboardingState.nextStep()
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(palette.muted.swiftUIColor)
+                        }
+                    }
+                }
+            }
+            .padding(14)
+            .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 16))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16)
+                    .stroke(isComputer ? palette.accent.swiftUIColor : palette.border.swiftUIColor, lineWidth: isComputer ? 1.5 : 1)
+            )
+        }
+    }
+
+    // MARK: - Step 3: Ready
+
+    private var step3ReadyView: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            StatusPill("Ready", bg: palette.okBg.swiftUIColor, fg: palette.okInk.swiftUIColor)
+
+            Text("You are ready to go")
+                .font(.title2.weight(.bold))
+                .foregroundStyle(palette.ink.swiftUIColor)
+
+            Text("Your personal Bots follow you across every organization and stay protected with zero-knowledge sync.")
                 .font(.subheadline)
                 .foregroundStyle(palette.muted.swiftUIColor)
 
             VStack(spacing: 10) {
-                featureCard(
-                    icon: "display",
-                    title: store.t("onboarding.step2.point1Title"),
-                    body: store.t("onboarding.step2.point1Body")
-                )
-                featureCard(
-                    icon: "sparkles",
-                    title: store.t("onboarding.step2.point2Title"),
-                    body: store.t("onboarding.step2.point2Body")
-                )
-                featureCard(
-                    icon: "lock.shield.fill",
-                    title: store.t("onboarding.step2.point3Title"),
-                    body: store.t("onboarding.step2.point3Body")
-                )
-            }
-            .padding(.top, 4)
-
-            HStack(spacing: 8) {
-                Image(systemName: "cpu.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(palette.infoInk.swiftUIColor)
-                Text(store.t("onboarding.step2.vmTopologyNote"))
-                    .font(.caption)
-                    .foregroundStyle(palette.muted.swiftUIColor)
-            }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.border.swiftUIColor, lineWidth: 1))
-        }
-    }
-
-    private func featureCard(icon: String, title: String, body: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: icon)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(palette.ink.swiftUIColor)
-                .frame(width: 34, height: 34)
-                .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(palette.ink.swiftUIColor)
-                Text(body)
-                    .font(.caption)
-                    .foregroundStyle(palette.muted.swiftUIColor)
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(14)
-        .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 14))
-        .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border.swiftUIColor, lineWidth: 1))
-    }
-
-    // MARK: - Step 3: Needs you Control
-
-    private var step3NeedsYouView: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            StatusPill(
-                store.t("onboarding.step3.badge"),
-                bg: palette.warnBg.swiftUIColor,
-                fg: palette.warnInk.swiftUIColor
-            )
-
-            Text(store.t("onboarding.step3.title"))
-                .font(.title2.weight(.bold))
-                .foregroundStyle(palette.ink.swiftUIColor)
-
-            Text(store.t("onboarding.step3.subtitle"))
-                .font(.subheadline)
-                .foregroundStyle(palette.muted.swiftUIColor)
-
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Circle()
-                        .fill(palette.warnInk.swiftUIColor)
-                        .frame(width: 8, height: 8)
-                    Text(store.t("onboarding.step3.exampleHeader"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(palette.warnInk.swiftUIColor)
-                    Spacer()
-                    StatusPill(
-                        store.t("nav.needsYou"),
-                        bg: palette.warnBg.swiftUIColor,
-                        fg: palette.warnInk.swiftUIColor
-                    )
-                }
-
-                Text(store.t("onboarding.step3.exampleTitle"))
-                    .font(.headline)
-                    .foregroundStyle(palette.ink.swiftUIColor)
-
-                Text(store.t("onboarding.step3.exampleDetail"))
-                    .font(.caption)
-                    .foregroundStyle(palette.muted.swiftUIColor)
-
-                HStack(spacing: 10) {
-                    Text(store.t("common.approve"))
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .background(palette.accent.swiftUIColor, in: Capsule())
-                        .foregroundStyle(palette.accentInk.swiftUIColor)
-
-                    Text(store.t("common.hold"))
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 7)
-                        .background(palette.elevated.swiftUIColor, in: Capsule())
-                        .foregroundStyle(palette.muted.swiftUIColor)
-                }
-            }
-            .padding(16)
-            .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 16))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.warnInk.swiftUIColor.opacity(0.6), lineWidth: 1))
-
-            HStack(spacing: 8) {
-                Image(systemName: "lock.shield.fill")
-                    .foregroundStyle(palette.okInk.swiftUIColor)
-                Text(store.t("onboarding.step3.guardNote"))
-                    .font(.caption)
-                    .foregroundStyle(palette.muted.swiftUIColor)
-            }
-            .padding(12)
-            .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(palette.border.swiftUIColor, lineWidth: 1))
-        }
-    }
-
-    // MARK: - Step 4: Connect Harnesses & Tools
-
-    private var step4HarnessesView: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(store.t("onboarding.step4.badge"))
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(palette.infoInk.swiftUIColor)
-
-            Text(store.t("onboarding.step4.title"))
-                .font(.title2.weight(.bold))
-                .foregroundStyle(palette.ink.swiftUIColor)
-
-            Text(store.t("onboarding.step4.subtitle"))
-                .font(.caption)
-                .foregroundStyle(palette.muted.swiftUIColor)
-
-            Text(store.t("onboarding.step4.harnessesHeading"))
-                .font(.caption.weight(.semibold))
-                .textCase(.uppercase)
-                .foregroundStyle(palette.muted.swiftUIColor)
-
-            VStack(spacing: 8) {
-                ForEach(OnboardingHarnessItem.all) { harness in
-                    let isEnabled = store.onboardingState.enabledHarnesses.contains(harness.id)
-                    let isSkipped = store.onboardingState.skippedHarnesses.contains(harness.id)
-                    HStack(spacing: 10) {
-                        Image(systemName: harness.icon)
-                            .font(.subheadline)
+                Toggle(isOn: $store.onboardingState.biometricLockEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Biometric Lock (Face ID / Touch ID)")
+                            .font(.subheadline.weight(.semibold))
                             .foregroundStyle(palette.ink.swiftUIColor)
-                            .frame(width: 30, height: 30)
-                            .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 8))
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(harness.name)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(palette.ink.swiftUIColor)
-                            if isEnabled {
-                                Text(store.t("common.enabled"))
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(palette.okInk.swiftUIColor)
-                            } else if isSkipped {
-                                Text(store.t("onboarding.step4.skipped"))
-                                    .font(.caption2)
-                                    .foregroundStyle(palette.muted.swiftUIColor)
-                            }
-                        }
-
-                        Spacer()
-
-                        if !isEnabled {
-                            Button(store.t("common.skip")) {
-                                store.onboardingState.toggleSkipHarness(harness.id)
-                            }
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(palette.elevated.swiftUIColor, in: Capsule())
+                        Text("Protect your Keychain vault and Needs you approvals.")
+                            .font(.caption)
                             .foregroundStyle(palette.muted.swiftUIColor)
-                        }
-
-                        Button(isEnabled ? store.t("common.remove") : store.t("common.enable")) {
-                            store.onboardingState.toggleEnableHarness(harness.id)
-                        }
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(
-                            isEnabled ? palette.elevated.swiftUIColor : palette.accent.swiftUIColor,
-                            in: Capsule()
-                        )
-                        .foregroundStyle(
-                            isEnabled ? palette.ink.swiftUIColor : palette.accentInk.swiftUIColor
-                        )
-                    }
-                    .padding(11)
-                    .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12)
-                            .stroke(isEnabled ? palette.okInk.swiftUIColor : palette.border.swiftUIColor, lineWidth: 1)
-                    )
-                }
-            }
-
-            Divider().overlay(palette.border.swiftUIColor)
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text(store.t("onboarding.step4.pluginsHeading"))
-                    .font(.caption.weight(.semibold))
-                    .textCase(.uppercase)
-                    .foregroundStyle(palette.muted.swiftUIColor)
-                Text(store.t("onboarding.step4.pluginsHint"))
-                    .font(.caption2)
-                    .foregroundStyle(palette.muted.swiftUIColor)
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(OnboardingQuickPluginItem.all) { item in
-                            let selected = store.onboardingState.pendingPluginSlug == item.id
-                            Button {
-                                store.onboardingState.toggleQuickPlugin(item.id)
-                            } label: {
-                                Text(item.label)
-                                    .font(.caption.weight(.semibold))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
-                                    .background(
-                                        selected ? palette.accent.swiftUIColor : palette.surface.swiftUIColor,
-                                        in: Capsule()
-                                    )
-                                    .overlay(
-                                        Capsule().stroke(
-                                            selected ? palette.accent.swiftUIColor : palette.border.swiftUIColor,
-                                            lineWidth: 1
-                                        )
-                                    )
-                                    .foregroundStyle(
-                                        selected ? palette.accentInk.swiftUIColor : palette.ink.swiftUIColor
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
                     }
                 }
-            }
-        }
-    }
+                .tint(palette.accent.swiftUIColor)
+                .padding(14)
+                .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border.swiftUIColor, lineWidth: 1))
 
-    // MARK: - Step 5: Pick a Starting Focus
-
-    private var step5FocusView: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(store.t("onboarding.step5.badge"))
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(palette.okInk.swiftUIColor)
-
-            Text(store.t("onboarding.step5.title"))
-                .font(.title2.weight(.bold))
-                .foregroundStyle(palette.ink.swiftUIColor)
-
-            Text(store.t("onboarding.step5.subtitle"))
-                .font(.subheadline)
-                .foregroundStyle(palette.muted.swiftUIColor)
-
-            LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                ForEach(OnboardingFocusItem.all) { card in
-                    let selected = store.onboardingState.selectedFocus == card.id
-                    Button {
-                        store.onboardingState.selectFocus(card.id)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Image(systemName: card.icon)
-                                .font(.subheadline.weight(.semibold))
-                                .frame(width: 30, height: 30)
-                                .background(
-                                    selected ? palette.accent.swiftUIColor : palette.elevated.swiftUIColor,
-                                    in: RoundedRectangle(cornerRadius: 8)
-                                )
-                                .foregroundStyle(
-                                    selected ? palette.accentInk.swiftUIColor : palette.ink.swiftUIColor
-                                )
-                            Text(store.t(card.titleKey))
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(palette.ink.swiftUIColor)
-                            Text(store.t(card.bodyKey))
-                                .font(.caption2)
-                                .foregroundStyle(palette.muted.swiftUIColor)
-                                .multilineTextAlignment(.leading)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
-                        .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 14))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14)
-                                .stroke(selected ? palette.accent.swiftUIColor : palette.border.swiftUIColor, lineWidth: selected ? 1.5 : 1)
-                        )
+                Toggle(isOn: $store.onboardingState.notificationsEnabled) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Needs You & Routine Alerts")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(palette.ink.swiftUIColor)
+                        Text("Get notified when a Bot requests approval or finishes a 24/7 Cloud Routine.")
+                            .font(.caption)
+                            .foregroundStyle(palette.muted.swiftUIColor)
                     }
-                    .buttonStyle(.plain)
                 }
+                .tint(palette.accent.swiftUIColor)
+                .padding(14)
+                .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 14))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.border.swiftUIColor, lineWidth: 1))
             }
         }
     }

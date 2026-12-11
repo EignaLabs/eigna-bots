@@ -29,76 +29,24 @@ enum class AppLanguage(
     }
 }
 
-data class OnboardingHarnessItem(
-    val id: String,
-    val name: String,
-) {
-    companion object {
-        val ALL: List<OnboardingHarnessItem> = listOf(
-            OnboardingHarnessItem("claude-code", "Claude Code"),
-            OnboardingHarnessItem("codex", "Codex"),
-            OnboardingHarnessItem("antigravity", "Antigravity (AGY)"),
-            OnboardingHarnessItem("cursor", "Cursor"),
-            OnboardingHarnessItem("gemini-cli", "Gemini CLI"),
-            OnboardingHarnessItem("ollama-lmstudio", "Ollama / LM Studio"),
-        )
-    }
-}
-
-data class OnboardingQuickPluginItem(
-    val slug: String,
-    val label: String,
-) {
-    companion object {
-        val ALL: List<OnboardingQuickPluginItem> = listOf(
-            OnboardingQuickPluginItem("gmail", "Gmail"),
-            OnboardingQuickPluginItem("figma", "Figma"),
-            OnboardingQuickPluginItem("blender", "Blender"),
-            OnboardingQuickPluginItem("whatsapp-business", "WhatsApp / Telegram"),
-        )
-    }
-}
-
-data class OnboardingFocusItem(
-    val id: String,
-    val titleKey: String,
-    val bodyKey: String,
-) {
-    companion object {
-        val ALL: List<OnboardingFocusItem> = listOf(
-            OnboardingFocusItem(
-                id = "designer",
-                titleKey = "onboarding.step5.focusDesignerTitle",
-                bodyKey = "onboarding.step5.focusDesignerBody",
-            ),
-            OnboardingFocusItem(
-                id = "founder",
-                titleKey = "onboarding.step5.focusFounderTitle",
-                bodyKey = "onboarding.step5.focusFounderBody",
-            ),
-            OnboardingFocusItem(
-                id = "developer",
-                titleKey = "onboarding.step5.focusDeveloperTitle",
-                bodyKey = "onboarding.step5.focusDeveloperBody",
-            ),
-            OnboardingFocusItem(
-                id = "personal",
-                titleKey = "onboarding.step5.focusPersonalTitle",
-                bodyKey = "onboarding.step5.focusPersonalBody",
-            ),
-        )
-    }
+enum class MobileRuntimeChoice {
+    CLOUD,
+    COMPUTER,
 }
 
 /**
- * Pure 5-step Language-First Onboarding state machine (lockstep with Desktop & iOS).
+ * Pure 3-step Mobile-native Onboarding state machine (Language -> Cloud/Tailscale Runtime -> Ready).
+ * Mobile Bots run exclusively via Eigna Cloud Bots or a direct Tailscale/LAN bridge to the user's computer.
  */
 data class OnboardingFlowState(
     val step: Int = 0,
-    val enabledHarnesses: Set<String> = emptySet(),
-    val skippedHarnesses: Set<String> = emptySet(),
-    val pendingPluginSlug: String? = null,
-    val selectedFocus: String? = null,
+    val selectedRuntime: MobileRuntimeChoice = MobileRuntimeChoice.CLOUD,
+    val computerNameDraft: String = "",
+    val computerHostPortDraft: String = "",
+    val computerTokenDraft: String = "",
+    val computerTestStatus: String? = null,
+    val biometricLockEnabled: Boolean = true,
+    val notificationsEnabled: Boolean = true,
 ) {
     fun nextStep(): OnboardingFlowState =
         if (step + 1 < TOTAL_STEPS) copy(step = step + 1) else this
@@ -106,34 +54,11 @@ data class OnboardingFlowState(
     fun prevStep(): OnboardingFlowState =
         copy(step = (step - 1).coerceAtLeast(0))
 
-    fun toggleEnableHarness(id: String): OnboardingFlowState =
-        if (enabledHarnesses.contains(id)) {
-            copy(enabledHarnesses = enabledHarnesses - id)
-        } else {
-            copy(
-                enabledHarnesses = enabledHarnesses + id,
-                skippedHarnesses = skippedHarnesses - id,
-            )
-        }
-
-    fun toggleSkipHarness(id: String): OnboardingFlowState =
-        if (skippedHarnesses.contains(id)) {
-            copy(skippedHarnesses = skippedHarnesses - id)
-        } else {
-            copy(
-                skippedHarnesses = skippedHarnesses + id,
-                enabledHarnesses = enabledHarnesses - id,
-            )
-        }
-
-    fun toggleQuickPlugin(slug: String): OnboardingFlowState =
-        copy(pendingPluginSlug = if (pendingPluginSlug == slug) null else slug)
-
-    fun selectFocus(focusId: String): OnboardingFlowState =
-        copy(selectedFocus = if (selectedFocus == focusId) null else focusId)
+    fun selectRuntime(choice: MobileRuntimeChoice): OnboardingFlowState =
+        copy(selectedRuntime = choice)
 
     companion object {
-        const val TOTAL_STEPS: Int = 5
+        const val TOTAL_STEPS: Int = 3
     }
 }
 

@@ -991,6 +991,7 @@ pub struct AppState {
     pub changelog_modal_open: bool,
     // v0.16.1 Optional sidebar visibility toggle for non-deletable Orchestrator Bot & compact right Bot card
     pub hide_orchestrator_bot: bool,
+    pub remote_mobile_acp_enabled: bool,
     pub bot_panel_details_open: bool,
     // v0.18.0 24/7 Cloud Routines sync & overnight history, Zero-Card Trial + Stripe Portal, MCP presets
     pub routine_draft_run_when_offline: bool,
@@ -1336,6 +1337,7 @@ impl AppState {
             whats_new_modal_open: false,
             changelog_modal_open: false,
             hide_orchestrator_bot: false,
+            remote_mobile_acp_enabled: false,
             bot_panel_details_open: false,
             routine_draft_run_when_offline: true,
             cloud_routine_runs: Vec::new(),
@@ -1951,6 +1953,7 @@ impl AppState {
         self.use_org_brand_theme = saved.use_org_brand_theme;
         self.last_seen_feature_modal_version = saved.last_seen_feature_modal_version;
         self.hide_orchestrator_bot = saved.hide_orchestrator_bot;
+        self.remote_mobile_acp_enabled = saved.remote_mobile_acp_enabled;
         self.language = AppLanguage::from_code(&saved.language);
         self.sidebar_open = saved.sidebar_open;
         self.onboarding_focus = saved.onboarding_focus;
@@ -2042,6 +2045,7 @@ impl AppState {
             use_org_brand_theme: self.use_org_brand_theme,
             last_seen_feature_modal_version: self.last_seen_feature_modal_version.clone(),
             hide_orchestrator_bot: self.hide_orchestrator_bot,
+            remote_mobile_acp_enabled: self.remote_mobile_acp_enabled,
             language: self.language.code().to_string(),
             sidebar_open: self.sidebar_open,
             onboarding_focus: self.onboarding_focus.clone(),

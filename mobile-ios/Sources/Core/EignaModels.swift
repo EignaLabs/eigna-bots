@@ -347,6 +347,23 @@ public struct EignaModelItem: Codable, Equatable, Identifiable, Sendable {
         self.protocolUri = protocolUri
         self.hardware = hardware
     }
+
+    /// Returns `true` when this model uses Eigna's NCM architecture (detected case-insensitively
+    /// from `id`, `name`, `version`, `kind`, or hardware precision/quantization metadata).
+    public var isNcmModel: Bool {
+        func hasNcmToken(_ raw: String?) -> Bool {
+            guard let raw else { return false }
+            return raw.lowercased()
+                .components(separatedBy: CharacterSet.alphanumerics.inverted)
+                .contains("ncm")
+        }
+        return hasNcmToken(id)
+            || hasNcmToken(name)
+            || hasNcmToken(version)
+            || hasNcmToken(kind)
+            || hasNcmToken(hardware?.precision)
+            || hasNcmToken(hardware?.quantization)
+    }
 }
 
 public enum ReasoningEffort: String, Codable, CaseIterable, Sendable, Identifiable {
@@ -388,6 +405,16 @@ public struct BotProfile: Codable, Equatable, Identifiable, Sendable {
     public var skills: [String]
     public var avatarSymbol: String
     public var parentBotId: String?
+    public var remoteComputerId: String?
+    public var remoteComputerName: String?
+    public var remoteBotId: String?
+
+    public var isRemoteComputerBot: Bool {
+        guard let cid = remoteComputerId?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+            return false
+        }
+        return !cid.isEmpty
+    }
 
     public var isSubBot: Bool {
         guard let parent = parentBotId?.trimmingCharacters(in: .whitespacesAndNewlines) else {
@@ -413,6 +440,9 @@ public struct BotProfile: Codable, Equatable, Identifiable, Sendable {
         case skills
         case avatarSymbol
         case parentBotId = "parent_bot_id"
+        case remoteComputerId
+        case remoteComputerName
+        case remoteBotId
     }
 
     private enum AltCodingKeys: String, CodingKey {
@@ -442,7 +472,10 @@ public struct BotProfile: Codable, Equatable, Identifiable, Sendable {
         reasoningEffort: ReasoningEffort = .medium,
         skills: [String] = [],
         avatarSymbol: String = "sparkles",
-        parentBotId: String? = nil
+        parentBotId: String? = nil,
+        remoteComputerId: String? = nil,
+        remoteComputerName: String? = nil,
+        remoteBotId: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -460,6 +493,9 @@ public struct BotProfile: Codable, Equatable, Identifiable, Sendable {
         self.skills = skills
         self.avatarSymbol = avatarSymbol
         self.parentBotId = parentBotId
+        self.remoteComputerId = remoteComputerId
+        self.remoteComputerName = remoteComputerName
+        self.remoteBotId = remoteBotId
     }
 
     public init(from decoder: Decoder) throws {
@@ -498,6 +534,9 @@ public struct BotProfile: Codable, Equatable, Identifiable, Sendable {
             ?? (try? alt.decodeIfPresent(String.self, forKey: .parentBotId))
         let trimmedParent = rawParent?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.parentBotId = (trimmedParent?.isEmpty == false) ? trimmedParent : nil
+        self.remoteComputerId = try? c.decodeIfPresent(String.self, forKey: .remoteComputerId)
+        self.remoteComputerName = try? c.decodeIfPresent(String.self, forKey: .remoteComputerName)
+        self.remoteBotId = try? c.decodeIfPresent(String.self, forKey: .remoteBotId)
     }
 }
 

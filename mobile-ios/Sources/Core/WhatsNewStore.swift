@@ -61,10 +61,44 @@ public struct ReleaseChangelogEntry: Identifiable, Equatable, Sendable {
 /// Minor (`x.Y.0`) and Major (`X.0.0`) releases display a compact modal once after login.
 /// Patch hotfixes (`x.y.Z` where `Z > 0`) never show a modal and live strictly in the Changelog.
 public enum WhatsNewStore {
-    public static let currentAppVersion: String = "0.21.2"
+    public static let currentAppVersion: String = "0.22.0"
     public static let lastSeenStorageKey: String = "eigna.last_seen_feature_modal_version"
 
     public static let featureSpotlights: [FeatureSpotlight] = [
+        FeatureSpotlight(
+            version: "0.22.0",
+            eyebrow: "v0.22.0 · What's new",
+            headline: "Tailscale Computer Bridge, Unified Bots & NCM Badges",
+            summary: "Pair your Mac or Windows computer over Tailscale to control local Bots right from iOS, keep all your personal Bots synced across organizations, onboard in 3 mobile-native steps, and spot NCM models with a metallic purple badge.",
+            heroAssetName: "WhatsNewV0220Hero",
+            primaryCtaLabel: "Got it",
+            highlights: [
+                FeatureHighlight(
+                    id: "tailscale-computer-bridge",
+                    icon: "desktopcomputer",
+                    title: "Tailscale Computer Bridge",
+                    detail: "Connect directly to your Mac or Windows running Eigna Bots over Tailscale and chat with local Bots alongside Eigna Cloud Bots."
+                ),
+                FeatureHighlight(
+                    id: "unified-per-person-bots",
+                    icon: "person.2.wave.2.fill",
+                    title: "Unified Per-Person Bots",
+                    detail: "All of your Bots sync from Desktop to Mobile and stay intact whenever you switch organizations."
+                ),
+                FeatureHighlight(
+                    id: "mobile-native-onboarding",
+                    icon: "iphone",
+                    title: "Dedicated 3-Step Mobile Onboarding",
+                    detail: "Choose your language, pick Eigna Cloud Bots or pair your computer over Tailscale, and open your Bots immediately."
+                ),
+                FeatureHighlight(
+                    id: "ncm-metallic-badge",
+                    icon: "sparkles",
+                    title: "Metallic Purple NCM Model Badge",
+                    detail: "NCM architecture models now feature a signature holographic metallic purple badge on the Models screen."
+                ),
+            ]
+        ),
         FeatureSpotlight(
             version: "0.21.0",
             eyebrow: "v0.21.0 · What's new",
@@ -236,6 +270,19 @@ public enum WhatsNewStore {
     ]
 
     public static let releaseChangelog: [ReleaseChangelogEntry] = [
+        ReleaseChangelogEntry(
+            version: "0.22.0",
+            date: "2026-12-11",
+            kind: .feature,
+            title: "Tailscale Computer Bridge, Dedicated Mobile Onboarding, Unified Per-Person Bots & NCM Badges",
+            bullets: [
+                "Added RemoteComputerClient over Tailscale/LAN TCP JSON-RPC and Connected Computers in Settings so you can view and chat with your Mac or Windows local Bots alongside Eigna Cloud Bots.",
+                "Fixed organization switching on iOS by disabling implicit cookie-jar overrides, sending explicit Origin and protocol headers, preserving valid session cookies and memberships, and keeping personal Bots intact across org switches.",
+                "Added encrypted EGS1 Bot Sync decryption so every personal Bot created on Desktop appears automatically on iOS.",
+                "Replaced Desktop-copied onboarding with a dedicated 3-step Mobile-native flow (Language, Cloud Bots or Tailscale Computer Pairing, Ready).",
+                "Added a metallic holographic purple NCM badge on NCM architecture model cards.",
+            ]
+        ),
         ReleaseChangelogEntry(
             version: "0.21.2",
             date: "2026-12-10",

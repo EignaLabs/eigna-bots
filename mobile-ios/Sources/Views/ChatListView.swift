@@ -231,8 +231,14 @@ public struct ChatListView: View {
                                 fg: palette.infoInk.swiftUIColor
                             )
                         }
-                        if bot.runtimeMode == .cloud {
-                            StatusPill("Cloud VM", bg: palette.elevated.swiftUIColor, fg: palette.muted.swiftUIColor)
+                        if bot.isRemoteComputerBot {
+                            StatusPill(
+                                "Computer · \(bot.remoteComputerName ?? "Desktop")",
+                                bg: palette.infoBg.swiftUIColor,
+                                fg: palette.infoInk.swiftUIColor
+                            )
+                        } else if bot.runtimeMode == .cloud {
+                            StatusPill("Cloud", bg: palette.elevated.swiftUIColor, fg: palette.muted.swiftUIColor)
                         }
                     }
                     Text(lastPreview(for: bot))

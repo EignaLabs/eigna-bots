@@ -16,6 +16,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.CookieJar
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -187,12 +188,17 @@ class EignaApiClient(
             }
         }
 
+    fun buildSwitchOrgRequest(sessionCookie: String?, orgSlug: String): Request {
+        val payload = EignaJson.encodeToString(SwitchOrgRequest(orgSlug = orgSlug.trim()))
+        return baseRequestBuilder("$rootUrl/auth/switch-org", sessionCookie, null)
+            .header("Origin", EIGNA_APP_ORIGIN)
+            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+    }
+
     suspend fun switchOrg(sessionCookie: String?, orgSlug: String): AuthSessionBundle =
         withContext(Dispatchers.IO) {
-            val payload = EignaJson.encodeToString(SwitchOrgRequest(orgSlug = orgSlug.trim()))
-            val req = baseRequestBuilder("$rootUrl/auth/switch-org", sessionCookie, null)
-                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-                .build()
+            val req = buildSwitchOrgRequest(sessionCookie, orgSlug)
             httpClient.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
@@ -1130,6 +1136,7 @@ class EignaApiClient(
         )
 
         fun defaultOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .cookieJar(CookieJar.NO_COOKIES)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(90, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)

@@ -150,6 +150,9 @@ public final class EignaAPIClient: Sendable {
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
+        // Never allow URLSession's shared HTTPCookieStorage to override our explicit Cookie header
+        // with a stale session cookie from a previous organization.
+        req.httpShouldHandleCookies = false
         req.setValue(accept, forHTTPHeaderField: "Accept")
         req.setValue(Self.protocolVersion, forHTTPHeaderField: Self.protocolHeaderName)
         req.setValue(Self.clientOriginValue, forHTTPHeaderField: Self.clientOriginHeaderName)
@@ -318,9 +321,19 @@ public final class EignaAPIClient: Sendable {
         return try Self.parseSessionAccount(from: data)
     }
 
+    public func buildSwitchOrgRequest(auth: EignaAuthCredentials, orgSlug: String) throws -> URLRequest {
+        let payload = try JSONSerialization.data(withJSONObject: ["org_slug": orgSlug.trimmingCharacters(in: .whitespacesAndNewlines)])
+        return try makeRequest(
+            path: "/auth/switch-org",
+            method: "POST",
+            auth: auth,
+            body: payload,
+            extraHeaders: ["Origin": Self.webOriginHeaderValue]
+        )
+    }
+
     public func switchOrg(auth: EignaAuthCredentials, orgSlug: String) async throws -> (EignaAccount, String?) {
-        let payload = try JSONSerialization.data(withJSONObject: ["org_slug": orgSlug])
-        let req = try makeRequest(path: "/auth/switch-org", method: "POST", auth: auth, body: payload)
+        let req = try buildSwitchOrgRequest(auth: auth, orgSlug: orgSlug)
         let (data, http) = try await execute(req)
         guard http.statusCode == 200 else {
             throw parseHTTPError(status: http.statusCode, data: data)

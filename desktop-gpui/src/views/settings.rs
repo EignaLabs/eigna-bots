@@ -2508,6 +2508,212 @@ pub fn render_settings_with_tab(
                         MOBILE_ANDROID_DOWNLOAD_URL,
                     )),
             )
+            .child({
+                let (remote_active, remote_endpoint, remote_token) =
+                    shell.mobile_tailscale_pairing_info();
+                let enabled = state.remote_mobile_acp_enabled || remote_active;
+                let endpoint_display = remote_endpoint
+                    .clone()
+                    .unwrap_or_else(|| "Enable to expose Tailscale IP:17945".into());
+                let token_masked = remote_token
+                    .as_deref()
+                    .map(|t| {
+                        let head: String = t.chars().take(8).collect();
+                        let tail: String = t.chars().rev().take(6).collect::<String>().chars().rev().collect();
+                        format!("{head}…{tail}")
+                    })
+                    .unwrap_or_else(|| "Generating on launch".into());
+                let endpoint_for_copy = remote_endpoint.clone();
+                let token_for_copy = remote_token.clone();
+
+                div()
+                    .mt_2()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(theme.hairline_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.ink)
+                                                    .child("Connect Mobile (Tailscale)"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py(px(1.5))
+                                                    .rounded_full()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .bg(if enabled { theme.ok_bg } else { theme.sunk })
+                                                    .text_color(if enabled { theme.ok_ink } else { theme.muted })
+                                                    .child(if enabled { "Active" } else { "Off" }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted)
+                                            .child("Opt-in Herdr-style TCP bridge so Eigna Bots on iPhone or Android can control this computer's local Bots over Tailscale with your 256-bit ACP token."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-toggle-remote-mobile-acp")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(if enabled { theme.surface_2 } else { theme.accent })
+                                    .text_color(if enabled { theme.ink } else { theme.accent_ink })
+                                    .border_1()
+                                    .border_color(if enabled { theme.line_strong } else { theme.accent })
+                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                        this.set_remote_mobile_acp_enabled(!enabled, cx);
+                                    }))
+                                    .child(if enabled { "Disable" } else { "Enable" }),
+                            ),
+                    )
+                    .when(enabled, |box_el| {
+                        box_el.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(220.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .bg(theme.surface_2)
+                                        .border_1()
+                                        .border_color(theme.hairline_subtle)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.muted)
+                                                        .child("TAILSCALE HOST:PORT"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_family(crate::theme::ui_mono_font_family())
+                                                        .text_color(theme.ink)
+                                                        .child(endpoint_display),
+                                                ),
+                                        )
+                                        .when_some(endpoint_for_copy, |el, ep| {
+                                            el.child(
+                                                div()
+                                                    .id("settings-copy-tailscale-endpoint")
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .bg(theme.surface)
+                                                    .border_1()
+                                                    .border_color(theme.line)
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .text_color(theme.ink)
+                                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(ep.clone()));
+                                                        this.state.status_banner = Some("Copied Tailscale host:port.".into());
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Copy"),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(220.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .px_3()
+                                        .py_2()
+                                        .rounded_lg()
+                                        .bg(theme.surface_2)
+                                        .border_1()
+                                        .border_color(theme.hairline_subtle)
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.muted)
+                                                        .child("256-BIT ACP TOKEN"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_family(crate::theme::ui_mono_font_family())
+                                                        .text_color(theme.ink)
+                                                        .child(token_masked),
+                                                ),
+                                        )
+                                        .when_some(token_for_copy, |el, tok| {
+                                            el.child(
+                                                div()
+                                                    .id("settings-copy-tailscale-token")
+                                                    .px_2p5()
+                                                    .py_1()
+                                                    .rounded_md()
+                                                    .bg(theme.surface)
+                                                    .border_1()
+                                                    .border_color(theme.line)
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .text_color(theme.ink)
+                                                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(tok.clone()));
+                                                        this.state.status_banner = Some("Copied 256-bit ACP pairing token.".into());
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Copy token"),
+                                            )
+                                        }),
+                                ),
+                        )
+                    })
+            })
     };
 
     let updates_card = {

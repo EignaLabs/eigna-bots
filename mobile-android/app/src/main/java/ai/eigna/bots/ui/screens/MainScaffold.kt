@@ -170,6 +170,7 @@ fun MainScaffold(
                     )
                     1 -> ModelsScreen(
                         state = state,
+                        onSwitchOrg = { viewModel.switchOrganization(it) },
                         onCreateBotForModel = { model ->
                             forgeInitialModelId = model.id
                             showForgeSheet = true
@@ -233,7 +234,7 @@ fun MainScaffold(
         )
     }
 
-    // 5-step Language-First Interactive Onboarding (shown after sign-in, never collides with Spotlight)
+    // 3-step Mobile-native Onboarding (shown after sign-in, never collides with Spotlight)
     if (state.showOnboardingDialog) {
         OnboardingDialog(
             language = state.language,
@@ -241,16 +242,14 @@ fun MainScaffold(
             onSelectLanguage = { viewModel.setLanguage(it) },
             onNext = { viewModel.onboardingNextStep() },
             onPrev = { viewModel.onboardingPrevStep() },
-            onToggleEnableHarness = { viewModel.onboardingToggleEnableHarness(it) },
-            onToggleSkipHarness = { viewModel.onboardingToggleSkipHarness(it) },
-            onToggleQuickPlugin = { viewModel.onboardingToggleQuickPlugin(it) },
-            onSelectFocus = { viewModel.onboardingSelectFocus(it) },
-            onComplete = {
-                val jumpPlugin = viewModel.completeOnboarding()
-                if (jumpPlugin != null) {
-                    selectedTab = 2
-                }
+            onSelectRuntime = { viewModel.onboardingSelectRuntime(it) },
+            onUpdateComputerDraft = { name, hostPort, token ->
+                viewModel.onboardingUpdateComputerDraft(name, hostPort, token)
             },
+            onTestAndPairComputer = { viewModel.onboardingTestAndPairComputer() },
+            onToggleBiometric = { viewModel.onboardingToggleBiometric(it) },
+            onToggleNotifications = { viewModel.onboardingToggleNotifications(it) },
+            onComplete = { viewModel.completeOnboarding() },
         )
     }
 

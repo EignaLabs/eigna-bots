@@ -52,6 +52,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import ai.eigna.bots.core.AppLanguage
+import ai.eigna.bots.core.ConnectedComputer
 import ai.eigna.bots.core.EignaUiState
 import ai.eigna.bots.core.EignaViewModel
 import ai.eigna.bots.core.I18n
@@ -72,6 +73,9 @@ fun SettingsScreen(
     var languageMenuOpen by remember { mutableStateOf(false) }
     var secretKeyInput by remember { mutableStateOf("") }
     var secretValInput by remember { mutableStateOf("") }
+    var compNameInput by remember { mutableStateOf("") }
+    var compHostPortInput by remember { mutableStateOf("") }
+    var compTokenInput by remember { mutableStateOf("") }
     var accentHexInput by remember(state.orgBrandTheme?.accent) {
         mutableStateOf(state.orgBrandTheme?.accent ?: "#FFFFFF")
     }
@@ -178,6 +182,90 @@ fun SettingsScreen(
                                 .size(15.dp),
                         )
                     }
+                }
+            }
+        }
+
+        // Connected Computers (Tailscale / Direct ACP Bridge)
+        item {
+            SettingsCard(title = "Connected Computers (Tailscale)") {
+                Text(
+                    text = "Pair your Mac or Windows running Eigna Bots over Tailscale to view and control local Bots alongside Cloud Bots.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.muted,
+                )
+                state.connectedComputers.forEach { comp ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.surface2)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(comp.name, style = MaterialTheme.typography.titleSmall, color = colors.ink)
+                            Text(
+                                comp.hostPort,
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                color = colors.muted,
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(onClick = { viewModel.testConnectedComputer(comp.id) }) {
+                                Text("Test", color = colors.ink)
+                            }
+                            IconButton(onClick = { viewModel.removeConnectedComputer(comp.id) }) {
+                                Icon(Icons.Rounded.Delete, contentDescription = "Remove computer", tint = colors.dangerInk)
+                            }
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = compNameInput,
+                    onValueChange = { compNameInput = it },
+                    label = { Text("Computer Name (e.g. MacBook Pro)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = compHostPortInput,
+                    onValueChange = { compHostPortInput = it },
+                    label = { Text("Tailscale Host:Port (e.g. 100.64.0.10:17945)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = compTokenInput,
+                    onValueChange = { compTokenInput = it },
+                    label = { Text("256-bit ACP Token") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Button(
+                    onClick = {
+                        val comp = ConnectedComputer(
+                            name = compNameInput.trim().ifEmpty { "My Computer" },
+                            hostPort = compHostPortInput.trim(),
+                            token = compTokenInput.trim(),
+                        )
+                        viewModel.addConnectedComputer(comp)
+                        viewModel.testConnectedComputer(comp.id)
+                        compNameInput = ""
+                        compHostPortInput = ""
+                        compTokenInput = ""
+                    },
+                    enabled = compHostPortInput.isNotBlank() && compTokenInput.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.accent,
+                        contentColor = colors.accentInk,
+                    ),
+                ) {
+                    Text("Test & Connect Computer")
                 }
             }
         }

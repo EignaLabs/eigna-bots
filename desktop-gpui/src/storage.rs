@@ -111,6 +111,8 @@ pub struct PersistedAppState {
     pub last_seen_feature_modal_version: Option<String>,
     #[serde(default)]
     pub hide_orchestrator_bot: bool,
+    #[serde(default)]
+    pub remote_mobile_acp_enabled: bool,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default)]
@@ -1126,6 +1128,7 @@ mod tests {
             use_org_brand_theme: true,
             last_seen_feature_modal_version: None,
             hide_orchestrator_bot: false,
+            remote_mobile_acp_enabled: false,
             language: "en".into(),
             sidebar_open: false,
             onboarding_focus: None,
@@ -1570,6 +1573,7 @@ mod tests {
             use_org_brand_theme: true,
             last_seen_feature_modal_version: None,
             hide_orchestrator_bot: false,
+            remote_mobile_acp_enabled: false,
             language: "en".into(),
             sidebar_open: false,
             onboarding_focus: None,

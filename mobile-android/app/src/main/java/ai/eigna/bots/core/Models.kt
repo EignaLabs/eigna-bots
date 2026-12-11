@@ -208,7 +208,26 @@ data class EignaModelItem(
     val supportsVision: Boolean = true,
     val supportsVoice: Boolean = false,
     val hardware: ModelHardwareTelemetry? = null,
-)
+) {
+    /**
+     * Returns `true` when this model uses Eigna's NCM architecture (detected case-insensitively
+     * from `id`, `name`, `version`, `kind`, or hardware precision/quantization metadata).
+     */
+    val isNcmModel: Boolean
+        get() {
+            fun hasNcmToken(raw: String?): Boolean =
+                raw?.lowercase(Locale.US)
+                    ?.split(Regex("[^a-z0-9]+"))
+                    ?.any { it == "ncm" } == true
+
+            return hasNcmToken(id) ||
+                hasNcmToken(name) ||
+                hasNcmToken(version) ||
+                hasNcmToken(kind) ||
+                hasNcmToken(hardware?.precision) ||
+                hasNcmToken(hardware?.quantization)
+        }
+}
 
 @Serializable
 data class BotProfile(
@@ -231,9 +250,15 @@ data class BotProfile(
     val lastPreview: String = "",
     val updatedAtLabel: String = "Now",
     @SerialName("parent_bot_id") val parentBotId: String? = null,
+    val remoteComputerId: String? = null,
+    val remoteComputerName: String? = null,
+    val remoteBotId: String? = null,
 ) {
     val isSubBot: Boolean
         get() = !parentBotId.isNullOrBlank()
+
+    val isRemoteComputerBot: Boolean
+        get() = !remoteComputerId.isNullOrBlank()
 }
 
 data class SanitizedTurnOutput(

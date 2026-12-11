@@ -7,6 +7,7 @@
 use crate::theme::{
     WHATS_NEW_V0_16_0_HERO_PATH, WHATS_NEW_V0_17_0_HERO_PATH, WHATS_NEW_V0_18_0_HERO_PATH,
     WHATS_NEW_V0_19_0_HERO_PATH, WHATS_NEW_V0_20_0_HERO_PATH, WHATS_NEW_V0_21_0_HERO_PATH,
+    WHATS_NEW_V0_22_0_HERO_PATH,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +51,29 @@ pub struct ReleaseChangelogEntry {
     pub title: &'static str,
     pub bullets: &'static [&'static str],
 }
+
+const V0_22_0_HIGHLIGHTS: &[FeatureHighlight] = &[
+    FeatureHighlight {
+        icon_path: "icons/laptop.svg",
+        title: "Tailscale Computer Bridge on Mobile",
+        detail: "Enable Remote Mobile Access in Desktop Settings to pair your Mac or Windows over Tailscale and control your local Bots right from iOS or Android.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/users.svg",
+        title: "Unified Per-Person Bots Across Organizations",
+        detail: "Your Bots follow you across every organization you belong to, syncing cleanly from Desktop to Mobile while organization switching updates company models and themes.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/globe.svg",
+        title: "Dedicated 3-Step Mobile Onboarding",
+        detail: "Start in your language, choose Eigna Cloud Bots or pair your computer over Tailscale, and jump straight into your Bots with zero desktop-only steps.",
+    },
+    FeatureHighlight {
+        icon_path: "icons/sparkles.svg",
+        title: "Holographic Purple NCM Model Badge",
+        detail: "NCM architecture models now shine with a signature metallic purple badge across Desktop, iOS, and Android.",
+    },
+];
 
 const V0_21_0_HIGHLIGHTS: &[FeatureHighlight] = &[
     FeatureHighlight {
@@ -186,6 +210,15 @@ const V0_16_0_HIGHLIGHTS: &[FeatureHighlight] = &[
 
 pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
     FeatureSpotlight {
+        version: "0.22.0",
+        eyebrow: "v0.22.0 · What's new",
+        headline: "Mobile Tailscale Computer Bridge, Unified Bots & NCM Badges",
+        summary: "Pair your Mac or Windows computer to Eigna Bots on iOS and Android over Tailscale, keep all your personal Bots synced across organizations, onboard in 3 mobile-native steps, and spot NCM models with a metallic purple badge.",
+        hero_asset_path: WHATS_NEW_V0_22_0_HERO_PATH,
+        primary_cta_label: "Got it",
+        highlights: V0_22_0_HIGHLIGHTS,
+    },
+    FeatureSpotlight {
         version: "0.21.0",
         eyebrow: "v0.21.0 · What's new",
         headline: "Inline Candle Bars & Interactive Change-Request Canvas",
@@ -242,6 +275,19 @@ pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
 ];
 
 pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
+    ReleaseChangelogEntry {
+        version: "0.22.0",
+        date: "2026-12-11",
+        kind: ReleaseKind::Feature,
+        title: "Mobile Tailscale Computer Bridge, Dedicated Mobile Onboarding, Unified Per-Person Bots & NCM Badges",
+        bullets: &[
+            "Added opt-in Remote Mobile Access (Tailscale) in Desktop Settings with detected Tailscale IP:port and copyable 256-bit ACP pairing token, plus native TCP JSON-RPC RemoteComputerClient on iOS and Android to list and chat with your computer's local Bots alongside Cloud Bots.",
+            "Fixed Mobile organization switching on iOS and Android by disabling implicit cookie-jar overrides, sending explicit Origin and protocol headers, preserving valid session cookies and memberships, and never wiping personal Bots on org switch.",
+            "Added encrypted EGS1 personal Bot sync on iOS and Android so all Bots created on Desktop appear immediately on Mobile and follow the person across every organization.",
+            "Replaced Desktop-copied mobile onboarding with a dedicated 3-step Mobile-native flow (Language, Cloud Bots or Tailscale Computer Pairing, Ready) with zero desktop-only CLI harness or local VM steps.",
+            "Added a metallic holographic purple NCM badge on NCM architecture model cards across Desktop GPUI, iOS SwiftUI, and Android Jetpack Compose.",
+        ],
+    },
     ReleaseChangelogEntry {
         version: "0.21.2",
         date: "2026-12-10",
@@ -569,29 +615,32 @@ mod tests {
             true
         ));
         assert!(active_spotlight_for("0.20.1").is_none());
-        assert_eq!(RELEASE_CHANGELOG[0].version, "0.21.2");
-        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[1].version, "0.21.1");
+        assert_eq!(RELEASE_CHANGELOG[0].version, "0.22.0");
+        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[1].version, "0.21.2");
         assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[2].version, "0.21.0");
-        assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[3].version, "0.20.1");
-        assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[4].version, "0.20.0");
-        assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[5].version, "0.19.0");
+        assert_eq!(RELEASE_CHANGELOG[2].version, "0.21.1");
+        assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[3].version, "0.21.0");
+        assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[4].version, "0.20.1");
+        assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[5].version, "0.20.0");
         assert_eq!(RELEASE_CHANGELOG[5].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[6].version, "0.18.1");
-        assert_eq!(RELEASE_CHANGELOG[6].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[7].version, "0.18.0");
-        assert_eq!(RELEASE_CHANGELOG[7].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[8].version, "0.17.1");
-        assert_eq!(RELEASE_CHANGELOG[8].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[9].version, "0.17.0");
-        assert_eq!(RELEASE_CHANGELOG[9].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[10].version, "0.16.1");
-        assert_eq!(RELEASE_CHANGELOG[10].kind, ReleaseKind::Fix);
-        assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.21.0");
+        assert_eq!(RELEASE_CHANGELOG[6].version, "0.19.0");
+        assert_eq!(RELEASE_CHANGELOG[6].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[7].version, "0.18.1");
+        assert_eq!(RELEASE_CHANGELOG[7].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[8].version, "0.18.0");
+        assert_eq!(RELEASE_CHANGELOG[8].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[9].version, "0.17.1");
+        assert_eq!(RELEASE_CHANGELOG[9].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[10].version, "0.17.0");
+        assert_eq!(RELEASE_CHANGELOG[10].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[11].version, "0.16.1");
+        assert_eq!(RELEASE_CHANGELOG[11].kind, ReleaseKind::Fix);
+        assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.22.0");
+        assert!(active_spotlight_for("0.22.0").is_some());
         assert!(active_spotlight_for("0.21.2").is_none());
         assert!(active_spotlight_for("0.21.1").is_none());
         assert!(active_spotlight_for("0.19.1").is_none());

@@ -301,6 +301,9 @@ pub struct EignaBotsShell {
     routine_scheduler_started: bool,
     running_routine_ids: std::collections::HashSet<String>,
     _local_acp_listener: Option<crate::acp_server::LocalAcpListener>,
+    remote_acp_listener: Option<crate::acp_server::RemoteAcpTcpListener>,
+    acp_request_tx: Option<std::sync::mpsc::Sender<crate::acp_server::LiveAcpBridgeRequest>>,
+    detected_tailscale_ip: Option<String>,
     acp_bridge: crate::acp_server::LiveAcpBridgeState,
     _subscriptions: Vec<Subscription>,
 }
@@ -1063,6 +1066,9 @@ impl EignaBotsShell {
             routine_scheduler_started: false,
             running_routine_ids: std::collections::HashSet::new(),
             _local_acp_listener: None,
+            remote_acp_listener: None,
+            acp_request_tx: None,
+            detected_tailscale_ip: None,
             acp_bridge: crate::acp_server::LiveAcpBridgeState::default(),
             _subscriptions: subscriptions,
         };
@@ -3279,6 +3285,9 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             routine_scheduler_started: false,
             running_routine_ids: std::collections::HashSet::new(),
             _local_acp_listener: None,
+            remote_acp_listener: None,
+            acp_request_tx: None,
+            detected_tailscale_ip: None,
             acp_bridge: crate::acp_server::LiveAcpBridgeState::default(),
             _subscriptions: Vec::new(),
         }
@@ -3289,12 +3298,27 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             return;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let Ok(listener) =
-            crate::acp_server::LocalAcpListener::start_in(crate::acp_server::default_acp_dir(), tx)
-        else {
+        let Ok(listener) = crate::acp_server::LocalAcpListener::start_in(
+            crate::acp_server::default_acp_dir(),
+            tx.clone(),
+        ) else {
             return;
         };
+        let token = listener.descriptor().token.clone();
         self._local_acp_listener = Some(listener);
+        self.acp_request_tx = Some(tx);
+        self.detected_tailscale_ip = crate::acp_server::detect_tailscale_ipv4();
+        if let Some(bind_addr) =
+            crate::acp_server::resolve_remote_acp_bind(self.state.remote_mobile_acp_enabled)
+        {
+            if let Some(tx_ref) = self.acp_request_tx.clone() {
+                if let Ok(remote) =
+                    crate::acp_server::RemoteAcpTcpListener::start(&bind_addr, token, tx_ref)
+                {
+                    self.remote_acp_listener = Some(remote);
+                }
+            }
+        }
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(40))
@@ -3362,13 +3386,20 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                     make_response(req.id, json!({ "cancelled": true })),
                 );
             }
-            "eigna/status" => send_resp(
+            "eigna/status" | "app.state" => send_resp(
                 &req.event_tx,
                 make_response(req.id, build_status_value(&self.state, true)),
             ),
-            "eigna/bots" => send_resp(
+            "eigna/bots" | "bots.list" => send_resp(
                 &req.event_tx,
                 make_response(req.id, build_bots_value(&self.state)),
+            ),
+            "bots.messages" => send_resp(
+                &req.event_tx,
+                make_response(
+                    req.id,
+                    crate::acp_server::build_bot_messages_value(&self.state, &req.params),
+                ),
             ),
             "eigna/plugins" => send_resp(
                 &req.event_tx,
@@ -3382,7 +3413,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                 &req.event_tx,
                 make_response(req.id, build_approvals_value(&self.state)),
             ),
-            "session/prompt" | "eigna/canvas/requestChange" => {
+            "session/prompt" | "chat.send" | "eigna/canvas/requestChange" => {
                 let (prompt_text, prompt_echo) = if req.method == "eigna/canvas/requestChange" {
                     let Some(instruction) = req
                         .params
@@ -4338,6 +4369,64 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         .detach();
     }
 
+    pub fn mobile_tailscale_pairing_info(&self) -> (bool, Option<String>, Option<String>) {
+        let active = self.remote_acp_listener.is_some();
+        let endpoint = self.remote_acp_listener.as_ref().map(|r| {
+            crate::acp_server::format_mobile_pairing_endpoint(
+                r.bound_addr(),
+                self.detected_tailscale_ip.as_deref(),
+            )
+        });
+        let token = self
+            ._local_acp_listener
+            .as_ref()
+            .map(|l| l.descriptor().token.clone());
+        (active, endpoint, token)
+    }
+
+    pub fn set_remote_mobile_acp_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.state.remote_mobile_acp_enabled = enabled;
+        self.detected_tailscale_ip = crate::acp_server::detect_tailscale_ipv4();
+        if enabled {
+            if self.remote_acp_listener.is_none() {
+                if let (Some(tx), Some(local)) = (
+                    self.acp_request_tx.clone(),
+                    self._local_acp_listener.as_ref(),
+                ) {
+                    let bind =
+                        crate::acp_server::resolve_remote_acp_bind(true).unwrap_or_else(|| {
+                            format!("0.0.0.0:{}", crate::acp_server::DEFAULT_REMOTE_ACP_PORT)
+                        });
+                    match crate::acp_server::RemoteAcpTcpListener::start(
+                        &bind,
+                        local.descriptor().token.clone(),
+                        tx,
+                    ) {
+                        Ok(remote) => {
+                            let endpoint = crate::acp_server::format_mobile_pairing_endpoint(
+                                remote.bound_addr(),
+                                self.detected_tailscale_ip.as_deref(),
+                            );
+                            self.remote_acp_listener = Some(remote);
+                            self.state.status_banner = Some(format!(
+                                "Remote Mobile Access (Tailscale) enabled at {endpoint}."
+                            ));
+                        }
+                        Err(err) => {
+                            self.state.remote_mobile_acp_enabled = false;
+                            self.state.status_banner = Some(err);
+                        }
+                    }
+                }
+            }
+        } else {
+            self.remote_acp_listener = None;
+            self.state.status_banner = Some("Remote Mobile Access (Tailscale) disabled.".into());
+        }
+        self.persist_state();
+        cx.notify();
+    }
+
     pub fn trigger_switch_eigna_org(&mut self, org_slug: String, cx: &mut Context<Self>) {
         let Some(cookie) = self.secrets.eigna_session_cookie().map(str::to_string) else {
             self.state.status_banner = Some("Sign in with Eigna to switch companies.".into());
@@ -4374,6 +4463,14 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                     };
 
                     let _ = this.update(cx, |shell, cx| {
+                        let mut account = account;
+                        if account.memberships.len() <= 1 {
+                            if let Some(prev) = shell.state.eigna_account.as_ref() {
+                                if prev.memberships.len() > account.memberships.len() {
+                                    account.memberships = prev.memberships.clone();
+                                }
+                            }
+                        }
                         if let Some(c) = rotated_cookie {
                             shell.secrets.set_eigna_session_cookie(Some(c));
                         }
