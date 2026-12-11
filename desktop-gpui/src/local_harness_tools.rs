@@ -1361,10 +1361,7 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     }
     let seg0 = ip.segments()[0];
     // fc00::/7 (Unique Local Address) and fe80::/10 (Link-Local)
-    if (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80 {
-        return false;
-    }
-    true
+    !((seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80)
 }
 
 /// Strips `<script>`, `<style>`, HTML comments, and tags to compact readable text.
