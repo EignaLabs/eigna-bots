@@ -139,7 +139,13 @@ public struct ChatListView: View {
                             }
                         } label: {
                             HStack(spacing: 6) {
-                                EignaMarkView(height: 15, color: palette.ink.swiftUIColor)
+                                OrgLogoBadge(
+                                    logoUrl: account.activeOrgLogoUrl,
+                                    size: 18,
+                                    tint: palette.ink.swiftUIColor,
+                                    background: palette.elevated.swiftUIColor,
+                                    border: palette.border.swiftUIColor
+                                )
                                 Text(account.orgName)
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(palette.ink.swiftUIColor)

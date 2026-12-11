@@ -166,4 +166,84 @@ final class I18nAndOnboardingTests: XCTestCase {
         XCTAssertTrue(store.showOnboardingSheet)
         XCTAssertEqual(store.onboardingState.step, 0)
     }
+
+    @MainActor
+    func testPerAccountIsolationAndSwitchAccountHandoffURL() async {
+        XCTAssertEqual(
+            AppStore.buildHandoffURL(
+                authorizationUrl: "https://app.eigna.ai/app?handoff_id=h1",
+                provider: "google",
+                switchAccount: true
+            ),
+            "https://app.eigna.ai/app?handoff_id=h1&provider=google&switch_account=1"
+        )
+        XCTAssertEqual(
+            AppStore.buildHandoffURL(
+                authorizationUrl: "https://app.eigna.ai/app?handoff_id=h1&switch_account=1",
+                provider: nil,
+                switchAccount: true
+            ),
+            "https://app.eigna.ai/app?handoff_id=h1&switch_account=1"
+        )
+
+        let secrets = InMemorySecretStore()
+        let store = AppStore(secrets: secrets, launchArguments: [])
+        let aliceOrg1 = EignaAccount(
+            userId: "u-alice",
+            email: "alice@example.com",
+            name: "Alice",
+            role: "owner",
+            orgId: "org-1",
+            orgSlug: "acme",
+            orgName: "Acme",
+            approved: true,
+            memberships: []
+        )
+        let aliceOrg2 = EignaAccount(
+            userId: "u-alice",
+            email: "Alice@Example.com",
+            name: "Alice",
+            role: "owner",
+            orgId: "org-2",
+            orgSlug: "labs",
+            orgName: "Labs",
+            approved: true,
+            memberships: []
+        )
+        let bob = EignaAccount(
+            userId: "u-bob",
+            email: "bob@example.com",
+            name: "Bob",
+            role: "owner",
+            orgId: "org-3",
+            orgSlug: "beta",
+            orgName: "Beta",
+            approved: true,
+            memberships: []
+        )
+
+        store.applySignedInAccount(aliceOrg1, cookie: "cookie-alice")
+        store.bots.append(BotProfile(id: "cw-pathology", name: "Pathology expert", role: "Med"))
+        store.messagesByBot["cw-general"] = [
+            ChatMessage(role: "user", content: "Alice secret", timestamp: "Now")
+        ]
+
+        // Same person switching org keeps all Bots and messages
+        store.applySignedInAccount(aliceOrg2, cookie: "cookie-alice-2")
+        XCTAssertTrue(store.bots.contains(where: { $0.id == "cw-pathology" }))
+        XCTAssertEqual(store.messagesByBot["cw-general"]?.count, 1)
+
+        // Sign out clears Bots & messages and arms switch_account=1
+        await store.signOut()
+        XCTAssertTrue(store.forceSwitchAccountHandoff)
+        XCTAssertEqual(store.bots.map(\.id), ["cw-general"])
+        XCTAssertTrue(store.messagesByBot.isEmpty)
+
+        // New account Bob gets clean Orchestrator Bot only
+        store.applySignedInAccount(bob, cookie: "cookie-bob")
+        XCTAssertFalse(store.forceSwitchAccountHandoff)
+        XCTAssertEqual(store.accountOwnerEmail, "bob@example.com")
+        XCTAssertEqual(store.bots.map(\.id), ["cw-general"])
+        XCTAssertTrue(store.messagesByBot.isEmpty)
+    }
 }

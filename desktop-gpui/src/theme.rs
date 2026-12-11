@@ -70,6 +70,10 @@ const ICON_CHEVRON_UP_SVG: &[u8] = include_bytes!("../assets/icons/chevron-up.sv
 const ICON_TRASH_2_SVG: &[u8] = include_bytes!("../assets/icons/trash-2.svg");
 const ICON_CODE_SVG: &[u8] = include_bytes!("../assets/icons/code.svg");
 const ICON_X_SVG: &[u8] = include_bytes!("../assets/icons/x.svg");
+const ICON_PLUG_SVG: &[u8] = include_bytes!("../assets/icons/plug.svg");
+const ICON_PALETTE_SVG: &[u8] = include_bytes!("../assets/icons/palette.svg");
+const ICON_SERVER_SVG: &[u8] = include_bytes!("../assets/icons/server.svg");
+const ICON_DOWNLOAD_SVG: &[u8] = include_bytes!("../assets/icons/download.svg");
 const ICON_EIGNA_MARK_SVG: &[u8] = include_bytes!("../assets/icons/eigna-mark.svg");
 const ICON_EIGNA_VOICE_0_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voice-0.svg");
 const ICON_EIGNA_VOICE_1_SVG: &[u8] = include_bytes!("../assets/icons/eigna-voice-1.svg");
@@ -155,7 +159,7 @@ pub const EMBEDDED_MEDIA_ASSETS: [(&str, &[u8]); 8] = [
 ];
 
 /// Embedded vector SVG icons served to GPUI `svg().path(...)` without filesystem dependencies.
-pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 77] = [
+pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 81] = [
     ("icons/settings.svg", ICON_SETTINGS_SVG),
     ("icons/laptop.svg", ICON_LAPTOP_SVG),
     ("icons/refresh-cw.svg", ICON_REFRESH_CW_SVG),
@@ -200,6 +204,10 @@ pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 77] = [
     ("icons/trash-2.svg", ICON_TRASH_2_SVG),
     ("icons/code.svg", ICON_CODE_SVG),
     ("icons/x.svg", ICON_X_SVG),
+    ("icons/plug.svg", ICON_PLUG_SVG),
+    ("icons/palette.svg", ICON_PALETTE_SVG),
+    ("icons/server.svg", ICON_SERVER_SVG),
+    ("icons/download.svg", ICON_DOWNLOAD_SVG),
     ("icons/eigna-mark.svg", ICON_EIGNA_MARK_SVG),
     ("icons/eigna-voice-0.svg", ICON_EIGNA_VOICE_0_SVG),
     ("icons/eigna-voice-1.svg", ICON_EIGNA_VOICE_1_SVG),
@@ -1328,6 +1336,10 @@ mod tests {
             "icons/x.svg",
             "icons/panel-left.svg",
             "icons/globe.svg",
+            "icons/plug.svg",
+            "icons/palette.svg",
+            "icons/server.svg",
+            "icons/download.svg",
         ];
 
         for path in expected_paths {
@@ -1353,6 +1365,26 @@ mod tests {
                 "{path} must use 1.75 stroke width"
             );
         }
+
+        let mut settings_tab_icons = std::collections::HashSet::new();
+        for tab in crate::state::SettingsTab::ALL {
+            let path = tab.icon_path();
+            assert!(
+                settings_tab_icons.insert(path),
+                "duplicate icon path {path} for SettingsTab::{tab:?}"
+            );
+            assert!(
+                assets
+                    .load(path)
+                    .expect("asset load should not fail")
+                    .is_some(),
+                "missing embedded svg asset for SettingsTab::{tab:?}: {path}"
+            );
+        }
+        assert_eq!(
+            settings_tab_icons.len(),
+            crate::state::SettingsTab::ALL.len()
+        );
 
         // Verify official 7-crossing Eigna mark and all 8 animated voice wave frames.
         let mut eigna_svg_paths = vec![EIGNA_MARK_ICON_PATH];

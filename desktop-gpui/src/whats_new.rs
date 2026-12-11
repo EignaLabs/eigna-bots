@@ -308,6 +308,71 @@ pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
 
 pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
     ReleaseChangelogEntry {
+        version: "0.23.7",
+        date: "2026-12-11",
+        kind: ReleaseKind::Fix,
+        title: "Company & Organization Logos in Switcher (Eigna Mark Default)",
+        bullets: &[
+            "Added a crisp rounded-square company logo slot to the active organization trigger row and every organization row in the Desktop GPUI sidebar switcher, Settings organization pills, and Models company switcher.",
+            "Rendered each company's custom logo when configured and defaulted cleanly to the official Eigna mark when no custom logo is set (never a blank box or initials).",
+            "Updated iOS SwiftUI (Chats toolbar switcher and Settings organization pills) and Android Jetpack Compose (Chats header switcher, dropdown rows, and Settings organization pills) in lockstep parity.",
+        ],
+    },
+    ReleaseChangelogEntry {
+        version: "0.23.6",
+        date: "2026-12-11",
+        kind: ReleaseKind::Fix,
+        title: "Auto-Scroll to Latest Message on Conversation Open & Switch",
+        bullets: &[
+            "Tracked the Desktop GPUI chat thread ScrollHandle so opening the app, switching to any Bot or Group conversation, returning to Chat from another route, or sending a message automatically positions at the latest message.",
+            "Followed streaming and incoming replies only while near the bottom so scrolling up to read older conversation history is never fought.",
+            "Updated iOS SwiftUI (ScrollViewReader bottom anchor on appear, bot switch, and new messages) and Android Jetpack Compose (LazyListState instant jump on open/switch and animated scroll on new messages) in lockstep parity.",
+        ],
+    },
+    ReleaseChangelogEntry {
+        version: "0.23.5",
+        date: "2026-12-11",
+        kind: ReleaseKind::Fix,
+        title: "Strict Per-Account Workspace Isolation & Switch Account Flow",
+        bullets: &[
+            "Scoped Desktop local encrypted state files per normalized account email (state-<sha256>.pqc.json) and wiped in-memory Bots, conversations, groups, routines, models, and sync state on sign-out or account switch while preserving Bots across organization switches for the same person.",
+            "Added a Switch account action in the Desktop Account menu and iOS/Android Settings Account cards (with Companies nested under the active Account), appending switch_account=1 to browser handoff URLs so stale browser sessions never loop back into the previous account.",
+            "Guarded background Bot sync completions against stale cross-account merges and updated iOS SwiftUI and Android Jetpack Compose in lockstep parity.",
+        ],
+    },
+    ReleaseChangelogEntry {
+        version: "0.23.4",
+        date: "2026-12-11",
+        kind: ReleaseKind::Fix,
+        title: "Real Microphone Capture, Voice Transcription & Duplex Voice Audio Loop",
+        bullets: &[
+            "Added native cross-OS in-memory microphone capture (16 kHz mono 16-bit PCM WAV via CoreAudio, WASAPI, and ALSA) wired directly to Mic Dictation and Live Duplex Voice.",
+            "Wired Mic Dictation to transcribe recorded audio via /v1/audio/transcriptions into the focused composer, and Duplex Voice to transcribe, dispatch /v1/bots/voice/duplex, and play the Bot's WAV reply with immediate playback error checks.",
+            "Added macOS NSMicrophoneUsageDescription and Hardened Runtime com.apple.security.device.audio-input entitlement for notarized builds, plus iOS AVAudioSession speaker and Bluetooth routing parity.",
+        ],
+    },
+    ReleaseChangelogEntry {
+        version: "0.23.3",
+        date: "2026-12-11",
+        kind: ReleaseKind::Fix,
+        title: "Reload Icon Buttons for Sync Across Desktop, iOS & Android",
+        bullets: &[
+            "Replaced Sync text buttons across Desktop GPUI (Models header, Settings account banner and workspace actions, External Harnesses, and Devices) with crisp circular 15px refresh-cw SVG icon buttons with hover tooltips and subtle active loading states.",
+            "Added lockstep circular reload icon buttons with accessible Sync labels in iOS SwiftUI (arrow.clockwise) and Android Jetpack Compose (Icons.Rounded.Refresh) on the Models and Settings screens.",
+        ],
+    },
+    ReleaseChangelogEntry {
+        version: "0.23.2",
+        date: "2026-12-11",
+        kind: ReleaseKind::Fix,
+        title: "Crisp Icons Across All Settings Tabs on Desktop, iOS, and Android",
+        bullets: &[
+            "Added crisp 14px monochrome SVG icons to all 8 Settings tabs on Desktop GPUI (General, Devices, Plugins, Vault, Theming, Voices, Shared VM, and Imports) with active/inactive ink parity across Dark and Light themes.",
+            "Embedded clean Lucide-style plug, palette, server, and download vector icons directly in EmbeddedAssets with unit-tested 24x24 currentColor parity.",
+            "Added matching SF Symbols section icons in iOS SwiftUI Settings and Material Rounded icons in Android Jetpack Compose Settings cards.",
+        ],
+    },
+    ReleaseChangelogEntry {
         version: "0.23.1",
         date: "2026-12-11",
         kind: ReleaseKind::Fix,
@@ -691,39 +756,57 @@ mod tests {
         ));
         assert!(active_spotlight_for("0.20.1").is_none());
         assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.23.0");
-        assert_eq!(RELEASE_CHANGELOG[0].version, "0.23.1");
+        assert_eq!(RELEASE_CHANGELOG[0].version, "0.23.7");
         assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[1].version, "0.23.0");
-        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[2].version, "0.22.2");
+        assert_eq!(RELEASE_CHANGELOG[1].version, "0.23.6");
+        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[2].version, "0.23.5");
         assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[3].version, "0.22.1");
+        assert_eq!(RELEASE_CHANGELOG[3].version, "0.23.4");
         assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[4].version, "0.22.0");
-        assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[5].version, "0.21.2");
+        assert_eq!(RELEASE_CHANGELOG[4].version, "0.23.3");
+        assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[5].version, "0.23.2");
         assert_eq!(RELEASE_CHANGELOG[5].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[6].version, "0.21.1");
+        assert_eq!(RELEASE_CHANGELOG[6].version, "0.23.1");
         assert_eq!(RELEASE_CHANGELOG[6].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[7].version, "0.21.0");
+        assert_eq!(RELEASE_CHANGELOG[7].version, "0.23.0");
         assert_eq!(RELEASE_CHANGELOG[7].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[8].version, "0.20.1");
+        assert_eq!(RELEASE_CHANGELOG[8].version, "0.22.2");
         assert_eq!(RELEASE_CHANGELOG[8].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[9].version, "0.20.0");
-        assert_eq!(RELEASE_CHANGELOG[9].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[10].version, "0.19.0");
+        assert_eq!(RELEASE_CHANGELOG[9].version, "0.22.1");
+        assert_eq!(RELEASE_CHANGELOG[9].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[10].version, "0.22.0");
         assert_eq!(RELEASE_CHANGELOG[10].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[11].version, "0.18.1");
+        assert_eq!(RELEASE_CHANGELOG[11].version, "0.21.2");
         assert_eq!(RELEASE_CHANGELOG[11].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[12].version, "0.18.0");
-        assert_eq!(RELEASE_CHANGELOG[12].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[13].version, "0.17.1");
-        assert_eq!(RELEASE_CHANGELOG[13].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[14].version, "0.17.0");
-        assert_eq!(RELEASE_CHANGELOG[14].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[15].version, "0.16.1");
-        assert_eq!(RELEASE_CHANGELOG[15].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[12].version, "0.21.1");
+        assert_eq!(RELEASE_CHANGELOG[12].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[13].version, "0.21.0");
+        assert_eq!(RELEASE_CHANGELOG[13].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[14].version, "0.20.1");
+        assert_eq!(RELEASE_CHANGELOG[14].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[15].version, "0.20.0");
+        assert_eq!(RELEASE_CHANGELOG[15].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[16].version, "0.19.0");
+        assert_eq!(RELEASE_CHANGELOG[16].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[17].version, "0.18.1");
+        assert_eq!(RELEASE_CHANGELOG[17].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[18].version, "0.18.0");
+        assert_eq!(RELEASE_CHANGELOG[18].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[19].version, "0.17.1");
+        assert_eq!(RELEASE_CHANGELOG[19].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[20].version, "0.17.0");
+        assert_eq!(RELEASE_CHANGELOG[20].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[21].version, "0.16.1");
+        assert_eq!(RELEASE_CHANGELOG[21].kind, ReleaseKind::Fix);
         assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.23.0");
+        assert!(active_spotlight_for("0.23.7").is_none());
+        assert!(active_spotlight_for("0.23.6").is_none());
+        assert!(active_spotlight_for("0.23.5").is_none());
+        assert!(active_spotlight_for("0.23.3").is_none());
+        assert!(active_spotlight_for("0.23.4").is_none());
+        assert!(active_spotlight_for("0.23.2").is_none());
         assert!(active_spotlight_for("0.23.1").is_none());
         assert!(active_spotlight_for("0.23.0").is_some());
         assert!(active_spotlight_for("0.22.2").is_none());

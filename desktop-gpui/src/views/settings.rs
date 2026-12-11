@@ -20,7 +20,9 @@ use crate::theme::{
 };
 use crate::updater::{UpdateState, CURRENT_APP_VERSION};
 use crate::views::{
-    bot_panel, computer, devices,
+    bot_panel,
+    chat::ActionIconTooltip,
+    computer, devices,
     engines::render_harnesses_section,
     imports,
     plan_badge::{
@@ -830,24 +832,42 @@ pub fn render_settings_with_tab(
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(
+                    .child({
+                        let syncing_models =
+                            state.status_banner.as_deref() == Some("Syncing workspace & models…");
+                        let tip_theme = *theme;
+                        let tip_label = if syncing_models { "Syncing…" } else { "Sync" };
                         div()
                             .id("settings-account-sync-models")
-                            .px_3()
-                            .py(px(6.0))
+                            .w(px(30.0))
+                            .h(px(30.0))
                             .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .cursor_pointer()
                             .bg(theme.surface)
                             .border_1()
                             .border_color(theme.ok_ink)
-                            .text_color(theme.ok_ink)
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
+                            .hover(|s| s.bg(theme.raised))
+                            .when(syncing_models, |el| el.opacity(0.6))
+                            .tooltip(move |_window, cx| {
+                                cx.new(|_| ActionIconTooltip {
+                                    label: SharedString::from(tip_label),
+                                    theme: tip_theme,
+                                })
+                                .into()
+                            })
                             .on_click(cx.listener(|this, _ev, _window, cx| {
                                 this.trigger_sync_eigna_models(cx);
                             }))
-                            .child("Sync"),
-                    )
+                            .child(
+                                svg()
+                                    .path("icons/refresh-cw.svg")
+                                    .size(px(15.0))
+                                    .text_color(theme.ok_ink),
+                            )
+                    })
                     .child(
                         div()
                             .id("settings-account-sign-out")
@@ -1014,13 +1034,16 @@ pub fn render_settings_with_tab(
                 let slug = m.org_slug.clone();
                 div()
                     .id(SharedString::from(format!("settings-org-{}", m.org_slug)))
-                    .px_3()
+                    .px_2p5()
                     .py(px(5.0))
                     .rounded_full()
                     .cursor_pointer()
                     .border_1()
                     .border_color(if is_cur { theme.ok_ink } else { theme.line })
                     .bg(if is_cur { theme.ok_bg } else { theme.surface_2 })
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if is_cur { theme.ok_ink } else { theme.ink })
@@ -1030,6 +1053,13 @@ pub fn render_settings_with_tab(
                             this.trigger_switch_eigna_org(slug.clone(), cx);
                         }
                     }))
+                    .child(crate::views::render_org_logo_badge(
+                        m.logo_url(),
+                        16.0,
+                        if is_cur { theme.ok_ink } else { theme.ink },
+                        if is_cur { theme.surface } else { theme.sunk },
+                        if is_cur { theme.ok_ink } else { theme.line },
+                    ))
                     .child(m.org_display_name.clone())
             })
             .collect();
@@ -1185,22 +1215,44 @@ pub fn render_settings_with_tab(
                         }))
                         .child("Save"),
                 )
-                .child(
+                .child({
+                    let syncing_models =
+                        state.status_banner.as_deref() == Some("Syncing workspace & models…");
+                    let tip_theme = *theme;
+                    let tip_label = if syncing_models {
+                        "Syncing…"
+                    } else {
+                        "Sync models"
+                    };
                     div()
                         .id("settings-sync-eigna-models")
-                        .px_4()
-                        .py(px(7.0))
+                        .w(px(32.0))
+                        .h(px(32.0))
                         .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .cursor_pointer()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
                         .bg(theme.accent)
-                        .text_color(theme.accent_ink)
+                        .hover(|s| s.opacity(0.88))
+                        .when(syncing_models, |el| el.opacity(0.6))
+                        .tooltip(move |_window, cx| {
+                            cx.new(|_| ActionIconTooltip {
+                                label: SharedString::from(tip_label),
+                                theme: tip_theme,
+                            })
+                            .into()
+                        })
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.trigger_sync_eigna_models(cx);
                         }))
-                        .child("Sync models"),
-                ),
+                        .child(
+                            svg()
+                                .path("icons/refresh-cw.svg")
+                                .size(px(15.0))
+                                .text_color(theme.accent_ink),
+                        )
+                }),
         );
 
     let active_font = state.ui_font;
@@ -1946,9 +1998,15 @@ pub fn render_settings_with_tab(
     let tab_button =
         |id: &'static str, label: String, tab: SettingsTab, cx: &mut Context<EignaBotsShell>| {
             let active = active_tab == tab;
+            let icon_color = if active { theme.accent_ink } else { theme.soft };
             div()
                 .id(id)
-                .px_3p5()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px_2p5()
                 .py(px(6.0))
                 .rounded_full()
                 .cursor_pointer()
@@ -1957,7 +2015,7 @@ pub fn render_settings_with_tab(
                 .border_1()
                 .border_color(if active { theme.accent } else { theme.line })
                 .bg(if active { theme.accent } else { theme.surface })
-                .text_color(if active { theme.accent_ink } else { theme.soft })
+                .text_color(icon_color)
                 .hover(|s| {
                     if active {
                         s
@@ -1980,6 +2038,13 @@ pub fn render_settings_with_tab(
                     }
                     cx.notify();
                 }))
+                .child(
+                    svg()
+                        .path(tab.icon_path())
+                        .size(px(14.0))
+                        .flex_shrink_0()
+                        .text_color(icon_color),
+                )
                 .child(label)
         };
 

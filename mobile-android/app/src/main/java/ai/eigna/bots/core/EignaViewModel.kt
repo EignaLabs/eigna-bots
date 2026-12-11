@@ -56,6 +56,8 @@ data class EignaUiState(
     val isBootstrapping: Boolean = true,
     val isLoggedIn: Boolean = false,
     val account: EignaAccount? = null,
+    val accountOwnerEmail: String? = null,
+    val forceSwitchAccountHandoff: Boolean = false,
     val authBusy: Boolean = false,
     val authError: String? = null,
     val emailChallengeId: String? = null,
@@ -156,6 +158,7 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                 isBootstrapping = false,
                 isLoggedIn = signedIn,
                 account = cachedAccount,
+                accountOwnerEmail = normalizeAccountEmail(cachedAccount?.email ?: secureStore.accountOwnerEmail),
                 darkTheme = isDark,
                 language = savedLanguage,
                 onboardingCompleted = onboardingDone,
@@ -361,15 +364,17 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(emailChallengeId = null, authError = null) }
     }
 
-    fun launchOAuthSignIn(context: Context, provider: String) {
+    fun launchOAuthSignIn(context: Context, provider: String = "") {
+        val switchAccount = _state.value.forceSwitchAccountHandoff
         viewModelScope.launch {
             _state.update { it.copy(authBusy = true, authError = null) }
             val pkce = EignaApiClient.generatePkceS256()
             runCatching {
                 api.startBrowserHandoff(
                     pkceChallenge = pkce.challenge,
-                    provider = provider,
+                    provider = provider.takeIf { it.isNotBlank() },
                     redirectUri = EignaApiClient.ANDROID_AUTH_REDIRECT_URI,
+                    switchAccount = switchAccount,
                 )
             }.onSuccess { started ->
                 pendingBrowserHandoff = PendingBrowserHandoff(
@@ -453,16 +458,27 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun completeSignIn(account: EignaAccount, sessionCookie: String?) {
+        val prevEmail = normalizeAccountEmail(
+            _state.value.accountOwnerEmail ?: _state.value.account?.email ?: secureStore.accountOwnerEmail
+        )
+        val newEmail = normalizeAccountEmail(account.email)
+        if (prevEmail != newEmail) {
+            secureStore.clearAccountScopedData()
+        }
         if (!sessionCookie.isNullOrBlank()) {
             secureStore.sessionCookie = sessionCookie
         }
         secureStore.activeOrgSlug = account.orgSlug
         secureStore.cachedAccountJson = EignaApiClient.EignaJson.encodeToString(account)
+        secureStore.accountOwnerEmail = newEmail
         val onboardingDone = secureStore.onboardingCompleted
-        _state.update {
-            it.copy(
+        _state.update { current ->
+            val base = applyAccountTransition(current, account)
+            base.copy(
                 isLoggedIn = true,
                 account = account,
+                accountOwnerEmail = newEmail,
+                forceSwitchAccountHandoff = false,
                 authBusy = false,
                 authError = null,
                 emailChallengeId = null,
@@ -520,10 +536,13 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
             secureStore.clearSession()
             voiceController.stopPlayback()
             voiceController.stopRecording()
-            _state.update {
-                it.copy(
+            pendingBrowserHandoff = null
+            _state.update { current ->
+                resetStateForAccountIsolation(current).copy(
                     isLoggedIn = false,
                     account = null,
+                    accountOwnerEmail = null,
+                    forceSwitchAccountHandoff = true,
                     selectedBotId = null,
                     emailChallengeId = null,
                     showOnboardingDialog = false,
@@ -531,6 +550,30 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                     toastMessage = "Signed out of Eigna Bots.",
                 )
             }
+        }
+    }
+
+    fun switchAccount(context: Context) {
+        val cookie = secureStore.sessionCookie
+        viewModelScope.launch {
+            api.logout(cookie)
+            secureStore.clearSession()
+            voiceController.stopPlayback()
+            voiceController.stopRecording()
+            pendingBrowserHandoff = null
+            _state.update { current ->
+                resetStateForAccountIsolation(current).copy(
+                    isLoggedIn = false,
+                    account = null,
+                    accountOwnerEmail = null,
+                    forceSwitchAccountHandoff = true,
+                    selectedBotId = null,
+                    emailChallengeId = null,
+                    showOnboardingDialog = false,
+                    activeWhatsNewSpotlight = null,
+                )
+            }
+            launchOAuthSignIn(context, "")
         }
     }
 
@@ -2411,5 +2454,41 @@ class EignaViewModel(application: Application) : AndroidViewModel(application) {
                 riskLevel = "high",
             ),
         )
+
+        fun normalizeAccountEmail(email: String?): String? =
+            email?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+
+        fun resetStateForAccountIsolation(state: EignaUiState): EignaUiState {
+            val freshOrchestrator = defaultBotsCatalog().filter { it.isOrchestrator }.take(1)
+            return state.copy(
+                bots = freshOrchestrator,
+                messagesByBot = emptyMap(),
+                selectedBotId = null,
+                streamingBotId = null,
+                models = emptyList(),
+                routines = emptyList(),
+                routineRuns = emptyList(),
+                approvals = emptyList(),
+                vaultSecrets = emptyList(),
+                customMcps = emptyList(),
+                onePasswordRefs = emptyList(),
+                orgBrandTheme = null,
+                hideOrchestratorBot = false,
+                vmInspector = CloudVmInspectorState(),
+                channelPairing = ChannelPairingUiState(),
+                voices = EignaApiClient.BUILTIN_VOICES,
+            )
+        }
+
+        fun applyAccountTransition(state: EignaUiState, newAccount: EignaAccount): EignaUiState {
+            val prevEmail = normalizeAccountEmail(state.accountOwnerEmail ?: state.account?.email)
+            val nextEmail = normalizeAccountEmail(newAccount.email)
+            val base = if (prevEmail != nextEmail) resetStateForAccountIsolation(state) else state
+            return base.copy(
+                account = newAccount,
+                accountOwnerEmail = nextEmail,
+                forceSwitchAccountHandoff = false,
+            )
+        }
     }
 }

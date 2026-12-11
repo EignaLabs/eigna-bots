@@ -16,6 +16,7 @@ use crate::theme::{ThemeMode, UiFontFamily};
 use crate::vm_runtime::SharedVmConfig;
 use eigna_sandboxd::QuotaState;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -83,6 +84,8 @@ pub struct PersistedAppState {
     pub markets_mcp_url_customized: bool,
     #[serde(default)]
     pub eigna_account: Option<EignaAccount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_owner_email: Option<String>,
     #[serde(default)]
     pub onboarding_completed: bool,
     #[serde(default)]
@@ -746,6 +749,42 @@ pub fn clear_bot_workspace_files(bot_id: &str) -> Result<usize, String> {
     clear_bot_workspace_files_in(&home_dir(), bot_id)
 }
 
+/// Normalizes an account email for per-person isolation keys (trimmed, lowercase).
+pub fn normalize_account_email(email: &str) -> Option<String> {
+    let clean = email.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+/// Returns the deterministic 16-char lowercase SHA-256 hex prefix for a normalized email.
+pub fn account_email_hash_prefix(email: &str) -> Option<String> {
+    let normalized = normalize_account_email(email)?;
+    let digest = Sha256::digest(normalized.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+/// Resolves the canonical owner email recorded in a [`PersistedAppState`].
+pub fn persisted_state_owner_email(state: &PersistedAppState) -> Option<String> {
+    state
+        .account_owner_email
+        .as_deref()
+        .and_then(normalize_account_email)
+        .or_else(|| {
+            state
+                .eigna_account
+                .as_ref()
+                .and_then(|acc| normalize_account_email(&acc.email))
+        })
+}
+
 /// Legacy plaintext state path (automatically migrated into encrypted `state.pqc.json`).
 pub fn state_file_path(dir: &Path) -> PathBuf {
     dir.join("state.json")
@@ -754,6 +793,12 @@ pub fn state_file_path(dir: &Path) -> PathBuf {
 /// Post-quantum encrypted local app & chat state path (`eigna-envelope-v1`, mode `0600`).
 pub fn state_pqc_file_path(dir: &Path) -> PathBuf {
     dir.join("state.pqc.json")
+}
+
+/// Per-account post-quantum encrypted local state path (`state-<sha256_16>.pqc.json`).
+pub fn account_state_pqc_file_path(dir: &Path, email: &str) -> Option<PathBuf> {
+    let prefix = account_email_hash_prefix(email)?;
+    Some(dir.join(format!("state-{prefix}.pqc.json")))
 }
 
 /// Legacy v0.2.0 plaintext secrets path (automatically migrated into `vault.pqc.json`).
@@ -765,24 +810,51 @@ pub fn pq_vault_file_path(dir: &Path) -> PathBuf {
     vault_file_path(dir)
 }
 
-fn save_state_with_identity(
+fn save_state_to_path_with_identity(
     dir: &Path,
+    path: &Path,
     identity: &PqVaultIdentity,
     state: &PersistedAppState,
 ) -> Result<(), String> {
     let envelope = identity.seal_json(state, PQ_LOCAL_STATE_AAD)?;
     let envelope_json = serde_json::to_vec_pretty(&envelope)
         .map_err(|err| format!("Failed to encode PQ state envelope: {err}"))?;
-    let path = state_pqc_file_path(dir);
-    write_private_file_0600(dir, &path, &envelope_json)
+    write_private_file_0600(dir, path, &envelope_json)
+}
+
+fn load_state_from_pqc_path_with_identity(
+    path: &Path,
+    identity: &PqVaultIdentity,
+) -> Option<PersistedAppState> {
+    if !path.exists() {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    let envelope: PqEnvelope = serde_json::from_str(&raw).ok()?;
+    identity.open_json(&envelope, PQ_LOCAL_STATE_AAD).ok()
+}
+
+fn save_state_with_identity(
+    dir: &Path,
+    identity: &PqVaultIdentity,
+    state: &PersistedAppState,
+) -> Result<(), String> {
+    let mut normalized_state = state.clone();
+    let owner = persisted_state_owner_email(&normalized_state);
+    normalized_state.account_owner_email = owner.clone();
+    let active_path = state_pqc_file_path(dir);
+    save_state_to_path_with_identity(dir, &active_path, identity, &normalized_state)?;
+    if let Some(ref owner_email) = owner {
+        if let Some(scoped_path) = account_state_pqc_file_path(dir, owner_email) {
+            save_state_to_path_with_identity(dir, &scoped_path, identity, &normalized_state)?;
+        }
+    }
+    Ok(())
 }
 
 fn load_state_with_identity(dir: &Path, identity: &PqVaultIdentity) -> Option<PersistedAppState> {
     let pqc_path = state_pqc_file_path(dir);
-    if pqc_path.exists() {
-        let raw = fs::read_to_string(&pqc_path).ok()?;
-        let envelope: PqEnvelope = serde_json::from_str(&raw).ok()?;
-        let state: PersistedAppState = identity.open_json(&envelope, PQ_LOCAL_STATE_AAD).ok()?;
+    if let Some(state) = load_state_from_pqc_path_with_identity(&pqc_path, identity) {
         let legacy_path = state_file_path(dir);
         if legacy_path.exists() {
             let _ = fs::remove_file(legacy_path);
@@ -809,6 +881,55 @@ fn load_state_with_identity(dir: &Path, identity: &PqVaultIdentity) -> Option<Pe
             }
         }
         return Some(state);
+    }
+
+    None
+}
+
+/// Saves a snapshot strictly to the per-account scoped file (`state-<sha256_16>.pqc.json`)
+/// without altering the active `state.pqc.json` pointer.
+pub fn save_account_state_to_dir(
+    dir: &Path,
+    email: &str,
+    state: &PersistedAppState,
+) -> Result<(), String> {
+    let Some(normalized) = normalize_account_email(email) else {
+        return Ok(());
+    };
+    let Some(scoped_path) = account_state_pqc_file_path(dir, &normalized) else {
+        return Ok(());
+    };
+    let identity = PqVaultIdentity::load_or_create(dir)?;
+    let mut scoped_state = state.clone();
+    scoped_state.account_owner_email = Some(normalized);
+    save_state_to_path_with_identity(dir, &scoped_path, &identity, &scoped_state)
+}
+
+/// Loads persisted state strictly belonging to `email`:
+/// 1. Checks `state-<sha256_16>.pqc.json` and verifies its owner email matches `email`.
+/// 2. Falls back to legacy `state.pqc.json`/`state.json` ONLY when its recorded owner email
+///    strictly matches `email` (never bleeding another account's state into a new sign-in).
+pub fn load_account_state_from_dir(dir: &Path, email: &str) -> Option<PersistedAppState> {
+    let normalized = normalize_account_email(email)?;
+    let scoped_path = account_state_pqc_file_path(dir, &normalized)?;
+    let identity = PqVaultIdentity::load_or_create(dir).ok()?;
+
+    if let Some(mut state) = load_state_from_pqc_path_with_identity(&scoped_path, &identity) {
+        if persisted_state_owner_email(&state).as_deref() == Some(normalized.as_str()) {
+            state.account_owner_email = Some(normalized);
+            return Some(state);
+        }
+        // Owner mismatch on scoped file: fail closed.
+        return None;
+    }
+
+    // Legacy migration: ONLY if the legacy file belongs to this exact account email.
+    if let Some(mut legacy) = load_state_with_identity(dir, &identity) {
+        if persisted_state_owner_email(&legacy).as_deref() == Some(normalized.as_str()) {
+            legacy.account_owner_email = Some(normalized);
+            let _ = save_state_to_path_with_identity(dir, &scoped_path, &identity, &legacy);
+            return Some(legacy);
+        }
     }
 
     None
@@ -1111,10 +1232,12 @@ mod tests {
                 org_id: "org-acme".into(),
                 org_slug: "acme".into(),
                 org_name: "Acme Corp".into(),
+                org_logo_url: None,
                 company_id: Some("11111111-2222-3333-4444-555555555555".into()),
                 approved: true,
                 memberships: Vec::new(),
             }),
+            account_owner_email: Some("alex@acme.example".into()),
             onboarding_completed: true,
             shared_vm_config: SharedVmConfig::default(),
             cloud_quota: QuotaState::default(),
@@ -1560,6 +1683,7 @@ mod tests {
             markets_mcp_url: DEFAULT_MARKETS_MCP_URL.into(),
             markets_mcp_url_customized: false,
             eigna_account: None,
+            account_owner_email: None,
             onboarding_completed: true,
             shared_vm_config: SharedVmConfig::default(),
             cloud_quota: QuotaState::default(),

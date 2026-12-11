@@ -98,6 +98,18 @@ public struct ModelsView: View {
                         }
                     }
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task { await store.refreshWorkspace() }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(palette.accentInk.swiftUIColor)
+                            .frame(width: 32, height: 32)
+                            .background(palette.accent.swiftUIColor, in: Circle())
+                    }
+                    .accessibilityLabel("Sync")
+                }
             }
         }
     }

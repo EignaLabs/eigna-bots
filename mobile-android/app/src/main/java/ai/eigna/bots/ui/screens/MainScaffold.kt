@@ -171,6 +171,7 @@ fun MainScaffold(
                     1 -> ModelsScreen(
                         state = state,
                         onSwitchOrg = { viewModel.switchOrganization(it) },
+                        onSyncWorkspace = { viewModel.refreshWorkspaceData() },
                         onCreateBotForModel = { model ->
                             forgeInitialModelId = model.id
                             showForgeSheet = true

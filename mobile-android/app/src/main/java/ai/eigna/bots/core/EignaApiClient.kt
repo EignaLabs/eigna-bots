@@ -120,6 +120,7 @@ class EignaApiClient(
         pkceChallenge: String,
         provider: String? = null,
         redirectUri: String = ANDROID_AUTH_REDIRECT_URI,
+        switchAccount: Boolean = false,
     ): HandoffStartResponse = withContext(Dispatchers.IO) {
         val payload = HandoffStartRequest(
             returnId = MOBILE_AUTH_RETURN_ID,
@@ -136,19 +137,12 @@ class EignaApiClient(
                 throw parseApiError(resp.code, raw, "Sign-in handoff is unavailable right now.")
             }
             val parsed = EignaJson.decodeFromString<HandoffStartResponse>(raw)
-            val authUrl = buildString {
-                append(parsed.authorizationUrl)
-                if (!provider.isNullOrBlank() && !parsed.authorizationUrl.contains("provider=")) {
-                    append(if (parsed.authorizationUrl.contains('?')) '&' else '?')
-                    append("provider=")
-                    append(urlEncode(provider.trim().lowercase()))
-                }
-                if (!parsed.authorizationUrl.contains("redirect_uri=")) {
-                    append(if (contains('?')) '&' else '?')
-                    append("redirect_uri=")
-                    append(urlEncode(redirectUri))
-                }
-            }
+            val authUrl = buildHandoffUrl(
+                authorizationUrl = parsed.authorizationUrl,
+                provider = provider,
+                redirectUri = redirectUri,
+                switchAccount = switchAccount,
+            )
             parsed.copy(authorizationUrl = authUrl)
         }
     }
@@ -1109,6 +1103,29 @@ class EignaApiClient(
         const val ANDROID_PLUGIN_OAUTH_REDIRECT_URI = "eigna-bots://plugin-oauth/callback"
         const val ANDROID_BILLING_RETURN_URI = "eigna://billing/return"
 
+        fun buildHandoffUrl(
+            authorizationUrl: String,
+            provider: String? = null,
+            redirectUri: String? = null,
+            switchAccount: Boolean = false,
+        ): String = buildString {
+            append(authorizationUrl.trim())
+            if (!provider.isNullOrBlank() && !contains("provider=")) {
+                append(if (contains('?')) '&' else '?')
+                append("provider=")
+                append(urlEncode(provider.trim().lowercase()))
+            }
+            if (!redirectUri.isNullOrBlank() && !contains("redirect_uri=")) {
+                append(if (contains('?')) '&' else '?')
+                append("redirect_uri=")
+                append(urlEncode(redirectUri))
+            }
+            if (switchAccount && !contains("switch_account=")) {
+                append(if (contains('?')) '&' else '?')
+                append("switch_account=1")
+            }
+        }
+
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         val EignaJson: Json = Json {
@@ -1178,6 +1195,8 @@ class EignaApiClient(
                 orgSlug.ifEmpty { "Workspace" }
             }
             val orgSector = session.str("org_sector", "orgSector")
+            val orgLogoUrl = session.str("org_logo_url", "orgLogoUrl", "logo_url", "logoUrl")
+                .takeIf { it.isNotBlank() }
             val email = user.str("email")
             val userId = user.str("id")
             val userName = user.str("name").takeIf { it.isNotEmpty() }
@@ -1196,6 +1215,8 @@ class EignaApiClient(
                     },
                     orgSector = obj.str("org_sector", "orgSector"),
                     role = obj.str("role").ifEmpty { "member" },
+                    orgLogoUrl = obj.str("org_logo_url", "orgLogoUrl", "logo_url", "logoUrl")
+                        .takeIf { it.isNotBlank() },
                 )
             }.ifEmpty {
                 if (orgId.isNotEmpty()) {
@@ -1206,6 +1227,7 @@ class EignaApiClient(
                             orgDisplayName = orgName,
                             orgSector = orgSector,
                             role = role,
+                            orgLogoUrl = orgLogoUrl,
                         ),
                     )
                 } else {
@@ -1221,6 +1243,7 @@ class EignaApiClient(
                 orgId = orgId,
                 orgSlug = orgSlug,
                 orgName = orgName,
+                orgLogoUrl = orgLogoUrl,
                 companyId = companyId,
                 approved = true,
                 memberships = memberships,

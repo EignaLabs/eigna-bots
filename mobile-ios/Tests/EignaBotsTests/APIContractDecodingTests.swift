@@ -578,4 +578,38 @@ final class APIContractDecodingTests: XCTestCase {
         XCTAssertEqual(OAuthProvider.microsoft.buttonTitle, "Continue with Microsoft")
         XCTAssertEqual(OAuthProvider.github.buttonTitle, "Continue with GitHub")
     }
+
+    func testSessionAccountParsesOrgLogoUrlsAndDefaultsMissingToNil() throws {
+        let json = """
+        {
+          "session": {
+            "org_id": "org_acme",
+            "org_slug": "acme",
+            "org_display_name": "Acme Corp",
+            "org_logo_url": "https://cdn.eigna.ai/logos/acme.png",
+            "user": { "id": "usr_1", "email": "alex@acme.example", "name": "Alex", "role": "owner" },
+            "memberships": [
+              {
+                "org_id": "org_acme",
+                "org_slug": "acme",
+                "org_display_name": "Acme Corp",
+                "logo_url": "https://cdn.eigna.ai/logos/acme-mark.png",
+                "role": "owner"
+              },
+              {
+                "org_id": "org_eigna",
+                "org_slug": "eigna",
+                "org_display_name": "Eigna",
+                "role": "member"
+              }
+            ]
+          }
+        }
+        """
+        let account = try EignaAPIClient.parseSessionAccount(from: Data(json.utf8))
+        XCTAssertEqual(account.activeOrgLogoUrl, "https://cdn.eigna.ai/logos/acme-mark.png")
+        XCTAssertEqual(account.memberships.count, 2)
+        XCTAssertEqual(account.memberships[0].orgLogoUrl, "https://cdn.eigna.ai/logos/acme-mark.png")
+        XCTAssertNil(account.memberships[1].orgLogoUrl)
+    }
 }

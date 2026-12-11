@@ -16,7 +16,11 @@ public final class VoiceAudioController: NSObject {
     public func startRecordingSample() {
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playAndRecord, mode: .spokenAudio, options: [.defaultToSpeaker])
+            try session.setCategory(
+                .playAndRecord,
+                mode: .spokenAudio,
+                options: [.defaultToSpeaker, .allowBluetoothHFP]
+            )
             try session.setActive(true)
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("eigna-voice-\(UUID().uuidString).wav")
             let settings: [String: Any] = [
@@ -56,13 +60,18 @@ public final class VoiceAudioController: NSObject {
     }
 
     public func playBase64Audio(_ base64: String) {
-        guard let data = Data(base64Encoded: base64), !data.isEmpty else {
+        let cleaned = base64.components(separatedBy: "base64,").last?.trimmingCharacters(in: .whitespacesAndNewlines) ?? base64.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = Data(base64Encoded: cleaned), !data.isEmpty else {
             statusMessage = "Audio payload was empty."
             return
         }
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .spokenAudio)
+            try session.setCategory(
+                .playAndRecord,
+                mode: .spokenAudio,
+                options: [.defaultToSpeaker, .allowBluetoothHFP]
+            )
             try session.setActive(true)
             let audioPlayer = try AVAudioPlayer(data: data)
             audioPlayer.prepareToPlay()

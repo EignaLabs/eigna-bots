@@ -9,6 +9,7 @@ public struct EignaMembership: Codable, Equatable, Hashable, Identifiable, Senda
     public let orgDisplayName: String
     public let orgSector: String
     public let role: String
+    public let orgLogoUrl: String?
 
     enum CodingKeys: String, CodingKey {
         case orgId = "org_id"
@@ -16,6 +17,7 @@ public struct EignaMembership: Codable, Equatable, Hashable, Identifiable, Senda
         case orgDisplayName = "org_display_name"
         case orgSector = "org_sector"
         case role
+        case orgLogoUrl = "org_logo_url"
     }
 
     public init(
@@ -23,13 +25,16 @@ public struct EignaMembership: Codable, Equatable, Hashable, Identifiable, Senda
         orgSlug: String,
         orgDisplayName: String,
         orgSector: String = "",
-        role: String = "member"
+        role: String = "member",
+        orgLogoUrl: String? = nil
     ) {
         self.orgId = orgId
         self.orgSlug = orgSlug
         self.orgDisplayName = orgDisplayName
         self.orgSector = orgSector
         self.role = role
+        let trimmed = orgLogoUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.orgLogoUrl = (trimmed?.isEmpty == false) ? trimmed : nil
     }
 
     public init(from decoder: Decoder) throws {
@@ -45,6 +50,12 @@ public struct EignaMembership: Codable, Equatable, Hashable, Identifiable, Senda
             ?? raw["orgSector"]?.stringValue ?? ""
         self.role = (try? c.decode(String.self, forKey: .role))
             ?? raw["role"]?.stringValue ?? "member"
+        let rawLogo = (try? c.decodeIfPresent(String.self, forKey: .orgLogoUrl))
+            ?? raw["orgLogoUrl"]?.stringValue
+            ?? raw["logo_url"]?.stringValue
+            ?? raw["logoUrl"]?.stringValue
+        let trimmedLogo = rawLogo?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.orgLogoUrl = (trimmedLogo?.isEmpty == false) ? trimmedLogo : nil
     }
 }
 
@@ -56,12 +67,22 @@ public struct EignaAccount: Codable, Equatable, Sendable {
     public let orgId: String
     public let orgSlug: String
     public let orgName: String
+    public let orgLogoUrl: String?
     public let approved: Bool
     public let memberships: [EignaMembership]
 
     public var displayName: String {
         let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? email : trimmed
+    }
+
+    public var activeOrgLogoUrl: String? {
+        if let membershipLogo = memberships.first(where: { $0.orgId == orgId })?.orgLogoUrl,
+           !membershipLogo.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return membershipLogo
+        }
+        let trimmed = orgLogoUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
     }
 
     public var initials: String {
@@ -80,6 +101,7 @@ public struct EignaAccount: Codable, Equatable, Sendable {
         orgId: String,
         orgSlug: String,
         orgName: String,
+        orgLogoUrl: String? = nil,
         approved: Bool = true,
         memberships: [EignaMembership] = []
     ) {
@@ -90,9 +112,11 @@ public struct EignaAccount: Codable, Equatable, Sendable {
         self.orgId = orgId
         self.orgSlug = orgSlug
         self.orgName = orgName
+        let trimmedLogo = orgLogoUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.orgLogoUrl = (trimmedLogo?.isEmpty == false) ? trimmedLogo : nil
         self.approved = approved
         self.memberships = memberships.isEmpty
-            ? [EignaMembership(orgId: orgId, orgSlug: orgSlug, orgDisplayName: orgName, role: role)]
+            ? [EignaMembership(orgId: orgId, orgSlug: orgSlug, orgDisplayName: orgName, role: role, orgLogoUrl: self.orgLogoUrl)]
             : memberships
     }
 }

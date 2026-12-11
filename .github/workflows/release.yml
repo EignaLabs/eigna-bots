@@ -283,6 +283,8 @@ jobs:
           printf '%s\n' "$SIGN_INFO"
           printf '%s\n' "$SIGN_INFO" | grep -q "flags=.*runtime"
           printf '%s\n' "$SIGN_INFO" | grep -q "Timestamp="
+          grep -q "NSMicrophoneUsageDescription" "$MOUNT_DIR/Eigna Bots.app/Contents/Info.plist"
+          codesign -d --entitlements - --xml "$MOUNT_DIR/Eigna Bots.app" 2>/dev/null | grep -q "com.apple.security.device.audio-input"
 
       - name: Notarize, staple & Gatekeeper verify DMG
         shell: bash

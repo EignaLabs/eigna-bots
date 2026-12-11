@@ -356,6 +356,8 @@ public final class EignaAPIClient: Sendable {
         let orgSlug = ((session["org_slug"] ?? session["orgSlug"]) as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
         let orgName = ((session["org_display_name"] ?? session["orgDisplayName"]) as? String)?.trimmingCharacters(in: .whitespaces)
             ?? (orgSlug.isEmpty ? "Workspace" : orgSlug)
+        let orgLogoUrl = ((session["org_logo_url"] ?? session["orgLogoUrl"] ?? session["logo_url"] ?? session["logoUrl"]) as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         let user = (session["user"] as? [String: Any]) ?? [:]
         let userId = (user["id"] as? String) ?? ""
         let email = (user["email"] as? String) ?? ""
@@ -374,12 +376,14 @@ public final class EignaAPIClient: Sendable {
                 let mname = (item["org_display_name"] ?? item["orgDisplayName"]) as? String ?? mslug
                 let msector = (item["org_sector"] ?? item["orgSector"]) as? String ?? ""
                 let mrole = item["role"] as? String ?? "member"
+                let mlogo = (item["org_logo_url"] ?? item["orgLogoUrl"] ?? item["logo_url"] ?? item["logoUrl"]) as? String
                 memberships.append(EignaMembership(
                     orgId: mid,
                     orgSlug: mslug,
                     orgDisplayName: mname,
                     orgSector: msector,
-                    role: mrole
+                    role: mrole,
+                    orgLogoUrl: mlogo
                 ))
             }
         }
@@ -391,6 +395,7 @@ public final class EignaAPIClient: Sendable {
             orgId: orgId,
             orgSlug: orgSlug,
             orgName: orgName,
+            orgLogoUrl: (orgLogoUrl?.isEmpty == false) ? orgLogoUrl : nil,
             approved: true,
             memberships: memberships
         )

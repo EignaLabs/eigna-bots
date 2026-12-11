@@ -1,10 +1,10 @@
 use crate::acp::plugin_mcp_servers_from_enabled;
 use crate::api::{
-    build_provider_handoff_url, exchange_eigna_handoff, fetch_eigna_models_with_session,
-    fetch_eigna_session_with_plan, fetch_org_brand_theme, generate_pkce_s256,
-    is_eigna_session_expired_error, put_org_brand_theme, resolve_eigna_gateway_url,
-    start_eigna_handoff, switch_eigna_org, BrandThemePalette, ChatMessage, GeneratedMediaKind,
-    HandoffExchangeOutcome, HandoffStatus, OrgThemeError,
+    build_handoff_url, build_provider_handoff_url, exchange_eigna_handoff,
+    fetch_eigna_models_with_session, fetch_eigna_session_with_plan, fetch_org_brand_theme,
+    generate_pkce_s256, is_eigna_session_expired_error, put_org_brand_theme,
+    resolve_eigna_gateway_url, start_eigna_handoff, switch_eigna_org, BrandThemePalette,
+    ChatMessage, GeneratedMediaKind, HandoffExchangeOutcome, HandoffStatus, OrgThemeError,
 };
 use crate::avatar::{
     derive_coworker_bot_dna, image_for_coworker, image_for_custom_or_outfit,
@@ -95,8 +95,9 @@ use crate::state::{
 };
 use crate::storage::{
     clear_bot_workspace_files, default_config_dir, export_encrypted_backup,
-    issue_and_store_hq_entitlement, load_secrets_with_status, remove_bot_workspace_dir,
-    save_secrets_to_dir, verify_stored_hq_entitlement, PluginSecretRecord, SecretStore,
+    issue_and_store_hq_entitlement, load_secrets_with_status, normalize_account_email,
+    remove_bot_workspace_dir, save_secrets_to_dir, verify_stored_hq_entitlement,
+    PluginSecretRecord, SecretStore,
 };
 use crate::text_input::{TextInput, TextInputEvent};
 use crate::theme::{ActiveBrandTheme, ThemeMode, UiFontFamily};
@@ -128,8 +129,8 @@ use base64::Engine as _;
 use gpui::{
     div, img, prelude::*, px, rgba, svg, AnyElement, Bounds, ClipboardItem, Context, Entity,
     FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, MouseButton, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Render, RenderImage, Rgba, SharedString,
-    Subscription, Window,
+    MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Render, RenderImage, Rgba, ScrollHandle,
+    SharedString, Subscription, Window,
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -273,11 +274,15 @@ pub struct EignaBotsShell {
     pub bot_skill_body_input: Entity<TextInput>,
     pub canvas_change_input: Entity<TextInput>,
     pub(crate) bot_voice_player: crate::bot_voice::BotVoicePlayer,
+    pub(crate) voice_recorder: crate::voice_recorder::VoiceRecorder,
     voice_play_run_id: u64,
     // Full-conversation drag-to-select state & per-frame painted text layout registry
     pub chat_selection: ChatSelectionState,
     pub chat_selection_focus: FocusHandle,
     pub chat_text_layouts: ChatTextLayoutRegistry,
+    // Chat message feed scroll handle & auto-scroll-to-bottom state
+    pub chat_scroll_handle: ScrollHandle,
+    pub chat_auto_scroll: chat::ChatAutoScrollState,
     // Metallic plan badge hover/pointer sheen tracking (0% idle CPU)
     plan_badge_hovers: HashMap<String, PlanBadgeHoverState>,
     plan_badge_anim_running: bool,
@@ -411,8 +416,10 @@ fn parse_start_theme() -> Option<ThemeMode> {
 const LIVE_DUPLEX_SELECTED_BANNER: &str = "Live Duplex voice mode selected. Attach an audio clip or use text while real-time mic streaming finishes connecting.";
 #[cfg(test)]
 const LIVE_DUPLEX_OFF_BANNER: &str = "Live Duplex voice mode turned off.";
+#[cfg(test)]
 const DICTATION_SELECTED_BANNER: &str =
     "Audio transcription uses /v1/audio/transcriptions. Attach a .wav or .mp3 clip.";
+#[cfg(test)]
 const DICTATION_OFF_BANNER: &str = "Audio transcription mode turned off.";
 
 impl EignaBotsShell {
@@ -1051,10 +1058,13 @@ impl EignaBotsShell {
             bot_skill_body_input,
             canvas_change_input,
             bot_voice_player: crate::bot_voice::BotVoicePlayer::default(),
+            voice_recorder: crate::voice_recorder::VoiceRecorder::new(),
             voice_play_run_id: 0,
             chat_selection: ChatSelectionState::default(),
             chat_selection_focus,
             chat_text_layouts: Rc::new(RefCell::new(Vec::new())),
+            chat_scroll_handle: ScrollHandle::new(),
+            chat_auto_scroll: chat::ChatAutoScrollState::default(),
             plan_badge_hovers: HashMap::new(),
             plan_badge_anim_running: false,
             inline_video_cache: InlineVideoFrameCache::default(),
@@ -1125,6 +1135,7 @@ impl EignaBotsShell {
             org_id: "org-fixture".into(),
             org_slug: "acme".into(),
             org_name: "Acme Studio".into(),
+            org_logo_url: None,
             company_id: Some("co-fixture".into()),
             approved: true,
             memberships: Vec::new(),
@@ -1143,6 +1154,41 @@ impl EignaBotsShell {
             .or_else(|_| std::env::var("EIGNA_FIXTURE_SCENARIO"))
             .unwrap_or_else(|_| "default".into())
             .to_ascii_lowercase();
+        if scenario == "org-switcher" {
+            if let Some(account) = state.eigna_account.as_mut() {
+                account.org_id = "org-eigna".into();
+                account.org_slug = "eigna".into();
+                account.org_name = "Eigna".into();
+                account.memberships = vec![
+                    crate::api::EignaMembership {
+                        org_id: "org-eigna".into(),
+                        org_slug: "eigna".into(),
+                        org_display_name: "Eigna".into(),
+                        org_sector: "technology".into(),
+                        role: "owner".into(),
+                        org_logo_url: None,
+                    },
+                    crate::api::EignaMembership {
+                        org_id: "org-eigna-recursive".into(),
+                        org_slug: "eigna-recursive".into(),
+                        org_display_name: "Eigna Recursive".into(),
+                        org_sector: "research".into(),
+                        role: "admin".into(),
+                        org_logo_url: None,
+                    },
+                    crate::api::EignaMembership {
+                        org_id: "org-acme".into(),
+                        org_slug: "acme".into(),
+                        org_display_name: "Acme Studio".into(),
+                        org_sector: "design".into(),
+                        role: "member".into(),
+                        org_logo_url: None,
+                    },
+                ];
+            }
+            state.company = "Eigna".into();
+            state.company_switcher_open = true;
+        }
 
         // Add a peer device (`MacBook Air`) so sidebar Bot host tags demonstrate Local, Peer, and Cloud VM.
         state
@@ -3400,10 +3446,13 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                 .min_height(30.0)
             }),
             bot_voice_player: crate::bot_voice::BotVoicePlayer::default(),
+            voice_recorder: crate::voice_recorder::VoiceRecorder::new(),
             voice_play_run_id: 0,
             chat_selection,
             chat_selection_focus,
             chat_text_layouts: Rc::new(RefCell::new(Vec::new())),
+            chat_scroll_handle: ScrollHandle::new(),
+            chat_auto_scroll: chat::ChatAutoScrollState::default(),
             plan_badge_hovers,
             plan_badge_anim_running: false,
             inline_video_cache: InlineVideoFrameCache::default(),
@@ -4066,19 +4115,31 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             cancel.store(true, Ordering::Relaxed);
         }
         self.sign_in_run_id = self.sign_in_run_id.wrapping_add(1);
+        self.video_audio.stop();
         self.secrets.clear_eigna_session();
         let keep_manual_models = self.secrets.eigna_key().is_some();
-        self.state.clear_eigna_sign_in(keep_manual_models);
+        let dir = default_config_dir();
+        self.state
+            .clear_eigna_sign_in_in_dir(&dir, keep_manual_models);
         let new_user = self.state.user_name.clone();
         let new_company = self.state.company.clone();
         self.settings_user_input
             .update(cx, |i, cx| i.set_text(new_user, cx));
         self.settings_company_input
             .update(cx, |i, cx| i.set_text(new_company, cx));
+        self.sync_brand_theme_global(cx);
+        self.sync_theming_inputs(cx);
         self.persist_secrets();
-        self.persist_state();
         self.state.status_banner = Some("Signed out.".into());
         cx.notify();
+    }
+
+    /// Signs out of the current account cleanly and immediately opens browser sign-in
+    /// with `switch_account=1` so `app.eigna.ai` clears any stale browser session.
+    pub fn switch_eigna_account(&mut self, cx: &mut Context<Self>) {
+        self.sign_out_eigna_account(cx);
+        self.state.force_switch_account_handoff = true;
+        self.trigger_eigna_browser_sign_in(cx);
     }
 
     /// Immediately locks the workspace back to the mandatory Sign-In screen when an
@@ -4139,6 +4200,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         };
 
         let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        let switch_account = self.state.force_switch_account_handoff;
         self.state.eigna_sign_in_state = EignaSignInState::Starting;
         cx.notify();
 
@@ -4175,9 +4237,10 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             };
 
             let handoff_id = started.handoff_id.clone();
-            let auth_url = match build_provider_handoff_url(
+            let auth_url = match build_handoff_url(
                 &started.authorization_url,
                 provider_owned.as_deref(),
+                switch_account,
             ) {
                 Ok(u) => u,
                 Err(err) => {
@@ -4401,7 +4464,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                             let model_count = models.len();
                             let email = account.email.clone();
                             let org = account.org_name.clone();
-                            shell.state.apply_eigna_sign_in(account, models);
+                            shell.state.apply_eigna_sign_in_in_dir(&dir, account, models);
                             shell.state.sync_cloud_plan_from_session(cloud_plan);
                             let user_display = shell.state.user_name.clone();
                             let org_display = shell.state.company.clone();
@@ -4620,7 +4683,9 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                         let org_name = account.org_name.clone();
                         let model_count = models.len();
                         shell.state.selected_model_id = None;
-                        shell.state.apply_eigna_sign_in(account, models);
+                        shell
+                            .state
+                            .apply_eigna_sign_in_in_dir(&dir, account, models);
                         shell.state.sync_cloud_plan_from_session(cloud_plan);
                         let company_display = shell.state.company.clone();
                         shell
@@ -5249,6 +5314,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         let local_snapshot = BotSyncSnapshot::from_state(&self.state);
         self.state.syncing_bots = true;
 
+        let expected_owner = normalize_account_email(&email);
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -5266,6 +5332,9 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
 
             let _ = this.update(cx, |shell, cx| {
                 shell.state.syncing_bots = false;
+                if shell.state.active_account_owner_email() != expected_owner {
+                    return;
+                }
                 match res {
                     Ok(outcome) => {
                         let prev_rev = shell.state.bot_sync_revision;
@@ -5319,6 +5388,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         let snapshot = BotSyncSnapshot::from_state(&self.state);
         let expected_rev = self.state.bot_sync_revision;
 
+        let expected_owner = normalize_account_email(&email);
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -5335,20 +5405,26 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                 })
                 .await;
 
-            let _ = this.update(cx, |shell, cx| match res {
-                Ok((new_rev, merged_snap)) => {
-                    shell.state.bot_sync_revision = new_rev.max(shell.state.bot_sync_revision);
-                    shell.state.bot_sync_status = Some(format!("Encrypted Bot sync rev {new_rev}"));
-                    let report = merge_synced_bots_snapshot(&mut shell.state, &merged_snap);
-                    shell.persist_state();
-                    if report.any_local_state_change() {
-                        cx.notify();
+            let _ = this.update(cx, |shell, cx| {
+                if shell.state.active_account_owner_email() != expected_owner {
+                    return;
+                }
+                match res {
+                    Ok((new_rev, merged_snap)) => {
+                        shell.state.bot_sync_revision = new_rev.max(shell.state.bot_sync_revision);
+                        shell.state.bot_sync_status =
+                            Some(format!("Encrypted Bot sync rev {new_rev}"));
+                        let report = merge_synced_bots_snapshot(&mut shell.state, &merged_snap);
+                        shell.persist_state();
+                        if report.any_local_state_change() {
+                            cx.notify();
+                        }
                     }
+                    Err(ref err) if is_eigna_session_expired_error(err) => {
+                        shell.expire_eigna_session(cx);
+                    }
+                    Err(_) => {}
                 }
-                Err(ref err) if is_eigna_session_expired_error(err) => {
-                    shell.expire_eigna_session(cx);
-                }
-                Err(_) => {}
             });
         })
         .detach();
@@ -5394,6 +5470,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                 continue;
             };
 
+            let expected_owner = normalize_account_email(&email);
             let res = cx
                 .background_executor()
                 .spawn(async move {
@@ -5403,6 +5480,9 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
 
             let updated = this.update(cx, |shell, cx| {
                 shell.state.syncing_bots = false;
+                if shell.state.active_account_owner_email() != expected_owner {
+                    return;
+                }
                 match res {
                     Ok(Some((new_rev, remote_snap))) => {
                         shell.state.bot_sync_revision = new_rev.max(shell.state.bot_sync_revision);
@@ -8184,24 +8264,111 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
     }
 
     pub fn toggle_live_duplex_action(&mut self, cx: &mut Context<Self>) {
-        let active = self.state.toggle_bot_duplex_voice();
-        if active {
-            let bot_id = self.state.selected_coworker_id.clone();
-            let voice_name = self.state.coworker_voice_display_name(&bot_id);
-            self.state.status_banner =
-                Some(format!("Duplex Voice active · Speaking as {voice_name}."));
-        } else {
+        let bot_id = self.state.selected_coworker_id.clone();
+        let voice_name = self.state.coworker_voice_display_name(&bot_id);
+
+        if !self.state.duplex_voice_active {
+            let auth = self.cloud_gateway_auth();
+            if !auth.has_credentials() {
+                self.state.status_banner = Some("Sign in to use Duplex Voice.".into());
+                cx.notify();
+                return;
+            }
+            self.state.voice_dictation_active = false;
+            self.voice_recorder.cancel();
             self.bot_voice_player.stop();
             self.state.speaking_message_id = None;
-            self.state.status_banner = Some("Duplex Voice stopped.".into());
+            self.state.duplex_voice_active = true;
+            match self.voice_recorder.start() {
+                Ok(()) => {
+                    self.state.live_duplex_active = true;
+                    self.state.status_banner = Some(format!(
+                        "Duplex Voice listening ({voice_name})… click again to send."
+                    ));
+                }
+                Err(err) => {
+                    self.state.live_duplex_active = false;
+                    self.state.status_banner = Some(format!(
+                        "Duplex Voice active · {voice_name} ({err}). You can still type."
+                    ));
+                }
+            }
+            cx.notify();
+            return;
         }
-        cx.notify();
+
+        if self.voice_recorder.is_recording() {
+            self.state.live_duplex_active = false;
+            let wav_bytes = match self.voice_recorder.stop() {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.state.status_banner = Some(err);
+                    cx.notify();
+                    return;
+                }
+            };
+            let auth = self.cloud_gateway_auth();
+            if !auth.has_credentials() {
+                self.state.status_banner = Some("Sign in to use Duplex Voice.".into());
+                cx.notify();
+                return;
+            }
+            let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+            self.state.status_banner = Some("Transcribing Duplex Voice…".into());
+            cx.notify();
+
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::bot_voice::transcribe_voice_wav(&gateway_url, &auth, &wav_bytes)
+                    })
+                    .await;
+                let _ = this.update(cx, |shell, cx| match res {
+                    Ok(transcript) => {
+                        if shell.state.route == Route::Home {
+                            shell.submit_from_home(transcript, cx);
+                        } else {
+                            shell.send_chat_message(transcript, cx);
+                        }
+                    }
+                    Err(err) => {
+                        if is_eigna_session_expired_error(&err) {
+                            shell.expire_eigna_session(cx);
+                            return;
+                        }
+                        shell.state.status_banner = Some(err);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        // Duplex Voice is active and idle: start listening for the next spoken turn.
+        // If no microphone is available, turn Duplex Voice off cleanly.
+        self.bot_voice_player.stop();
+        self.state.speaking_message_id = None;
+        match self.voice_recorder.start() {
+            Ok(()) => {
+                self.state.live_duplex_active = true;
+                self.state.status_banner = Some(format!(
+                    "Duplex Voice listening ({voice_name})… click again to send."
+                ));
+                cx.notify();
+            }
+            Err(_) => {
+                self.stop_duplex_voice_mode(cx);
+            }
+        }
     }
 
     pub fn stop_duplex_voice_mode(&mut self, cx: &mut Context<Self>) {
         self.state.duplex_voice_active = false;
         self.state.live_duplex_active = false;
         self.state.duplex_voice_muted = false;
+        self.voice_recorder.cancel();
         self.bot_voice_player.stop();
         self.state.clear_voice_playback_state();
         self.state.status_banner = Some("Duplex Voice stopped.".into());
@@ -8778,19 +8945,143 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         true
     }
 
-    pub fn toggle_dictation_action(&mut self, cx: &mut Context<Self>) {
-        self.state.voice_dictation_active = !self.state.voice_dictation_active;
-        if self.state.voice_dictation_active {
+    pub fn toggle_dictation_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.voice_dictation_active {
+            let auth = self.cloud_gateway_auth();
+            if !auth.has_credentials() {
+                self.state.status_banner = Some("Sign in to use voice dictation.".into());
+                cx.notify();
+                return;
+            }
             self.state.live_duplex_active = false;
-            self.state.status_banner = Some(DICTATION_SELECTED_BANNER.into());
-        } else {
-            self.state.status_banner = Some(DICTATION_OFF_BANNER.into());
+            self.voice_recorder.cancel();
+            self.bot_voice_player.stop();
+            match self.voice_recorder.start() {
+                Ok(()) => {
+                    self.state.voice_dictation_active = true;
+                    self.state.status_banner =
+                        Some("Listening… click mic again to transcribe.".into());
+                }
+                Err(err) => {
+                    self.state.voice_dictation_active = false;
+                    self.state.status_banner = Some(err);
+                }
+            }
+            cx.notify();
+            return;
         }
+
+        self.state.voice_dictation_active = false;
+        let is_home = self.state.route == Route::Home;
+        let active_composer = if is_home {
+            self.home_composer.clone()
+        } else {
+            self.chat_composer.clone()
+        };
+        active_composer.read(cx).focus(window);
+
+        let wav_bytes = match self.voice_recorder.stop() {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.state.status_banner = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        let auth = self.cloud_gateway_auth();
+        if !auth.has_credentials() {
+            self.state.status_banner = Some("Sign in to use voice dictation.".into());
+            cx.notify();
+            return;
+        }
+        let gateway_url = resolve_eigna_gateway_url(Some(&self.state.eigna_api_base));
+        self.state.status_banner = Some("Transcribing voice…".into());
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::bot_voice::transcribe_voice_wav(&gateway_url, &auth, &wav_bytes)
+                })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(transcript) => {
+                        let composer = if is_home && shell.state.route == Route::Home {
+                            shell.home_composer.clone()
+                        } else {
+                            shell.chat_composer.clone()
+                        };
+                        composer.update(cx, |input, cx| {
+                            let existing = input.text().trim_end().to_string();
+                            let merged = if existing.is_empty() {
+                                transcript.clone()
+                            } else {
+                                format!("{existing} {transcript}")
+                            };
+                            input.set_text(merged, cx);
+                        });
+                        shell.state.status_banner = Some("Transcribed voice into composer.".into());
+                    }
+                    Err(err) => {
+                        if is_eigna_session_expired_error(&err) {
+                            shell.expire_eigna_session(cx);
+                            return;
+                        }
+                        shell.state.status_banner = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn arm_chat_scroll_to_bottom(&mut self) {
+        self.chat_auto_scroll.arm();
+    }
+
+    fn sync_chat_auto_scroll_before_render(&mut self) {
+        if !matches!(self.state.route, Route::Chat | Route::Routines) {
+            self.chat_auto_scroll.note_left_chat_route();
+            return;
+        }
+        let active_conv = self
+            .state
+            .conversations
+            .iter()
+            .find(|c| c.id == self.state.selected_conversation_id)
+            .or_else(|| self.state.conversations.first());
+        let conv_id = active_conv.map(|c| c.id.as_str()).or_else(|| {
+            let s = self.state.selected_conversation_id.as_str();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        });
+        let messages = self.state.active_messages();
+        let last_msg_len = messages
+            .last()
+            .map(|m| m.content.len() + m.reasoning_content.as_deref().map_or(0, str::len))
+            .unwrap_or(0);
+        let offset_y = f32::from(self.chat_scroll_handle.offset().y);
+        let max_offset_y = f32::from(self.chat_scroll_handle.max_offset().height);
+        let is_near_bottom = chat::is_chat_offset_near_bottom(offset_y, max_offset_y);
+        if self.chat_auto_scroll.should_scroll_to_bottom_on_render(
+            conv_id,
+            messages.len(),
+            last_msg_len,
+            is_near_bottom,
+        ) {
+            self.chat_scroll_handle.scroll_to_bottom();
+        }
     }
 
     pub fn open_bot_workspace(&mut self, bot_id: &str, cx: &mut Context<Self>) {
         self.state.open_bot_workspace(bot_id);
+        self.arm_chat_scroll_to_bottom();
         self.state.engine_picker_open = false;
         self.state.composer_plus_menu_open = false;
         self.state.sidebar_create_menu_open = false;
@@ -8802,6 +9093,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
 
     pub fn open_bot_group(&mut self, group_id: &str, cx: &mut Context<Self>) {
         if self.state.open_bot_group(group_id).is_some() {
+            self.arm_chat_scroll_to_bottom();
             self.state.engine_picker_open = false;
             self.state.composer_plus_menu_open = false;
             self.state.sidebar_create_menu_open = false;
@@ -8819,6 +9111,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         cx: &mut Context<Self>,
     ) {
         if self.state.create_group_conversation(group_id).is_some() {
+            self.arm_chat_scroll_to_bottom();
             self.state.engine_picker_open = false;
             self.state.composer_plus_menu_open = false;
             self.state.clear_attachment();
@@ -8857,6 +9150,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                 self.create_group_name_input
                     .update(cx, |input, cx| input.clear(cx));
                 self.state.open_bot_group(&group.id);
+                self.arm_chat_scroll_to_bottom();
                 self.update_composer_placeholder(cx);
                 self.persist_state();
                 self.trigger_push_bots_sync(cx);
@@ -8900,6 +9194,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         let cw_id = coworker_id.unwrap_or_else(|| self.state.selected_coworker_id.clone());
         self.state.create_conversation(&cw_id, None);
         self.state.route = Route::Chat;
+        self.arm_chat_scroll_to_bottom();
         self.state.engine_picker_open = false;
         self.state.composer_plus_menu_open = false;
         self.state.clear_attachment();
@@ -9128,6 +9423,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             return;
         }
         self.state.composer_notice = None;
+        self.arm_chat_scroll_to_bottom();
 
         // Cancel any previous in-flight run before starting a new one.
         if let Some(prev_cancel) = self.active_run_cancel.take() {
@@ -9329,23 +9625,32 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                                     };
                                     let msg_id_play = msg.id.clone();
                                     shell.state.push_message(&conv_id_bg, msg);
+                                    let mut playback_err: Option<String> = None;
                                     if !shell.state.duplex_voice_muted
                                         && !res.audio_b64.trim().is_empty()
                                     {
                                         shell.voice_play_run_id =
                                             shell.voice_play_run_id.wrapping_add(1);
                                         let play_run_id = shell.voice_play_run_id;
-                                        if shell
-                                            .bot_voice_player
-                                            .play_b64_wav(&res.audio_b64)
-                                            .is_ok()
-                                        {
-                                            shell.state.speaking_message_id = Some(msg_id_play);
-                                            shell.schedule_voice_playback_watch(play_run_id, cx);
+                                        match shell.bot_voice_player.play_b64_wav(&res.audio_b64) {
+                                            Ok(()) => {
+                                                shell.state.speaking_message_id = Some(msg_id_play);
+                                                shell
+                                                    .schedule_voice_playback_watch(play_run_id, cx);
+                                            }
+                                            Err(err) => {
+                                                playback_err = Some(err);
+                                            }
                                         }
                                     }
-                                    shell.state.status_banner =
-                                        Some(format!("Spoke reply as {spoken_voice}."));
+                                    shell.state.status_banner = Some(match playback_err {
+                                        Some(err) => {
+                                            format!(
+                                                "Reply received, but audio playback failed: {err}"
+                                            )
+                                        }
+                                        None => format!("Spoke reply as {spoken_voice}."),
+                                    });
                                 }
                                 Err(err) => {
                                     if is_eigna_session_expired_error(&err) {
@@ -14970,6 +15275,8 @@ impl Render for EignaBotsShell {
             })
             .collect();
 
+        self.sync_chat_auto_scroll_before_render();
+
         let main_view = match self.state.route {
             Route::Home => home::render_home(self, &theme, cx),
             Route::Chat => chat::render_chat(self, &theme, cx),
@@ -15350,6 +15657,9 @@ impl Render for EignaBotsShell {
                                     .as_ref()
                                     .map(|a| a.org_id.clone())
                                     .unwrap_or_default();
+                                let active_org_logo = signed_in
+                                    .as_ref()
+                                    .and_then(|a| a.active_org_logo_url().map(str::to_string));
                                 let can_switch_org = memberships.len() > 1;
                                 let switcher_open =
                                     can_switch_org && self.state.company_switcher_open;
@@ -15396,14 +15706,29 @@ impl Render for EignaBotsShell {
                                                 .gap_2()
                                                 .child(
                                                     div()
-                                                        .truncate()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(theme.ink)
-                                                        .child(active_org_name),
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(crate::views::render_org_logo_badge(
+                                                            active_org_logo.as_deref(),
+                                                            18.0,
+                                                            theme.ink,
+                                                            theme.sunk,
+                                                            theme.line,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .truncate()
+                                                                .text_xs()
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(theme.ink)
+                                                                .child(active_org_name),
+                                                        ),
                                                 )
                                                 .child(
                                                     div()
+                                                        .flex_shrink_0()
                                                         .text_xs()
                                                         .text_color(theme.muted)
                                                         .child(if can_switch_org {
@@ -15431,6 +15756,26 @@ impl Render for EignaBotsShell {
                                                         } else {
                                                             m.org_slug.clone()
                                                         };
+                                                        let row_logo =
+                                                            crate::views::render_org_logo_badge(
+                                                                m.logo_url(),
+                                                                16.0,
+                                                                if is_cur {
+                                                                    theme.ok_ink
+                                                                } else {
+                                                                    theme.ink
+                                                                },
+                                                                if is_cur {
+                                                                    theme.surface
+                                                                } else {
+                                                                    theme.sunk
+                                                                },
+                                                                if is_cur {
+                                                                    theme.ok_ink
+                                                                } else {
+                                                                    theme.line
+                                                                },
+                                                            );
                                                         div()
                                                             .id(SharedString::from(format!(
                                                                 "sidebar-org-{}",
@@ -15467,18 +15812,31 @@ impl Render for EignaBotsShell {
                                                             ))
                                                             .child(
                                                                 div()
-                                                                    .truncate()
-                                                                    .text_xs()
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .text_color(if is_cur {
-                                                                        theme.ok_ink
-                                                                    } else {
-                                                                        theme.ink
-                                                                    })
-                                                                    .child(m.org_display_name),
+                                                                    .min_w_0()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap_2()
+                                                                    .child(row_logo)
+                                                                    .child(
+                                                                        div()
+                                                                            .truncate()
+                                                                            .text_xs()
+                                                                            .font_weight(
+                                                                                FontWeight::MEDIUM,
+                                                                            )
+                                                                            .text_color(if is_cur {
+                                                                                theme.ok_ink
+                                                                            } else {
+                                                                                theme.ink
+                                                                            })
+                                                                            .child(
+                                                                                m.org_display_name,
+                                                                            ),
+                                                                    ),
                                                             )
                                                             .child(
                                                                 div()
+                                                                    .flex_shrink_0()
                                                                     .text_size(px(10.5))
                                                                     .text_color(theme.muted)
                                                                     .child(if is_cur {
@@ -16824,6 +17182,24 @@ impl Render for EignaBotsShell {
             // Floating upward mini-dropdown above bottom-left User row (never clipped by sidebar overflow)
             .when(self.state.user_menu_open, |el| {
                 let is_signed_in = self.state.eigna_account.is_some();
+                let active_account_email = self
+                    .state
+                    .eigna_account
+                    .as_ref()
+                    .map(|a| a.email.clone())
+                    .unwrap_or_default();
+                let active_org_id = self
+                    .state
+                    .eigna_account
+                    .as_ref()
+                    .map(|a| a.org_id.clone())
+                    .unwrap_or_default();
+                let account_memberships = self
+                    .state
+                    .eigna_account
+                    .as_ref()
+                    .map(|a| a.memberships.clone())
+                    .unwrap_or_default();
                 let (next_theme_label, theme_icon_path) = match self.state.theme_mode {
                     ThemeMode::Light => ("Switch to Dark", "icons/moon.svg"),
                     ThemeMode::Dark => ("Switch to Light", "icons/sun.svg"),
@@ -16874,6 +17250,103 @@ impl Render for EignaBotsShell {
                                 .gap(px(2.0))
                                 .on_click(|_ev, _window, cx| {
                                     cx.stop_propagation();
+                                })
+                                .when(is_signed_in && !active_account_email.is_empty(), |menu| {
+                                    menu.child(
+                                        div()
+                                            .px_2p5()
+                                            .pt_1p5()
+                                            .pb_1()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(theme.muted)
+                                                    .child("ACCOUNT"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.ink)
+                                                    .truncate()
+                                                    .child(active_account_email.clone()),
+                                            ),
+                                    )
+                                    .when(account_memberships.len() > 1, |m| {
+                                        m.child(
+                                            div()
+                                                .px_2p5()
+                                                .pt_1()
+                                                .pb(px(2.0))
+                                                .text_size(px(10.0))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.muted)
+                                                .child("COMPANIES"),
+                                        )
+                                        .children(account_memberships.iter().map(|org| {
+                                            let is_current = org.org_id == active_org_id;
+                                            let slug = org.org_slug.clone();
+                                            let label = org.org_display_name.clone();
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "user-menu-org-{}",
+                                                    org.org_id
+                                                )))
+                                                .pl_4()
+                                                .pr_2p5()
+                                                .py_1p5()
+                                                .rounded_lg()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(theme.sunk))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .on_click(cx.listener(
+                                                    move |this, _ev, _window, cx| {
+                                                        this.state.user_menu_open = false;
+                                                        if !is_current {
+                                                            this.trigger_switch_eigna_org(
+                                                                slug.clone(),
+                                                                cx,
+                                                            );
+                                                        } else {
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(if is_current {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::NORMAL
+                                                        })
+                                                        .text_color(if is_current {
+                                                            theme.ink
+                                                        } else {
+                                                            theme.soft
+                                                        })
+                                                        .truncate()
+                                                        .child(label),
+                                                )
+                                                .when(is_current, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .size(px(6.0))
+                                                            .rounded_full()
+                                                            .bg(theme.ok_ink)
+                                                            .flex_shrink_0(),
+                                                    )
+                                                })
+                                        }))
+                                    })
+                                    .child(div().h(px(1.0)).my_1().bg(theme.hairline_subtle))
                                 })
                                 .child(
                                     div()
@@ -17081,6 +17554,35 @@ impl Render for EignaBotsShell {
                                         ),
                                 )
                                 .child(div().h(px(1.0)).my_1().bg(theme.hairline_subtle))
+                                .when(is_signed_in, |menu| {
+                                    menu.child(
+                                        div()
+                                            .id("user-menu-switch-account")
+                                            .px_2p5()
+                                            .py_2()
+                                            .rounded_lg()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme.sunk))
+                                            .flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                                this.state.user_menu_open = false;
+                                                this.switch_eigna_account(cx);
+                                            }))
+                                            .child(menu_icon_slot(
+                                                "icons/refresh-cw.svg",
+                                                theme.soft,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(theme.ink)
+                                                    .child("Switch account"),
+                                            ),
+                                    )
+                                })
                                 .child(if is_signed_in {
                                     div()
                                         .id("user-menu-sign-out")

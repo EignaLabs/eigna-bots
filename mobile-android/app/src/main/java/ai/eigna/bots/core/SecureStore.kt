@@ -150,11 +150,29 @@ class SecureStore(context: Context) : KeyValueStorage {
             if (value.isNullOrBlank()) remove(KEY_PLUGIN_TOKENS) else putString(KEY_PLUGIN_TOKENS, value)
         }
 
+    var accountOwnerEmail: String?
+        get() = getString(KEY_ACCOUNT_OWNER_EMAIL)
+        set(value) {
+            if (value.isNullOrBlank()) remove(KEY_ACCOUNT_OWNER_EMAIL)
+            else putString(KEY_ACCOUNT_OWNER_EMAIL, value.trim().lowercase())
+        }
+
+    fun clearAccountScopedData() {
+        remove(KEY_VAULT_SECRETS)
+        remove(KEY_CUSTOM_MCPS)
+        remove(KEY_ONEPASSWORD_REFS)
+        remove(KEY_BRAND_THEME)
+        remove(KEY_PLUGIN_TOKENS)
+        remove(KEY_HIDE_ORCHESTRATOR)
+        remove(KEY_ACCOUNT_OWNER_EMAIL)
+    }
+
     fun clearSession() {
         remove(KEY_SESSION_COOKIE)
         remove(KEY_API_KEY)
         remove(KEY_CACHED_ACCOUNT)
         remove(KEY_ACTIVE_ORG_SLUG)
+        clearAccountScopedData()
     }
 
     companion object {
@@ -163,6 +181,7 @@ class SecureStore(context: Context) : KeyValueStorage {
         private const val KEY_API_KEY = "api_key"
         private const val KEY_ACTIVE_ORG_SLUG = "active_org_slug"
         private const val KEY_CACHED_ACCOUNT = "cached_account_json"
+        private const val KEY_ACCOUNT_OWNER_EMAIL = "account_owner_email"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_HIDE_ORCHESTRATOR = "hide_orchestrator_bot"
         private const val KEY_LANGUAGE = "app_language"

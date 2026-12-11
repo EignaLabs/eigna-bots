@@ -312,6 +312,79 @@ public struct EignaMarkView: View {
     }
 }
 
+/// Crisp rounded-square company/organization logo slot that renders a custom brand logo
+/// when available and always defaults to the official Eigna mark (never a blank box or initials).
+public struct OrgLogoBadge: View {
+    public let logoUrl: String?
+    public var size: CGFloat
+    public var tint: Color
+    public var background: Color
+    public var border: Color
+
+    public init(
+        logoUrl: String?,
+        size: CGFloat = 18,
+        tint: Color = .primary,
+        background: Color = Color.primary.opacity(0.06),
+        border: Color = Color.primary.opacity(0.14)
+    ) {
+        self.logoUrl = logoUrl
+        self.size = size
+        self.tint = tint
+        self.background = background
+        self.border = border
+    }
+
+    private var resolvedURL: URL? {
+        guard let raw = logoUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" || scheme == "file" else {
+            return nil
+        }
+        return url
+    }
+
+    private var defaultMark: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(background)
+            EignaMarkView(height: max(10, size - 4), color: tint)
+        }
+        .frame(width: size, height: size)
+        .overlay(
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .stroke(border, lineWidth: 1)
+        )
+    }
+
+    public var body: some View {
+        if let url = resolvedURL {
+            AsyncImage(url: url) { phase in
+                switch phase {
+                case .success(let image):
+                    image
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: size, height: size)
+                        .background(background)
+                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .stroke(border, lineWidth: 1)
+                        )
+                default:
+                    defaultMark
+                }
+            }
+            .frame(width: size, height: size)
+        } else {
+            defaultMark
+        }
+    }
+}
+
 public struct StatusPill: View {
     public let text: String
     public let bg: Color

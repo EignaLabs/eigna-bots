@@ -68,9 +68,17 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 	<string>13.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Eigna Bots uses your microphone for voice dictation, Duplex Voice conversations, and voice cloning.</string>
 </dict>
 </plist>
 EOF
+
+ENTITLEMENTS_PATH="$ROOT_DIR/desktop-gpui/scripts/entitlements.plist"
+if [[ ! -f "$ENTITLEMENTS_PATH" ]]; then
+  echo "error: macOS entitlements file not found at $ENTITLEMENTS_PATH" >&2
+  exit 1
+fi
 
 SIGN_IDENTITY="${SIGN_IDENTITY:-}"
 REQUIRE_DEVELOPER_ID="${REQUIRE_DEVELOPER_ID:-0}"
@@ -109,18 +117,18 @@ if [[ "$SIGN_IDENTITY" != "-" ]]; then
     codesign --force --options runtime --timestamp ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --sign "$SIGN_IDENTITY" "$embedded"
   done < <(find "$APP_DIR/Contents" -type f \( -name '*.dylib' -o -name '*.so' \) -print0)
 
-  if ! codesign --force --deep --options runtime --timestamp ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --sign "$SIGN_IDENTITY" "$APP_DIR"; then
+  if ! codesign --force --deep --options runtime --entitlements "$ENTITLEMENTS_PATH" --timestamp ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} --sign "$SIGN_IDENTITY" "$APP_DIR"; then
     if [[ "$REQUIRE_DEVELOPER_ID" == "1" ]]; then
       echo "error: Developer ID codesign failed for $APP_DIR" >&2
       exit 1
     fi
     echo "warning: codesign failed with '$SIGN_IDENTITY' (keychain locked or unavailable); falling back to ad-hoc '-'" >&2
     SIGN_IDENTITY="-"
-    codesign --force --deep --sign - "$APP_DIR"
+    codesign --force --deep --entitlements "$ENTITLEMENTS_PATH" --sign - "$APP_DIR"
   fi
 else
   echo "Signing app bundle ad-hoc (-)"
-  codesign --force --deep --sign - "$APP_DIR"
+  codesign --force --deep --entitlements "$ENTITLEMENTS_PATH" --sign - "$APP_DIR"
 fi
 codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 

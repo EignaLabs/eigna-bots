@@ -44,31 +44,72 @@ public struct SettingsView: View {
                                             .foregroundStyle(palette.muted.swiftUIColor)
                                     }
                                     Spacer()
+                                    Button {
+                                        Task { await store.refreshWorkspace() }
+                                    } label: {
+                                        Image(systemName: "arrow.clockwise")
+                                            .font(.system(size: 13, weight: .semibold))
+                                            .foregroundStyle(palette.ink.swiftUIColor)
+                                            .frame(width: 30, height: 30)
+                                            .background(palette.elevated.swiftUIColor, in: Circle())
+                                            .overlay(Circle().stroke(palette.border.swiftUIColor, lineWidth: 1))
+                                    }
+                                    .accessibilityLabel("Sync")
                                     StatusPill(account.role.capitalized, bg: palette.elevated.swiftUIColor, fg: palette.muted.swiftUIColor)
                                 }
 
                                 if account.memberships.count > 1 {
                                     Divider().overlay(palette.border.swiftUIColor)
                                     VStack(alignment: .leading, spacing: 6) {
-                                        Text("Active organization")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(palette.muted.swiftUIColor)
-                                            .textCase(.uppercase)
+                                        sectionHeader("Companies", systemImage: "building.2")
                                         HStack(spacing: 8) {
                                             ForEach(account.memberships) { org in
                                                 let active = org.orgId == account.orgId
                                                 Button {
                                                     Task { await store.switchOrg(to: org) }
                                                 } label: {
-                                                    Text(org.orgDisplayName)
-                                                        .font(.caption.weight(.semibold))
-                                                        .padding(.horizontal, 11)
-                                                        .padding(.vertical, 7)
-                                                        .background(active ? palette.accent.swiftUIColor : palette.elevated.swiftUIColor, in: Capsule())
-                                                        .foregroundStyle(active ? palette.accentInk.swiftUIColor : palette.ink.swiftUIColor)
+                                                    HStack(spacing: 6) {
+                                                        OrgLogoBadge(
+                                                            logoUrl: org.orgLogoUrl,
+                                                            size: 16,
+                                                            tint: active ? palette.accentInk.swiftUIColor : palette.ink.swiftUIColor,
+                                                            background: active ? palette.accentInk.swiftUIColor.opacity(0.14) : palette.surface.swiftUIColor,
+                                                            border: active ? palette.accentInk.swiftUIColor.opacity(0.28) : palette.border.swiftUIColor
+                                                        )
+                                                        Text(org.orgDisplayName)
+                                                            .font(.caption.weight(.semibold))
+                                                    }
+                                                    .padding(.horizontal, 10)
+                                                    .padding(.vertical, 6)
+                                                    .background(active ? palette.accent.swiftUIColor : palette.elevated.swiftUIColor, in: Capsule())
+                                                    .foregroundStyle(active ? palette.accentInk.swiftUIColor : palette.ink.swiftUIColor)
                                                 }
                                             }
                                         }
+                                    }
+                                }
+
+                                Divider().overlay(palette.border.swiftUIColor)
+                                HStack(spacing: 10) {
+                                    Button {
+                                        Task { await store.switchAccount() }
+                                    } label: {
+                                        Label("Switch account", systemImage: "arrow.triangle.2.circlepath")
+                                            .font(.caption.weight(.semibold))
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 9)
+                                            .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                                            .foregroundStyle(palette.ink.swiftUIColor)
+                                    }
+                                    Button(role: .destructive) {
+                                        Task { await store.signOut() }
+                                    } label: {
+                                        Text(store.t("common.signOut"))
+                                            .font(.caption.weight(.semibold))
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 9)
+                                            .background(palette.dangerBg.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
+                                            .foregroundStyle(palette.dangerInk.swiftUIColor)
                                     }
                                 }
                             }
@@ -148,7 +189,7 @@ public struct SettingsView: View {
                             Button(role: .destructive) {
                                 Task { await store.signOut() }
                             } label: {
-                                Text(store.t("common.signOut"))
+                                Label(store.t("common.signOut"), systemImage: "rectangle.portrait.and.arrow.right")
                                     .font(.subheadline.weight(.semibold))
                                     .frame(maxWidth: .infinity)
                                     .padding(.vertical, 13)
@@ -169,15 +210,24 @@ public struct SettingsView: View {
         }
     }
 
+    private func sectionHeader(_ title: String, systemImage: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: systemImage)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(palette.muted.swiftUIColor)
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .textCase(.uppercase)
+                .tracking(0.6)
+                .foregroundStyle(palette.muted.swiftUIColor)
+        }
+    }
+
     private var connectedComputersCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Connected Computers (Tailscale)")
-                        .font(.caption.weight(.semibold))
-                        .textCase(.uppercase)
-                        .tracking(0.6)
-                        .foregroundStyle(palette.muted.swiftUIColor)
+                    sectionHeader("Connected Computers (Tailscale)", systemImage: "laptopcomputer")
                     Text("Control your Mac or Windows local Bots directly over Tailscale.")
                         .font(.caption)
                         .foregroundStyle(palette.muted.swiftUIColor)
@@ -301,11 +351,7 @@ public struct SettingsView: View {
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Cloud Subscription")
-                        .font(.caption.weight(.semibold))
-                        .textCase(.uppercase)
-                        .tracking(0.6)
-                        .foregroundStyle(palette.muted.swiftUIColor)
+                    sectionHeader("Cloud Subscription", systemImage: "creditcard")
                     Text(billing?.displayName ?? "Eigna Cloud")
                         .font(.headline)
                         .foregroundStyle(palette.ink.swiftUIColor)
@@ -381,11 +427,7 @@ public struct SettingsView: View {
 
     private var appearanceCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(store.t("settings.appearance.orgThemeTitle"))
-                .font(.caption.weight(.semibold))
-                .textCase(.uppercase)
-                .tracking(0.6)
-                .foregroundStyle(palette.muted.swiftUIColor)
+            sectionHeader(store.t("settings.appearance.orgThemeTitle"), systemImage: "paintpalette")
 
             Picker("Theme", selection: Binding(
                 get: { store.themePreference },
@@ -448,11 +490,7 @@ public struct SettingsView: View {
     private var vaultCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Zero-Knowledge Keychain Vault")
-                    .font(.caption.weight(.semibold))
-                    .textCase(.uppercase)
-                    .tracking(0.6)
-                    .foregroundStyle(palette.muted.swiftUIColor)
+                sectionHeader("Zero-Knowledge Keychain Vault", systemImage: "lock.fill")
                 Spacer()
                 StatusPill("iOS Keychain", bg: palette.elevated.swiftUIColor, fg: palette.muted.swiftUIColor, icon: "lock.shield.fill")
             }

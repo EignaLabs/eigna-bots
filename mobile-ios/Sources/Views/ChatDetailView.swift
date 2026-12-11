@@ -183,16 +183,21 @@ public struct ChatDetailView: View {
                                         .id(message.id)
                                 }
                             }
+                            Color.clear
+                                .frame(height: 1)
+                                .id("chat-bottom-anchor")
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 16)
                     }
+                    .onAppear {
+                        scrollToBottom(proxy: proxy, animated: false)
+                    }
+                    .onChange(of: botId) { _, _ in
+                        scrollToBottom(proxy: proxy, animated: false)
+                    }
                     .onChange(of: messages.count) { _, _ in
-                        if let lastId = messages.last?.id {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                proxy.scrollTo(lastId, anchor: .bottom)
-                            }
-                        }
+                        scrollToBottom(proxy: proxy, animated: true)
                     }
                 }
 
@@ -428,6 +433,19 @@ public struct ChatDetailView: View {
             if let nextArtifact = CanvasArtifactParser.extract(from: cleaned.content).primaryArtifact {
                 activeCanvasArtifact = nextArtifact
                 canvasRevision += 1
+            }
+        }
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
+        guard !messages.isEmpty else { return }
+        DispatchQueue.main.async {
+            if animated {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
+                }
+            } else {
+                proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
             }
         }
     }

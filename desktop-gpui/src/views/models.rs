@@ -4,6 +4,7 @@ use crate::api::{
 };
 use crate::state::Route;
 use crate::theme::{ui_mono_font_family, EignaBotsTheme, EIGNA_MARK_ICON_PATH};
+use crate::views::chat::ActionIconTooltip;
 use crate::views::plan_badge::{
     metallic_spec_for_ncm, render_metallic_badge_static, PlanBadgeHoverState, PlanBadgeSize,
 };
@@ -472,7 +473,7 @@ pub fn render_models(
                 let name = m.org_display_name.clone();
                 div()
                     .id(SharedString::from(format!("models-org-{}", m.org_slug)))
-                    .px_3()
+                    .px_2p5()
                     .py_1()
                     .rounded_full()
                     .cursor_pointer()
@@ -483,6 +484,9 @@ pub fn render_models(
                     } else {
                         theme.line_strong
                     })
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if is_active {
@@ -493,6 +497,25 @@ pub fn render_models(
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         this.trigger_switch_eigna_org(slug.clone(), cx);
                     }))
+                    .child(crate::views::render_org_logo_badge(
+                        m.logo_url(),
+                        16.0,
+                        if is_active {
+                            theme.accent_ink
+                        } else {
+                            theme.ink
+                        },
+                        if is_active {
+                            theme.accent
+                        } else {
+                            theme.surface
+                        },
+                        if is_active {
+                            theme.accent_ink
+                        } else {
+                            theme.line
+                        },
+                    ))
                     .child(name)
             })
             .collect();
@@ -643,7 +666,45 @@ pub fn render_models(
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(
+                                .child(if has_eigna_auth {
+                                    let syncing_models = state.status_banner.as_deref()
+                                        == Some("Syncing workspace & models…");
+                                    let tip_theme = *theme;
+                                    let tip_label = if syncing_models {
+                                        "Syncing…"
+                                    } else {
+                                        "Sync models"
+                                    };
+                                    div()
+                                        .id("models-sync-eigna-btn")
+                                        .w(px(34.0))
+                                        .h(px(34.0))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .bg(theme.accent)
+                                        .hover(|s| s.opacity(0.88))
+                                        .when(syncing_models, |el| el.opacity(0.6))
+                                        .tooltip(move |_window, cx| {
+                                            cx.new(|_| ActionIconTooltip {
+                                                label: SharedString::from(tip_label),
+                                                theme: tip_theme,
+                                            })
+                                            .into()
+                                        })
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.trigger_sync_eigna_models(cx);
+                                        }))
+                                        .child(
+                                            svg()
+                                                .path("icons/refresh-cw.svg")
+                                                .size(px(15.0))
+                                                .text_color(theme.accent_ink),
+                                        )
+                                        .into_any_element()
+                                } else {
                                     div()
                                         .id("models-sync-eigna-btn")
                                         .px_3p5()
@@ -654,16 +715,13 @@ pub fn render_models(
                                         .text_color(theme.accent_ink)
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .on_click(cx.listener(move |this, _ev, _window, cx| {
-                                            if has_eigna_auth {
-                                                this.trigger_sync_eigna_models(cx);
-                                            } else {
-                                                this.state.route = Route::Onboarding;
-                                                cx.notify();
-                                            }
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.state.route = Route::Onboarding;
+                                            cx.notify();
                                         }))
-                                        .child(if has_eigna_auth { "Sync" } else { "Sign in" }),
-                                )
+                                        .child("Sign in")
+                                        .into_any_element()
+                                })
                                 .child(
                                     div()
                                         .id("models-open-harnesses-btn")

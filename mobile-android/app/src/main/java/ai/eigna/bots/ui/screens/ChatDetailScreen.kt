@@ -182,9 +182,15 @@ fun ChatDetailScreen(
         }
     }
 
-    LaunchedEffect(messages.size) {
+    var hasScrolledToBottomForBot by remember(bot.id) { mutableStateOf(false) }
+    LaunchedEffect(bot.id, messages.size) {
         if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+            if (!hasScrolledToBottomForBot) {
+                listState.scrollToItem(messages.lastIndex)
+                hasScrolledToBottomForBot = true
+            } else {
+                listState.animateScrollToItem(messages.lastIndex)
+            }
         }
     }
 

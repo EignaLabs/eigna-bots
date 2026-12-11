@@ -73,6 +73,7 @@ data class EignaMembership(
     @SerialName("org_display_name") val orgDisplayName: String = "",
     @SerialName("org_sector") val orgSector: String = "",
     val role: String = "member",
+    @SerialName("org_logo_url") val orgLogoUrl: String? = null,
 )
 
 @Serializable
@@ -84,12 +85,17 @@ data class EignaAccount(
     val orgId: String = "",
     val orgSlug: String = "",
     val orgName: String = "Workspace",
+    val orgLogoUrl: String? = null,
     val companyId: String? = null,
     val approved: Boolean = true,
     val memberships: List<EignaMembership> = emptyList(),
 ) {
     val displayName: String
         get() = name?.takeIf { it.isNotBlank() } ?: email
+
+    val activeOrgLogoUrl: String?
+        get() = memberships.firstOrNull { it.orgId == orgId }?.orgLogoUrl?.trim()?.takeIf { it.isNotEmpty() }
+            ?: orgLogoUrl?.trim()?.takeIf { it.isNotEmpty() }
 }
 
 // ============================================================================

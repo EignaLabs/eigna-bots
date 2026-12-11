@@ -16,10 +16,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import ai.eigna.bots.ui.theme.LocalEignaColors
+import coil.compose.SubcomposeAsyncImage
 
 /**
  * Renders the official 7-crossing Eigna interference mark natively in Jetpack Compose Canvas.
@@ -121,5 +123,52 @@ fun StatusPill(
             color = foreground,
             maxLines = 1,
         )
+    }
+}
+
+/**
+ * Crisp rounded-square company/organization logo slot that renders a custom brand logo
+ * when available and always defaults to the official Eigna mark (never a blank box or initials).
+ */
+@Composable
+fun OrgLogoBadge(
+    logoUrl: String?,
+    size: Dp = 18.dp,
+    tint: Color = LocalEignaColors.current.ink,
+    background: Color = LocalEignaColors.current.surface2,
+    border: Color = LocalEignaColors.current.hairline,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(4.dp)
+    val cleanUrl = logoUrl?.trim()?.takeIf {
+        it.startsWith("https://", ignoreCase = true) ||
+            it.startsWith("http://", ignoreCase = true) ||
+            it.startsWith("file://", ignoreCase = true)
+    }
+
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(shape)
+            .background(background)
+            .border(1.dp, border, shape),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (cleanUrl != null) {
+            SubcomposeAsyncImage(
+                model = cleanUrl,
+                contentDescription = "Organization logo",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.size(size),
+                loading = {
+                    EignaMark(height = (size - 4.dp).coerceAtLeast(10.dp), tint = tint)
+                },
+                error = {
+                    EignaMark(height = (size - 4.dp).coerceAtLeast(10.dp), tint = tint)
+                },
+            )
+        } else {
+            EignaMark(height = (size - 4.dp).coerceAtLeast(10.dp), tint = tint)
+        }
     }
 }

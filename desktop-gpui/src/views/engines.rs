@@ -4,8 +4,9 @@ use crate::engines::{
 use crate::harness_icons::render_harness_logo_tile;
 use crate::state::{AppState, Route};
 use crate::theme::EignaBotsTheme;
+use crate::views::chat::ActionIconTooltip;
 use crate::views::shell::EignaBotsShell;
-use gpui::{div, prelude::*, px, AnyElement, Context, FontWeight, SharedString};
+use gpui::{div, prelude::*, px, svg, AnyElement, Context, FontWeight, SharedString};
 
 /// Returns the human-readable badge label for an engine account's authentication mode.
 pub fn auth_mode_badge_label(auth_mode: Option<AuthMode>) -> &'static str {
@@ -656,33 +657,57 @@ pub fn render_harnesses_section(
                                 .flex_wrap()
                                 .gap_1p5()
                                 .when(can_sync_models, |el| {
+                                    let tip_theme = *theme;
+                                    let tip_label = if is_syncing {
+                                        "Syncing…"
+                                    } else {
+                                        "Sync models"
+                                    };
                                     el.child(
                                         div()
                                             .id(SharedString::from(format!(
                                                 "sync-engine-{}",
                                                 account.id
                                             )))
-                                            .px_3()
-                                            .py(px(6.0))
+                                            .w(px(30.0))
+                                            .h(px(30.0))
                                             .rounded_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .cursor_pointer()
-                                            .bg(theme.sunk)
+                                            .bg(if is_syncing {
+                                                theme.surface_2
+                                            } else {
+                                                theme.sunk
+                                            })
                                             .border_1()
                                             .border_color(theme.line_strong)
-                                            .text_color(theme.ink)
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
+                                            .hover(|s| s.bg(theme.raised))
+                                            .when(is_syncing, |btn| btn.opacity(0.55))
+                                            .tooltip(move |_window, cx| {
+                                                cx.new(|_| ActionIconTooltip {
+                                                    label: SharedString::from(tip_label),
+                                                    theme: tip_theme,
+                                                })
+                                                .into()
+                                            })
                                             .on_click(cx.listener(move |this, _ev, _window, cx| {
                                                 this.trigger_sync_engine_models(
                                                     account_id_sync.clone(),
                                                     cx,
                                                 );
                                             }))
-                                            .child(if is_syncing {
-                                                "Syncing…"
-                                            } else {
-                                                "Sync models"
-                                            }),
+                                            .child(
+                                                svg()
+                                                    .path("icons/refresh-cw.svg")
+                                                    .size(px(15.0))
+                                                    .text_color(if is_syncing {
+                                                        theme.muted
+                                                    } else {
+                                                        theme.ink
+                                                    }),
+                                            ),
                                     )
                                 })
                                 .child(

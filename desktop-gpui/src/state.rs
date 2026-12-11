@@ -39,7 +39,9 @@ use crate::plugins::{
 use crate::pq_vault::PqVaultStatus;
 use crate::routines::{RoutineReading, RoutineSummary};
 use crate::storage::{
-    default_config_dir, load_state_from_dir, save_state_to_dir, AutoLearningItem, PersistedAppState,
+    default_config_dir, load_account_state_from_dir, load_state_from_dir, normalize_account_email,
+    persisted_state_owner_email, save_account_state_to_dir, save_state_to_dir, AutoLearningItem,
+    PersistedAppState,
 };
 use crate::theme::{ThemeMode, UiFontFamily};
 use crate::turns::{server_carries_turn, ChannelWork, KeptFirstMessageStore};
@@ -327,6 +329,19 @@ impl SettingsTab {
             Self::Imports => "settings.tabs.imports",
         };
         crate::i18n::t(lang, key)
+    }
+
+    pub fn icon_path(self) -> &'static str {
+        match self {
+            Self::General => "icons/settings.svg",
+            Self::Devices => "icons/laptop.svg",
+            Self::Plugins => "icons/plug.svg",
+            Self::Vault => "icons/lock.svg",
+            Self::Theming => "icons/palette.svg",
+            Self::Voices => "icons/audio-lines.svg",
+            Self::SharedVm => "icons/server.svg",
+            Self::Imports => "icons/download.svg",
+        }
     }
 }
 
@@ -863,6 +878,8 @@ pub struct AppState {
     pub pq_vault_status: PqVaultStatus,
     // v0.3.2 real Eigna account sign-in & web onboarding handoff
     pub eigna_account: Option<EignaAccount>,
+    pub account_owner_email: Option<String>,
+    pub force_switch_account_handoff: bool,
     pub eigna_sign_in_state: EignaSignInState,
     pub session_expired: bool,
     pub onboarding_completed: bool,
@@ -1230,6 +1247,8 @@ impl AppState {
             markets_mcp_status: None,
             pq_vault_status: PqVaultStatus::default_pending(),
             eigna_account: None,
+            account_owner_email: None,
+            force_switch_account_handoff: false,
             eigna_sign_in_state: EignaSignInState::Idle,
             session_expired: false,
             onboarding_completed: false,
@@ -1657,6 +1676,7 @@ impl AppState {
     }
 
     pub fn apply_persisted(&mut self, saved: PersistedAppState) {
+        let resolved_owner = persisted_state_owner_email(&saved);
         if !saved.user_name.trim().is_empty() {
             self.user_name = saved.user_name;
         }
@@ -1945,6 +1965,7 @@ impl AppState {
                     || self.markets_mcp_url != DEFAULT_MARKETS_MCP_URL;
             }
         }
+        self.account_owner_email = resolved_owner;
         self.eigna_account = saved.eigna_account;
         self.onboarding_completed = saved.onboarding_completed;
         self.shared_vm_config = saved.shared_vm_config;
@@ -2049,6 +2070,7 @@ impl AppState {
             markets_mcp_url: self.markets_mcp_url.clone(),
             markets_mcp_url_customized: self.markets_mcp_url_customized,
             eigna_account: self.eigna_account.clone(),
+            account_owner_email: self.active_account_owner_email(),
             onboarding_completed: self.onboarding_completed,
             shared_vm_config: self.shared_vm_config.clone(),
             cloud_quota: self.cloud_quota.clone(),
@@ -4254,9 +4276,148 @@ impl AppState {
         self.apply_synced_eigna_models(synced)
     }
 
+    /// Returns the canonical normalized email owning the currently loaded workspace state.
+    pub fn active_account_owner_email(&self) -> Option<String> {
+        self.account_owner_email
+            .as_deref()
+            .and_then(normalize_account_email)
+            .or_else(|| {
+                self.eigna_account
+                    .as_ref()
+                    .and_then(|acc| normalize_account_email(&acc.email))
+            })
+    }
+
+    /// Resets all account-scoped workspace data (Bots, conversations, messages, groups, routines,
+    /// approvals, models, bindings, sync state, VM caches, drafts, and org branding) to a clean
+    /// default workspace with only the fresh `Orchestrator Bot`.
+    pub fn reset_workspace_for_account_isolation(&mut self, keep_manual_api_models: bool) {
+        self.stop_inline_video_playback();
+        self.close_all_popovers();
+        self.coworkers = default_coworkers();
+        self.selected_coworker_id = ORCHESTRATOR_BOT_ID.to_string();
+        let initial_conv = ConversationSummary {
+            id: "conv-1".into(),
+            title: "New conversation".into(),
+            coworker_id: ORCHESTRATOR_BOT_ID.into(),
+            preview: "Ready when you are.".into(),
+            updated_at: "Now".into(),
+            has_unread: false,
+            engine_account_id: None,
+            model_override: None,
+            group_id: None,
+        };
+        self.conversations = vec![initial_conv];
+        self.selected_conversation_id = "conv-1".into();
+        self.messages_by_conversation = HashMap::from([("conv-1".to_string(), Vec::new())]);
+        self.composer_draft.clear();
+        self.pending_reply = None;
+        self.attached_file = None;
+        self.attached_file_meta = None;
+        self.ref_image_path = None;
+        self.ref_image_name = None;
+        self.ref_image_b64 = None;
+        self.ref_video_path = None;
+        self.ref_video_name = None;
+        self.ref_video_b64 = None;
+        self.composer_notice = None;
+        self.sidebar_search_query.clear();
+        self.groups.clear();
+        self.active_group_id = None;
+        self.routines.clear();
+        self.routine_draft_input.clear();
+        self.routine_reading = None;
+        self.routine_selected_bot_id = None;
+        self.approvals.clear();
+        self.auto_learning_items.clear();
+        self.helpful_message_ids.clear();
+        self.saved_message_ids.clear();
+        self.coworker_engine_bindings.clear();
+        self.deleted_bot_ids.clear();
+        self.deleted_group_ids.clear();
+        self.deleted_routine_ids.clear();
+        self.spawn_proposals.clear();
+        self.bot_sync_revision = 0;
+        self.bot_sync_status = None;
+        self.syncing_bots = false;
+        self.cloud_vm_records.clear();
+        self.cloud_vm_last_output_by_bot.clear();
+        self.cloud_vm_terminals.clear();
+        self.local_vm_terminals.clear();
+        self.cloud_vm_busy_action = None;
+        self.inspected_coworker_id = None;
+        self.confirm_delete_bot_id = None;
+        self.edit_bot_modal_id = None;
+        self.expanded_thinking_ids.clear();
+        self.expanded_sub_bot_ids.clear();
+        self.org_brand_theme = None;
+        self.theming_draft = BrandThemePalette::eigna_default();
+        self.theming_error = None;
+        self.theming_notice = None;
+        self.hide_orchestrator_bot = false;
+        self.vault_revealed_keys.clear();
+        self.vault_error = None;
+        self.vault_sync_status = None;
+        self.zk_vault_cloud_synced = false;
+        self.zk_vault_sync_detail = None;
+        self.carried_work.clear();
+        self.kept_first_messages = KeptFirstMessageStore::default();
+        self.onboarding_focus = None;
+        self.warming_model_id = None;
+        self.warming_fallback_notes.clear();
+        if !keep_manual_api_models {
+            self.models.clear();
+            self.selected_model_id = None;
+        }
+        self.refresh_local_device_hosted_bots();
+    }
+
+    /// Applies a completed workspace-approved Eigna sign-in with per-account disk persistence in `dir`:
+    /// - Same person (`normalized email` unchanged, e.g. org switch): preserves all Bots and chats.
+    /// - Different person (`prev_email != new_email`): flushes previous account's scoped file,
+    ///   resets in-memory workspace cleanly, and loads ONLY the new account's scoped file (or a
+    ///   clean default `Orchestrator Bot` if brand new).
+    pub fn apply_eigna_sign_in_in_dir(
+        &mut self,
+        dir: &Path,
+        account: EignaAccount,
+        models: Vec<ModelItem>,
+    ) {
+        let prev_email = self.active_account_owner_email();
+        let new_email = normalize_account_email(&account.email);
+        if prev_email != new_email {
+            if let Some(ref old_email) = prev_email {
+                let _ = save_account_state_to_dir(dir, old_email, &self.to_persisted());
+            }
+            self.reset_workspace_for_account_isolation(false);
+            if let Some(ref target_email) = new_email {
+                if let Some(saved) = load_account_state_from_dir(dir, target_email) {
+                    self.apply_persisted(saved);
+                }
+            }
+            self.account_owner_email = new_email;
+        }
+        self.apply_eigna_sign_in_inner(account, models, false);
+        let _ = self.save_to_dir(dir);
+    }
+
     /// Applies a completed workspace-approved Eigna browser sign-in handoff: stores user/org metadata,
     /// populates synced Eigna models, and connects the `Eigna` engine account automatically.
     pub fn apply_eigna_sign_in(&mut self, account: EignaAccount, models: Vec<ModelItem>) {
+        self.apply_eigna_sign_in_inner(account, models, true);
+    }
+
+    fn apply_eigna_sign_in_inner(
+        &mut self,
+        account: EignaAccount,
+        models: Vec<ModelItem>,
+        reset_if_switching_owner: bool,
+    ) {
+        let prev_email = self.active_account_owner_email();
+        let new_email = normalize_account_email(&account.email);
+        if reset_if_switching_owner && prev_email.is_some() && prev_email != new_email {
+            self.reset_workspace_for_account_isolation(false);
+        }
         self.user_name = account.display_name();
         if !account.org_name.trim().is_empty() {
             self.company = account.org_name.clone();
@@ -4305,18 +4466,32 @@ impl AppState {
             self.bot_sync_revision = 0;
             self.cloud_vm_records.clear();
         }
+        self.account_owner_email = new_email;
         self.eigna_account = Some(account);
         self.hq_entitlement_verified = approved;
         self.has_live_eigna_session = approved;
         self.eigna_sign_in_state = EignaSignInState::Idle;
         self.session_expired = false;
+        self.force_switch_account_handoff = false;
         self.warming_model_id = None;
     }
 
-    /// Signs out of the connected Eigna account, wipes approval state, and re-locks the app.
+    /// Flushes the signed-in account's scoped state file on disk first, then wipes in-memory
+    /// workspace state cleanly and writes the signed-out state to `state.pqc.json`.
+    pub fn clear_eigna_sign_in_in_dir(&mut self, dir: &Path, keep_manual_api_models: bool) {
+        if let Some(prev_email) = self.active_account_owner_email() {
+            let _ = save_account_state_to_dir(dir, &prev_email, &self.to_persisted());
+        }
+        self.clear_eigna_sign_in(keep_manual_api_models);
+        let _ = self.save_to_dir(dir);
+    }
+
+    /// Signs out of the connected Eigna account, wipes workspace & approval state cleanly, and
+    /// re-locks the app so a subsequent sign-in by another account can never inherit stale Bots.
     pub fn clear_eigna_sign_in(&mut self, keep_manual_api_models: bool) {
         self.clear_revealed_pq_secret();
         self.eigna_account = None;
+        self.account_owner_email = None;
         self.hq_entitlement_verified = false;
         self.has_live_eigna_session = false;
         self.onboarding_completed = false;
@@ -4324,21 +4499,14 @@ impl AppState {
         self.onboarding_step = 0;
         self.eigna_sign_in_state = EignaSignInState::Idle;
         self.session_expired = false;
-        self.warming_model_id = None;
+        self.force_switch_account_handoff = true;
         self.company_switcher_open = false;
         self.user_menu_open = false;
         self.update_modal_open = false;
         self.route = Route::Onboarding;
-        self.bot_sync_revision = 0;
-        self.bot_sync_status = None;
-        self.cloud_vm_records.clear();
-        self.cloud_vm_last_output_by_bot.clear();
         self.sync_cloud_plan_from_session(None);
         self.remove_engine_account(EIGNA_ACCOUNT_ENGINE_ID);
-        if !keep_manual_api_models {
-            self.models.clear();
-            self.selected_model_id = None;
-        }
+        self.reset_workspace_for_account_isolation(keep_manual_api_models);
         let local_user = detect_system_username();
         self.company = format!("{local_user}'s Workspace");
         self.user_name = local_user;
@@ -7730,6 +7898,7 @@ mod tests {
             org_id: "org-1".into(),
             org_slug: "game-company".into(),
             org_name: "Game company".into(),
+            org_logo_url: None,
             company_id: None,
             approved: true,
             memberships: Vec::new(),
@@ -7787,6 +7956,7 @@ mod tests {
             org_id: "org-eigna".into(),
             org_slug: "eigna-labs".into(),
             org_name: "Eigna Labs".into(),
+            org_logo_url: None,
             company_id: Some("11111111-2222-3333-4444-555555555555".into()),
             approved: true,
             memberships: Vec::new(),
@@ -10297,6 +10467,7 @@ mod tests {
             org_id: "org-1".into(),
             org_slug: "eigna".into(),
             org_name: "Eigna".into(),
+            org_logo_url: None,
             role: "owner".into(),
             approved: true,
             company_id: Some("comp-99".into()),
@@ -10311,6 +10482,7 @@ mod tests {
             org_id: "org-1".into(),
             org_slug: "eigna".into(),
             org_name: "Eigna".into(),
+            org_logo_url: None,
             role: "owner".into(),
             approved: true,
             company_id: None,
@@ -10490,6 +10662,7 @@ mod tests {
             org_id: "org-1".into(),
             org_slug: "eigna".into(),
             org_name: "Eigna".into(),
+            org_logo_url: None,
             role: "owner".into(),
             approved: true,
             company_id: None,
@@ -10542,6 +10715,7 @@ mod tests {
             org_id: "org-personal".into(),
             org_slug: "acme-studio".into(),
             org_name: "Acme Studio".into(),
+            org_logo_url: None,
             role: "owner".into(),
             approved: true,
             company_id: Some("co-1".into()),
@@ -11323,6 +11497,7 @@ mod tests {
             org_id: "org-studio".into(),
             org_slug: "studio".into(),
             org_name: "Studio".into(),
+            org_logo_url: None,
             company_id: Some("co-studio".into()),
             approved: true,
             memberships: Vec::new(),
@@ -11738,5 +11913,205 @@ Launching 3 Sub-Bots on our shared VM.
         );
         state.set_conversation_auto_approve_permissions(&conv_id, true);
         assert!(state.coworker_auto_approve_permissions_for_conversation(&conv_id));
+    }
+
+    fn make_test_account(
+        email: &str,
+        org_id: &str,
+        org_slug: &str,
+        org_name: &str,
+    ) -> EignaAccount {
+        EignaAccount {
+            user_id: format!("usr-{email}"),
+            email: email.into(),
+            name: Some(email.split('@').next().unwrap_or("User").into()),
+            org_id: org_id.into(),
+            org_slug: org_slug.into(),
+            org_name: org_name.into(),
+            org_logo_url: None,
+            role: "owner".into(),
+            approved: true,
+            company_id: None,
+            memberships: Vec::new(),
+        }
+    }
+
+    fn make_test_bot(id: &str, name: &str, role: &str) -> CoWorker {
+        let mut bot = default_coworkers().remove(0);
+        bot.id = id.into();
+        bot.name = name.into();
+        bot.role = role.into();
+        bot.is_orchestrator = false;
+        bot.pinned = false;
+        bot
+    }
+
+    fn make_test_msg(id: &str, content: &str) -> ChatMessage {
+        ChatMessage {
+            id: id.into(),
+            role: "user".into(),
+            content: content.into(),
+            timestamp: "Now".into(),
+            engine_label: None,
+            routing_receipt: None,
+            reasoning_content: None,
+            handoffs: Vec::new(),
+            sender_bot_id: None,
+            generated_media: None,
+            attached_image_paths: Vec::new(),
+            reply_to: None,
+        }
+    }
+
+    #[test]
+    fn per_account_isolation_sign_out_and_sign_in_as_new_account_yields_clean_orchestrator_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "eigna-acct-iso-1-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let alice = make_test_account("alice@example.com", "org-a", "acme", "Acme");
+        let bob = make_test_account("bob@example.com", "org-b", "beta", "Beta Labs");
+
+        let mut state = AppState::bootstrap();
+        state.apply_eigna_sign_in_in_dir(&dir, alice, Vec::new());
+
+        // Alice creates a custom Bot and writes a private conversation message.
+        state.coworkers.push(make_test_bot(
+            "cw-pathology",
+            "Pathology expert",
+            "Medical specialist",
+        ));
+        state
+            .messages_by_conversation
+            .entry("conv-1".into())
+            .or_default()
+            .push(make_test_msg(
+                "m-alice-1",
+                "Alice confidential pathology note",
+            ));
+        state.save_to_dir(&dir).unwrap();
+
+        // Alice signs out -> workspace resets cleanly and marks switch_account handoff flag.
+        state.clear_eigna_sign_in_in_dir(&dir, false);
+        assert!(state.force_switch_account_handoff);
+        assert_eq!(state.coworkers.len(), 1);
+        assert_eq!(state.coworkers[0].id, ORCHESTRATOR_BOT_ID);
+        assert!(state.messages_by_conversation["conv-1"].is_empty());
+
+        // Brand-new account Bob signs in -> strictly clean Orchestrator Bot, zero data from Alice.
+        state.apply_eigna_sign_in_in_dir(&dir, bob, Vec::new());
+        assert!(!state.force_switch_account_handoff);
+        assert_eq!(
+            state.active_account_owner_email().as_deref(),
+            Some("bob@example.com")
+        );
+        assert_eq!(state.coworkers.len(), 1);
+        assert_eq!(state.coworkers[0].id, ORCHESTRATOR_BOT_ID);
+        assert!(state.coworker_by_id("cw-pathology").is_none());
+        assert!(state.messages_by_conversation["conv-1"].is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_account_isolation_switching_orgs_for_same_person_preserves_all_bots() {
+        let dir = std::env::temp_dir().join(format!(
+            "eigna-acct-iso-2-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let alice_org1 = make_test_account("Alice@Example.com", "org-1", "eigna", "Eigna");
+        let alice_org2 = make_test_account("alice@example.com", "org-2", "labs", "0xE Labs");
+
+        let mut state = AppState::bootstrap();
+        state.apply_eigna_sign_in_in_dir(&dir, alice_org1, Vec::new());
+        state
+            .coworkers
+            .push(make_test_bot("cw-email", "Email reader", "Inbox triage"));
+        state
+            .messages_by_conversation
+            .entry("conv-1".into())
+            .or_default()
+            .push(make_test_msg("m-alice-org1", "Keep my bots across orgs"));
+
+        // Switch org under the same person (case-insensitive normalized email).
+        state.apply_eigna_sign_in_in_dir(&dir, alice_org2, Vec::new());
+        assert_eq!(state.company, "0xE Labs");
+        assert!(state.coworker_by_id("cw-email").is_some());
+        assert_eq!(state.messages_by_conversation["conv-1"].len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_account_isolation_signing_back_in_as_alice_restores_alice_without_touching_bob() {
+        let dir = std::env::temp_dir().join(format!(
+            "eigna-acct-iso-3-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let alice = make_test_account("alice@example.com", "org-a", "acme", "Acme");
+        let bob = make_test_account("bob@example.com", "org-b", "beta", "Beta Labs");
+
+        // 1. Alice signs in and creates her bot + message.
+        let mut state = AppState::bootstrap();
+        state.apply_eigna_sign_in_in_dir(&dir, alice.clone(), Vec::new());
+        state
+            .coworkers
+            .push(make_test_bot("cw-alice-bot", "Alice Bot", "Research"));
+        state
+            .messages_by_conversation
+            .entry("conv-1".into())
+            .or_default()
+            .push(make_test_msg("m-a", "Alice thread"));
+        state.save_to_dir(&dir).unwrap();
+
+        // 2. Alice signs out, Bob signs in and creates Bob's own bot + message.
+        state.clear_eigna_sign_in_in_dir(&dir, false);
+        state.apply_eigna_sign_in_in_dir(&dir, bob.clone(), Vec::new());
+        state
+            .coworkers
+            .push(make_test_bot("cw-bob-bot", "Bob Bot", "Ops"));
+        state
+            .messages_by_conversation
+            .entry("conv-1".into())
+            .or_default()
+            .push(make_test_msg("m-b", "Bob thread"));
+        state.save_to_dir(&dir).unwrap();
+
+        // 3. Bob signs out, Alice signs back in -> Alice's state restored, zero Bob data!
+        state.clear_eigna_sign_in_in_dir(&dir, false);
+        state.apply_eigna_sign_in_in_dir(&dir, alice, Vec::new());
+        assert!(state.coworker_by_id("cw-alice-bot").is_some());
+        assert!(state.coworker_by_id("cw-bob-bot").is_none());
+        assert_eq!(state.messages_by_conversation["conv-1"].len(), 1);
+        assert_eq!(
+            state.messages_by_conversation["conv-1"][0].content,
+            "Alice thread"
+        );
+
+        // 4. Bob's scoped file on disk is still intact and contains only Bob's bot.
+        let bob_saved = crate::storage::load_account_state_from_dir(&dir, "bob@example.com")
+            .expect("Bob's scoped state file should remain intact");
+        assert!(bob_saved.coworkers.iter().any(|c| c.id == "cw-bob-bot"));
+        assert!(!bob_saved.coworkers.iter().any(|c| c.id == "cw-alice-bot"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

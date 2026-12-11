@@ -85,6 +85,24 @@ pub struct EignaMembership {
     pub org_sector: String,
     #[serde(default)]
     pub role: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "org_logo_url",
+        alias = "logo_url",
+        alias = "logoUrl"
+    )]
+    pub org_logo_url: Option<String>,
+}
+
+impl EignaMembership {
+    /// Returns the trimmed custom organization logo URL or local cached path, if present.
+    pub fn logo_url(&self) -> Option<&str> {
+        self.org_logo_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 /// Signed-in Eigna account metadata persisted in `state.json` (zero secrets).
@@ -101,6 +119,14 @@ pub struct EignaAccount {
     #[serde(default)]
     pub org_slug: String,
     pub org_name: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "org_logo_url",
+        alias = "logo_url",
+        alias = "logoUrl"
+    )]
+    pub org_logo_url: Option<String>,
     #[serde(default)]
     pub company_id: Option<String>,
     #[serde(default)]
@@ -117,6 +143,21 @@ impl EignaAccount {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| self.email.clone())
+    }
+
+    /// Returns the active organization's custom logo URL/path if configured,
+    /// preferring the matching membership entry and falling back to account metadata.
+    pub fn active_org_logo_url(&self) -> Option<&str> {
+        self.memberships
+            .iter()
+            .find(|m| m.org_id == self.org_id)
+            .and_then(EignaMembership::logo_url)
+            .or_else(|| {
+                self.org_logo_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
     }
 }
 
@@ -252,6 +293,8 @@ struct HandoffSessionIdentity {
     org_display_name: String,
     #[serde(default)]
     org_sector: String,
+    #[serde(default, alias = "logo_url", alias = "logoUrl", alias = "orgLogoUrl")]
+    org_logo_url: Option<String>,
     user: HandoffSessionUser,
     #[serde(default)]
     memberships: Vec<EignaMembership>,
@@ -267,6 +310,7 @@ impl HandoffSessionIdentity {
                 org_display_name: self.org_display_name.clone(),
                 org_sector: self.org_sector.clone(),
                 role: self.user.role.clone(),
+                org_logo_url: self.org_logo_url.clone(),
             });
         }
         EignaAccount {
@@ -277,6 +321,7 @@ impl HandoffSessionIdentity {
             org_id: self.org_id,
             org_slug: self.org_slug,
             org_name: self.org_display_name,
+            org_logo_url: self.org_logo_url,
             company_id,
             approved,
             memberships,
@@ -507,42 +552,62 @@ pub fn parse_session_response_with_plan(
 /// Supported direct OAuth sign-in providers matching `app.eigna.ai` and mobile clients.
 pub const ALLOWED_OAUTH_PROVIDERS: [&str; 4] = ["google", "apple", "microsoft", "github"];
 
+/// Appends optional `provider=<slug>` and `switch_account=1` query parameters to an Eigna
+/// browser handoff authorization URL while preserving any `#fragment`.
+pub fn build_handoff_url(
+    authorization_url: &str,
+    provider: Option<&str>,
+    switch_account: bool,
+) -> Result<String, String> {
+    let base = authorization_url.trim();
+    if base.is_empty() {
+        return Err("Authorization URL is empty.".into());
+    }
+    let (without_fragment, fragment) = match base.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (base, None),
+    };
+    let mut out = without_fragment.to_string();
+    let append_param = |url: &mut String, key: &str, val: &str| {
+        let sep = if url.contains('?') {
+            if url.ends_with('?') || url.ends_with('&') {
+                ""
+            } else {
+                "&"
+            }
+        } else {
+            "?"
+        };
+        url.push_str(sep);
+        url.push_str(key);
+        url.push('=');
+        url.push_str(val);
+    };
+
+    if let Some(raw_provider) = provider.map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = raw_provider.to_ascii_lowercase();
+        if !ALLOWED_OAUTH_PROVIDERS.contains(&normalized.as_str()) {
+            return Err(format!("Unsupported sign-in provider: {raw_provider}"));
+        }
+        append_param(&mut out, "provider", &normalized);
+    }
+    if switch_account && !out.contains("switch_account=") {
+        append_param(&mut out, "switch_account", "1");
+    }
+    if let Some(frag) = fragment {
+        out.push('#');
+        out.push_str(frag);
+    }
+    Ok(out)
+}
+
 /// Appends `provider=<slug>` to an Eigna browser handoff authorization URL so `app.eigna.ai`
 /// jumps directly into the chosen OAuth provider instead of stopping at the web login form.
 pub fn build_provider_handoff_url(
     authorization_url: &str,
     provider: Option<&str>,
 ) -> Result<String, String> {
-    let base = authorization_url.trim();
-    if base.is_empty() {
-        return Err("Authorization URL is empty.".into());
-    }
-    let Some(raw_provider) = provider.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(base.to_string());
-    };
-    let normalized = raw_provider.to_ascii_lowercase();
-    if !ALLOWED_OAUTH_PROVIDERS.contains(&normalized.as_str()) {
-        return Err(format!("Unsupported sign-in provider: {raw_provider}"));
-    }
-    let (without_fragment, fragment) = match base.split_once('#') {
-        Some((before, frag)) => (before, Some(frag)),
-        None => (base, None),
-    };
-    let sep = if without_fragment.contains('?') {
-        if without_fragment.ends_with('?') || without_fragment.ends_with('&') {
-            ""
-        } else {
-            "&"
-        }
-    } else {
-        "?"
-    };
-    let mut out = format!("{without_fragment}{sep}provider={normalized}");
-    if let Some(frag) = fragment {
-        out.push('#');
-        out.push_str(frag);
-    }
-    Ok(out)
+    build_handoff_url(authorization_url, provider, false)
 }
 
 /// Starts a PKCE `S256` browser sign-in handoff via `POST <gateway>/auth/handoffs/start`.
@@ -3827,6 +3892,82 @@ mod tests {
                 .expect("asset load")
                 .unwrap_or_else(|| panic!("missing icon asset {}", family.icon_path()));
             assert!(!icon.is_empty());
+        }
+    }
+
+    #[test]
+    fn build_handoff_url_appends_switch_account_without_duplicating_or_breaking_fragment() {
+        assert_eq!(
+            build_handoff_url("https://app.eigna.ai/app?handoff_id=h_123", None, true).unwrap(),
+            "https://app.eigna.ai/app?handoff_id=h_123&switch_account=1"
+        );
+        assert_eq!(
+            build_handoff_url(
+                "https://app.eigna.ai/app?handoff_id=h_123#done",
+                Some("google"),
+                true
+            )
+            .unwrap(),
+            "https://app.eigna.ai/app?handoff_id=h_123&provider=google&switch_account=1#done"
+        );
+        assert_eq!(
+            build_handoff_url(
+                "https://app.eigna.ai/app?handoff_id=h_123&switch_account=1",
+                None,
+                true
+            )
+            .unwrap(),
+            "https://app.eigna.ai/app?handoff_id=h_123&switch_account=1"
+        );
+        assert_eq!(
+            build_handoff_url("https://app.eigna.ai/app", None, true).unwrap(),
+            "https://app.eigna.ai/app?switch_account=1"
+        );
+    }
+
+    #[test]
+    fn session_memberships_preserve_org_logo_url_and_default_to_none() {
+        let json = r#"{
+            "object": "auth.handoff.session",
+            "session": {
+                "org_id": "org_acme",
+                "org_slug": "acme",
+                "org_display_name": "Acme Corp",
+                "org_logo_url": "  /tmp/acme.png  ",
+                "user": {
+                    "id": "usr_1",
+                    "email": "alex@acme.example",
+                    "name": "Alex",
+                    "role": "owner"
+                },
+                "memberships": [
+                    {
+                        "org_id": "org_acme",
+                        "org_slug": "acme",
+                        "org_display_name": "Acme Corp",
+                        "logo_url": "/tmp/acme-brand.png",
+                        "role": "owner"
+                    },
+                    {
+                        "org_id": "org_eigna",
+                        "org_slug": "eigna",
+                        "org_display_name": "Eigna",
+                        "role": "member"
+                    }
+                ]
+            }
+        }"#;
+        let outcome = parse_handoff_exchange_response(200, json, &[]).unwrap();
+        match outcome {
+            HandoffExchangeOutcome::Complete { account, .. } => {
+                assert_eq!(account.active_org_logo_url(), Some("/tmp/acme-brand.png"));
+                assert_eq!(
+                    account.memberships[0].logo_url(),
+                    Some("/tmp/acme-brand.png")
+                );
+                assert_eq!(account.memberships[1].logo_url(), None);
+            }
+            other => panic!("expected Complete, got {other:?}"),
         }
     }
 }

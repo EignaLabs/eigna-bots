@@ -49,6 +49,82 @@ pub const HOME_COLUMN_MAX_WIDTH: f32 = 760.0;
 pub const CHAT_USER_BUBBLE_MAX_WIDTH: f32 = 680.0;
 pub const CHAT_USER_IMAGE_BUBBLE_MAX_WIDTH: f32 = 420.0;
 
+/// Pixel distance from the bottom within which the chat feed is considered "at bottom"
+/// for auto-following newly received or streaming messages.
+pub const CHAT_AUTO_SCROLL_NEAR_BOTTOM_PX: f32 = 120.0;
+
+/// Returns `true` when GPUI's scroll offset is within `CHAT_AUTO_SCROLL_NEAR_BOTTOM_PX`
+/// of the bottom. In GPUI, `offset_y` is `<= 0.0` (`0.0` at top, `-max_offset_y` at bottom).
+pub fn is_chat_offset_near_bottom(offset_y: f32, max_offset_y: f32) -> bool {
+    if max_offset_y <= 0.0 {
+        return true;
+    }
+    let distance_from_bottom = (max_offset_y + offset_y).max(0.0);
+    distance_from_bottom <= CHAT_AUTO_SCROLL_NEAR_BOTTOM_PX
+}
+
+/// Tracks when the chat message feed should auto-scroll to the bottom without fighting
+/// manual upward scrolling while reading conversation history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatAutoScrollState {
+    pub pending_scroll_to_bottom: bool,
+    pub last_in_chat_route: bool,
+    pub last_conversation_id: Option<String>,
+    pub last_message_count: usize,
+    pub last_message_content_len: usize,
+}
+
+impl Default for ChatAutoScrollState {
+    fn default() -> Self {
+        Self {
+            pending_scroll_to_bottom: true,
+            last_in_chat_route: false,
+            last_conversation_id: None,
+            last_message_count: 0,
+            last_message_content_len: 0,
+        }
+    }
+}
+
+impl ChatAutoScrollState {
+    pub fn arm(&mut self) {
+        self.pending_scroll_to_bottom = true;
+    }
+
+    pub fn note_left_chat_route(&mut self) {
+        self.last_in_chat_route = false;
+    }
+
+    /// Evaluates whether the chat `ScrollHandle` should scroll to bottom on this render frame,
+    /// consuming `pending_scroll_to_bottom` once applied so manual upward scrolling is never fought.
+    pub fn should_scroll_to_bottom_on_render(
+        &mut self,
+        conv_id: Option<&str>,
+        message_count: usize,
+        last_message_content_len: usize,
+        is_near_bottom: bool,
+    ) -> bool {
+        let entered_chat_route = !self.last_in_chat_route;
+        let conv_changed = self.last_conversation_id.as_deref() != conv_id;
+        let content_grew = !conv_changed
+            && (message_count > self.last_message_count
+                || (message_count == self.last_message_count
+                    && last_message_content_len > self.last_message_content_len));
+
+        self.last_in_chat_route = true;
+        self.last_conversation_id = conv_id.map(str::to_string);
+        self.last_message_count = message_count;
+        self.last_message_content_len = last_message_content_len;
+
+        if self.pending_scroll_to_bottom || entered_chat_route || conv_changed {
+            self.pending_scroll_to_bottom = false;
+            return true;
+        }
+
+        content_grew && is_near_bottom
+    }
+}
+
 /// Computes the snug outer max-width for a user chat bubble so attached image messages never
 /// leave an awkward blank void beside the photo on wide/maximized viewports.
 pub fn user_bubble_max_width(image_count: usize, caption_chars: usize) -> f32 {
@@ -204,9 +280,9 @@ pub enum MessageActionIcon {
     Save,
 }
 
-struct ActionIconTooltip {
-    label: SharedString,
-    theme: EignaBotsTheme,
+pub(crate) struct ActionIconTooltip {
+    pub(crate) label: SharedString,
+    pub(crate) theme: EignaBotsTheme,
 }
 
 impl gpui::Render for ActionIconTooltip {
@@ -2774,8 +2850,8 @@ pub(crate) fn render_dictate_mic_button(
             gpui::rgba(0x00000000)
         })
         .hover(|s| s.bg(theme.sunk))
-        .on_click(cx.listener(|this, _ev, _window, cx| {
-            this.toggle_dictation_action(cx);
+        .on_click(cx.listener(|this, _ev, window, cx| {
+            this.toggle_dictation_action(window, cx);
         }))
         .child(
             svg()
@@ -6994,6 +7070,7 @@ pub fn render_chat(
             let conv_for_down = conv_id.to_string();
             div()
                 .id("chat-thread-scroll")
+                .track_scroll(&shell.chat_scroll_handle)
                 .track_focus(&shell.chat_selection_focus)
                 .flex_1()
                 .min_h_0()
@@ -9360,5 +9437,70 @@ mod tests {
             format_handoff_transport_badge(&base_event(None, HandoffStatus::Completed, None,))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn chat_auto_scroll_arms_on_initial_load_and_clears_so_upward_scroll_is_not_fought() {
+        let mut tracker = ChatAutoScrollState::default();
+        assert!(tracker.pending_scroll_to_bottom);
+
+        // First render into an existing conversation scrolls to bottom and consumes the flag.
+        assert!(tracker.should_scroll_to_bottom_on_render(Some("conv-1"), 12, 42, false));
+        assert!(!tracker.pending_scroll_to_bottom);
+
+        // Subsequent static render (user scrolled up reading history) must NOT snap back down.
+        assert!(!tracker.should_scroll_to_bottom_on_render(Some("conv-1"), 12, 42, false));
+    }
+
+    #[test]
+    fn chat_auto_scroll_triggers_on_conversation_switch_and_route_return() {
+        let mut tracker = ChatAutoScrollState::default();
+        assert!(tracker.should_scroll_to_bottom_on_render(Some("conv-1"), 5, 20, false));
+        assert!(!tracker.should_scroll_to_bottom_on_render(Some("conv-1"), 5, 20, false));
+
+        // Switching to another conversation scrolls to bottom even if user was scrolled up.
+        assert!(tracker.should_scroll_to_bottom_on_render(Some("conv-2"), 30, 80, false));
+        assert!(!tracker.should_scroll_to_bottom_on_render(Some("conv-2"), 30, 80, false));
+
+        // Leaving Route::Chat (e.g. to Models/Settings/Forge/Home) and returning scrolls to bottom.
+        tracker.note_left_chat_route();
+        assert!(tracker.should_scroll_to_bottom_on_render(Some("conv-2"), 30, 80, false));
+        assert!(!tracker.should_scroll_to_bottom_on_render(Some("conv-2"), 30, 80, false));
+    }
+
+    #[test]
+    fn chat_auto_scroll_follows_streaming_only_when_near_bottom_or_explicitly_armed() {
+        let mut tracker = ChatAutoScrollState::default();
+        assert!(tracker.should_scroll_to_bottom_on_render(Some("conv-1"), 2, 10, true));
+
+        // Streaming token arrives while user is near bottom -> auto-scrolls.
+        assert!(tracker.should_scroll_to_bottom_on_render(Some("conv-1"), 2, 35, true));
+        // New message arrives while user is near bottom -> auto-scrolls.
+        assert!(tracker.should_scroll_to_bottom_on_render(Some("conv-1"), 3, 12, true));
+
+        // User scrolled up reading history -> streaming & new messages do NOT fight scroll.
+        assert!(!tracker.should_scroll_to_bottom_on_render(Some("conv-1"), 3, 60, false));
+        assert!(!tracker.should_scroll_to_bottom_on_render(Some("conv-1"), 4, 15, false));
+
+        // Sending a user message explicitly arms scroll -> jumps to bottom even if scrolled up.
+        tracker.arm();
+        assert!(tracker.pending_scroll_to_bottom);
+        assert!(tracker.should_scroll_to_bottom_on_render(Some("conv-1"), 5, 22, false));
+        assert!(!tracker.pending_scroll_to_bottom);
+        assert!(!tracker.should_scroll_to_bottom_on_render(Some("conv-1"), 5, 22, false));
+    }
+
+    #[test]
+    fn chat_near_bottom_offset_math_matches_gpui_negative_scroll_coordinates() {
+        // Content fits in viewport (no overflow) -> always near bottom.
+        assert!(is_chat_offset_near_bottom(0.0, 0.0));
+        // Exactly at bottom (-1000 of max 1000).
+        assert!(is_chat_offset_near_bottom(-1000.0, 1000.0));
+        // Within 120px threshold of bottom.
+        assert!(is_chat_offset_near_bottom(-900.0, 1000.0));
+        assert!(is_chat_offset_near_bottom(-880.0, 1000.0));
+        // Scrolled up past threshold -> NOT near bottom.
+        assert!(!is_chat_offset_near_bottom(-850.0, 1000.0));
+        assert!(!is_chat_offset_near_bottom(0.0, 1000.0));
     }
 }

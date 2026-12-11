@@ -24,11 +24,13 @@ pub const DEFAULT_BOT_VOICE_ID: &str = "eigna-aria";
 pub const BUILTIN_VOICE_ARIA: &str = "eigna-aria";
 pub const BUILTIN_VOICE_ATLAS: &str = "eigna-atlas";
 pub const DEFAULT_DUPLEX_MODEL_ID: &str = "kata-voice-duplex-v1";
+pub const DEFAULT_TRANSCRIBE_MODEL_ID: &str = "eigna-transcribe-v1";
 
 pub const BOT_VOICES_PATH: &str = "/v1/bots/voices";
 pub const BOT_VOICES_CLONE_PATH: &str = "/v1/bots/voices/clone";
 pub const BOT_VOICE_SPEECH_PATH: &str = "/v1/bots/voice/speech";
 pub const BOT_VOICE_DUPLEX_PATH: &str = "/v1/bots/voice/duplex";
+pub const AUDIO_TRANSCRIPTIONS_PATH: &str = "/v1/audio/transcriptions";
 
 pub const MIN_CLONE_AUDIO_BYTES: usize = 1024;
 pub const MAX_CLONE_AUDIO_BYTES: usize = 8 * 1024 * 1024;
@@ -551,6 +553,91 @@ pub fn run_duplex_voice_turn(
     run_duplex_voice_turn_with_transport(gateway_url, auth, request, &transport)
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct AudioTranscriptionResponse {
+    #[serde(default)]
+    text: String,
+}
+
+/// Builds a `multipart/form-data` payload matching `POST /v1/audio/transcriptions`
+/// (`file=recording.wav`, `model=eigna-transcribe-v1`).
+pub fn build_transcription_multipart_body(
+    wav_bytes: &[u8],
+    filename: &str,
+    model: &str,
+    boundary: &str,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(wav_bytes.len() + 256);
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(wav_bytes);
+    body.extend_from_slice(b"\r\n");
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!("Content-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n").as_bytes(),
+    );
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
+/// Transcribes a recorded 16 kHz PCM WAV clip via `POST /v1/audio/transcriptions`.
+pub fn transcribe_voice_wav_with_transport(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    wav_bytes: &[u8],
+    transport: &dyn CloudHttpTransport,
+) -> Result<String, String> {
+    crate::voice_recorder::validate_wav_header(wav_bytes)?;
+    if wav_bytes.len() > MAX_CLONE_AUDIO_BYTES {
+        return Err("Recorded voice clip exceeds the 8 MB limit.".into());
+    }
+    let seq = VOICE_PLAY_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let boundary = format!("----EignaVoiceBoundary{seq}");
+    let body = build_transcription_multipart_body(
+        wav_bytes,
+        "recording.wav",
+        DEFAULT_TRANSCRIBE_MODEL_ID,
+        &boundary,
+    );
+    let url = gateway_endpoint(gateway_url, AUDIO_TRANSCRIPTIONS_PATH);
+    let mut headers = build_cloud_gateway_headers("POST", &url, &body, auth, false)?;
+    headers.push((
+        "Content-Type".to_string(),
+        format!("multipart/form-data; boundary={boundary}"),
+    ));
+    let resp = transport.send(&CloudHttpRequest {
+        method: "POST",
+        url,
+        headers,
+        body: Some(body),
+        timeout_secs: 30,
+    })?;
+    if resp.status != 200 {
+        return Err(extract_gateway_voice_error(resp.status, &resp.body));
+    }
+    let parsed: AudioTranscriptionResponse = serde_json::from_str(&resp.body)
+        .map_err(|e| format!("Invalid /v1/audio/transcriptions response: {e}"))?;
+    let clean = parsed.text.trim().to_string();
+    if clean.is_empty() {
+        return Err("No speech detected in recording. Speak clearly and try again.".into());
+    }
+    Ok(clean)
+}
+
+pub fn transcribe_voice_wav(
+    gateway_url: &str,
+    auth: &CloudGatewayAuth,
+    wav_bytes: &[u8],
+) -> Result<String, String> {
+    let transport = ReqwestCloudTransport::new()?;
+    transcribe_voice_wav_with_transport(gateway_url, auth, wav_bytes, &transport)
+}
+
 /// Decodes a raw or `data:audio/...;base64,...` encoded WAV payload into bytes.
 pub fn decode_audio_b64(raw: &str) -> Result<Vec<u8>, String> {
     let trimmed = raw.trim();
@@ -736,6 +823,7 @@ impl BotVoicePlayer {
         if wav_bytes.is_empty() {
             return Err("Empty WAV audio clip.".into());
         }
+        crate::voice_recorder::validate_wav_header(wav_bytes)?;
         self.stop();
         fs::create_dir_all(&self.cache_dir)
             .map_err(|e| format!("Failed creating voice cache directory: {e}"))?;
@@ -744,9 +832,28 @@ impl BotVoicePlayer {
         fs::write(&temp_path, wav_bytes)
             .map_err(|e| format!("Failed writing temporary voice clip: {e}"))?;
 
-        let child = spawn_native_wav_player(&temp_path).inspect_err(|_| {
+        let mut child = spawn_native_wav_player(&temp_path).inspect_err(|_| {
             let _ = fs::remove_file(&temp_path);
         })?;
+        // Brief check for immediate non-zero exit (e.g., corrupted WAV or missing audio output).
+        std::thread::sleep(Duration::from_millis(25));
+        if let Ok(Some(status)) = child.try_wait() {
+            if !status.success() {
+                let mut err_msg = String::new();
+                if let Some(mut stderr) = child.stderr.take() {
+                    let _ = std::io::Read::read_to_string(&mut stderr, &mut err_msg);
+                }
+                let _ = fs::remove_file(&temp_path);
+                let detail = err_msg.trim();
+                return Err(if detail.is_empty() {
+                    format!("Audio player exited with status {status}.")
+                } else {
+                    format!("Audio playback failed: {detail}")
+                });
+            }
+            let _ = fs::remove_file(&temp_path);
+            return Ok(());
+        }
         self.active_child = Some(child);
         self.active_temp_path = Some(temp_path);
         Ok(())
@@ -767,7 +874,7 @@ fn spawn_native_wav_player(wav_path: &Path) -> Result<Child, String> {
             .arg(wav_path)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("Could not launch macOS audio player: {e}"))
     }
@@ -787,7 +894,7 @@ fn spawn_native_wav_player(wav_path: &Path) -> Result<Child, String> {
             .env("PATH", enriched_path_env())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("Could not launch Linux audio player: {e}"))
     }
@@ -800,7 +907,7 @@ fn spawn_native_wav_player(wav_path: &Path) -> Result<Child, String> {
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("Could not launch Windows audio player: {e}"))
     }
@@ -1417,5 +1524,71 @@ mod tests {
             voice_playback_state_for("eigna-aria", None, None),
             VoicePlaybackState::Idle
         );
+    }
+
+    #[test]
+    fn transcribe_voice_wav_builds_multipart_request_and_parses_transcript() {
+        let wav = crate::voice_recorder::encode_pcm16_wav(&[0, 120, -120, 42], 16_000, 1);
+        let mock = MockVoiceTransport::new(vec![CloudHttpResponse {
+            status: 200,
+            body: r#"{"text":"  Deploy the latest build to staging.  "}"#.into(),
+        }]);
+        let transcript =
+            transcribe_voice_wav_with_transport("https://api.eigna.ai", &test_auth(), &wav, &mock)
+                .unwrap();
+        assert_eq!(transcript, "Deploy the latest build to staging.");
+
+        let sent = &mock.captured.borrow()[0];
+        assert_eq!(sent.method, "POST");
+        assert_eq!(sent.url, "https://api.eigna.ai/v1/audio/transcriptions");
+        let ct = sent
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("Content-Type"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert!(
+            ct.starts_with("multipart/form-data; boundary=----EignaVoiceBoundary"),
+            "unexpected content-type: {ct}"
+        );
+        let body = sent.body.as_ref().unwrap();
+        let body_lossy = String::from_utf8_lossy(body);
+        assert!(body_lossy.contains("name=\"file\"; filename=\"recording.wav\""));
+        assert!(body_lossy.contains("Content-Type: audio/wav"));
+        assert!(body_lossy.contains("name=\"model\"\r\n\r\neigna-transcribe-v1"));
+    }
+
+    #[test]
+    fn transcribe_voice_wav_rejects_invalid_wav_and_empty_transcript() {
+        let mock = MockVoiceTransport::new(vec![CloudHttpResponse {
+            status: 200,
+            body: r#"{"text":"   "}"#.into(),
+        }]);
+        assert!(transcribe_voice_wav_with_transport(
+            "https://api.eigna.ai",
+            &test_auth(),
+            b"not-a-wav",
+            &mock,
+        )
+        .is_err());
+        assert!(mock.captured.borrow().is_empty());
+
+        let wav = crate::voice_recorder::encode_pcm16_wav(&[0; 16], 16_000, 1);
+        let err =
+            transcribe_voice_wav_with_transport("https://api.eigna.ai", &test_auth(), &wav, &mock)
+                .unwrap_err();
+        assert!(err.contains("No speech detected"));
+    }
+
+    #[test]
+    fn bot_voice_player_validates_wav_header_before_spawning_player() {
+        let tmp = std::env::temp_dir().join(format!(
+            "eigna-voice-player-validation-test-{}",
+            std::process::id()
+        ));
+        let mut player = BotVoicePlayer::new(tmp.clone());
+        assert!(player.play_wav_bytes(&[]).is_err());
+        assert!(player.play_wav_bytes(b"not-a-riff-wave-file").is_err());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

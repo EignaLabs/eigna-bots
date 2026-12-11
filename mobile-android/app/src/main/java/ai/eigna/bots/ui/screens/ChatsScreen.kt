@@ -111,11 +111,23 @@ fun ChatsScreen(
                                     style = MaterialTheme.typography.headlineMedium,
                                     color = colors.ink,
                                 )
-                                Text(
-                                    text = account?.orgName ?: "Eigna Workspace",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = colors.muted,
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    ai.eigna.bots.ui.components.OrgLogoBadge(
+                                        logoUrl = account?.activeOrgLogoUrl,
+                                        size = 16.dp,
+                                        tint = colors.ink,
+                                        background = colors.surface2,
+                                        border = colors.hairline,
+                                    )
+                                    Text(
+                                        text = account?.orgName ?: "Eigna Workspace",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = colors.muted,
+                                    )
+                                }
                             }
                             if ((account?.memberships?.size ?: 0) > 1) {
                                 Icon(
@@ -133,11 +145,21 @@ fun ChatsScreen(
                             modifier = Modifier.background(colors.surface2),
                         ) {
                             account?.memberships.orEmpty().forEach { membership ->
+                                val isActive = membership.orgId == account?.orgId
                                 DropdownMenuItem(
+                                    leadingIcon = {
+                                        ai.eigna.bots.ui.components.OrgLogoBadge(
+                                            logoUrl = membership.orgLogoUrl,
+                                            size = 18.dp,
+                                            tint = if (isActive) colors.okInk else colors.ink,
+                                            background = if (isActive) colors.okBg else colors.surface1,
+                                            border = if (isActive) colors.okInk else colors.hairline,
+                                        )
+                                    },
                                     text = {
                                         Text(
                                             text = membership.orgDisplayName.ifBlank { membership.orgSlug },
-                                            color = colors.ink,
+                                            color = if (isActive) colors.okInk else colors.ink,
                                         )
                                     },
                                     onClick = {

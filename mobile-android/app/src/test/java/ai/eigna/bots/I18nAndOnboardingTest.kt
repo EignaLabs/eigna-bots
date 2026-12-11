@@ -1,6 +1,12 @@
 package ai.eigna.bots
 
 import ai.eigna.bots.core.AppLanguage
+import ai.eigna.bots.core.BotProfile
+import ai.eigna.bots.core.ChatMessageItem
+import ai.eigna.bots.core.EignaAccount
+import ai.eigna.bots.core.EignaApiClient
+import ai.eigna.bots.core.EignaUiState
+import ai.eigna.bots.core.EignaViewModel
 import ai.eigna.bots.core.I18n
 import ai.eigna.bots.core.MobileRuntimeChoice
 import ai.eigna.bots.core.OnboardingFlowState
@@ -138,5 +144,67 @@ class I18nAndOnboardingTest {
 
         flow = flow.prevStep()
         assertEquals(1, flow.step)
+    }
+
+    @Test
+    fun perAccountIsolation_andSwitchAccountHandoffUrl() {
+        assertEquals(
+            "https://app.eigna.ai/app?handoff_id=h1&provider=google&switch_account=1",
+            EignaApiClient.buildHandoffUrl(
+                authorizationUrl = "https://app.eigna.ai/app?handoff_id=h1",
+                provider = "google",
+                redirectUri = null,
+                switchAccount = true,
+            ),
+        )
+        assertEquals(
+            "https://app.eigna.ai/app?handoff_id=h1&switch_account=1",
+            EignaApiClient.buildHandoffUrl(
+                authorizationUrl = "https://app.eigna.ai/app?handoff_id=h1&switch_account=1",
+                provider = null,
+                redirectUri = null,
+                switchAccount = true,
+            ),
+        )
+
+        val aliceOrg1 = EignaAccount(
+            userId = "u-alice",
+            email = "alice@example.com",
+            name = "Alice",
+            role = "owner",
+            orgId = "org-1",
+            orgSlug = "acme",
+            orgName = "Acme",
+            approved = true,
+        )
+        val aliceOrg2 = aliceOrg1.copy(email = "Alice@Example.com", orgId = "org-2", orgSlug = "labs", orgName = "Labs")
+        val bob = EignaAccount(
+            userId = "u-bob",
+            email = "bob@example.com",
+            name = "Bob",
+            role = "owner",
+            orgId = "org-3",
+            orgSlug = "beta",
+            orgName = "Beta",
+            approved = true,
+        )
+
+        var state = EignaViewModel.applyAccountTransition(EignaUiState(), aliceOrg1)
+        state = state.copy(
+            bots = state.bots + BotProfile(id = "cw-pathology", name = "Pathology expert", role = "Med"),
+            messagesByBot = mapOf("cw-general" to listOf(ChatMessageItem(id = "m1", botId = "cw-general", role = "user", content = "Alice secret"))),
+        )
+
+        // Same person switching org keeps all Bots & messages
+        state = EignaViewModel.applyAccountTransition(state, aliceOrg2)
+        assertTrue(state.bots.any { it.id == "cw-pathology" })
+        assertEquals(1, state.messagesByBot["cw-general"]?.size)
+
+        // Switching to a different account wipes Alice's Bots & messages to clean Orchestrator Bot
+        state = EignaViewModel.applyAccountTransition(state, bob)
+        assertEquals("bob@example.com", state.accountOwnerEmail)
+        assertEquals(listOf("cw-general"), state.bots.map { it.id })
+        assertTrue(state.messagesByBot.isEmpty())
+        assertFalse(state.forceSwitchAccountHandoff)
     }
 }

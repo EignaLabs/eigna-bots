@@ -278,6 +278,8 @@ public final class AppStore {
     // Auth & Org
     public var account: EignaAccount?
     public var sessionCookie: String?
+    public private(set) var accountOwnerEmail: String?
+    public var forceSwitchAccountHandoff: Bool = false
     public var authError: String?
     public var pendingChallengeId: String?
     public var pendingEmail: String = ""
@@ -397,7 +399,58 @@ public final class AppStore {
         }
     }
 
-    // MARK: - Keychain Restoration
+    // MARK: - Keychain Restoration & Per-Account Isolation
+
+    public static func normalizeEmail(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return clean.isEmpty ? nil : clean
+    }
+
+    public static func buildHandoffURL(
+        authorizationUrl: String,
+        provider: String?,
+        switchAccount: Bool
+    ) -> String {
+        var urlString = authorizationUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanProvider = (provider ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !cleanProvider.isEmpty, !urlString.contains("provider=") {
+            let separator = urlString.contains("?") ? "&" : "?"
+            let encoded = cleanProvider.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cleanProvider
+            urlString += "\(separator)provider=\(encoded)"
+        }
+        if switchAccount, !urlString.contains("switch_account=") {
+            let separator = urlString.contains("?") ? "&" : "?"
+            urlString += "\(separator)switch_account=1"
+        }
+        return urlString
+    }
+
+    public func resetWorkspaceForAccountIsolation() {
+        bots = [Self.defaultOrchestratorBot()]
+        groups = []
+        messagesByBot = [:]
+        models = []
+        billingStatus = nil
+        orgBrandTheme = nil
+        cloudVMs = [:]
+        vmScreens = [:]
+        vmTakeoverActive = [:]
+        vmInputInFlight = [:]
+        vmTerminalLog = [:]
+        vmFiles = [:]
+        vmChannelsByBot = [:]
+        routines = []
+        routineRuns = []
+        oauthProviders = []
+        connectedAccounts = []
+        mcpServers = []
+        onePasswordRefs = []
+        approvals = []
+        voices = BotVoiceProfile.builtIn
+        vaultSecrets = []
+        hideOrchestrator = false
+    }
 
     private func restoreSessionFromKeychain() {
         let cookie = secrets.string(forKey: KeychainKey.sessionCookie.rawValue)
@@ -407,6 +460,7 @@ public final class AppStore {
            let restoredAccount = try? JSONDecoder().decode(EignaAccount.self, from: jsonData) {
             self.sessionCookie = cookie
             self.account = restoredAccount
+            self.accountOwnerEmail = Self.normalizeEmail(restoredAccount.email)
             self.bots = [Self.defaultOrchestratorBot()]
             restoreVaultEntries()
             checkWhatsNewGate()
@@ -414,10 +468,20 @@ public final class AppStore {
         }
     }
 
+    public func applySignedInAccount(_ account: EignaAccount, cookie: String?) {
+        persistSession(account: account, cookie: cookie)
+    }
+
     public func persistSession(account: EignaAccount, cookie: String?) {
-        // Never collapse memberships if a partial response omitted the full list.
+        let prevEmail = accountOwnerEmail ?? Self.normalizeEmail(self.account?.email)
+        let newEmail = Self.normalizeEmail(account.email)
+        let samePerson = (prevEmail == newEmail)
+        if !samePerson {
+            resetWorkspaceForAccountIsolation()
+        }
+        // Never collapse memberships if a partial response omitted the full list for the SAME person.
         let preservedMemberships: [EignaMembership]
-        if let existing = self.account, existing.memberships.count > account.memberships.count, account.memberships.count <= 1 {
+        if samePerson, let existing = self.account, existing.memberships.count > account.memberships.count, account.memberships.count <= 1 {
             preservedMemberships = existing.memberships
         } else {
             preservedMemberships = account.memberships
@@ -434,6 +498,8 @@ public final class AppStore {
             memberships: preservedMemberships
         )
         self.account = mergedAccount
+        self.accountOwnerEmail = newEmail
+        self.forceSwitchAccountHandoff = false
         // Never overwrite an existing valid sessionCookie when the server did not rotate Set-Cookie.
         if let cookie = cookie?.trimmingCharacters(in: .whitespacesAndNewlines), !cookie.isEmpty {
             self.sessionCookie = cookie
@@ -577,12 +643,11 @@ public final class AppStore {
             let handoff = try await api.startAuthHandoff(codeChallenge: pkce.challenge)
             pendingAuthHandoff = (handoffId: handoff.handoffId, codeVerifier: pkce.verifier)
 
-            var urlString = handoff.authorizationUrl
-            if !cleanProvider.isEmpty, !urlString.contains("provider=") {
-                let separator = urlString.contains("?") ? "&" : "?"
-                let encoded = cleanProvider.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? cleanProvider
-                urlString += "\(separator)provider=\(encoded)"
-            }
+            let urlString = Self.buildHandoffURL(
+                authorizationUrl: handoff.authorizationUrl,
+                provider: cleanProvider,
+                switchAccount: forceSwitchAccountHandoff
+            )
             guard let url = URL(string: urlString) else {
                 pendingAuthHandoff = nil
                 throw EignaAPIError.invalidURL(urlString)
@@ -593,7 +658,7 @@ public final class AppStore {
                 let callbackURL = try await WebAuthSessionCoordinator.shared.startAuthSession(
                     url: url,
                     callbackURLScheme: EignaAPIClient.mobileAuthCallbackScheme,
-                    prefersEphemeral: false
+                    prefersEphemeral: forceSwitchAccountHandoff
                 )
                 if let parsed = EignaAPIClient.parseAuthCallbackURL(callbackURL) {
                     switch parsed {
@@ -676,6 +741,7 @@ public final class AppStore {
                     orgId: membership.orgId,
                     orgSlug: membership.orgSlug,
                     orgName: membership.orgDisplayName,
+                    orgLogoUrl: membership.orgLogoUrl,
                     approved: true,
                     memberships: current.memberships
                 )
@@ -708,14 +774,18 @@ public final class AppStore {
         secrets.delete(forKey: KeychainKey.orgId.rawValue)
         sessionCookie = nil
         account = nil
-        billingStatus = nil
-        models = []
-        routines = []
-        routineRuns = []
-        cloudVMs = [:]
-        vmScreens = [:]
+        accountOwnerEmail = nil
+        forceSwitchAccountHandoff = true
+        pendingAuthHandoff = nil
+        resetWorkspaceForAccountIsolation()
         showWhatsNewModal = false
         showOnboardingSheet = false
+    }
+
+    public func switchAccount() async {
+        await signOut()
+        forceSwitchAccountHandoff = true
+        await signInWithBrowserProvider("")
     }
 
     // MARK: - Live Workspace Sync

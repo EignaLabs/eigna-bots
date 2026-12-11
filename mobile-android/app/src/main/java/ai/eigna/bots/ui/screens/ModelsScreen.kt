@@ -23,11 +23,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -64,6 +66,7 @@ import ai.eigna.bots.ui.theme.LocalEignaColors
 fun ModelsScreen(
     state: EignaUiState,
     onSwitchOrg: (String) -> Unit = {},
+    onSyncWorkspace: () -> Unit = {},
     onCreateBotForModel: (EignaModelItem) -> Unit,
 ) {
     val colors = LocalEignaColors.current
@@ -87,48 +90,67 @@ fun ModelsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text("Models", style = MaterialTheme.typography.headlineMedium, color = colors.ink)
-                    if (account != null) {
-                        Box {
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .background(colors.surface1)
-                                    .border(1.dp, colors.hairline, RoundedCornerShape(999.dp))
-                                    .clickable { orgMenuExpanded = true }
-                                    .padding(horizontal = 10.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Text(account.orgName, style = MaterialTheme.typography.labelMedium, color = colors.ink)
-                                if (account.memberships.size > 1) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.KeyboardArrowDown,
-                                        contentDescription = "Switch organization",
-                                        tint = colors.muted,
-                                        modifier = Modifier.size(16.dp),
-                                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (account != null) {
+                            Box {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(colors.surface1)
+                                        .border(1.dp, colors.hairline, RoundedCornerShape(999.dp))
+                                        .clickable { orgMenuExpanded = true }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Text(account.orgName, style = MaterialTheme.typography.labelMedium, color = colors.ink)
+                                    if (account.memberships.size > 1) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.KeyboardArrowDown,
+                                            contentDescription = "Switch organization",
+                                            tint = colors.muted,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                }
+                                DropdownMenu(
+                                    expanded = orgMenuExpanded,
+                                    onDismissRequest = { orgMenuExpanded = false },
+                                    modifier = Modifier.background(colors.surface2),
+                                ) {
+                                    account.memberships.forEach { membership ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = membership.orgDisplayName.ifBlank { membership.orgSlug },
+                                                    color = colors.ink,
+                                                )
+                                            },
+                                            onClick = {
+                                                orgMenuExpanded = false
+                                                onSwitchOrg(membership.orgSlug)
+                                            },
+                                        )
+                                    }
                                 }
                             }
-                            DropdownMenu(
-                                expanded = orgMenuExpanded,
-                                onDismissRequest = { orgMenuExpanded = false },
-                                modifier = Modifier.background(colors.surface2),
-                            ) {
-                                account.memberships.forEach { membership ->
-                                    DropdownMenuItem(
-                                        text = {
-                                            Text(
-                                                text = membership.orgDisplayName.ifBlank { membership.orgSlug },
-                                                color = colors.ink,
-                                            )
-                                        },
-                                        onClick = {
-                                            orgMenuExpanded = false
-                                            onSwitchOrg(membership.orgSlug)
-                                        },
-                                    )
-                                }
-                            }
+                        }
+                        IconButton(
+                            onClick = onSyncWorkspace,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(colors.accent),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = "Sync",
+                                tint = colors.accentInk,
+                                modifier = Modifier.size(16.dp),
+                            )
                         }
                     }
                 }

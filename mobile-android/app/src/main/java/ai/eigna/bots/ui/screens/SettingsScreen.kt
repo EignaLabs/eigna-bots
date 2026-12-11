@@ -21,8 +21,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CreditCard
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.LaptopMac
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -47,6 +54,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -95,26 +103,58 @@ fun SettingsScreen(
 
         // Profile & Organization Switcher
         item {
-            SettingsCard(title = "Workspace & Account") {
+            SettingsCard(title = "Workspace & Account", icon = Icons.Rounded.Settings) {
                 val acct = state.account
-                Text(acct?.displayName ?: "Signed in", style = MaterialTheme.typography.titleMedium, color = colors.ink)
-                Text("${acct?.email.orEmpty()} · ${acct?.role ?: "member"}", style = MaterialTheme.typography.bodySmall, color = colors.muted)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(acct?.displayName ?: "Signed in", style = MaterialTheme.typography.titleMedium, color = colors.ink)
+                        Text("${acct?.email.orEmpty()} · ${acct?.role ?: "member"}", style = MaterialTheme.typography.bodySmall, color = colors.muted)
+                    }
+                    IconButton(
+                        onClick = { viewModel.refreshWorkspaceData() },
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(colors.surface2)
+                            .border(1.dp, colors.hairline, RoundedCornerShape(999.dp)),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "Sync",
+                            tint = colors.ink,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
 
                 if ((acct?.memberships?.size ?: 0) > 1) {
-                    Text("ORGANIZATIONS", style = MaterialTheme.typography.labelSmall, color = colors.muted)
+                    Text("COMPANIES", style = MaterialTheme.typography.labelSmall, color = colors.muted)
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         acct?.memberships.orEmpty().forEach { org ->
                             val active = org.orgSlug == acct?.orgSlug
-                            Box(
+                            Row(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(10.dp))
                                     .background(if (active) colors.accent else colors.surface2)
                                     .clickable { viewModel.switchOrganization(org.orgSlug) }
-                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
+                                ai.eigna.bots.ui.components.OrgLogoBadge(
+                                    logoUrl = org.orgLogoUrl,
+                                    size = 16.dp,
+                                    tint = if (active) colors.accentInk else colors.ink,
+                                    background = if (active) colors.accent else colors.surface1,
+                                    border = if (active) colors.accentInk.copy(alpha = 0.28f) else colors.hairline,
+                                )
                                 Text(
                                     text = org.orgDisplayName.ifBlank { org.orgSlug },
                                     style = MaterialTheme.typography.labelMedium,
@@ -124,12 +164,32 @@ fun SettingsScreen(
                         }
                     }
                 }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { viewModel.switchAccount(context) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text("Switch account", color = colors.ink)
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.signOut() },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Text(I18n.t(lang, "common.signOut"), color = colors.dangerInk)
+                    }
+                }
             }
         }
 
         // Cloud Billing & Free Trial (B18) + Manage billing (Stripe Portal via Chrome Custom Tabs)
         item {
-            SettingsCard(title = "Cloud Plan & Billing") {
+            SettingsCard(title = "Cloud Plan & Billing", icon = Icons.Rounded.CreditCard) {
                 val billing = state.billingStatus
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -188,7 +248,7 @@ fun SettingsScreen(
 
         // Connected Computers (Tailscale / Direct ACP Bridge)
         item {
-            SettingsCard(title = "Connected Computers (Tailscale)") {
+            SettingsCard(title = "Connected Computers (Tailscale)", icon = Icons.Rounded.LaptopMac) {
                 Text(
                     text = "Pair your Mac or Windows running Eigna Bots over Tailscale to view and control local Bots alongside Cloud Bots.",
                     style = MaterialTheme.typography.bodySmall,
@@ -272,7 +332,7 @@ fun SettingsScreen(
 
         // Appearance, Language & Organization Brand Theme
         item {
-            SettingsCard(title = I18n.t(lang, "settings.appearance.orgThemeTitle")) {
+            SettingsCard(title = I18n.t(lang, "settings.appearance.orgThemeTitle"), icon = Icons.Rounded.Palette) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -398,7 +458,7 @@ fun SettingsScreen(
 
         // Zero-Knowledge Vault (Android Keystore)
         item {
-            SettingsCard(title = "Zero-Knowledge Vault") {
+            SettingsCard(title = "Zero-Knowledge Vault", icon = Icons.Rounded.Lock) {
                 Text(
                     text = "Secrets are sealed in Android Keystore AES256-GCM and never written to logs or chat transcripts.",
                     style = MaterialTheme.typography.bodySmall,
@@ -458,7 +518,7 @@ fun SettingsScreen(
 
         // Release Info, Replay Onboarding, What's New & Changelog
         item {
-            SettingsCard(title = I18n.t(lang, "settings.updates.title")) {
+            SettingsCard(title = I18n.t(lang, "settings.updates.title"), icon = Icons.Rounded.AutoAwesome) {
                 Text(
                     text = "Eigna Bots v${WhatsNewStore.CURRENT_APP_VERSION} · Pure Native Kotlin & Jetpack Compose",
                     style = MaterialTheme.typography.bodySmall,
@@ -509,6 +569,7 @@ fun SettingsScreen(
 @Composable
 private fun SettingsCard(
     title: String,
+    icon: ImageVector,
     content: @Composable () -> Unit,
 ) {
     val colors = LocalEignaColors.current
@@ -521,7 +582,18 @@ private fun SettingsCard(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        Text(title, style = MaterialTheme.typography.titleMedium, color = colors.ink)
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = colors.soft,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(title, style = MaterialTheme.typography.titleMedium, color = colors.ink)
+        }
         content()
     }
 }

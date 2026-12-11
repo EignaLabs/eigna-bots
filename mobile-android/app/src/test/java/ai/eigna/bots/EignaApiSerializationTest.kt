@@ -549,4 +549,39 @@ class EignaApiSerializationTest {
             OAuthProvider.entries.map { it.buttonLabel },
         )
     }
+
+    @Test
+    fun parseSessionAccount_parsesOrgLogoUrlsAndDefaultsMissingToNull() {
+        val raw = """
+            {
+              "session": {
+                "org_id": "org_acme",
+                "org_slug": "acme",
+                "org_display_name": "Acme Corp",
+                "org_logo_url": "https://cdn.eigna.ai/logos/acme.png",
+                "user": { "id": "usr_1", "email": "alex@acme.example", "name": "Alex", "role": "owner" },
+                "memberships": [
+                  {
+                    "org_id": "org_acme",
+                    "org_slug": "acme",
+                    "org_display_name": "Acme Corp",
+                    "logo_url": "https://cdn.eigna.ai/logos/acme-mark.png",
+                    "role": "owner"
+                  },
+                  {
+                    "org_id": "org_eigna",
+                    "org_slug": "eigna",
+                    "org_display_name": "Eigna",
+                    "role": "member"
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val account = EignaApiClient.parseSessionAccountJson(raw)
+        assertEquals("https://cdn.eigna.ai/logos/acme-mark.png", account.activeOrgLogoUrl)
+        assertEquals(2, account.memberships.size)
+        assertEquals("https://cdn.eigna.ai/logos/acme-mark.png", account.memberships[0].orgLogoUrl)
+        assertEquals(null, account.memberships[1].orgLogoUrl)
+    }
 }

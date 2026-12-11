@@ -2,8 +2,10 @@ use crate::avatar::image_for_coworker;
 use crate::devices::{resolve_device_transport, DeviceTransport, WorkspaceDevice};
 use crate::state::SandboxRuntimeMode;
 use crate::theme::EignaBotsTheme;
-use crate::views::{coworkers::open_coworker_chat, shell::EignaBotsShell};
-use gpui::{div, img, prelude::*, px, AnyElement, Context, FontWeight, ObjectFit, SharedString};
+use crate::views::{chat::ActionIconTooltip, coworkers::open_coworker_chat, shell::EignaBotsShell};
+use gpui::{
+    div, img, prelude::*, px, svg, AnyElement, Context, FontWeight, ObjectFit, SharedString,
+};
 
 fn transport_colors(
     transport: DeviceTransport,
@@ -127,30 +129,46 @@ pub fn render_devices(
                                 ))),
                         ),
                 )
-                .child(
+                .child({
+                    let tip_theme = *theme;
+                    let tip_label = if syncing {
+                        "Syncing…"
+                    } else {
+                        "Sync devices"
+                    };
                     div()
                         .id("devices-sync-btn")
-                        .px_3p5()
-                        .py(px(6.0))
+                        .w(px(32.0))
+                        .h(px(32.0))
                         .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .cursor_pointer()
                         .bg(if syncing { theme.sunk } else { theme.accent })
-                        .text_color(if syncing {
-                            theme.muted
-                        } else {
-                            theme.accent_ink
+                        .hover(|s| s.opacity(0.88))
+                        .when(syncing, |el| el.opacity(0.6))
+                        .tooltip(move |_window, cx| {
+                            cx.new(|_| ActionIconTooltip {
+                                label: SharedString::from(tip_label),
+                                theme: tip_theme,
+                            })
+                            .into()
                         })
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
                         .on_click(cx.listener(|this, _ev, _window, cx| {
                             this.trigger_sync_devices(true, cx);
                         }))
-                        .child(if syncing {
-                            "Syncing…"
-                        } else {
-                            "Sync devices"
-                        }),
-                ),
+                        .child(
+                            svg()
+                                .path("icons/refresh-cw.svg")
+                                .size(px(15.0))
+                                .text_color(if syncing {
+                                    theme.muted
+                                } else {
+                                    theme.accent_ink
+                                }),
+                        )
+                }),
         )
         .child(
             div()
