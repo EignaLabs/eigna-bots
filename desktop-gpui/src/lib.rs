@@ -21,6 +21,7 @@ pub mod imports;
 pub mod joined_memory;
 pub mod local_channels;
 pub mod local_detect;
+pub mod local_harness_tools;
 pub mod local_sessions;
 pub mod mcp_client;
 pub mod permissions;
@@ -51,7 +52,7 @@ pub mod zk_data;
 #[cfg(test)]
 mod tests {
     #[test]
-    fn crate_version_matches_release_v0_24_0() {
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.24.0");
+    fn crate_version_matches_release_v0_24_1() {
+        assert_eq!(env!("CARGO_PKG_VERSION"), "0.24.1");
     }
 }

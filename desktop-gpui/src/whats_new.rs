@@ -340,6 +340,16 @@ pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
 
 pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
     ReleaseChangelogEntry {
+        version: "0.24.1",
+        date: "2026-12-11",
+        kind: ReleaseKind::Fix,
+        title: "Native Pure-Rust Local Computer Harness Tools for All Eigna Models",
+        bullets: &[
+            "Ported the core pi / oh-my-pi local computer harness toolset (read with hashline anchors, write, hashline-safe edit, cross-OS bash, find, grep, and SSRF-safe web_fetch) to pure Rust inside Eigna Bots Desktop with zero Node.js dependency.",
+            "Wired all 7 local harness tools directly into the Eigna native model tool-calling loop for This computer · Free Bots so eigna-base and company specialist models can inspect, edit, search, and run commands locally with live Activity cards.",
+        ],
+    },
+    ReleaseChangelogEntry {
         version: "0.24.0",
         date: "2026-12-11",
         kind: ReleaseKind::Feature,
@@ -823,29 +833,38 @@ mod tests {
         ));
         assert!(active_spotlight_for("0.20.1").is_none());
         assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.24.0");
-        assert_eq!(RELEASE_CHANGELOG[0].version, "0.24.0");
-        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[1].version, "0.23.9");
-        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[2].version, "0.23.8");
+        assert_eq!(RELEASE_CHANGELOG[0].version, "0.24.1");
+        assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[1].version, "0.24.0");
+        assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[2].version, "0.23.9");
         assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[3].version, "0.23.7");
+        assert_eq!(RELEASE_CHANGELOG[3].version, "0.23.8");
         assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[4].version, "0.23.6");
+        assert_eq!(RELEASE_CHANGELOG[4].version, "0.23.7");
         assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[5].version, "0.23.5");
+        assert_eq!(RELEASE_CHANGELOG[5].version, "0.23.6");
         assert_eq!(RELEASE_CHANGELOG[5].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[6].version, "0.23.4");
+        assert_eq!(RELEASE_CHANGELOG[6].version, "0.23.5");
         assert_eq!(RELEASE_CHANGELOG[6].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[7].version, "0.23.3");
+        assert_eq!(RELEASE_CHANGELOG[7].version, "0.23.4");
         assert_eq!(RELEASE_CHANGELOG[7].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[8].version, "0.23.2");
+        assert_eq!(RELEASE_CHANGELOG[8].version, "0.23.3");
         assert_eq!(RELEASE_CHANGELOG[8].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[9].version, "0.23.1");
+        assert_eq!(RELEASE_CHANGELOG[9].version, "0.23.2");
         assert_eq!(RELEASE_CHANGELOG[9].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[10].version, "0.23.0");
-        assert_eq!(RELEASE_CHANGELOG[10].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[10].version, "0.23.1");
+        assert_eq!(RELEASE_CHANGELOG[10].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[11].version, "0.23.0");
+        assert_eq!(RELEASE_CHANGELOG[11].kind, ReleaseKind::Feature);
         assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.24.0");
+        assert!(active_spotlight_for("0.24.1").is_none());
+        assert!(!should_show_feature_modal(
+            "0.24.1",
+            Some("0.24.0"),
+            true,
+            true
+        ));
         assert!(active_spotlight_for("0.24.0").is_some());
         assert!(active_spotlight_for("0.23.9").is_none());
         assert!(active_spotlight_for("0.23.8").is_none());

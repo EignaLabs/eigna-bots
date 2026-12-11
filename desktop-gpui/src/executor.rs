@@ -23,6 +23,7 @@ use crate::engines::{
     resolve_antigravity_cli_model, EngineAccount, EngineKind, ReasoningEffort, SpeedTier,
 };
 use crate::local_detect::{enriched_path_env, resolve_command_path};
+use crate::local_harness_tools::LocalHarnessRuntime;
 use crate::mcp_client::{execute_markets_turn, StreamableHttpMcpClient};
 use crate::plugin_runtime::{PluginToolOutcome, PluginToolRuntimeSnapshot};
 use crate::pq_auth::{is_pq_api_key, sign_pq_request};
@@ -2968,6 +2969,15 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
             let label_for_handoffs = label.clone();
             let cloud_ctx = req.cloud_vm_context.clone();
             let mut plugin_rt = req.plugin_runtime.clone();
+            let local_rt =
+                if req.sandbox_mode == SandboxRuntimeMode::LocalFree && cloud_ctx.is_none() {
+                    Some(LocalHarnessRuntime::from_optional_cwd(
+                        req.workspace_cwd.as_deref(),
+                        req.auto_approve_permissions,
+                    ))
+                } else {
+                    None
+                };
 
             return execute_bot_turn_via_pq_acp_with_backend(
                 &req,
@@ -3019,6 +3029,7 @@ pub fn execute_chat(req: ChatExecutionRequest) -> Result<ChatExecutionResult, St
                                 reasoning_effort,
                                 &from_bot_id,
                                 plugin_rt.as_mut(),
+                                local_rt.as_ref(),
                                 cancel,
                                 |call_model_id, call_uri, call_payload, call_folded| {
                                     post_eigna_chat(
@@ -3887,7 +3898,8 @@ fn serialize_assistant_tool_calls_message(reply: &str, tool_calls: &[OpenAiToolC
 
 #[allow(clippy::too_many_arguments)]
 fn run_plugin_tool_calls_round(
-    plugin_rt: &mut PluginToolRuntimeSnapshot,
+    mut plugin_rt: Option<&mut PluginToolRuntimeSnapshot>,
+    local_rt: Option<&LocalHarnessRuntime>,
     bot_id: &str,
     tool_calls: &[OpenAiToolCall],
     messages: &mut Vec<Value>,
@@ -3897,7 +3909,54 @@ fn run_plugin_tool_calls_round(
     pending_approval: &mut Option<ApprovalItem>,
 ) {
     for tc in tool_calls {
-        let outcome = plugin_rt.execute_tool(&tc.name, &tc.arguments, bot_id);
+        if let Some(lrt) = local_rt.filter(|_| LocalHarnessRuntime::is_tool_name(&tc.name)) {
+            match lrt.execute_tool(&tc.name, &tc.arguments) {
+                Ok(outcome) => {
+                    trace_lines.push(outcome.trace_line.clone());
+                    tool_events.push(AcpBotToolEvent {
+                        tool_call_id: tc.id.clone(),
+                        title: outcome.title,
+                        kind: Some("local_harness".to_string()),
+                        raw_input: serde_json::from_str::<Value>(&tc.arguments).ok(),
+                        locations: outcome
+                            .locations
+                            .into_iter()
+                            .map(|path| AcpToolLocation { path, line: None })
+                            .collect(),
+                        output_text: Some(outcome.output_text.clone()),
+                        final_status: "completed".to_string(),
+                    });
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": outcome.output_text,
+                    }));
+                }
+                Err(err) => {
+                    let err_trace = format!("Local · {} -> error: {err}", tc.name);
+                    trace_lines.push(err_trace);
+                    tool_events.push(AcpBotToolEvent {
+                        tool_call_id: tc.id.clone(),
+                        title: format!("Local error: {}", tc.name),
+                        kind: Some("local_harness".to_string()),
+                        raw_input: serde_json::from_str::<Value>(&tc.arguments).ok(),
+                        locations: Vec::new(),
+                        output_text: Some(err.clone()),
+                        final_status: "failed".to_string(),
+                    });
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": json!({ "error": err }).to_string(),
+                    }));
+                }
+            }
+            continue;
+        }
+        let outcome = match plugin_rt.as_deref_mut() {
+            Some(rt) => rt.execute_tool(&tc.name, &tc.arguments, bot_id),
+            None => Err(format!("Unknown tool `{}`.", tc.name)),
+        };
         match outcome {
             Ok(PluginToolOutcome::Executed {
                 plugin_label,
@@ -3974,9 +4033,10 @@ fn run_plugin_tool_calls_round(
     }
 }
 
-/// Calls an Eigna API model with connected plugin function tools (up to 6 rounds),
-/// preserving `503 serving_warming` -> `eigna-base` fallback AND gracefully retrying once
-/// without `tools` if a narrow model rejects tool schemas with HTTP `400`/`422`.
+/// Calls an Eigna API model with connected plugin function tools and/or native local PC harness
+/// tools (up to 6 rounds), preserving `503 serving_warming` -> `eigna-base` fallback AND
+/// gracefully retrying once without `tools` if a narrow model rejects tool schemas with HTTP
+/// `400`/`422`.
 #[allow(clippy::too_many_arguments)]
 fn execute_eigna_chat_with_plugins_and_warming<F>(
     model_id: &str,
@@ -3985,24 +4045,34 @@ fn execute_eigna_chat_with_plugins_and_warming<F>(
     outbound_history: &[ChatMessage],
     reasoning_effort: ReasoningEffort,
     bot_id: &str,
-    plugin_rt: Option<&mut PluginToolRuntimeSnapshot>,
+    mut plugin_rt: Option<&mut PluginToolRuntimeSnapshot>,
+    local_rt: Option<&LocalHarnessRuntime>,
     cancel: &AtomicBool,
     mut post_fn: F,
 ) -> Result<AcpBotTurnOutput, String>
 where
     F: FnMut(&str, Option<&str>, &Value, Option<&Value>) -> Result<EignaChatPostOutcome, String>,
 {
-    let Some(rt) = plugin_rt else {
-        return execute_eigna_chat_with_warming_fallback(
-            model_id,
-            eigna_uri,
-            outbound_system,
-            outbound_history,
-            reasoning_effort,
-            post_fn,
-        );
-    };
-    let tool_schemas = rt.openai_tool_schemas();
+    let mut tool_schemas = plugin_rt
+        .as_deref()
+        .map(|rt| rt.openai_tool_schemas())
+        .unwrap_or_default();
+    if let Some(lrt) = local_rt {
+        let existing_names: std::collections::HashSet<String> = tool_schemas
+            .iter()
+            .filter_map(|s| s.get("function")?.get("name")?.as_str().map(str::to_string))
+            .collect();
+        for schema in lrt.openai_tool_schemas() {
+            let name = schema
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !existing_names.contains(name) {
+                tool_schemas.push(schema);
+            }
+        }
+    }
     if tool_schemas.is_empty() {
         return execute_eigna_chat_with_warming_fallback(
             model_id,
@@ -4139,7 +4209,8 @@ where
             &outcome.tool_calls,
         ));
         run_plugin_tool_calls_round(
-            rt,
+            plugin_rt.as_deref_mut(),
+            local_rt,
             bot_id,
             &outcome.tool_calls,
             &mut messages,
@@ -4253,7 +4324,8 @@ where
             &parsed.tool_calls,
         ));
         run_plugin_tool_calls_round(
-            rt,
+            Some(rt),
+            None,
             bot_id,
             &parsed.tool_calls,
             &mut messages,
@@ -9083,7 +9155,17 @@ mod tests {
                 let step = gw_calls_srv.fetch_add(1, Ordering::SeqCst);
                 let resp_body = match step {
                     0 => {
-                        assert!(parsed["tools"].as_array().is_some_and(|a| a.len() == 3));
+                        // 3 Gmail plugin tools + 7 native Rust local harness tools
+                        let tools = parsed["tools"].as_array().expect("tools array");
+                        assert_eq!(tools.len(), 10);
+                        let names: Vec<&str> = tools
+                            .iter()
+                            .filter_map(|t| t["function"]["name"].as_str())
+                            .collect();
+                        assert!(names.contains(&"gmail_search"));
+                        assert!(names.contains(&"read"));
+                        assert!(names.contains(&"bash"));
+                        assert!(names.contains(&"web_fetch"));
                         json!({
                             "choices": [{
                                 "message": {
@@ -9250,6 +9332,7 @@ mod tests {
             ReasoningEffort::Low,
             "cw-general",
             Some(&mut rt_fallback),
+            None,
             &cancel,
             |_model, _uri, payload, _folded| {
                 let has_tools = payload.get("tools").is_some();
@@ -9273,6 +9356,96 @@ mod tests {
             fallback_out.message_chunks.concat(),
             "Answered cleanly without tools."
         );
+    }
+
+    #[test]
+    fn executes_local_harness_read_tool_for_eigna_model_in_local_mode() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "eigna_exec_local_harness_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "fn main() { println!(\"ok\"); }\n").unwrap();
+
+        let local_rt = LocalHarnessRuntime::new(&dir, true);
+        let cancel = AtomicBool::new(false);
+        let mut round = 0usize;
+        let out = execute_eigna_chat_with_plugins_and_warming(
+            "eigna-base",
+            Some("eigna://base/eigna-base"),
+            None,
+            &[ChatMessage {
+                id: "u-lh-1".into(),
+                role: "user".into(),
+                content: "Read src/main.rs".into(),
+                timestamp: "Now".into(),
+                engine_label: None,
+                routing_receipt: None,
+                reasoning_content: None,
+                handoffs: Vec::new(),
+                sender_bot_id: None,
+                generated_media: None,
+                attached_image_paths: Vec::new(),
+                reply_to: None,
+            }],
+            ReasoningEffort::Low,
+            "cw-general",
+            None,
+            Some(&local_rt),
+            &cancel,
+            |_model, _uri, payload, _folded| {
+                round += 1;
+                if round == 1 {
+                    let tools = payload["tools"].as_array().expect("7 local harness tools");
+                    assert_eq!(tools.len(), 7);
+                    Ok(EignaChatPostOutcome {
+                        reply: String::new(),
+                        reasoning_content: None,
+                        tool_calls: vec![OpenAiToolCall {
+                            id: "call_lh_1".into(),
+                            name: "read".into(),
+                            arguments: json!({ "path": "src/main.rs" }).to_string(),
+                        }],
+                        model_warming: false,
+                        cleared_stale_delegation: false,
+                    })
+                } else {
+                    let msgs = payload["messages"].as_array().expect("messages");
+                    let tool_msg = msgs
+                        .iter()
+                        .find(|m| m["role"] == "tool")
+                        .expect("tool result message");
+                    assert!(tool_msg["content"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("fn main()"));
+                    Ok(EignaChatPostOutcome {
+                        reply: "Read src/main.rs successfully.".into(),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        model_warming: false,
+                        cleared_stale_delegation: false,
+                    })
+                }
+            },
+        )
+        .expect("local harness tool loop must succeed");
+
+        assert_eq!(out.tool_events.len(), 1);
+        assert_eq!(out.tool_events[0].title, "Local: read src/main.rs");
+        assert_eq!(out.tool_events[0].kind.as_deref(), Some("local_harness"));
+        assert_eq!(out.tool_events[0].final_status, "completed");
+        assert_eq!(
+            out.message_chunks.concat(),
+            "Read src/main.rs successfully."
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
