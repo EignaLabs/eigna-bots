@@ -11,6 +11,11 @@ on:
         type: string
         required: false
         default: ""
+      desktop_only:
+        description: "Run desktop release jobs only (skip iOS TestFlight and Android Play Store)"
+        type: boolean
+        required: false
+        default: false
       mobile_only:
         description: "Run iOS TestFlight and Android release jobs only (skip desktop builds)"
         type: boolean
@@ -62,6 +67,7 @@ jobs:
         shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          DESKTOP_ONLY: ${{ inputs.desktop_only }}
           MOBILE_ONLY: ${{ inputs.mobile_only }}
           IOS_ONLY: ${{ inputs.ios_only }}
           ANDROID_ONLY: ${{ inputs.android_only }}
@@ -82,10 +88,13 @@ jobs:
           fi
           tag="v${ver}"
 
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && ( "$MOBILE_ONLY" == "true" || "$IOS_ONLY" == "true" || "$ANDROID_ONLY" == "true" ) ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && ( "$DESKTOP_ONLY" == "true" || "$MOBILE_ONLY" == "true" || "$IOS_ONLY" == "true" || "$ANDROID_ONLY" == "true" ) ]]; then
             run_desktop="false"
             run_ios="false"
             run_android="false"
+            if [[ "$DESKTOP_ONLY" == "true" ]]; then
+              run_desktop="true"
+            fi
             if [[ "$MOBILE_ONLY" == "true" ]]; then
               run_ios="true"
               run_android="true"

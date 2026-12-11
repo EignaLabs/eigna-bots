@@ -346,7 +346,7 @@ pub fn parse_clipboard_file_uri_str(raw: &str) -> Option<String> {
             && (b[3] == b'/' || b[3] == b'\\')
         {
             Some(decoded[1..].to_string())
-        } else if decoded.starts_with('/') {
+        } else if decoded.starts_with('/') || is_windows_absolute_path(&decoded) {
             Some(decoded)
         } else {
             None
@@ -1815,6 +1815,10 @@ mod tests {
         assert_eq!(
             parse_clipboard_file_uri_str("file:///C:/Users/Omar/Videos/demo%20cut.mp4"),
             Some("C:/Users/Omar/Videos/demo cut.mp4".to_string())
+        );
+        assert_eq!(
+            parse_clipboard_file_uri_str(r"file://C:\Users\Omar\Documents\q4%20report.pdf"),
+            Some(r"C:\Users\Omar\Documents\q4 report.pdf".to_string())
         );
         assert_eq!(
             parse_clipboard_file_uri_str(r"C:\Users\Omar\Documents\spec.docx"),
