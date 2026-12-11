@@ -147,6 +147,7 @@ data class ModelHardwareTelemetry(
     val precision: String = "",
     @SerialName("bits_per_weight") val bitsPerWeight: Double = 0.0,
     val quantization: String = "",
+    @SerialName("base_models") val baseModels: List<String> = emptyList(),
 ) {
     val precisionBadge: String
         get() {
@@ -194,6 +195,43 @@ data class ModelHardwareTelemetry(
         }
 }
 
+enum class BaseModelFamily(val accentArgb: Long) {
+    QWEN(0xFF6366F1),
+    GEMMA(0xFF10B981),
+    TIMESFM(0xFF3B82F6),
+    DEEPSEEK(0xFF2563EB),
+    KIMI(0xFF8B5CF6),
+    ERGO(0xFFD97706),
+    GLM(0xFF0EA5E9),
+    MUSE(0xFF0284C7),
+    MISTRAL(0xFFEA580C),
+    NVIDIA(0xFF16A34A),
+    MICROSOFT(0xFF0EA5E9),
+    GENERIC(0xFF64748B),
+    ;
+
+    companion object {
+        fun fromBaseModelName(raw: String): BaseModelFamily {
+            val lower = raw.trim().lowercase(Locale.US)
+            val tokens = lower.split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }.toSet()
+            return when {
+                lower.contains("qwen") -> QWEN
+                lower.contains("timesfm") || lower.contains("times-fm") || lower.contains("google") -> TIMESFM
+                lower.contains("gemma") -> GEMMA
+                lower.contains("deepseek") -> DEEPSEEK
+                lower.contains("kimi") || lower.contains("moonshot") -> KIMI
+                tokens.contains("ergo") || lower.contains("chronos") || lower.contains("amazon") -> ERGO
+                tokens.contains("glm") || lower.contains("glm-") || lower.contains("glm4") -> GLM
+                tokens.contains("muse") || lower.contains("llama") || tokens.contains("meta") -> MUSE
+                lower.contains("mistral") || lower.contains("mixtral") -> MISTRAL
+                lower.contains("nemotron") || lower.contains("nvidia") -> NVIDIA
+                tokens.contains("phi") || lower.contains("phi-") || lower.contains("microsoft") -> MICROSOFT
+                else -> GENERIC
+            }
+        }
+    }
+}
+
 @Serializable
 data class EignaModelItem(
     val id: String,
@@ -208,6 +246,7 @@ data class EignaModelItem(
     val supportsVision: Boolean = true,
     val supportsVoice: Boolean = false,
     val hardware: ModelHardwareTelemetry? = null,
+    @SerialName("base_models") val baseModels: List<String> = emptyList(),
 ) {
     /**
      * Returns `true` when this model uses Eigna's NCM architecture (detected case-insensitively
@@ -226,6 +265,56 @@ data class EignaModelItem(
                 hasNcmToken(kind) ||
                 hasNcmToken(hardware?.precision) ||
                 hasNcmToken(hardware?.quantization)
+        }
+
+    /**
+     * Returns explicit `baseModels` (or `hardware.baseModels`) when present, otherwise infers
+     * known base model names cleanly from `id`, `name`, and `version`.
+     */
+    val resolvedBaseModels: List<String>
+        get() {
+            val out = mutableListOf<String>()
+            fun appendUnique(raw: String) {
+                val trimmed = raw.trim()
+                if (trimmed.isNotEmpty() && out.none { it.equals(trimmed, ignoreCase = true) }) {
+                    out.add(trimmed)
+                }
+            }
+            baseModels.forEach(::appendUnique)
+            if (out.isEmpty()) {
+                hardware?.baseModels?.forEach(::appendUnique)
+            }
+            if (out.isNotEmpty()) return out
+
+            val haystack = listOf(id, name, version)
+                .map { it.trim().lowercase(Locale.US) }
+                .filter { it.isNotEmpty() }
+                .joinToString(" ")
+            val tokens = haystack.split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }.toSet()
+
+            when {
+                haystack.contains("gemma4") || haystack.contains("gemma-4") || haystack.contains("gemma_4") -> appendUnique("Gemma-4")
+                haystack.contains("gemma") -> appendUnique("Gemma")
+            }
+            when {
+                haystack.contains("timesfm25") || haystack.contains("timesfm-2.5") || haystack.contains("timesfm_2_5") -> appendUnique("TimesFM-2.5")
+                haystack.contains("timesfm") -> appendUnique("TimesFM")
+            }
+            when {
+                haystack.contains("qwen4") || haystack.contains("qwen-4") || haystack.contains("qwen_4") -> appendUnique("Qwen4-35B-A3B")
+                haystack.contains("qwen") -> appendUnique("Qwen")
+            }
+            if (haystack.contains("deepseek")) appendUnique("DeepSeek")
+            if (tokens.contains("kimi")) appendUnique("Kimi")
+            if (tokens.contains("ergo")) appendUnique("Ergo")
+            if (tokens.contains("glm") || haystack.contains("glm-") || haystack.contains("glm4")) appendUnique("GLM")
+            if (tokens.contains("muse")) appendUnique("Muse")
+            if (haystack.contains("chronos")) appendUnique("Chronos-2")
+            if (haystack.contains("mistral")) appendUnique("Mistral")
+            if (haystack.contains("llama")) appendUnique("Llama")
+            if (haystack.contains("nemotron")) appendUnique("Nemotron")
+            if (tokens.contains("phi")) appendUnique("Phi")
+            return out
         }
 }
 

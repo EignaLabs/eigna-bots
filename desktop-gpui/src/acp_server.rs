@@ -1830,6 +1830,7 @@ mod tests {
             protocol_uri: None,
             capabilities: None,
             hardware: None,
+            base_models: Vec::new(),
         }];
         state.selected_model_id = Some("eigna-markets-v1".into());
 

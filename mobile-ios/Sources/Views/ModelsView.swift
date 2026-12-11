@@ -183,6 +183,11 @@ public struct ModelsView: View {
                 readinessPill(model.status)
             }
 
+            let resolvedBases = model.resolvedBaseModels
+            if !resolvedBases.isEmpty {
+                baseModelsRow(resolvedBases)
+            }
+
             if let hw = model.hardware {
                 hardwareStrip(hw)
             }
@@ -208,6 +213,30 @@ public struct ModelsView: View {
         .padding(14)
         .background(palette.surface.swiftUIColor, in: RoundedRectangle(cornerRadius: 16))
         .overlay(RoundedRectangle(cornerRadius: 16).stroke(palette.border.swiftUIColor, lineWidth: 1))
+    }
+
+    private func baseModelsRow(_ baseModels: [String]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Text("Base:")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(palette.muted.swiftUIColor)
+                ForEach(baseModels, id: \.self) { baseName in
+                    let family = BaseModelFamily.from(baseModelName: baseName)
+                    HStack(spacing: 5) {
+                        BaseModelFamilyMarkView(family: family, size: 12)
+                        Text(baseName)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(palette.ink.swiftUIColor)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(palette.elevated.swiftUIColor, in: Capsule())
+                    .overlay(Capsule().stroke(palette.border.swiftUIColor, lineWidth: 1))
+                }
+            }
+        }
     }
 
     private func readinessPill(_ status: ModelReadiness) -> some View {
@@ -315,5 +344,233 @@ public struct ModelsView: View {
             .padding(.vertical, 2)
             .background(palette.infoBg.swiftUIColor, in: Capsule())
             .lineLimit(1)
+    }
+}
+
+/// Crisp vector brand mark for open-weight base model families (24x24 canonical geometry).
+public struct BaseModelFamilyMarkView: View {
+    public let family: BaseModelFamily
+    public let size: CGFloat
+
+    public init(family: BaseModelFamily, size: CGFloat = 12) {
+        self.family = family
+        self.size = size
+    }
+
+    private var tint: Color {
+        let hex = family.accentHex
+        let r = Double((hex >> 16) & 0xFF) / 255.0
+        let g = Double((hex >> 8) & 0xFF) / 255.0
+        let b = Double(hex & 0xFF) / 255.0
+        return Color(red: r, green: g, blue: b)
+    }
+
+    public var body: some View {
+        Canvas { context, canvasSize in
+            let s = min(canvasSize.width, canvasSize.height) / 24.0
+            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x * s, y: y * s) }
+            let strokeStyle = StrokeStyle(lineWidth: 1.8 * s, lineCap: .round, lineJoin: .round)
+            let thinStroke = StrokeStyle(lineWidth: 1.55 * s, lineCap: .round, lineJoin: .round)
+
+            switch family {
+            case .qwen:
+                var outer = Path()
+                outer.move(to: pt(12, 2.75))
+                outer.addLine(to: pt(19.6, 7.15))
+                outer.addLine(to: pt(19.6, 15.95))
+                outer.addLine(to: pt(12, 20.35))
+                outer.addLine(to: pt(4.4, 15.95))
+                outer.addLine(to: pt(4.4, 7.15))
+                outer.closeSubpath()
+                context.stroke(outer, with: .color(tint), style: strokeStyle)
+
+                var inner = Path()
+                inner.move(to: pt(12, 6.6))
+                inner.addLine(to: pt(16.2, 9.05))
+                inner.addLine(to: pt(16.2, 13.95))
+                inner.addLine(to: pt(12, 16.4))
+                inner.addLine(to: pt(7.8, 13.95))
+                inner.addLine(to: pt(7.8, 9.05))
+                inner.closeSubpath()
+                context.fill(inner, with: .color(tint.opacity(0.24)))
+
+                var tail = Path()
+                tail.move(to: pt(13.8, 13.6))
+                tail.addLine(to: pt(18.4, 18.2))
+                context.stroke(tail, with: .color(tint), style: StrokeStyle(lineWidth: 1.95 * s, lineCap: .round))
+
+                let dot = Path(ellipseIn: CGRect(x: 10 * s, y: 9.5 * s, width: 4 * s, height: 4 * s))
+                context.fill(dot, with: .color(tint))
+
+            case .gemma, .timesFm:
+                var star = Path()
+                star.move(to: pt(12, 2.5))
+                star.addCurve(to: pt(21.5, 12), control1: pt(13, 7.4), control2: pt(16.6, 11))
+                star.addCurve(to: pt(12, 21.5), control1: pt(16.6, 13), control2: pt(13, 16.6))
+                star.addCurve(to: pt(2.5, 12), control1: pt(11, 16.6), control2: pt(7.4, 13))
+                star.addCurve(to: pt(12, 2.5), control1: pt(7.4, 11), control2: pt(11, 7.4))
+                star.closeSubpath()
+                context.fill(star, with: .color(tint.opacity(0.24)))
+                context.stroke(star, with: .color(tint), style: strokeStyle)
+
+                var core = Path()
+                core.move(to: pt(12, 7.2))
+                core.addLine(to: pt(14.4, 12))
+                core.addLine(to: pt(12, 16.8))
+                core.addLine(to: pt(9.6, 12))
+                core.closeSubpath()
+                context.fill(core, with: .color(tint))
+
+            case .deepSeek:
+                var fin = Path()
+                fin.move(to: pt(4.5, 14.5))
+                fin.addCurve(to: pt(16.5, 6.8), control1: pt(6.2, 9.2), control2: pt(10.8, 6.5))
+                fin.addCurve(to: pt(17.5, 13.2), control1: pt(15.1, 9.1), control2: pt(15.2, 11.4))
+                fin.addCurve(to: pt(6.2, 16.8), control1: pt(14.7, 15.8), control2: pt(10.4, 17.4))
+                fin.closeSubpath()
+                context.fill(fin, with: .color(tint.opacity(0.22)))
+                context.stroke(fin, with: .color(tint), style: strokeStyle)
+
+            case .kimi:
+                var moon = Path()
+                moon.move(to: pt(13.2, 4.2))
+                moon.addCurve(to: pt(4, 12), control1: pt(7.8, 4.2), control2: pt(4, 7.7))
+                moon.addCurve(to: pt(13.2, 19.8), control1: pt(4, 16.3), control2: pt(7.8, 19.8))
+                moon.addCurve(to: pt(7.7, 12), control1: pt(9.8, 18.4), control2: pt(7.7, 15.5))
+                moon.addCurve(to: pt(13.2, 4.2), control1: pt(7.7, 8.5), control2: pt(9.8, 5.6))
+                moon.closeSubpath()
+                context.fill(moon, with: .color(tint.opacity(0.22)))
+                context.stroke(moon, with: .color(tint), style: strokeStyle)
+
+                var kPath = Path()
+                kPath.move(to: pt(12.6, 7.2))
+                kPath.addLine(to: pt(12.6, 16.8))
+                kPath.move(to: pt(18.8, 7.2))
+                kPath.addLine(to: pt(12.9, 12.1))
+                kPath.move(to: pt(14.7, 10.8))
+                kPath.addLine(to: pt(19.2, 16.8))
+                context.stroke(kPath, with: .color(tint), style: StrokeStyle(lineWidth: 1.9 * s, lineCap: .round, lineJoin: .round))
+
+            case .ergo:
+                var wave = Path()
+                wave.move(to: pt(4, 13.2))
+                wave.addLine(to: pt(8.2, 9.2))
+                wave.addLine(to: pt(11.8, 12.6))
+                wave.addLine(to: pt(16.2, 7.2))
+                wave.addLine(to: pt(20, 10.6))
+                context.stroke(wave, with: .color(tint), style: strokeStyle)
+
+                var arc = Path()
+                arc.move(to: pt(5, 17.2))
+                arc.addCurve(to: pt(19, 16.7), control1: pt(8.2, 19.3), control2: pt(14.8, 19.3))
+                context.stroke(arc, with: .color(tint), style: strokeStyle)
+
+                var arrow = Path()
+                arrow.move(to: pt(17.2, 16.1))
+                arrow.addLine(to: pt(19.6, 16.5))
+                arrow.addLine(to: pt(18.7, 18.8))
+                context.stroke(arrow, with: .color(tint), style: thinStroke)
+
+            case .glm:
+                var prism = Path()
+                prism.move(to: pt(12, 3))
+                prism.addLine(to: pt(20, 10.5))
+                prism.addLine(to: pt(12, 21))
+                prism.addLine(to: pt(4, 10.5))
+                prism.closeSubpath()
+                context.fill(prism, with: .color(tint.opacity(0.2)))
+                context.stroke(prism, with: .color(tint), style: strokeStyle)
+
+                var facets = Path()
+                facets.move(to: pt(4, 10.5))
+                facets.addLine(to: pt(20, 10.5))
+                facets.move(to: pt(12, 3))
+                facets.addLine(to: pt(8.8, 10.5))
+                facets.addLine(to: pt(12, 21))
+                facets.move(to: pt(12, 3))
+                facets.addLine(to: pt(15.2, 10.5))
+                facets.addLine(to: pt(12, 21))
+                context.stroke(facets, with: .color(tint), style: thinStroke)
+
+            case .muse:
+                var loop = Path()
+                loop.move(to: pt(5.2, 15.6))
+                loop.addCurve(to: pt(3.6, 11.4), control1: pt(3.5, 15.6), control2: pt(2.8, 13.8))
+                loop.addCurve(to: pt(8.1, 7.2), control1: pt(4.4, 8.9), control2: pt(6.3, 7.2))
+                loop.addCurve(to: pt(12, 10.6), control1: pt(9.8, 7.2), control2: pt(11, 8.8))
+                loop.addCurve(to: pt(15.9, 7.2), control1: pt(13, 8.8), control2: pt(14.2, 7.2))
+                loop.addCurve(to: pt(20.4, 11.4), control1: pt(17.7, 7.2), control2: pt(19.6, 8.9))
+                loop.addCurve(to: pt(18.8, 15.6), control1: pt(21.2, 13.8), control2: pt(20.5, 15.6))
+                loop.addCurve(to: pt(14.4, 12), control1: pt(17.1, 15.6), control2: pt(15.7, 14))
+                loop.addCurve(to: pt(12, 8.7), control1: pt(13.6, 10.8), control2: pt(12.8, 9.6))
+                loop.addCurve(to: pt(9.6, 12), control1: pt(11.2, 9.6), control2: pt(10.4, 10.8))
+                loop.addCurve(to: pt(5.2, 15.6), control1: pt(8.3, 14), control2: pt(6.9, 15.6))
+                loop.closeSubpath()
+                context.stroke(loop, with: .color(tint), style: StrokeStyle(lineWidth: 1.9 * s, lineCap: .round, lineJoin: .round))
+
+            case .mistral:
+                let rects: [(CGRect, CGFloat)] = [
+                    (CGRect(x: 4 * s, y: 5 * s, width: 3.5 * s, height: 14 * s), 0.8 * s),
+                    (CGRect(x: 16.5 * s, y: 5 * s, width: 3.5 * s, height: 14 * s), 0.8 * s),
+                    (CGRect(x: 7.5 * s, y: 8.2 * s, width: 3.2 * s, height: 3.2 * s), 0.6 * s),
+                    (CGRect(x: 13.3 * s, y: 8.2 * s, width: 3.2 * s, height: 3.2 * s), 0.6 * s),
+                    (CGRect(x: 10.4 * s, y: 11.4 * s, width: 3.2 * s, height: 3.6 * s), 0.6 * s),
+                ]
+                for (r, cr) in rects {
+                    context.fill(Path(roundedRect: r, cornerRadius: cr), with: .color(tint))
+                }
+
+            case .nvidia:
+                var eye = Path()
+                eye.move(to: pt(3.5, 12))
+                eye.addCurve(to: pt(12.4, 5.8), control1: pt(5.7, 7.6), control2: pt(8.8, 5.8))
+                eye.addCurve(to: pt(20.5, 12), control1: pt(16.2, 5.8), control2: pt(19, 7.8))
+                eye.addCurve(to: pt(12.2, 18.2), control1: pt(18.6, 16.2), control2: pt(15.8, 18.2))
+                eye.addCurve(to: pt(3.5, 12), control1: pt(8.6, 18.2), control2: pt(5.7, 16.4))
+                eye.closeSubpath()
+                context.stroke(eye, with: .color(tint), style: strokeStyle)
+
+                var spiral = Path()
+                spiral.move(to: pt(8.4, 12))
+                spiral.addCurve(to: pt(12.6, 8.8), control1: pt(9.5, 9.8), control2: pt(11, 8.8))
+                spiral.addCurve(to: pt(16.2, 12), control1: pt(14.7, 8.8), control2: pt(16.2, 10.3))
+                spiral.addCurve(to: pt(12.8, 15.1), control1: pt(16.2, 13.8), control2: pt(14.7, 15.1))
+                spiral.addCurve(to: pt(10.3, 12.8), control1: pt(11.4, 15.1), control2: pt(10.3, 14.1))
+                spiral.addCurve(to: pt(12.2, 11), control1: pt(10.3, 11.7), control2: pt(11.2, 11))
+                context.stroke(spiral, with: .color(tint), style: strokeStyle)
+
+            case .microsoft:
+                let panes: [(CGRect, Double)] = [
+                    (CGRect(x: 4 * s, y: 4 * s, width: 7 * s, height: 7 * s), 1.0),
+                    (CGRect(x: 13 * s, y: 4 * s, width: 7 * s, height: 7 * s), 0.65),
+                    (CGRect(x: 4 * s, y: 13 * s, width: 7 * s, height: 7 * s), 0.65),
+                    (CGRect(x: 13 * s, y: 13 * s, width: 7 * s, height: 7 * s), 1.0),
+                ]
+                for (r, alpha) in panes {
+                    context.fill(Path(roundedRect: r, cornerRadius: 1.2 * s), with: .color(tint.opacity(alpha)))
+                }
+
+            case .generic:
+                var top = Path()
+                top.move(to: pt(12, 4))
+                top.addLine(to: pt(20, 8.5))
+                top.addLine(to: pt(12, 13))
+                top.addLine(to: pt(4, 8.5))
+                top.closeSubpath()
+                context.fill(top, with: .color(tint.opacity(0.2)))
+                context.stroke(top, with: .color(tint), style: strokeStyle)
+
+                var layers = Path()
+                layers.move(to: pt(4, 12.5))
+                layers.addLine(to: pt(12, 17))
+                layers.addLine(to: pt(20, 12.5))
+                layers.move(to: pt(4, 16.2))
+                layers.addLine(to: pt(12, 20.5))
+                layers.addLine(to: pt(20, 16.2))
+                context.stroke(layers, with: .color(tint), style: strokeStyle)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 }

@@ -2511,6 +2511,7 @@ mod tests {
                 capabilities: None,
                 protocol_uri: None,
                 hardware: None,
+                base_models: Vec::new(),
             },
             ModelItem {
                 id: "eigna-media-studio-video-v1".into(),
@@ -2530,6 +2531,7 @@ mod tests {
                 capabilities: None,
                 protocol_uri: None,
                 hardware: None,
+                base_models: Vec::new(),
             },
         ];
 

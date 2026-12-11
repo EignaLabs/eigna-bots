@@ -2536,12 +2536,15 @@ pub fn render_settings_with_tab(
                     .gap_2p5()
                     .child(
                         div()
+                            .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap_3()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()
@@ -2579,6 +2582,7 @@ pub fn render_settings_with_tab(
                             .child(
                                 div()
                                     .id("settings-toggle-remote-mobile-acp")
+                                    .flex_shrink_0()
                                     .px_3()
                                     .py_1p5()
                                     .rounded_full()

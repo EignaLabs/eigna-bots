@@ -258,7 +258,10 @@ public struct ModelHardwareTelemetry: Codable, Equatable, Sendable {
         case precision
         case bitsPerWeight = "bits_per_weight"
         case quantization
+        case baseModels = "base_models"
     }
+
+    public let baseModels: [String]
 
     public init(
         gpuName: String,
@@ -267,7 +270,8 @@ public struct ModelHardwareTelemetry: Codable, Equatable, Sendable {
         vramTotalGb: Double,
         precision: String,
         bitsPerWeight: Double,
-        quantization: String
+        quantization: String,
+        baseModels: [String] = []
     ) {
         self.gpuName = gpuName
         self.machineId = machineId
@@ -276,6 +280,19 @@ public struct ModelHardwareTelemetry: Codable, Equatable, Sendable {
         self.precision = precision
         self.bitsPerWeight = bitsPerWeight
         self.quantization = quantization
+        self.baseModels = baseModels
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.gpuName = try c.decode(String.self, forKey: .gpuName)
+        self.machineId = try c.decode(String.self, forKey: .machineId)
+        self.vramUsedGb = try c.decodeIfPresent(Double.self, forKey: .vramUsedGb)
+        self.vramTotalGb = try c.decode(Double.self, forKey: .vramTotalGb)
+        self.precision = try c.decode(String.self, forKey: .precision)
+        self.bitsPerWeight = try c.decode(Double.self, forKey: .bitsPerWeight)
+        self.quantization = try c.decode(String.self, forKey: .quantization)
+        self.baseModels = try c.decodeIfPresent([String].self, forKey: .baseModels) ?? []
     }
 
     public var precisionBadge: String {
@@ -318,6 +335,68 @@ public struct ModelHardwareTelemetry: Codable, Equatable, Sendable {
     }
 }
 
+public enum BaseModelFamily: String, CaseIterable, Equatable, Sendable {
+    case qwen
+    case gemma
+    case timesFm
+    case deepSeek
+    case kimi
+    case ergo
+    case glm
+    case muse
+    case mistral
+    case nvidia
+    case microsoft
+    case generic
+
+    public static func from(baseModelName raw: String) -> BaseModelFamily {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let tokens = Set(lower.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
+        if lower.contains("qwen") {
+            return .qwen
+        } else if lower.contains("timesfm") || lower.contains("times-fm") || lower.contains("google") {
+            return .timesFm
+        } else if lower.contains("gemma") {
+            return .gemma
+        } else if lower.contains("deepseek") {
+            return .deepSeek
+        } else if lower.contains("kimi") || lower.contains("moonshot") {
+            return .kimi
+        } else if tokens.contains("ergo") || lower.contains("chronos") || lower.contains("amazon") {
+            return .ergo
+        } else if tokens.contains("glm") || lower.contains("glm-") || lower.contains("glm4") {
+            return .glm
+        } else if tokens.contains("muse") || lower.contains("llama") || tokens.contains("meta") {
+            return .muse
+        } else if lower.contains("mistral") || lower.contains("mixtral") {
+            return .mistral
+        } else if lower.contains("nemotron") || lower.contains("nvidia") {
+            return .nvidia
+        } else if tokens.contains("phi") || lower.contains("phi-") || lower.contains("microsoft") {
+            return .microsoft
+        } else {
+            return .generic
+        }
+    }
+
+    public var accentHex: UInt32 {
+        switch self {
+        case .qwen: return 0x6366F1
+        case .gemma: return 0x10B981
+        case .timesFm: return 0x3B82F6
+        case .deepSeek: return 0x2563EB
+        case .kimi: return 0x8B5CF6
+        case .ergo: return 0xD97706
+        case .glm: return 0x0EA5E9
+        case .muse: return 0x0284C7
+        case .mistral: return 0xEA580C
+        case .nvidia: return 0x16A34A
+        case .microsoft: return 0x0EA5E9
+        case .generic: return 0x64748B
+        }
+    }
+}
+
 public struct EignaModelItem: Codable, Equatable, Identifiable, Sendable {
     public let id: String
     public let name: String
@@ -327,6 +406,12 @@ public struct EignaModelItem: Codable, Equatable, Identifiable, Sendable {
     public let tier: ModelTier
     public let protocolUri: String?
     public let hardware: ModelHardwareTelemetry?
+    public let baseModels: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, kind, status, version, tier, protocolUri, hardware
+        case baseModels = "base_models"
+    }
 
     public init(
         id: String,
@@ -336,7 +421,8 @@ public struct EignaModelItem: Codable, Equatable, Identifiable, Sendable {
         version: String,
         tier: ModelTier,
         protocolUri: String? = nil,
-        hardware: ModelHardwareTelemetry? = nil
+        hardware: ModelHardwareTelemetry? = nil,
+        baseModels: [String] = []
     ) {
         self.id = id
         self.name = name
@@ -346,6 +432,20 @@ public struct EignaModelItem: Codable, Equatable, Identifiable, Sendable {
         self.tier = tier
         self.protocolUri = protocolUri
         self.hardware = hardware
+        self.baseModels = baseModels
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.kind = try c.decode(String.self, forKey: .kind)
+        self.status = try c.decode(ModelReadiness.self, forKey: .status)
+        self.version = try c.decode(String.self, forKey: .version)
+        self.tier = try c.decode(ModelTier.self, forKey: .tier)
+        self.protocolUri = try c.decodeIfPresent(String.self, forKey: .protocolUri)
+        self.hardware = try c.decodeIfPresent(ModelHardwareTelemetry.self, forKey: .hardware)
+        self.baseModels = try c.decodeIfPresent([String].self, forKey: .baseModels) ?? []
     }
 
     /// Returns `true` when this model uses Eigna's NCM architecture (detected case-insensitively
@@ -363,6 +463,57 @@ public struct EignaModelItem: Codable, Equatable, Identifiable, Sendable {
             || hasNcmToken(kind)
             || hasNcmToken(hardware?.precision)
             || hasNcmToken(hardware?.quantization)
+    }
+
+    /// Returns explicit `baseModels` (or `hardware.baseModels`) when present, otherwise infers
+    /// known base model names cleanly from `id`, `name`, and `version`.
+    public var resolvedBaseModels: [String] {
+        var out: [String] = []
+        func appendUnique(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            if !out.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                out.append(trimmed)
+            }
+        }
+        for entry in baseModels { appendUnique(entry) }
+        if out.isEmpty, let hwBases = hardware?.baseModels {
+            for entry in hwBases { appendUnique(entry) }
+        }
+        if !out.isEmpty { return out }
+
+        let haystack = [id, name, version]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let tokens = Set(haystack.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty })
+
+        if haystack.contains("gemma4") || haystack.contains("gemma-4") || haystack.contains("gemma_4") {
+            appendUnique("Gemma-4")
+        } else if haystack.contains("gemma") {
+            appendUnique("Gemma")
+        }
+        if haystack.contains("timesfm25") || haystack.contains("timesfm-2.5") || haystack.contains("timesfm_2_5") {
+            appendUnique("TimesFM-2.5")
+        } else if haystack.contains("timesfm") {
+            appendUnique("TimesFM")
+        }
+        if haystack.contains("qwen4") || haystack.contains("qwen-4") || haystack.contains("qwen_4") {
+            appendUnique("Qwen4-35B-A3B")
+        } else if haystack.contains("qwen") {
+            appendUnique("Qwen")
+        }
+        if haystack.contains("deepseek") { appendUnique("DeepSeek") }
+        if tokens.contains("kimi") { appendUnique("Kimi") }
+        if tokens.contains("ergo") { appendUnique("Ergo") }
+        if tokens.contains("glm") || haystack.contains("glm-") || haystack.contains("glm4") { appendUnique("GLM") }
+        if tokens.contains("muse") { appendUnique("Muse") }
+        if haystack.contains("chronos") { appendUnique("Chronos-2") }
+        if haystack.contains("mistral") { appendUnique("Mistral") }
+        if haystack.contains("llama") { appendUnique("Llama") }
+        if haystack.contains("nemotron") { appendUnique("Nemotron") }
+        if tokens.contains("phi") { appendUnique("Phi") }
+        return out
     }
 }
 

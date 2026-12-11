@@ -499,6 +499,8 @@ public final class EignaAPIClient: Sendable {
                 hardware = decodedHw
             }
 
+            let baseModels = Self.extractBaseModels(from: item)
+
             items.append(EignaModelItem(
                 id: id,
                 name: displayName,
@@ -507,7 +509,8 @@ public final class EignaAPIClient: Sendable {
                 version: version,
                 tier: tier,
                 protocolUri: uri,
-                hardware: hardware
+                hardware: hardware,
+                baseModels: baseModels
             ))
         }
 
@@ -520,6 +523,33 @@ public final class EignaAPIClient: Sendable {
             if rhs.id == "eigna-base" { return false }
             return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
         }
+    }
+
+    public static func extractBaseModels(from item: [String: Any]) -> [String] {
+        var out: [String] = []
+        func collect(_ value: Any?) {
+            if let arr = value as? [String] {
+                for raw in arr {
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty && !out.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                        out.append(trimmed)
+                    }
+                }
+            } else if let str = value as? String {
+                for part in str.split(separator: ",") {
+                    let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty && !out.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                        out.append(trimmed)
+                    }
+                }
+            }
+        }
+        collect(item["base_models"])
+        let hwObj = item["hardware"] as? [String: Any]
+        if out.isEmpty { collect(hwObj?["base_models"]) }
+        if out.isEmpty { collect(item["base_model"]) }
+        if out.isEmpty { collect(hwObj?["base_model"]) }
+        return out
     }
 
     public static func buildChatCompletionPayload(

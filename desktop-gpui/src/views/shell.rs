@@ -2171,7 +2171,9 @@ impl EignaBotsShell {
                         precision: "BF16".into(),
                         bits_per_weight: 16.0,
                         quantization: "bf16".into(),
+                        base_models: Vec::new(),
                     }),
+                    base_models: vec!["Qwen4-35B-A3B".into()],
                 },
                 crate::api::ModelItem {
                     id: "eigna-pathology-v1".into(),
@@ -2198,7 +2200,9 @@ impl EignaBotsShell {
                         precision: "FP4".into(),
                         bits_per_weight: 4.0,
                         quantization: "fp4".into(),
+                        base_models: Vec::new(),
                     }),
+                    base_models: vec!["Gemma-4-E4B".into(), "TimesFM-2.5".into()],
                 },
                 crate::api::ModelItem {
                     id: "eigna-coding-v1".into(),
@@ -2225,7 +2229,9 @@ impl EignaBotsShell {
                         precision: "Sub-Quant".into(),
                         bits_per_weight: 0.85,
                         quantization: "sub-quant".into(),
+                        base_models: Vec::new(),
                     }),
+                    base_models: vec!["DeepSeek-V3".into()],
                 },
                 crate::api::ModelItem {
                     id: "eigna-media-studio-video-v1".into(),
@@ -2252,7 +2258,9 @@ impl EignaBotsShell {
                         precision: "FP32".into(),
                         bits_per_weight: 32.0,
                         quantization: "fp32".into(),
+                        base_models: Vec::new(),
                     }),
+                    base_models: vec!["Kimi-K2".into()],
                 },
             ];
             fixture_secrets.set_eigna_session_cookie(Some("__Host-eigna=fixture".into()));
@@ -2327,6 +2335,7 @@ impl EignaBotsShell {
                     protocol_uri: Some("eigna://base".into()),
                     capabilities: None,
                     hardware: None,
+                    base_models: Vec::new(),
                 },
                 crate::api::ModelItem {
                     id: "eigna-pathology-v1".into(),
@@ -2346,6 +2355,7 @@ impl EignaBotsShell {
                     protocol_uri: Some("eigna://acme/pathology-v1".into()),
                     capabilities: None,
                     hardware: None,
+                    base_models: Vec::new(),
                 },
                 crate::api::ModelItem {
                     id: "eigna-coding-v1".into(),
@@ -2365,6 +2375,7 @@ impl EignaBotsShell {
                     protocol_uri: Some("eigna://acme/coding-v1".into()),
                     capabilities: None,
                     hardware: None,
+                    base_models: Vec::new(),
                 },
                 crate::api::ModelItem {
                     id: "eigna-media-studio-video-v1".into(),
@@ -2384,6 +2395,7 @@ impl EignaBotsShell {
                     protocol_uri: Some("eigna://acme/media-studio-v1".into()),
                     capabilities: None,
                     hardware: None,
+                    base_models: Vec::new(),
                 },
             ];
             state.upsert_engine_account(crate::engines::EngineAccount {

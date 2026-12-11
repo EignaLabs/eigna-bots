@@ -8026,6 +8026,7 @@ mod tests {
             protocol_uri: None,
             capabilities: None,
             hardware: None,
+            base_models: Vec::new(),
         });
         assert_eq!(active_model_label(&state), "Eigna Coding · v2.0.0");
     }
@@ -8459,6 +8460,7 @@ mod tests {
             serving_state: None,
             protocol_uri: None,
             hardware: None,
+            base_models: Vec::new(),
             capabilities: Some(ModelCapabilities {
                 text_in: true,
                 text_out: true,

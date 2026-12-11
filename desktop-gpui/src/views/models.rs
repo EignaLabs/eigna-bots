@@ -1,6 +1,6 @@
 use crate::api::{
-    format_precision_badge, is_ncm_model, vram_usage_ratio, EignaModelTier, ModelHardwareTelemetry,
-    ModelItem,
+    format_precision_badge, is_ncm_model, resolve_base_models, vram_usage_ratio, BaseModelFamily,
+    EignaModelTier, ModelHardwareTelemetry, ModelItem,
 };
 use crate::state::Route;
 use crate::theme::{ui_mono_font_family, EignaBotsTheme, EIGNA_MARK_ICON_PATH};
@@ -129,6 +129,54 @@ pub fn auto_learning_percent(units: u32, target: u32) -> u32 {
     (auto_learning_ratio(units, target) * 100.0).round() as u32
 }
 
+fn render_base_models_row(base_models: &[String], theme: &EignaBotsTheme) -> AnyElement {
+    let mut row = div()
+        .flex()
+        .items_center()
+        .flex_wrap()
+        .gap_1p5()
+        .mt(px(2.0))
+        .child(
+            div()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted)
+                .child("Base:"),
+        );
+
+    for base_name in base_models {
+        let family = BaseModelFamily::from_base_model_name(base_name);
+        row = row.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py(px(1.5))
+                .rounded_full()
+                .bg(theme.sunk)
+                .border_1()
+                .border_color(theme.hairline_subtle)
+                .child(
+                    svg()
+                        .path(family.icon_path())
+                        .size(px(12.0))
+                        .flex_shrink_0()
+                        .text_color(rgb(family.accent_rgb())),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.ink)
+                        .child(base_name.clone()),
+                ),
+        );
+    }
+
+    row.into_any_element()
+}
+
 fn render_model_card(
     model: &ModelItem,
     bound_bots: &[&crate::api::CoWorker],
@@ -137,6 +185,7 @@ fn render_model_card(
 ) -> AnyElement {
     let ratio = auto_learning_ratio(model.auto_learning_units, model.auto_learning_target);
     let percent = auto_learning_percent(model.auto_learning_units, model.auto_learning_target);
+    let base_models = resolve_base_models(model);
     let mid = model.id.clone();
     let first_bound_bot_id = bound_bots.first().map(|b| b.id.clone());
     let bound_count = bound_bots.len();
@@ -225,6 +274,9 @@ fn render_model_card(
                                         .child(model.version.clone()),
                                 ),
                         )
+                        .when(!base_models.is_empty(), |el| {
+                            el.child(render_base_models_row(&base_models, theme))
+                        })
                         .when_some(model.protocol_uri.as_ref(), |el, uri| {
                             el.child(div().text_xs().text_color(theme.muted).child(uri.clone()))
                         }),
@@ -751,6 +803,7 @@ mod tests {
                 protocol_uri: None,
                 capabilities: None,
                 hardware: None,
+                base_models: Vec::new(),
             },
             ModelItem {
                 id: "eigna-media-studio-video-v1".into(),
@@ -770,6 +823,7 @@ mod tests {
                 protocol_uri: None,
                 capabilities: None,
                 hardware: None,
+                base_models: Vec::new(),
             },
             ModelItem {
                 id: "eigna-crypto-sec-v1".into(),
@@ -789,6 +843,7 @@ mod tests {
                 protocol_uri: None,
                 capabilities: None,
                 hardware: None,
+                base_models: Vec::new(),
             },
         ];
 
@@ -829,6 +884,7 @@ mod tests {
             precision: precision.into(),
             bits_per_weight: bits,
             quantization: quant.into(),
+            base_models: Vec::new(),
         };
 
         assert_eq!(
@@ -863,6 +919,7 @@ mod tests {
             precision: "FP4".into(),
             bits_per_weight: 4.0,
             quantization: "fp4".into(),
+            base_models: Vec::new(),
         };
         let ratio = vram_usage_ratio(&hw).expect("valid ratio");
         assert!((ratio - (42.0f32 / 141.0f32)).abs() < 1e-4);

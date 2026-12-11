@@ -1294,6 +1294,7 @@ class EignaApiClient(
                         EignaJson.decodeFromString<ModelHardwareTelemetry>(hwObj.toString())
                     }.getOrNull()?.takeIf { it.gpuName.isNotBlank() || it.machineId.isNotBlank() }
                 }
+                val baseModels = extractBaseModels(obj)
                 EignaModelItem(
                     id = id,
                     name = name,
@@ -1307,6 +1308,7 @@ class EignaApiClient(
                     supportsVision = (obj["capabilities"] as? JsonObject)?.get("image_input")?.jsonPrimitive?.booleanOrNull ?: true,
                     supportsVoice = idLower.contains("voice") || idLower.contains("duplex"),
                     hardware = hardware,
+                    baseModels = baseModels,
                 )
             }
             return models.sortedWith(
@@ -1318,6 +1320,33 @@ class EignaApiClient(
                     }
                 }.thenBy { if (it.id == DEFAULT_MODEL_ID) 0 else 1 },
             )
+        }
+
+        fun extractBaseModels(obj: JsonObject): List<String> {
+            val out = mutableListOf<String>()
+            fun collect(el: JsonElement?) {
+                when (el) {
+                    is JsonArray -> el.forEach { item ->
+                        val s = (item as? JsonPrimitive)?.contentOrNull?.trim()
+                        if (!s.isNullOrEmpty() && out.none { it.equals(s, ignoreCase = true) }) {
+                            out.add(s)
+                        }
+                    }
+                    is JsonPrimitive -> el.contentOrNull?.split(",")?.forEach { part ->
+                        val s = part.trim()
+                        if (s.isNotEmpty() && out.none { it.equals(s, ignoreCase = true) }) {
+                            out.add(s)
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+            collect(obj["base_models"])
+            val hwObj = obj["hardware"] as? JsonObject
+            if (out.isEmpty()) collect(hwObj?.get("base_models"))
+            if (out.isEmpty()) collect(obj["base_model"])
+            if (out.isEmpty()) collect(hwObj?.get("base_model"))
+            return out
         }
 
         data class SseChunkDelta(

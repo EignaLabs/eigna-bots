@@ -1340,6 +1340,8 @@ pub struct ModelHardwareTelemetry {
     pub precision: String,
     pub bits_per_weight: f64,
     pub quantization: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_models: Vec<String>,
 }
 
 /// Formats a compact precision and bits-per-weight badge for a model's hardware telemetry.
@@ -1413,6 +1415,8 @@ pub struct ModelItem {
     pub capabilities: Option<ModelCapabilities>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hardware: Option<ModelHardwareTelemetry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub base_models: Vec<String>,
 }
 
 impl ModelItem {
@@ -1431,6 +1435,246 @@ impl ModelItem {
     pub fn is_ncm_model(&self) -> bool {
         is_ncm_model(self)
     }
+
+    /// Returns the explicit `base_models` list (or `hardware.base_models`) when present, or
+    /// infers base model names cleanly from known tags in `id`/`name`/`version`/`variant`.
+    pub fn resolved_base_models(&self) -> Vec<String> {
+        resolve_base_models(self)
+    }
+}
+
+/// Visual family identity for an open-weight base model rendered on model cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BaseModelFamily {
+    Qwen,
+    Gemma,
+    TimesFm,
+    DeepSeek,
+    Kimi,
+    Ergo,
+    Glm,
+    Muse,
+    Mistral,
+    Nvidia,
+    Microsoft,
+    Generic,
+}
+
+impl BaseModelFamily {
+    pub fn from_base_model_name(raw: &str) -> Self {
+        let lower = raw.trim().to_ascii_lowercase();
+        let has_token = |needle: &str| {
+            lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(|tok| tok == needle)
+        };
+        if lower.contains("qwen") {
+            Self::Qwen
+        } else if lower.contains("timesfm")
+            || lower.contains("times-fm")
+            || lower.contains("google")
+        {
+            Self::TimesFm
+        } else if lower.contains("gemma") {
+            Self::Gemma
+        } else if lower.contains("deepseek") {
+            Self::DeepSeek
+        } else if lower.contains("kimi") || lower.contains("moonshot") {
+            Self::Kimi
+        } else if has_token("ergo") || lower.contains("chronos") || lower.contains("amazon") {
+            Self::Ergo
+        } else if has_token("glm") || lower.contains("glm-") || lower.contains("glm4") {
+            Self::Glm
+        } else if has_token("muse") || lower.contains("llama") || has_token("meta") {
+            Self::Muse
+        } else if lower.contains("mistral") || lower.contains("mixtral") {
+            Self::Mistral
+        } else if lower.contains("nemotron") || lower.contains("nvidia") {
+            Self::Nvidia
+        } else if has_token("phi") || lower.contains("phi-") || lower.contains("microsoft") {
+            Self::Microsoft
+        } else {
+            Self::Generic
+        }
+    }
+
+    pub fn icon_path(self) -> &'static str {
+        match self {
+            Self::Qwen => "icons/model-qwen.svg",
+            Self::Gemma | Self::TimesFm => "icons/model-gemma.svg",
+            Self::DeepSeek => "icons/model-deepseek.svg",
+            Self::Kimi => "icons/model-kimi.svg",
+            Self::Ergo => "icons/model-amazon.svg",
+            Self::Glm => "icons/model-glm.svg",
+            Self::Muse => "icons/model-meta.svg",
+            Self::Mistral => "icons/model-mistral.svg",
+            Self::Nvidia => "icons/model-nvidia.svg",
+            Self::Microsoft => "icons/model-microsoft.svg",
+            Self::Generic => "icons/model-generic.svg",
+        }
+    }
+
+    /// Crisp brand-aligned accent tint (hex RGB) for the family mark icon.
+    pub fn accent_rgb(self) -> u32 {
+        match self {
+            Self::Qwen => 0x6366f1,
+            Self::Gemma => 0x10b981,
+            Self::TimesFm => 0x3b82f6,
+            Self::DeepSeek => 0x2563eb,
+            Self::Kimi => 0x8b5cf6,
+            Self::Ergo => 0xd97706,
+            Self::Glm => 0x0ea5e9,
+            Self::Muse => 0x0284c7,
+            Self::Mistral => 0xea580c,
+            Self::Nvidia => 0x16a34a,
+            Self::Microsoft => 0x0ea5e9,
+            Self::Generic => 0x64748b,
+        }
+    }
+}
+
+fn push_unique_base_model(out: &mut Vec<String>, candidate: &str) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !out
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+    {
+        out.push(trimmed.to_string());
+    }
+}
+
+/// Extracts `base_models` from a `/v1/models` JSON item, checking top-level `base_models`,
+/// `hardware.base_models`, and singular `base_model` fallbacks.
+pub fn extract_base_models_from_json(item: &serde_json::Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let collect = |val: Option<&serde_json::Value>, target: &mut Vec<String>| match val {
+        Some(serde_json::Value::Array(arr)) => {
+            for entry in arr {
+                if let Some(s) = entry.as_str() {
+                    push_unique_base_model(target, s);
+                }
+            }
+        }
+        Some(serde_json::Value::String(s)) => {
+            for part in s.split(',') {
+                push_unique_base_model(target, part);
+            }
+        }
+        _ => {}
+    };
+    collect(item.get("base_models"), &mut out);
+    if out.is_empty() {
+        collect(
+            item.get("hardware").and_then(|h| h.get("base_models")),
+            &mut out,
+        );
+    }
+    if out.is_empty() {
+        collect(item.get("base_model"), &mut out);
+    }
+    if out.is_empty() {
+        collect(
+            item.get("hardware").and_then(|h| h.get("base_model")),
+            &mut out,
+        );
+    }
+    out
+}
+
+/// Returns explicit `base_models` (or `hardware.base_models`) when present, otherwise infers
+/// known base model names cleanly from `id`, `name`, `version`, `variant`, and `pack_kind`.
+pub fn resolve_base_models(model: &ModelItem) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in &model.base_models {
+        push_unique_base_model(&mut out, entry);
+    }
+    if out.is_empty() {
+        if let Some(hw) = model.hardware.as_ref() {
+            for entry in &hw.base_models {
+                push_unique_base_model(&mut out, entry);
+            }
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
+    let mut haystack = String::new();
+    for part in [
+        Some(model.id.as_str()),
+        Some(model.name.as_str()),
+        Some(model.version.as_str()),
+        model.variant.as_deref(),
+        model.pack_kind.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !part.trim().is_empty() {
+            if !haystack.is_empty() {
+                haystack.push(' ');
+            }
+            haystack.push_str(&part.to_ascii_lowercase());
+        }
+    }
+    let has_token = |needle: &str| {
+        haystack
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| tok == needle)
+    };
+
+    if haystack.contains("gemma4") || haystack.contains("gemma-4") || haystack.contains("gemma_4") {
+        push_unique_base_model(&mut out, "Gemma-4");
+    } else if haystack.contains("gemma") {
+        push_unique_base_model(&mut out, "Gemma");
+    }
+    if haystack.contains("timesfm25")
+        || haystack.contains("timesfm-2.5")
+        || haystack.contains("timesfm_2_5")
+    {
+        push_unique_base_model(&mut out, "TimesFM-2.5");
+    } else if haystack.contains("timesfm") {
+        push_unique_base_model(&mut out, "TimesFM");
+    }
+    if haystack.contains("qwen4") || haystack.contains("qwen-4") || haystack.contains("qwen_4") {
+        push_unique_base_model(&mut out, "Qwen4-35B-A3B");
+    } else if haystack.contains("qwen") {
+        push_unique_base_model(&mut out, "Qwen");
+    }
+    if haystack.contains("deepseek") {
+        push_unique_base_model(&mut out, "DeepSeek");
+    }
+    if has_token("kimi") {
+        push_unique_base_model(&mut out, "Kimi");
+    }
+    if has_token("ergo") {
+        push_unique_base_model(&mut out, "Ergo");
+    }
+    if has_token("glm") || haystack.contains("glm-") || haystack.contains("glm4") {
+        push_unique_base_model(&mut out, "GLM");
+    }
+    if has_token("muse") {
+        push_unique_base_model(&mut out, "Muse");
+    }
+    if haystack.contains("chronos") {
+        push_unique_base_model(&mut out, "Chronos-2");
+    }
+    if haystack.contains("mistral") {
+        push_unique_base_model(&mut out, "Mistral");
+    }
+    if haystack.contains("llama") {
+        push_unique_base_model(&mut out, "Llama");
+    }
+    if haystack.contains("nemotron") {
+        push_unique_base_model(&mut out, "Nemotron");
+    }
+    if has_token("phi") {
+        push_unique_base_model(&mut out, "Phi");
+    }
+    out
 }
 
 pub fn is_ncm_model(model: &ModelItem) -> bool {
@@ -3430,6 +3674,7 @@ mod tests {
             protocol_uri: None,
             capabilities: None,
             hardware: None,
+            base_models: Vec::new(),
         };
         assert!(!is_ncm_model(&base));
 
@@ -3448,5 +3693,138 @@ mod tests {
         base.id = "eigna-finance-v1".into();
         base.name = "Finance Specialist".into();
         assert!(!is_ncm_model(&base));
+    }
+
+    #[test]
+    fn resolve_base_models_parses_explicit_hardware_and_fallback_tags() {
+        use gpui::AssetSource;
+
+        let mk = |id: &str, version: &str, base_models: Vec<String>| ModelItem {
+            id: id.into(),
+            name: id.into(),
+            kind: "company".into(),
+            status: "ready".into(),
+            version: version.into(),
+            auto_learning_units: 0,
+            auto_learning_target: 100,
+            tier: EignaModelTier::Company,
+            business: None,
+            variant: None,
+            pack_kind: None,
+            readiness: None,
+            missing: Vec::new(),
+            serving_state: None,
+            protocol_uri: None,
+            capabilities: None,
+            hardware: None,
+            base_models,
+        };
+
+        // Explicit base_models takes precedence and dedupes case-insensitively.
+        let explicit = mk(
+            "eigna-edel-mm-ncm-v1",
+            "v1-ncm-wsp-timesfm25",
+            vec![
+                "Gemma-4-E4B".into(),
+                "TimesFM-2.5".into(),
+                "gemma-4-e4b".into(),
+            ],
+        );
+        assert_eq!(
+            resolve_base_models(&explicit),
+            vec!["Gemma-4-E4B".to_string(), "TimesFM-2.5".to_string()]
+        );
+
+        // hardware.base_models fallback when top-level base_models is empty.
+        let mut from_hw = mk("eigna-finance-v2", "v2", Vec::new());
+        from_hw.hardware = Some(ModelHardwareTelemetry {
+            gpu_name: "NVIDIA H200".into(),
+            machine_id: "node-1".into(),
+            vram_used_gb: Some(24.0),
+            vram_total_gb: 141.0,
+            precision: "BF16".into(),
+            bits_per_weight: 16.0,
+            quantization: "bf16".into(),
+            base_models: vec!["Qwen4-35B-A3B".into()],
+        });
+        assert_eq!(
+            resolve_base_models(&from_hw),
+            vec!["Qwen4-35B-A3B".to_string()]
+        );
+
+        // Inference from version/id when base_models is absent.
+        assert_eq!(
+            resolve_base_models(&mk("eigna-edel-mm-ncm-v1", "v1-gemma4-timesfm25", vec![])),
+            vec!["Gemma-4".to_string(), "TimesFM-2.5".to_string()]
+        );
+        assert_eq!(
+            resolve_base_models(&mk("eigna-coding-qwen4", "v1", vec![])),
+            vec!["Qwen4-35B-A3B".to_string()]
+        );
+        assert_eq!(
+            resolve_base_models(&mk("eigna-deepseek-v1", "v1", vec![])),
+            vec!["DeepSeek".to_string()]
+        );
+        assert_eq!(
+            resolve_base_models(&mk("eigna-kimi-v1", "v1", vec![])),
+            vec!["Kimi".to_string()]
+        );
+        assert_eq!(
+            resolve_base_models(&mk("eigna-ergo-v1", "v1", vec![])),
+            vec!["Ergo".to_string()]
+        );
+        assert_eq!(
+            resolve_base_models(&mk("eigna-glm-v1", "v1", vec![])),
+            vec!["GLM".to_string()]
+        );
+        assert_eq!(
+            resolve_base_models(&mk("eigna-muse-v1", "v1", vec![])),
+            vec!["Muse".to_string()]
+        );
+        assert!(resolve_base_models(&mk("eigna-legal-v1", "v1.4", vec![])).is_empty());
+
+        // JSON extraction supports top-level base_models and hardware.base_models fallback.
+        let top_json = serde_json::json!({
+            "id": "m1",
+            "base_models": ["Qwen4-35B-A3B", "TimesFM-2.5"]
+        });
+        assert_eq!(
+            extract_base_models_from_json(&top_json),
+            vec!["Qwen4-35B-A3B".to_string(), "TimesFM-2.5".to_string()]
+        );
+        let hw_json = serde_json::json!({
+            "id": "m2",
+            "hardware": { "base_models": ["Gemma-4-E4B"] }
+        });
+        assert_eq!(
+            extract_base_models_from_json(&hw_json),
+            vec!["Gemma-4-E4B".to_string()]
+        );
+
+        // Family resolution + embedded SVG asset availability for every family.
+        let cases = [
+            ("Qwen4-35B-A3B", BaseModelFamily::Qwen),
+            ("Gemma-4-E4B", BaseModelFamily::Gemma),
+            ("TimesFM-2.5", BaseModelFamily::TimesFm),
+            ("DeepSeek-V3", BaseModelFamily::DeepSeek),
+            ("Kimi-K2", BaseModelFamily::Kimi),
+            ("Ergo-2", BaseModelFamily::Ergo),
+            ("GLM-4.5", BaseModelFamily::Glm),
+            ("Muse-1", BaseModelFamily::Muse),
+            ("Mistral-Large", BaseModelFamily::Mistral),
+            ("Nemotron-70B", BaseModelFamily::Nvidia),
+            ("Phi-4", BaseModelFamily::Microsoft),
+            ("Custom-Model", BaseModelFamily::Generic),
+        ];
+        let assets = crate::theme::EmbeddedAssets;
+        for (name, expected_family) in cases {
+            let family = BaseModelFamily::from_base_model_name(name);
+            assert_eq!(family, expected_family, "family mismatch for {name}");
+            let icon = assets
+                .load(family.icon_path())
+                .expect("asset load")
+                .unwrap_or_else(|| panic!("missing icon asset {}", family.icon_path()));
+            assert!(!icon.is_empty());
+        }
     }
 }

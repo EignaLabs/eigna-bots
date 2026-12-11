@@ -2868,6 +2868,7 @@ pub fn build_queued_specialist_model_item(
         protocol_uri: uri,
         capabilities: None,
         hardware: None,
+        base_models: Vec::new(),
     }
 }
 
@@ -3071,6 +3072,7 @@ mod tests {
             protocol_uri: None,
             capabilities: None,
             hardware: None,
+            base_models: Vec::new(),
         }
     }
 

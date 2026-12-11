@@ -95,6 +95,17 @@ const ICON_PLUGIN_ZERNIO_SVG: &[u8] = include_bytes!("../assets/icons/plugin-zer
 const ICON_PLUGIN_X_SVG: &[u8] = include_bytes!("../assets/icons/plugin-x.svg");
 const ICON_PLUGIN_HIGGSFIELD_SVG: &[u8] = include_bytes!("../assets/icons/plugin-higgsfield.svg");
 const ICON_PLUGIN_ONEPASSWORD_SVG: &[u8] = include_bytes!("../assets/icons/plugin-onepassword.svg");
+const ICON_MODEL_QWEN_SVG: &[u8] = include_bytes!("../assets/icons/model-qwen.svg");
+const ICON_MODEL_GEMMA_SVG: &[u8] = include_bytes!("../assets/icons/model-gemma.svg");
+const ICON_MODEL_DEEPSEEK_SVG: &[u8] = include_bytes!("../assets/icons/model-deepseek.svg");
+const ICON_MODEL_KIMI_SVG: &[u8] = include_bytes!("../assets/icons/model-kimi.svg");
+const ICON_MODEL_AMAZON_SVG: &[u8] = include_bytes!("../assets/icons/model-amazon.svg");
+const ICON_MODEL_GLM_SVG: &[u8] = include_bytes!("../assets/icons/model-glm.svg");
+const ICON_MODEL_META_SVG: &[u8] = include_bytes!("../assets/icons/model-meta.svg");
+const ICON_MODEL_MISTRAL_SVG: &[u8] = include_bytes!("../assets/icons/model-mistral.svg");
+const ICON_MODEL_NVIDIA_SVG: &[u8] = include_bytes!("../assets/icons/model-nvidia.svg");
+const ICON_MODEL_MICROSOFT_SVG: &[u8] = include_bytes!("../assets/icons/model-microsoft.svg");
+const ICON_MODEL_GENERIC_SVG: &[u8] = include_bytes!("../assets/icons/model-generic.svg");
 
 /// Static official 7-crossing Eigna vesica mark path served through `EmbeddedAssets`.
 pub const EIGNA_MARK_ICON_PATH: &str = "icons/eigna-mark.svg";
@@ -140,7 +151,7 @@ pub const EMBEDDED_MEDIA_ASSETS: [(&str, &[u8]); 7] = [
 ];
 
 /// Embedded vector SVG icons served to GPUI `svg().path(...)` without filesystem dependencies.
-pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 66] = [
+pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 77] = [
     ("icons/settings.svg", ICON_SETTINGS_SVG),
     ("icons/laptop.svg", ICON_LAPTOP_SVG),
     ("icons/refresh-cw.svg", ICON_REFRESH_CW_SVG),
@@ -216,6 +227,17 @@ pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 66] = [
     ("icons/plugin-x.svg", ICON_PLUGIN_X_SVG),
     ("icons/plugin-higgsfield.svg", ICON_PLUGIN_HIGGSFIELD_SVG),
     ("icons/plugin-onepassword.svg", ICON_PLUGIN_ONEPASSWORD_SVG),
+    ("icons/model-qwen.svg", ICON_MODEL_QWEN_SVG),
+    ("icons/model-gemma.svg", ICON_MODEL_GEMMA_SVG),
+    ("icons/model-deepseek.svg", ICON_MODEL_DEEPSEEK_SVG),
+    ("icons/model-kimi.svg", ICON_MODEL_KIMI_SVG),
+    ("icons/model-amazon.svg", ICON_MODEL_AMAZON_SVG),
+    ("icons/model-glm.svg", ICON_MODEL_GLM_SVG),
+    ("icons/model-meta.svg", ICON_MODEL_META_SVG),
+    ("icons/model-mistral.svg", ICON_MODEL_MISTRAL_SVG),
+    ("icons/model-nvidia.svg", ICON_MODEL_NVIDIA_SVG),
+    ("icons/model-microsoft.svg", ICON_MODEL_MICROSOFT_SVG),
+    ("icons/model-generic.svg", ICON_MODEL_GENERIC_SVG),
 ];
 
 /// Zero-dependency GPUI `AssetSource` serving embedded vector SVG icons for `svg().path(...)`.
@@ -1381,6 +1403,17 @@ mod tests {
             "icons/plugin-x.svg",
             "icons/plugin-higgsfield.svg",
             "icons/plugin-onepassword.svg",
+            "icons/model-qwen.svg",
+            "icons/model-gemma.svg",
+            "icons/model-deepseek.svg",
+            "icons/model-kimi.svg",
+            "icons/model-amazon.svg",
+            "icons/model-glm.svg",
+            "icons/model-meta.svg",
+            "icons/model-mistral.svg",
+            "icons/model-nvidia.svg",
+            "icons/model-microsoft.svg",
+            "icons/model-generic.svg",
         ];
         for path in brand_vector_paths {
             let bytes = assets

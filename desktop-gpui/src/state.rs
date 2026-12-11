@@ -7561,6 +7561,7 @@ mod tests {
             protocol_uri: Some("eigna://org/eigna-labs/model/mod-coding-v1".into()),
             capabilities: None,
             hardware: None,
+            base_models: Vec::new(),
         }];
 
         state.apply_eigna_sign_in(account.clone(), models);
@@ -7676,6 +7677,7 @@ mod tests {
             protocol_uri: Some("eigna://base/eigna-base".into()),
             capabilities: None,
             hardware: None,
+            base_models: Vec::new(),
         });
         state.models.push(ModelItem {
             id: "mod-game-co".into(),
@@ -7695,6 +7697,7 @@ mod tests {
             protocol_uri: Some("eigna://org/game-co/model/mod-game-co".into()),
             capabilities: None,
             hardware: None,
+            base_models: Vec::new(),
         });
 
         assert_eq!(
@@ -8348,6 +8351,7 @@ mod tests {
             protocol_uri: None,
             capabilities: None,
             hardware: None,
+            base_models: Vec::new(),
         });
 
         // 1. Same-domain reuse spawns instantly with zero new specialist request
@@ -9306,6 +9310,7 @@ mod tests {
         state.models = vec![
             ModelItem {
                 hardware: None,
+                base_models: Vec::new(),
                 id: "eigna-base".into(),
                 name: "Eigna Base".into(),
                 kind: "base".into(),
@@ -9329,6 +9334,7 @@ mod tests {
             },
             ModelItem {
                 hardware: None,
+                base_models: Vec::new(),
                 id: "studio-video-v1".into(),
                 name: "Acme Video".into(),
                 kind: "media".into(),
@@ -9364,6 +9370,7 @@ mod tests {
                 protocol_uri: None,
                 capabilities: None,
                 hardware: None,
+                base_models: Vec::new(),
             },
         ];
         state.engine_accounts.push(EngineAccount {
@@ -9475,6 +9482,7 @@ mod tests {
         state.models = vec![
             ModelItem {
                 hardware: None,
+                base_models: Vec::new(),
                 id: "studio-media-v2".into(),
                 name: "Studio Media Video".into(),
                 kind: "media".into(),
@@ -9519,6 +9527,7 @@ mod tests {
                 protocol_uri: None,
                 capabilities: Some(ModelCapabilities::text_only()),
                 hardware: None,
+                base_models: Vec::new(),
             },
         ];
 
@@ -9596,9 +9605,11 @@ mod tests {
                 protocol_uri: None,
                 capabilities: None,
                 hardware: None,
+                base_models: Vec::new(),
             },
             ModelItem {
                 hardware: None,
+                base_models: Vec::new(),
                 id: "studio-video-v1".into(),
                 name: "Studio Video".into(),
                 kind: "media".into(),
@@ -9763,6 +9774,7 @@ mod tests {
             protocol_uri: None,
             capabilities: caps,
             hardware: None,
+            base_models: Vec::new(),
         };
 
         let video_caps = ModelCapabilities {
@@ -10094,6 +10106,7 @@ mod tests {
                 protocol_uri: None,
                 capabilities: None,
                 hardware: None,
+                base_models: Vec::new(),
             },
             ModelItem {
                 id: "mod-defense".into(),
@@ -10113,6 +10126,7 @@ mod tests {
                 protocol_uri: None,
                 capabilities: None,
                 hardware: None,
+                base_models: Vec::new(),
             },
             ModelItem {
                 id: "mod-media".into(),
@@ -10132,6 +10146,7 @@ mod tests {
                 protocol_uri: None,
                 capabilities: None,
                 hardware: None,
+                base_models: Vec::new(),
             },
         ];
 
@@ -10682,6 +10697,7 @@ mod tests {
         state.models = vec![
             ModelItem {
                 hardware: None,
+                base_models: Vec::new(),
                 id: "eigna-base".into(),
                 name: "Eigna Base".into(),
                 kind: "base".into(),
@@ -10701,6 +10717,7 @@ mod tests {
             },
             ModelItem {
                 hardware: None,
+                base_models: Vec::new(),
                 id: "eigna-media-studio-video-v1".into(),
                 name: "Media Studio Video".into(),
                 kind: "media".into(),
