@@ -58,6 +58,39 @@ pub fn chat_selection_key_bindings() -> Vec<KeyBinding> {
     bindings
 }
 
+/// Pure decision gate for `Cmd+A` / `Ctrl+A` conversation select-all.
+///
+/// Selects the entire conversation when the workspace is unlocked on `Route::Chat`, no modal is
+/// blocking, and no focused text input holds non-empty text (so an empty focused composer still
+/// lets `Cmd+A` / `Ctrl+A` select the whole conversation).
+pub fn should_select_all_conversation(
+    is_hq_approved: bool,
+    is_chat_route: bool,
+    has_blocking_modal: bool,
+    focused_text_input_has_text: bool,
+) -> bool {
+    is_hq_approved && is_chat_route && !has_blocking_modal && !focused_text_input_has_text
+}
+
+/// Pure decision gate for `Cmd+C` / `Ctrl+C` conversation copy.
+///
+/// Copies the active conversation selection when the workspace is unlocked on `Route::Chat`,
+/// no modal is blocking, no focused text input has an active non-empty selection, and the
+/// active conversation has a non-empty selection (either partial drag or full-chat select-all).
+pub fn should_copy_conversation_selection(
+    is_hq_approved: bool,
+    is_chat_route: bool,
+    has_blocking_modal: bool,
+    focused_text_input_has_selection: bool,
+    has_chat_selection: bool,
+) -> bool {
+    is_hq_approved
+        && is_chat_route
+        && !has_blocking_modal
+        && !focused_text_input_has_selection
+        && has_chat_selection
+}
+
 /// Inline style classification for parsed chat message runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InlineStyle {
@@ -1782,5 +1815,37 @@ Confirm margin clearance on `WSI-2041` before sign-out.
         assert_eq!(bindings.len(), 5);
         #[cfg(not(target_os = "macos"))]
         assert_eq!(bindings.len(), 3);
+    }
+
+    #[test]
+    fn conversation_select_all_and_copy_decision_gates_handle_empty_and_non_empty_composer() {
+        // Empty focused composer (or unfocused window) allows Cmd+A / Ctrl+A to select full chat.
+        assert!(should_select_all_conversation(true, true, false, false));
+        // Non-empty focused composer lets TextInput select its own draft text instead.
+        assert!(!should_select_all_conversation(true, true, false, true));
+        // Locked workspace, non-chat route, or blocking modal never selects chat.
+        assert!(!should_select_all_conversation(false, true, false, false));
+        assert!(!should_select_all_conversation(true, false, false, false));
+        assert!(!should_select_all_conversation(true, true, true, false));
+
+        // Partial drag or full-chat selection copies when no text input has an active selection.
+        assert!(should_copy_conversation_selection(
+            true, true, false, false, true
+        ));
+        // Active text-input selection takes precedence over chat copy.
+        assert!(!should_copy_conversation_selection(
+            true, true, false, true, true
+        ));
+        // Nothing selected in conversation -> no-op.
+        assert!(!should_copy_conversation_selection(
+            true, true, false, false, false
+        ));
+        // Blocking modal or non-chat route -> no-op.
+        assert!(!should_copy_conversation_selection(
+            true, true, true, false, true
+        ));
+        assert!(!should_copy_conversation_selection(
+            true, false, false, false, true
+        ));
     }
 }

@@ -238,6 +238,9 @@ impl TextInputState {
         if cmd {
             match lower_key.as_str() {
                 "a" => {
+                    if self.text.is_empty() {
+                        return TextKeyOutcome::Ignored;
+                    }
                     self.select_all();
                     return TextKeyOutcome::Changed;
                 }
@@ -849,6 +852,14 @@ impl TextInput {
         self.focus_handle.is_focused(window)
     }
 
+    pub fn has_non_empty_text(&self) -> bool {
+        !self.state.text.is_empty()
+    }
+
+    pub fn has_active_selection(&self) -> bool {
+        !self.state.masked && !self.state.text.is_empty() && self.state.selected_all
+    }
+
     fn hit_test_display_byte(&self, position: Point<Pixels>) -> Option<usize> {
         self.last_layout
             .borrow()
@@ -1176,5 +1187,38 @@ mod tests {
         assert_eq!(clamp_caret_x(10.0, 20.0, 620.0, 1.5), 20.0);
         assert_eq!(clamp_caret_x(150.0, 20.0, 620.0, 1.5), 150.0);
         assert_eq!(clamp_caret_x(635.0, 20.0, 620.0, 1.5), 618.5);
+    }
+
+    #[test]
+    fn empty_input_bubbles_cmd_a_and_cmd_c_to_shell_while_non_empty_handles_locally() {
+        let mut empty = TextInputState::new("Message...").multiline(true);
+        assert_eq!(
+            empty.handle_key_input("a", Some("a"), true, false, false, false),
+            TextKeyOutcome::Ignored
+        );
+        assert_eq!(
+            empty.handle_key_input("a", Some("a"), false, true, false, false),
+            TextKeyOutcome::Ignored
+        );
+        assert!(!empty.selected_all);
+        assert_eq!(
+            empty.handle_key_input("c", Some("c"), true, false, false, false),
+            TextKeyOutcome::Ignored
+        );
+        assert_eq!(
+            empty.handle_key_input("c", Some("c"), false, true, false, false),
+            TextKeyOutcome::Ignored
+        );
+
+        empty.insert_str("Draft text");
+        assert_eq!(
+            empty.handle_key_input("a", Some("a"), true, false, false, false),
+            TextKeyOutcome::Changed
+        );
+        assert!(empty.selected_all);
+        assert_eq!(
+            empty.handle_key_input("c", Some("c"), true, false, false, false),
+            TextKeyOutcome::Copy("Draft text".into())
+        );
     }
 }

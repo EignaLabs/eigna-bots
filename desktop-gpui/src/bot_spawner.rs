@@ -506,7 +506,13 @@ pub fn sanitize_assistant_turn_output(
     let (without_think, extracted_thoughts) = extract_think_blocks(raw_content);
     let without_directives = strip_bracket_directives(
         &without_think,
-        &["SPAWN_BOT", "ASK_BOT", "CREATE_GROUP", "CLOUD_EXEC"],
+        &[
+            "SPAWN_BOT",
+            "ASK_BOT",
+            "CREATE_GROUP",
+            "CLOUD_EXEC",
+            "CONNECT_PLUGIN",
+        ],
     );
     let visible = normalize_cleaned_chat_whitespace(&without_directives);
 
@@ -564,6 +570,238 @@ pub fn parse_spawn_bot_directives(text: &str) -> Vec<SpawnBotDirective> {
         }
     }
     out
+}
+
+/// Normalizes a plugin name or alias (e.g. `"Google Calendar"`, `"gcal"`, `"github"`) into its
+/// canonical plugin slug, checking built-in aliases first and then `available_plugins`.
+pub fn normalize_plugin_slug_alias(
+    raw: &str,
+    available_plugins: &[crate::api::PluginItem],
+) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '.' | ',' | '!' | '?'))
+        .to_ascii_lowercase();
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    const ALIASES: &[(&str, &str)] = &[
+        ("google-workspace", "google-workspace"),
+        ("google workspace", "google-workspace"),
+        ("gworkspace", "google-workspace"),
+        ("google-calendar", "google-calendar"),
+        ("google calendar", "google-calendar"),
+        ("gcalendar", "google-calendar"),
+        ("gcal", "google-calendar"),
+        ("google-drive", "google-drive"),
+        ("google drive", "google-drive"),
+        ("gdrive", "google-drive"),
+        ("google-sheets", "google-sheets"),
+        ("google sheets", "google-sheets"),
+        ("gsheets", "google-sheets"),
+        ("gmail", "gmail"),
+        ("github", "github"),
+        ("git hub", "github"),
+        ("slack", "slack"),
+        ("linear", "linear"),
+        ("stripe", "stripe"),
+        ("figma", "figma"),
+        ("telegram", "telegram"),
+        ("whatsapp", "whatsapp"),
+        ("whatsapp business", "whatsapp"),
+        ("signal", "signal"),
+        ("higgsfield", "higgsfield"),
+        ("blender", "blender"),
+        ("1password", "onepassword"),
+        ("onepassword", "onepassword"),
+        ("edel-markets", "edel-markets"),
+        ("edel markets", "edel-markets"),
+        ("zernio", "zernio"),
+    ];
+
+    for (alias, slug) in ALIASES {
+        if cleaned == *alias {
+            return Some((*slug).to_string());
+        }
+    }
+
+    for item in available_plugins {
+        if item.id.eq_ignore_ascii_case(&cleaned) || item.name.eq_ignore_ascii_case(&cleaned) {
+            return Some(item.id.clone());
+        }
+    }
+
+    for spec in crate::plugins::BUILTIN_PLUGINS {
+        if spec.slug.eq_ignore_ascii_case(&cleaned) || spec.name.eq_ignore_ascii_case(&cleaned) {
+            return Some(spec.slug.to_string());
+        }
+    }
+
+    None
+}
+
+/// Parses `[CONNECT_PLUGIN: <plugin_id>]` or `[CONNECT_PLUGIN: {"id": "<plugin_id>"}]` directives
+/// emitted by Orchestrator or any Bot.
+pub fn parse_connect_plugin_directives(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for payload in extract_bracket_directive_payloads(text, "CONNECT_PLUGIN") {
+        let candidate = if payload.starts_with('{') {
+            serde_json::from_str::<serde_json::Value>(&payload)
+                .ok()
+                .and_then(|v| {
+                    v.get("id")
+                        .or_else(|| v.get("plugin"))
+                        .or_else(|| v.get("slug"))
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.to_string())
+                })
+        } else {
+            Some(payload)
+        };
+        if let Some(raw) = candidate {
+            let trimmed = raw
+                .trim()
+                .trim_matches(|c: char| matches!(c, '"' | '\'' | '`'))
+                .to_string();
+            let resolved = normalize_plugin_slug_alias(&trimmed, &[])
+                .unwrap_or_else(|| trimmed.to_ascii_lowercase().replace(' ', "-"));
+            if !resolved.is_empty() && !out.iter().any(|existing| existing == &resolved) {
+                out.push(resolved);
+            }
+        }
+    }
+    out
+}
+
+/// Detects direct user requests to connect a plugin (e.g. `"connect github"`,
+/// `"connect google calendar"`, `"conectar gmail"`, `"link my slack"`).
+///
+/// Returns the canonical plugin slug when the prompt clearly asks to connect/link a specific
+/// plugin, and `None` for disconnect requests or general discussion.
+pub fn detect_connect_plugin_intent(
+    prompt: &str,
+    available_plugins: &[crate::api::PluginItem],
+) -> Option<String> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() || trimmed.len() > 220 {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    const NEGATIVE_VERBS: &[&str] = &[
+        "disconnect",
+        "unlink",
+        "remove",
+        "revoke",
+        "disable",
+        "desconectar",
+        "desconecta",
+        "desvincular",
+        "trennen",
+    ];
+    if NEGATIVE_VERBS.iter().any(|v| lower.contains(v)) {
+        return None;
+    }
+
+    const CONNECT_VERBS: &[&str] = &[
+        "connect ",
+        "connect my ",
+        "connect to ",
+        "link ",
+        "link my ",
+        "authorize ",
+        "sign in to ",
+        "login to ",
+        "log in to ",
+        "conectar ",
+        "conecta ",
+        "conectame ",
+        "conéctame ",
+        "vincular ",
+        "vincula ",
+        "verbinden ",
+        "verbinde ",
+    ];
+    if !CONNECT_VERBS.iter().any(|v| lower.contains(v)) {
+        return None;
+    }
+
+    const PHRASE_ALIASES: &[(&str, &str)] = &[
+        ("google workspace", "google-workspace"),
+        ("google-workspace", "google-workspace"),
+        ("google calendar", "google-calendar"),
+        ("google-calendar", "google-calendar"),
+        ("gcalendar", "google-calendar"),
+        ("gcal", "google-calendar"),
+        ("google drive", "google-drive"),
+        ("google-drive", "google-drive"),
+        ("gdrive", "google-drive"),
+        ("google sheets", "google-sheets"),
+        ("google-sheets", "google-sheets"),
+        ("gsheets", "google-sheets"),
+        ("edel markets", "edel-markets"),
+        ("edel-markets", "edel-markets"),
+        ("whatsapp business", "whatsapp"),
+        ("whatsapp", "whatsapp"),
+        ("gmail", "gmail"),
+        ("github", "github"),
+        ("git hub", "github"),
+        ("slack", "slack"),
+        ("linear", "linear"),
+        ("stripe", "stripe"),
+        ("figma", "figma"),
+        ("telegram", "telegram"),
+        ("signal", "signal"),
+        ("higgsfield", "higgsfield"),
+        ("blender", "blender"),
+        ("1password", "onepassword"),
+        ("onepassword", "onepassword"),
+        ("zernio", "zernio"),
+    ];
+
+    let contains_word_phrase = |haystack: &str, needle: &str| -> bool {
+        let mut search_from = 0usize;
+        while let Some(rel) = haystack[search_from..].find(needle) {
+            let start = search_from + rel;
+            let end = start + needle.len();
+            let left_ok = start == 0
+                || !haystack[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            let right_ok = end == haystack.len()
+                || !haystack[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            if left_ok && right_ok {
+                return true;
+            }
+            search_from = end;
+        }
+        false
+    };
+
+    for (phrase, slug) in PHRASE_ALIASES {
+        if contains_word_phrase(&lower, phrase) {
+            return Some((*slug).to_string());
+        }
+    }
+
+    for item in available_plugins {
+        let id_low = item.id.trim().to_ascii_lowercase();
+        let name_low = item.name.trim().to_ascii_lowercase();
+        if (!id_low.is_empty() && id_low.len() >= 2 && contains_word_phrase(&lower, &id_low))
+            || (!name_low.is_empty()
+                && name_low.len() >= 2
+                && contains_word_phrase(&lower, &name_low))
+        {
+            return Some(item.id.clone());
+        }
+    }
+
+    None
 }
 
 /// Parses `[CREATE_GROUP: {"name": "Launch Crew", "members": ["Coding Bot", "Research Scout"]}]`.
@@ -3932,5 +4170,63 @@ Also ping @Research Scout to compare benchmarks. Ignore email user@coding.bot"#,
             sanitize_assistant_turn_output("Clean answer</think> here.</thinking>", None);
         assert_eq!(stray_clean, "Clean answer here.");
         assert!(stray_reasoning.is_none());
+    }
+
+    #[test]
+    fn detects_connect_plugin_intent_and_parses_or_strips_connect_plugin_directives() {
+        let custom = vec![crate::api::PluginItem {
+            id: "notion".into(),
+            name: "Notion".into(),
+            description: "Docs".into(),
+            scope: "workspace".into(),
+            enabled: false,
+        }];
+
+        assert_eq!(
+            detect_connect_plugin_intent("connect github", &custom).as_deref(),
+            Some("github")
+        );
+        assert_eq!(
+            detect_connect_plugin_intent("Please connect my Gmail account", &custom).as_deref(),
+            Some("gmail")
+        );
+        assert_eq!(
+            detect_connect_plugin_intent("connect google calendar", &custom).as_deref(),
+            Some("google-calendar")
+        );
+        assert_eq!(
+            detect_connect_plugin_intent("link google drive", &custom).as_deref(),
+            Some("google-drive")
+        );
+        assert_eq!(
+            detect_connect_plugin_intent("conectar google sheets", &custom).as_deref(),
+            Some("google-sheets")
+        );
+        assert_eq!(
+            detect_connect_plugin_intent("connect slack", &custom).as_deref(),
+            Some("slack")
+        );
+        assert_eq!(
+            detect_connect_plugin_intent("connect notion", &custom).as_deref(),
+            Some("notion")
+        );
+        // Disconnect or unrelated mentions must not trigger connect intent.
+        assert_eq!(
+            detect_connect_plugin_intent("disconnect github", &custom),
+            None
+        );
+        assert_eq!(
+            detect_connect_plugin_intent("Review my latest github PRs", &custom),
+            None
+        );
+
+        let reply = "Opening GitHub now. [CONNECT_PLUGIN: github]\nAlso preparing Calendar [CONNECT_PLUGIN: {\"id\": \"google calendar\"}]";
+        assert_eq!(
+            parse_connect_plugin_directives(reply),
+            vec!["github".to_string(), "google-calendar".to_string()]
+        );
+        let (clean, _) = sanitize_assistant_turn_output(reply, None);
+        assert!(!clean.contains("CONNECT_PLUGIN"));
+        assert!(clean.contains("Opening GitHub now."));
     }
 }

@@ -21,7 +21,8 @@ use crate::bot_sync::{
 };
 use crate::chat_selection::{
     extract_selected_conversation_text, hit_test_chat_text_position,
-    sanitize_conversation_message_text, select_all_conversation_bounds, ChatSelectionState,
+    sanitize_conversation_message_text, select_all_conversation_bounds,
+    should_copy_conversation_selection, should_select_all_conversation, ChatSelectionState,
     ChatTextLayoutRegistry, ClearConversationSelection, CopyConversationSelection,
     SelectAllConversation,
 };
@@ -78,7 +79,8 @@ use crate::plugin_runtime::{
 };
 use crate::plugins::{
     builtin_plugin_auth_kind, builtin_plugin_spec, custom_mcp_preset_by_id, oauth_provider_display,
-    slugify_custom_mcp_name, supports_multi_account, CustomMcpPlugin, PluginAuthKind,
+    slugify_custom_mcp_name, supports_broker_oauth, supports_multi_account, CustomMcpPlugin,
+    PluginAuthKind,
 };
 use crate::pq_vault::PqVaultIdentity;
 use crate::router::{route_turn, RouteRequest};
@@ -5577,7 +5579,16 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
 
     // ── Full-conversation text selection & clipboard shortcuts ───────────────────────────────
 
-    pub fn any_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+    fn any_focused_text_input_matching(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+        pred: impl Fn(&TextInput) -> bool,
+    ) -> bool {
+        let matches = |input: &Entity<TextInput>| {
+            let guard = input.read(cx);
+            guard.is_focused(window) && pred(guard)
+        };
         [
             &self.search_input,
             &self.chat_composer,
@@ -5622,11 +5633,24 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             &self.vm_terminal_input,
         ]
         .iter()
-        .any(|input| input.read(cx).is_focused(window))
-            || self
-                .vault_row_inputs
-                .values()
-                .any(|input| input.read(cx).is_focused(window))
+        .any(|input| matches(input))
+            || self.vault_row_inputs.values().any(matches)
+    }
+
+    pub fn any_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.any_focused_text_input_matching(window, cx, |_| true)
+    }
+
+    pub fn any_non_empty_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.any_focused_text_input_matching(window, cx, TextInput::has_non_empty_text)
+    }
+
+    pub fn any_text_input_with_selection_focused(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> bool {
+        self.any_focused_text_input_matching(window, cx, TextInput::has_active_selection)
     }
 
     pub fn open_bot_inspector(&mut self, coworker_id: String, cx: &mut Context<Self>) {
@@ -6605,7 +6629,7 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         };
         cx.write_to_clipboard(ClipboardItem::new_string(selected.clone()));
         let _ = copy_to_system_clipboard(&selected);
-        self.state.status_banner = Some("Copied selected text.".into());
+        self.state.status_banner = Some("Copied conversation to clipboard.".into());
         cx.notify();
         true
     }
@@ -6617,6 +6641,8 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             return false;
         };
         self.chat_selection.select_range(&conv_id, start, end);
+        self.state.status_banner =
+            Some("Selected entire conversation — press Cmd+C / Ctrl+C to copy.".into());
         cx.notify();
         true
     }
@@ -6626,21 +6652,35 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.state.is_hq_approved()
-            || self.state.route != Route::Chat
-            || self.state.has_blocking_modal_open()
-            || self.any_text_input_focused(window, cx)
-        {
+        if !should_select_all_conversation(
+            self.state.is_hq_approved(),
+            self.state.route == Route::Chat,
+            self.state.has_blocking_modal_open(),
+            self.any_non_empty_text_input_focused(window, cx),
+        ) {
             return false;
         }
-        self.select_all_active_chat(cx)
+        if self.select_all_active_chat(cx) {
+            self.chat_selection_focus.focus(window);
+            true
+        } else {
+            false
+        }
     }
 
-    pub fn handle_copy_conversation_selection(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.state.is_hq_approved()
-            || self.state.route != Route::Chat
-            || self.state.has_blocking_modal_open()
-        {
+    pub fn handle_copy_conversation_selection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let conv_id = self.state.selected_conversation_id.clone();
+        if !should_copy_conversation_selection(
+            self.state.is_hq_approved(),
+            self.state.route == Route::Chat,
+            self.state.has_blocking_modal_open(),
+            self.any_text_input_with_selection_focused(window, cx),
+            self.chat_selection.has_selection_for(&conv_id),
+        ) {
             return false;
         }
         self.copy_active_chat_selection(cx)
@@ -9038,6 +9078,50 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         .detach();
     }
 
+    /// Opens the ephemeral Orchestrator creation session when the user clicks `+ -> New Bot`
+    /// or `Create Bot`. Orchestrator remains visible in the sidebar only while this session is
+    /// active and disappears again as soon as a Bot is created or the user switches to another Bot.
+    pub fn start_ephemeral_orchestrator_creation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.sidebar_create_menu_open = false;
+        self.state.orchestrator_session_active = true;
+        self.open_bot_workspace(crate::state::ORCHESTRATOR_BOT_ID, cx);
+        let conv_id = self.state.selected_conversation_id.clone();
+        let prompt_line = "What Bot would you like to create? Tell me its name, role, or what you want it to do (or ask me to connect a plugin like GitHub, Gmail, or Google Calendar). You can also click **Manual Forge** above to configure it directly.";
+        let already_prompted = self
+            .state
+            .messages_for(&conv_id)
+            .last()
+            .is_some_and(|m| m.role == "assistant" && m.content == prompt_line);
+        if !already_prompted {
+            let next_num = self.state.messages_for(&conv_id).len() + 1;
+            self.state.push_message(
+                &conv_id,
+                ChatMessage {
+                    id: format!("m-{next_num}"),
+                    role: "assistant".into(),
+                    content: prompt_line.into(),
+                    timestamp: "Just now".into(),
+                    engine_label: Some(ORCHESTRATOR_BOT_NAME.into()),
+                    routing_receipt: None,
+                    reasoning_content: None,
+                    handoffs: Vec::new(),
+                    sender_bot_id: Some(crate::state::ORCHESTRATOR_BOT_ID.into()),
+                    generated_media: None,
+                    attached_image_paths: Vec::new(),
+                    reply_to: None,
+                },
+            );
+        }
+        self.arm_chat_scroll_to_bottom();
+        let composer = self.chat_composer.clone();
+        composer.read(cx).focus(window);
+        cx.notify();
+    }
+
     pub fn arm_chat_scroll_to_bottom(&mut self) {
         self.chat_auto_scroll.arm();
     }
@@ -9511,6 +9595,48 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             Err(refusal) => {
                 self.state
                     .record_policy_refusal_handoff(&cw_id, &conv_id, "New Bot", &refusal);
+            }
+        }
+        if !handled_spawn_proposal {
+            if let Some(plugin_slug) =
+                crate::bot_spawner::detect_connect_plugin_intent(&combined, &self.state.plugins)
+            {
+                let display_name = self.trigger_connect_plugin(plugin_slug.clone(), cx);
+                let bot_label = self
+                    .state
+                    .coworker_by_id(&cw_id)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| ORCHESTRATOR_BOT_NAME.to_string());
+                let reply_text = if supports_broker_oauth(&plugin_slug)
+                    && self.cloud_gateway_auth().has_credentials()
+                {
+                    format!(
+                        "I've opened the **{display_name}** sign-in flow in your browser. Complete authorization there and your Bots will be able to use {display_name} right away."
+                    )
+                } else {
+                    format!(
+                        "I've opened the **{display_name}** connection dialog so you can connect it right now."
+                    )
+                };
+                let next_num = self.state.messages_for(&conv_id).len() + 1;
+                self.state.push_message(
+                    &conv_id,
+                    ChatMessage {
+                        id: format!("m-{next_num}"),
+                        role: "assistant".into(),
+                        content: reply_text,
+                        timestamp: "Just now".into(),
+                        engine_label: Some(bot_label),
+                        routing_receipt: Some("Plugin Connect".into()),
+                        reasoning_content: None,
+                        handoffs: Vec::new(),
+                        sender_bot_id: Some(cw_id.clone()),
+                        generated_media: None,
+                        attached_image_paths: Vec::new(),
+                        reply_to: None,
+                    },
+                );
+                handled_spawn_proposal = true;
             }
         }
         if let Some(group_dir) = detect_create_group_intent(&combined, &self.state.coworkers) {
@@ -10444,7 +10570,16 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                             &root_policy,
                         );
                     let _ = directives_require_bots_sync(&directive_events);
-                    if clean_content.trim().is_empty() && !directive_events.is_empty() {
+                    let connect_plugin_ids =
+                        crate::bot_spawner::parse_connect_plugin_directives(&raw_content);
+                    let mut triggered_plugins: Vec<String> = Vec::new();
+                    for plugin_id in connect_plugin_ids {
+                        let display = shell.trigger_connect_plugin(plugin_id, cx);
+                        triggered_plugins.push(display);
+                    }
+                    if clean_content.trim().is_empty()
+                        && (!directive_events.is_empty() || !triggered_plugins.is_empty())
+                    {
                         let spawned_names: Vec<String> = directive_events
                             .iter()
                             .filter(|ev| ev.kind == crate::api::HandoffKind::BotSpawned)
@@ -10454,6 +10589,11 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
                             format!(
                                 "Launched Sub-Bots on shared VM: {}. Waiting for their results.",
                                 spawned_names.join(", ")
+                            )
+                        } else if !triggered_plugins.is_empty() {
+                            format!(
+                                "Opened the connection flow for {}.",
+                                triggered_plugins.join(", ")
                             )
                         } else {
                             directive_events[0].summary.clone()
@@ -13099,6 +13239,29 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
         cx.notify();
     }
 
+    /// Launches the native plugin connection flow for `plugin_id` (1-click browser OAuth when
+    /// supported by the gateway broker, or the native token/connect dialog otherwise) and returns
+    /// the human-facing plugin name.
+    pub fn trigger_connect_plugin(&mut self, plugin_id: String, cx: &mut Context<Self>) -> String {
+        let slug = crate::bot_spawner::normalize_plugin_slug_alias(&plugin_id, &self.state.plugins)
+            .unwrap_or_else(|| plugin_id.trim().to_ascii_lowercase());
+        let display_name = builtin_plugin_spec(&slug)
+            .map(|s| s.name.to_string())
+            .or_else(|| {
+                self.state
+                    .plugins
+                    .iter()
+                    .find(|p| p.id.eq_ignore_ascii_case(&slug))
+                    .map(|p| p.name.clone())
+            })
+            .unwrap_or_else(|| slug.clone());
+        self.open_plugin_connect_modal(slug.clone(), cx);
+        if supports_broker_oauth(&slug) && self.cloud_gateway_auth().has_credentials() {
+            self.start_plugin_one_click_oauth(slug, cx);
+        }
+        display_name
+    }
+
     pub fn close_plugin_connect_modal(&mut self, cx: &mut Context<Self>) {
         if let Some(cancel) = self.plugin_connect_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
@@ -14381,7 +14544,8 @@ Spread sits inside the 1.0%–5.0% guard band. Click **Open in Canvas** to inspe
             self.state.open_settings(SettingsTab::General);
             cx.notify();
         } else if cmd_or_ctrl
-            && ((ks.key.eq_ignore_ascii_case("c") && self.handle_copy_conversation_selection(cx))
+            && ((ks.key.eq_ignore_ascii_case("c")
+                && self.handle_copy_conversation_selection(window, cx))
                 || (ks.key.eq_ignore_ascii_case("a")
                     && self.handle_select_all_conversation(window, cx))
                 || (ks.key.eq_ignore_ascii_case("v")
@@ -15172,7 +15336,8 @@ impl Render for EignaBotsShell {
             if cw.is_sub_bot() {
                 continue;
             }
-            if self.state.hide_orchestrator_bot && is_immutable_orchestrator_bot(cw) {
+            if !self.state.is_orchestrator_visible_in_sidebar() && is_immutable_orchestrator_bot(cw)
+            {
                 continue;
             }
             let matches = query.is_empty()
@@ -15355,8 +15520,8 @@ impl Render for EignaBotsShell {
             .on_action(cx.listener(|this, _: &SelectAllConversation, window, cx| {
                 this.handle_select_all_conversation(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &CopyConversationSelection, _window, cx| {
-                this.handle_copy_conversation_selection(cx);
+            .on_action(cx.listener(|this, _: &CopyConversationSelection, window, cx| {
+                this.handle_copy_conversation_selection(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ClearConversationSelection, _window, cx| {
                 this.handle_clear_conversation_selection(cx);
@@ -17959,10 +18124,8 @@ impl Render for EignaBotsShell {
                                         .flex()
                                         .items_center()
                                         .gap_2p5()
-                                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                                            this.state.sidebar_create_menu_open = false;
-                                            this.state.route = Route::Forge;
-                                            cx.notify();
+                                        .on_click(cx.listener(|this, _ev, window, cx| {
+                                            this.start_ephemeral_orchestrator_creation(window, cx);
                                         }))
                                         .child(
                                             svg()

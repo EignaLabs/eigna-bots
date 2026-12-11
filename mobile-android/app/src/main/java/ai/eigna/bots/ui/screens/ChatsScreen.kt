@@ -74,7 +74,8 @@ fun ChatsScreen(
     var renameDraft by remember { mutableStateOf("") }
 
     val visibleBots = BotTopology.topLevelBots(state.bots).filter { bot ->
-        !(state.hideOrchestratorBot && bot.isOrchestrator)
+        val isOrch = bot.isOrchestrator || bot.id == "cw-general"
+        !(!state.isOrchestratorVisibleInSidebar && isOrch)
     }
     val pinned = visibleBots.filter { it.pinned }
     val unpinned = visibleBots.filterNot { it.pinned }

@@ -308,6 +308,17 @@ pub const FEATURE_SPOTLIGHTS: &[FeatureSpotlight] = &[
 
 pub const RELEASE_CHANGELOG: &[ReleaseChangelogEntry] = &[
     ReleaseChangelogEntry {
+        version: "0.23.9",
+        date: "2026-12-11",
+        kind: ReleaseKind::Fix,
+        title: "Cmd+A/Cmd+C Conversation Copy, Orchestrator Plugin Connect & Ephemeral Orchestrator",
+        bullets: &[
+            "Fixed Cmd+A / Ctrl+A and Cmd+C / Ctrl+C conversation select-all and clipboard copy across macOS, Windows, and Linux so an empty focused composer cleanly selects the full chat and copies sanitized conversation text.",
+            "Enabled Orchestrator and Bots to launch real plugin OAuth and token connection flows when asked (for GitHub, Gmail, Google Calendar, Google Drive, Google Sheets, Google Workspace, Slack, and more) and stripped raw [CONNECT_PLUGIN: ...] directives from visible chat.",
+            "Made Orchestrator Bot ephemeral across Desktop GPUI, iOS SwiftUI, and Android Compose: visible when creating your first Bot or during `+ -> New Bot`, and automatically hidden from the sidebar once your Bots exist.",
+        ],
+    },
+    ReleaseChangelogEntry {
         version: "0.23.8",
         date: "2026-12-11",
         kind: ReleaseKind::Fix,
@@ -768,54 +779,57 @@ mod tests {
         ));
         assert!(active_spotlight_for("0.20.1").is_none());
         assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.23.0");
-        assert_eq!(RELEASE_CHANGELOG[0].version, "0.23.8");
+        assert_eq!(RELEASE_CHANGELOG[0].version, "0.23.9");
         assert_eq!(RELEASE_CHANGELOG[0].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[1].version, "0.23.7");
+        assert_eq!(RELEASE_CHANGELOG[1].version, "0.23.8");
         assert_eq!(RELEASE_CHANGELOG[1].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[2].version, "0.23.6");
+        assert_eq!(RELEASE_CHANGELOG[2].version, "0.23.7");
         assert_eq!(RELEASE_CHANGELOG[2].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[3].version, "0.23.5");
+        assert_eq!(RELEASE_CHANGELOG[3].version, "0.23.6");
         assert_eq!(RELEASE_CHANGELOG[3].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[4].version, "0.23.4");
+        assert_eq!(RELEASE_CHANGELOG[4].version, "0.23.5");
         assert_eq!(RELEASE_CHANGELOG[4].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[5].version, "0.23.3");
+        assert_eq!(RELEASE_CHANGELOG[5].version, "0.23.4");
         assert_eq!(RELEASE_CHANGELOG[5].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[6].version, "0.23.2");
+        assert_eq!(RELEASE_CHANGELOG[6].version, "0.23.3");
         assert_eq!(RELEASE_CHANGELOG[6].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[7].version, "0.23.1");
+        assert_eq!(RELEASE_CHANGELOG[7].version, "0.23.2");
         assert_eq!(RELEASE_CHANGELOG[7].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[8].version, "0.23.0");
-        assert_eq!(RELEASE_CHANGELOG[8].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[9].version, "0.22.2");
-        assert_eq!(RELEASE_CHANGELOG[9].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[10].version, "0.22.1");
+        assert_eq!(RELEASE_CHANGELOG[8].version, "0.23.1");
+        assert_eq!(RELEASE_CHANGELOG[8].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[9].version, "0.23.0");
+        assert_eq!(RELEASE_CHANGELOG[9].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[10].version, "0.22.2");
         assert_eq!(RELEASE_CHANGELOG[10].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[11].version, "0.22.0");
-        assert_eq!(RELEASE_CHANGELOG[11].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[12].version, "0.21.2");
-        assert_eq!(RELEASE_CHANGELOG[12].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[13].version, "0.21.1");
+        assert_eq!(RELEASE_CHANGELOG[11].version, "0.22.1");
+        assert_eq!(RELEASE_CHANGELOG[11].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[12].version, "0.22.0");
+        assert_eq!(RELEASE_CHANGELOG[12].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[13].version, "0.21.2");
         assert_eq!(RELEASE_CHANGELOG[13].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[14].version, "0.21.0");
-        assert_eq!(RELEASE_CHANGELOG[14].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[15].version, "0.20.1");
-        assert_eq!(RELEASE_CHANGELOG[15].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[16].version, "0.20.0");
-        assert_eq!(RELEASE_CHANGELOG[16].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[17].version, "0.19.0");
+        assert_eq!(RELEASE_CHANGELOG[14].version, "0.21.1");
+        assert_eq!(RELEASE_CHANGELOG[14].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[15].version, "0.21.0");
+        assert_eq!(RELEASE_CHANGELOG[15].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[16].version, "0.20.1");
+        assert_eq!(RELEASE_CHANGELOG[16].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[17].version, "0.20.0");
         assert_eq!(RELEASE_CHANGELOG[17].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[18].version, "0.18.1");
-        assert_eq!(RELEASE_CHANGELOG[18].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[19].version, "0.18.0");
-        assert_eq!(RELEASE_CHANGELOG[19].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[20].version, "0.17.1");
-        assert_eq!(RELEASE_CHANGELOG[20].kind, ReleaseKind::Fix);
-        assert_eq!(RELEASE_CHANGELOG[21].version, "0.17.0");
-        assert_eq!(RELEASE_CHANGELOG[21].kind, ReleaseKind::Feature);
-        assert_eq!(RELEASE_CHANGELOG[22].version, "0.16.1");
-        assert_eq!(RELEASE_CHANGELOG[22].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[18].version, "0.19.0");
+        assert_eq!(RELEASE_CHANGELOG[18].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[19].version, "0.18.1");
+        assert_eq!(RELEASE_CHANGELOG[19].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[20].version, "0.18.0");
+        assert_eq!(RELEASE_CHANGELOG[20].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[21].version, "0.17.1");
+        assert_eq!(RELEASE_CHANGELOG[21].kind, ReleaseKind::Fix);
+        assert_eq!(RELEASE_CHANGELOG[22].version, "0.17.0");
+        assert_eq!(RELEASE_CHANGELOG[22].kind, ReleaseKind::Feature);
+        assert_eq!(RELEASE_CHANGELOG[23].version, "0.16.1");
+        assert_eq!(RELEASE_CHANGELOG[23].kind, ReleaseKind::Fix);
         assert_eq!(FEATURE_SPOTLIGHTS[0].version, "0.23.0");
         assert!(active_spotlight_for("0.23.8").is_none());
+        assert!(active_spotlight_for("0.23.9").is_none());
         assert!(active_spotlight_for("0.23.7").is_none());
         assert!(active_spotlight_for("0.23.6").is_none());
         assert!(active_spotlight_for("0.23.5").is_none());

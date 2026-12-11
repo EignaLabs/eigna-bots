@@ -1023,6 +1023,8 @@ pub struct AppState {
     pub changelog_modal_open: bool,
     // v0.16.1 Optional sidebar visibility toggle for non-deletable Orchestrator Bot & compact right Bot card
     pub hide_orchestrator_bot: bool,
+    // v0.23.9 Ephemeral Orchestrator session flag: shown while actively creating a new Bot, hidden once Bots exist
+    pub orchestrator_session_active: bool,
     pub remote_mobile_acp_enabled: bool,
     pub bot_panel_details_open: bool,
     // v0.18.0 24/7 Cloud Routines sync & overnight history, Zero-Card Trial + Stripe Portal, MCP presets
@@ -1372,6 +1374,7 @@ impl AppState {
             whats_new_modal_open: false,
             changelog_modal_open: false,
             hide_orchestrator_bot: false,
+            orchestrator_session_active: false,
             remote_mobile_acp_enabled: false,
             bot_panel_details_open: false,
             routine_draft_run_when_offline: true,
@@ -4355,6 +4358,7 @@ impl AppState {
         self.theming_error = None;
         self.theming_notice = None;
         self.hide_orchestrator_bot = false;
+        self.orchestrator_session_active = false;
         self.vault_revealed_keys.clear();
         self.vault_error = None;
         self.vault_sync_status = None;
@@ -5466,6 +5470,28 @@ impl AppState {
                 .any(|item| item.coworker_id == coworker_id && item.response.trim() == trimmed)
     }
 
+    /// Returns `true` when the user has at least one top-level custom Bot beyond the built-in
+    /// `Orchestrator Bot`.
+    pub fn has_custom_user_bots(&self) -> bool {
+        self.coworkers
+            .iter()
+            .any(|cw| !cw.is_sub_bot() && !is_immutable_orchestrator_bot(cw))
+    }
+
+    /// Ephemeral Orchestrator visibility rule (v0.23.9):
+    /// - Visible when user has 0 custom top-level Bots (unless explicitly hidden).
+    /// - Hidden from the main left sidebar once the user has >= 1 created top-level Bot.
+    /// - Temporarily visible while `orchestrator_session_active == true` (e.g. clicking `+ -> New Bot`).
+    pub fn is_orchestrator_visible_in_sidebar(&self) -> bool {
+        if self.orchestrator_session_active {
+            return true;
+        }
+        if self.has_custom_user_bots() {
+            return false;
+        }
+        !self.hide_orchestrator_bot
+    }
+
     /// Deletes a user-created Bot, cleans all local conversations/messages/bindings/groups/VM caches,
     /// selects `Orchestrator Bot` if needed, and records a bounded tombstone for cross-device sync.
     /// Toggles sidebar visibility for the non-deletable built-in `Orchestrator Bot`.
@@ -5474,6 +5500,9 @@ impl AppState {
     /// available non-orchestrator Bot (or Home when no other Bot exists yet).
     pub fn set_hide_orchestrator_bot(&mut self, hide: bool) {
         self.hide_orchestrator_bot = hide;
+        if hide {
+            self.orchestrator_session_active = false;
+        }
         if hide
             && self.active_group_id.is_none()
             && (self.selected_coworker_id == ORCHESTRATOR_BOT_ID
@@ -5965,6 +5994,9 @@ impl AppState {
             bot_id.to_string()
         };
         let bot_id = effective_bot_id.as_str();
+        if bot_id != ORCHESTRATOR_BOT_ID && !self.is_orchestrator_bot(bot_id) {
+            self.orchestrator_session_active = false;
+        }
         let target_id = if self
             .conversation_by_id(&self.selected_conversation_id)
             .is_some_and(|c| c.coworker_id == bot_id && c.group_id.is_none())
@@ -5982,6 +6014,9 @@ impl AppState {
 
         self.active_group_id = None;
         self.selected_coworker_id = bot_id.to_string();
+        if bot_id != ORCHESTRATOR_BOT_ID && !self.is_orchestrator_bot(bot_id) {
+            self.orchestrator_session_active = false;
+        }
         self.selected_conversation_id = target_id.clone();
         self.route = Route::Chat;
         self.clear_conversation_unread(&target_id);
@@ -6731,6 +6766,11 @@ impl AppState {
         }
 
         parts.push(
+            "Plugin connection capability: You CAN connect plugins directly when the user asks (e.g. GitHub, Gmail, Google Calendar, Google Drive, Google Sheets, Google Workspace, Slack, Linear, Stripe, Figma, Telegram, WhatsApp, 1Password). Emit [CONNECT_PLUGIN: <plugin_id>] (for example [CONNECT_PLUGIN: github], [CONNECT_PLUGIN: gmail], [CONNECT_PLUGIN: google-calendar], [CONNECT_PLUGIN: google-drive], [CONNECT_PLUGIN: google-sheets], [CONNECT_PLUGIN: google-workspace], [CONNECT_PLUGIN: slack]) to immediately launch the native OAuth or token connection dialog for the user."
+                .to_string(),
+        );
+
+        parts.push(
             "Anti-hallucination rule: NEVER fabricate, guess, or invent preliminary findings, contract names, function names, vulnerabilities, audit histories, or tool outputs before tools or Sub-Bots actually run and return real results. When spawning Sub-Bots, briefly state which Sub-Bots you launched and what each is checking, then wait for their real output."
                 .to_string(),
         );
@@ -7269,6 +7309,7 @@ impl AppState {
             parent_bot_id: None,
         };
         self.coworkers.push(coworker.clone());
+        self.orchestrator_session_active = false;
         self.refresh_local_device_hosted_bots();
         self.set_coworker_engine(&new_id, bound_acc_id, bound_model_id);
 
@@ -12113,5 +12154,34 @@ Launching 3 Sub-Bots on our shared VM.
         assert!(!bob_saved.coworkers.iter().any(|c| c.id == "cw-alice-bot"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ephemeral_orchestrator_hides_once_user_has_bots_and_reappears_on_new_bot_session() {
+        let mut state = AppState::bootstrap();
+        // Fresh account with 0 custom user Bots -> Orchestrator is visible.
+        assert!(!state.has_custom_user_bots());
+        assert!(state.is_orchestrator_visible_in_sidebar());
+
+        // Add a custom top-level Bot -> Orchestrator disappears from sidebar automatically.
+        state.coworkers.push(make_test_bot(
+            "cw-coding",
+            "Coding Bot",
+            "Full-stack engineer",
+        ));
+        assert!(state.has_custom_user_bots());
+        assert!(!state.is_orchestrator_visible_in_sidebar());
+        // Orchestrator remains present internally for spawning/delegation.
+        assert!(state.coworker_by_id(ORCHESTRATOR_BOT_ID).is_some());
+
+        // Clicking `+ -> New Bot` activates ephemeral creation session -> Orchestrator reappears.
+        state.orchestrator_session_active = true;
+        state.open_bot_workspace(ORCHESTRATOR_BOT_ID);
+        assert!(state.is_orchestrator_visible_in_sidebar());
+
+        // Switching to an existing user Bot ends the ephemeral session -> Orchestrator hides again.
+        state.open_bot_workspace("cw-coding");
+        assert!(!state.orchestrator_session_active);
+        assert!(!state.is_orchestrator_visible_in_sidebar());
     }
 }

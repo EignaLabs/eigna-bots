@@ -7079,6 +7079,37 @@ pub fn render_chat(
                                     }),
                             )
                         })
+                        .when(
+                            active_group.is_none()
+                                && active_cw.is_some_and(|c| {
+                                    c.is_orchestrator || c.id == ORCHESTRATOR_BOT_ID
+                                }),
+                            |el| {
+                                el.child(
+                                    div()
+                                        .id("chat-open-manual-forge")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(theme.surface_2)
+                                        .border_1()
+                                        .border_color(theme.line)
+                                        .hover(|s| {
+                                            s.bg(theme.surface_3)
+                                                .border_color(theme.line_strong)
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.ink)
+                                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                                            this.state.route = crate::state::Route::Forge;
+                                            cx.notify();
+                                        }))
+                                        .child("Manual Forge"),
+                                )
+                            },
+                        )
                         .child(
                             div()
                                 .id("chat-right-panel-toggle")

@@ -70,6 +70,7 @@ data class EignaUiState(
     val orgBrandTheme: BrandThemePalette? = null,
     val applyOrgBrandTheme: Boolean = true,
     val hideOrchestratorBot: Boolean = false,
+    val orchestratorSessionActive: Boolean = false,
     val billingStatus: CloudBillingStatus = CloudBillingStatus(
         plan = "pro_cloud",
         status = "trialing",
@@ -108,6 +109,12 @@ data class EignaUiState(
 ) {
     val pendingApprovalsCount: Int
         get() = approvals.count { it.status == "pending" }
+
+    val hasCustomUserBots: Boolean
+        get() = bots.any { !it.isSubBot && !it.isOrchestrator && it.id != "cw-general" }
+
+    val isOrchestratorVisibleInSidebar: Boolean
+        get() = orchestratorSessionActive || (!hasCustomUserBots && !hideOrchestratorBot)
 }
 
 class EignaViewModel(application: Application) : AndroidViewModel(application) {

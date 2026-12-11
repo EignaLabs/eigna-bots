@@ -146,8 +146,8 @@ fn main() {
             });
             let wh_copy = window_handle;
             cx.on_action(move |_: &CopyConversationSelection, cx: &mut App| {
-                let _ = wh_copy.update(cx, |shell, _window, cx| {
-                    shell.handle_copy_conversation_selection(cx);
+                let _ = wh_copy.update(cx, |shell, window, cx| {
+                    shell.handle_copy_conversation_selection(window, cx);
                 });
             });
             let wh_clear = window_handle;

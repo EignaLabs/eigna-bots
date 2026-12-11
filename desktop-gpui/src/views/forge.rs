@@ -826,6 +826,7 @@ pub fn forge_coworker_with_binding(
     state.forge_avatar_error = None;
     state.forge_advanced_open = false;
     state.coworkers.push(coworker.clone());
+    state.orchestrator_session_active = false;
     state.sync_cloud_quota_counts();
     state.refresh_local_device_hosted_bots();
 

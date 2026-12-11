@@ -18,7 +18,9 @@ public struct ChatListView: View {
 
     private var visibleBots: [BotProfile] {
         store.topLevelBots.filter { bot in
-            if store.hideOrchestrator && bot.isOrchestrator { return false }
+            if !store.isOrchestratorVisibleInSidebar && (bot.isOrchestrator || bot.id == "cw-general") {
+                return false
+            }
             if searchText.trimmingCharacters(in: .whitespaces).isEmpty { return true }
             let q = searchText.lowercased()
             let subMatch = store.subBots(for: bot.id).contains {

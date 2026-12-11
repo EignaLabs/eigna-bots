@@ -104,4 +104,26 @@ final class OrgSwitchAndRemoteTests: XCTestCase {
         XCTAssertTrue(ncmByVer.isNcmModel)
         XCTAssertFalse(standard.isNcmModel)
     }
+
+    @MainActor
+    func testEphemeralOrchestratorVisibilityRule() {
+        let store = AppStore(secrets: InMemorySecretStore(), launchArguments: [])
+        // Fresh store has only Orchestrator -> visible.
+        XCTAssertFalse(store.hasCustomUserBots)
+        XCTAssertTrue(store.isOrchestratorVisibleInSidebar)
+
+        // Creating a user Bot hides Orchestrator automatically.
+        store.createBot(name: "Coding Bot", role: "Engineer", modelId: "eigna-base", runtimeMode: .cloud, voiceId: "alloy")
+        XCTAssertTrue(store.hasCustomUserBots)
+        XCTAssertFalse(store.isOrchestratorVisibleInSidebar)
+
+        // Activating ephemeral creation session shows Orchestrator again.
+        store.orchestratorSessionActive = true
+        XCTAssertTrue(store.isOrchestratorVisibleInSidebar)
+
+        // Creating another Bot resets the ephemeral session and hides Orchestrator again.
+        store.createBot(name: "Ops Bot", role: "Operations", modelId: "eigna-base", runtimeMode: .cloud, voiceId: "alloy")
+        XCTAssertFalse(store.orchestratorSessionActive)
+        XCTAssertFalse(store.isOrchestratorVisibleInSidebar)
+    }
 }

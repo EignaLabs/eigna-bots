@@ -295,7 +295,22 @@ public final class AppStore {
 
     // Bots, Groups & Chat
     public var hideOrchestrator = false
+    public var orchestratorSessionActive = false
     public var bots: [BotProfile] = []
+
+    /// Returns `true` when the user has at least one top-level custom Bot beyond Orchestrator.
+    public var hasCustomUserBots: Bool {
+        bots.contains { !$0.isSubBot && !$0.isOrchestrator && $0.id != "cw-general" }
+    }
+
+    /// Ephemeral Orchestrator visibility rule (v0.23.9):
+    /// Visible when user has 0 custom top-level Bots or while actively creating a new Bot;
+    /// hidden from the main list once >= 1 custom Bot exists.
+    public var isOrchestratorVisibleInSidebar: Bool {
+        if orchestratorSessionActive { return true }
+        if hasCustomUserBots { return false }
+        return !hideOrchestrator
+    }
     public var groups: [BotGroup] = []
     public var messagesByBot: [String: [ChatMessage]] = [:]
     public var models: [EignaModelItem] = []
@@ -1081,6 +1096,7 @@ public final class AppStore {
             avatarSymbol: "cpu.fill"
         )
         bots.insert(bot, at: bots.first?.isOrchestrator == true ? 1 : 0)
+        orchestratorSessionActive = false
         selectedBotId = bot.id
         selectedTab = .chats
         showBotForgeSheet = false

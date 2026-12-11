@@ -66,4 +66,34 @@ class OrgSwitchAndRemoteTest {
         assertTrue(ncmByVer.isNcmModel)
         assertFalse(standard.isNcmModel)
     }
+
+    @Test
+    fun ephemeralOrchestratorVisibilityRule() {
+        val orchOnly = ai.eigna.bots.core.EignaUiState(
+            bots = listOf(
+                ai.eigna.bots.core.BotProfile(
+                    id = "cw-general",
+                    name = "Orchestrator Bot",
+                    role = "Workspace Orchestrator",
+                    isOrchestrator = true,
+                ),
+            ),
+        )
+        assertFalse(orchOnly.hasCustomUserBots)
+        assertTrue(orchOnly.isOrchestratorVisibleInSidebar)
+
+        val withUserBot = orchOnly.copy(
+            bots = orchOnly.bots + ai.eigna.bots.core.BotProfile(
+                id = "bot-coding",
+                name = "Coding Bot",
+                role = "Engineer",
+                isOrchestrator = false,
+            ),
+        )
+        assertTrue(withUserBot.hasCustomUserBots)
+        assertFalse(withUserBot.isOrchestratorVisibleInSidebar)
+
+        val creatingSession = withUserBot.copy(orchestratorSessionActive = true)
+        assertTrue(creatingSession.isOrchestratorVisibleInSidebar)
+    }
 }
