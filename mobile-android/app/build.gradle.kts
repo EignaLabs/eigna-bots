@@ -27,8 +27,8 @@ android {
         applicationId = "ai.eigna.bots.mobile"
         minSdk = 26
         targetSdk = 36
-        versionCode = 40
-        versionName = "0.23.7"
+        versionCode = 41
+        versionName = "0.23.8"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

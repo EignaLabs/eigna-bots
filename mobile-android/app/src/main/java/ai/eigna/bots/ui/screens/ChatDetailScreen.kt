@@ -42,6 +42,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.Check
@@ -104,6 +105,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -783,6 +785,45 @@ private fun MessageBubble(
                                     text = I18n.t(language, "canvas.openInCanvas"),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = colors.infoInk,
+                                )
+                            }
+                        }
+                    }
+                }
+                val webLinks = remember(cleanedContent) {
+                    ChatLinkExtractor.extractWebLinks(cleanedContent)
+                }
+                if (webLinks.isNotEmpty()) {
+                    val uriHandler = LocalUriHandler.current
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        webLinks.forEach { link ->
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(colors.surface2)
+                                    .border(1.dp, colors.hairlineStrong, RoundedCornerShape(999.dp))
+                                    .clickable { runCatching { uriHandler.openUri(link.url) } }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                    contentDescription = null,
+                                    tint = colors.muted,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = link.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
@@ -2640,4 +2681,59 @@ private fun queryClipboardUriMeta(context: Context, uri: Uri): Pair<String, Long
         }
     }
     return name to size
+}
+
+data class ChatWebLink(
+    val label: String,
+    val url: String,
+)
+
+object ChatLinkExtractor {
+    fun extractWebLinks(text: String): List<ChatWebLink> {
+        val links = mutableListOf<ChatWebLink>()
+        val seen = mutableSetOf<String>()
+        var idx = 0
+        while (idx < text.length) {
+            val openBracket = text.indexOf('[', idx)
+            if (openBracket < 0) break
+            val mid = text.indexOf("](", openBracket + 1)
+            if (mid < 0) {
+                idx = openBracket + 1
+                continue
+            }
+            val closeParen = text.indexOf(')', mid + 2)
+            if (closeParen < 0) {
+                idx = openBracket + 1
+                continue
+            }
+            val rawLabel = text.substring(openBracket + 1, mid)
+                .replace("[blocked]", "")
+                .replace("[BLOCKED]", "")
+                .trim()
+            val rawUrl = text.substring(mid + 2, closeParen).trim()
+            idx = closeParen + 1
+            if (rawLabel.isNotEmpty()) {
+                val safeUrl = validateOpenableWebUrl(rawUrl)
+                if (safeUrl != null && seen.add(safeUrl)) {
+                    links.add(ChatWebLink(label = rawLabel, url = safeUrl))
+                }
+            }
+        }
+        return links
+    }
+
+    fun validateOpenableWebUrl(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return null
+        val lower = trimmed.lowercase(java.util.Locale.US)
+        val afterScheme = when {
+            lower.startsWith("https://") -> lower.removePrefix("https://")
+            lower.startsWith("http://") -> lower.removePrefix("http://")
+            else -> return null
+        }
+        val host = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+        if (host.isEmpty()) return null
+        return trimmed
+    }
 }

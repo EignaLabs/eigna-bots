@@ -49,6 +49,71 @@ pub const HOME_COLUMN_MAX_WIDTH: f32 = 760.0;
 pub const CHAT_USER_BUBBLE_MAX_WIDTH: f32 = 680.0;
 pub const CHAT_USER_IMAGE_BUBBLE_MAX_WIDTH: f32 = 420.0;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenTarget {
+    WebUrl(String),
+    LocalFile(String),
+}
+
+/// Validates a chat attachment/link target before handing it to the OS default opener.
+/// Allows clean `https://` / `http://` web URLs and existing local files; rejects unsafe
+/// schemes (`javascript:`, `data:`, `vbscript:`, etc.) and control characters.
+pub fn validate_openable_attachment_target(raw: &str) -> Result<OpenTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Attachment link is empty.".to_string());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("Blocked attachment link containing invalid control characters.".to_string());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(after_scheme) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    {
+        if trimmed.chars().any(char::is_whitespace) {
+            return Err("Blocked malformed web URL containing whitespace.".to_string());
+        }
+        let host = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        if host.is_empty() {
+            return Err("Blocked web URL without a host.".to_string());
+        }
+        return Ok(OpenTarget::WebUrl(trimmed.to_string()));
+    }
+
+    if let Some(local_raw) = trimmed
+        .strip_prefix("file://")
+        .or_else(|| trimmed.strip_prefix("FILE://"))
+    {
+        let local_path = local_raw.trim();
+        if !local_path.is_empty() && std::path::Path::new(local_path).exists() {
+            return Ok(OpenTarget::LocalFile(local_path.to_string()));
+        }
+        return Err(format!("Attachment file not found: {local_path}"));
+    }
+
+    if let Some(colon_idx) = lower.find(':') {
+        let scheme = &lower[..colon_idx];
+        let is_windows_drive = scheme.len() == 1
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && matches!(trimmed.as_bytes().get(colon_idx + 1), Some(b'\\' | b'/'));
+        let looks_like_scheme = !scheme.is_empty()
+            && !is_windows_drive
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        if looks_like_scheme {
+            return Err(format!("Blocked unsupported link scheme: {scheme}:"));
+        }
+    }
+
+    if std::path::Path::new(trimmed).exists() {
+        return Ok(OpenTarget::LocalFile(trimmed.to_string()));
+    }
+    Err(format!("Attachment file not found: {trimmed}"))
+}
+
 /// Pixel distance from the bottom within which the chat feed is considered "at bottom"
 /// for auto-following newly received or streaming messages.
 pub const CHAT_AUTO_SCROLL_NEAR_BOTTOM_PX: f32 = 120.0;
@@ -4303,6 +4368,13 @@ pub fn render_chat(
                 .map(|(fidx, file)| {
                     let file_name = file.name.clone();
                     let file_url = file.url.clone();
+                    let lower_url = file_url.trim().to_ascii_lowercase();
+                    let icon_path =
+                        if lower_url.starts_with("https://") || lower_url.starts_with("http://") {
+                            "icons/external-link.svg"
+                        } else {
+                            "icons/paperclip.svg"
+                        };
                     div()
                         .id(SharedString::from(format!("sent-file-{}-{}", msg.id, fidx)))
                         .px_3()
@@ -4320,11 +4392,34 @@ pub fn render_chat(
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.ink)
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
-                            this.state.status_banner =
-                                Some(format!("Attachment: {file_name} ({file_url})"));
+                            match validate_openable_attachment_target(&file_url) {
+                                Ok(OpenTarget::WebUrl(url)) => match open_target(&url) {
+                                    Ok(()) => {
+                                        this.state.status_banner =
+                                            Some(format!("Opened {file_name} in your browser."));
+                                    }
+                                    Err(err) => {
+                                        this.state.status_banner =
+                                            Some(format!("Could not open {file_name}: {err}"));
+                                    }
+                                },
+                                Ok(OpenTarget::LocalFile(path)) => match open_target(&path) {
+                                    Ok(()) => {
+                                        this.state.status_banner =
+                                            Some(format!("Opened {file_name}."));
+                                    }
+                                    Err(err) => {
+                                        this.state.status_banner =
+                                            Some(format!("Could not open {file_name}: {err}"));
+                                    }
+                                },
+                                Err(err) => {
+                                    this.state.status_banner = Some(err);
+                                }
+                            }
                             cx.notify();
                         }))
-                        .child("📎")
+                        .child(svg().path(icon_path).size(px(13.0)).text_color(theme.muted))
                         .child(file.name)
                 })
                 .collect();
@@ -9502,5 +9597,48 @@ mod tests {
         // Scrolled up past threshold -> NOT near bottom.
         assert!(!is_chat_offset_near_bottom(-850.0, 1000.0));
         assert!(!is_chat_offset_near_bottom(0.0, 1000.0));
+    }
+
+    #[test]
+    fn validate_openable_attachment_target_accepts_web_urls_and_existing_files() {
+        assert_eq!(
+            validate_openable_attachment_target("https://docs.eigna.ai/getting-started"),
+            Ok(OpenTarget::WebUrl(
+                "https://docs.eigna.ai/getting-started".to_string()
+            ))
+        );
+        assert_eq!(
+            validate_openable_attachment_target("  http://example.com/path?a=1#top  "),
+            Ok(OpenTarget::WebUrl(
+                "http://example.com/path?a=1#top".to_string()
+            ))
+        );
+
+        // Reject unsafe schemes and malformed URLs.
+        assert!(validate_openable_attachment_target("javascript:alert(1)").is_err());
+        assert!(validate_openable_attachment_target("JAVASCRIPT:void(0)").is_err());
+        assert!(
+            validate_openable_attachment_target("data:text/html,<script>alert(1)</script>")
+                .is_err()
+        );
+        assert!(validate_openable_attachment_target("vbscript:msgbox(1)").is_err());
+        assert!(validate_openable_attachment_target("https://example.com/with space").is_err());
+        assert!(validate_openable_attachment_target("https://example.com/\nfoo").is_err());
+        assert!(validate_openable_attachment_target("https:///missing-host").is_err());
+        assert!(validate_openable_attachment_target("").is_err());
+
+        // Existing local file is accepted as LocalFile; missing path is rejected.
+        let tmp_file = std::env::temp_dir().join(format!(
+            "eigna-clickable-attachment-test-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_file, b"ok").expect("write temp file");
+        let tmp_str = tmp_file.to_string_lossy().to_string();
+        assert_eq!(
+            validate_openable_attachment_target(&tmp_str),
+            Ok(OpenTarget::LocalFile(tmp_str.clone()))
+        );
+        let _ = std::fs::remove_file(&tmp_file);
+        assert!(validate_openable_attachment_target(&tmp_str).is_err());
     }
 }

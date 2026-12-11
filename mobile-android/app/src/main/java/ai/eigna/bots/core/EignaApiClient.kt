@@ -288,6 +288,12 @@ class EignaApiClient(
                     }
                     history.takeLast(24).forEach { msg ->
                         if (msg.role == "system") return@forEach
+                        if (msg.role == "assistant") {
+                            val trimmed = msg.content.trimStart()
+                            if (trimmed.startsWith("Error: HTTP ") || trimmed.startsWith("Error: ")) {
+                                return@forEach
+                            }
+                        }
                         val images = msg.attachedImageDataUris.filter { it.startsWith("data:image/") }.take(4)
                         if (msg.content.isBlank() && images.isEmpty()) return@forEach
                         add(

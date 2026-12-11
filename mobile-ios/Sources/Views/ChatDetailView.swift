@@ -61,10 +61,74 @@ public enum ClipboardAssetClassifier {
     }
 }
 
+public struct ChatWebLink: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let label: String
+    public let url: URL
+
+    public init(label: String, url: URL) {
+        self.id = url.absoluteString
+        self.label = label
+        self.url = url
+    }
+}
+
+public enum ChatLinkExtractor {
+    /// Extracts clean `https://` and `http://` Markdown links `[label](url)` from a chat message,
+    /// rejecting unsafe schemes (`javascript:`, `data:`, `vbscript:`) and malformed URLs.
+    public static func extractWebLinks(from text: String) -> [ChatWebLink] {
+        var links: [ChatWebLink] = []
+        var seen: Set<String> = []
+        var searchStart = text.startIndex
+
+        while let openBracket = text[searchStart...].firstIndex(of: "[") {
+            let afterOpen = text.index(after: openBracket)
+            guard let midRange = text[afterOpen...].range(of: "](") else {
+                searchStart = afterOpen
+                continue
+            }
+            let rawLabel = String(text[afterOpen..<midRange.lowerBound])
+                .replacingOccurrences(of: "[blocked]", with: "")
+                .replacingOccurrences(of: "[BLOCKED]", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let afterMid = midRange.upperBound
+            guard let closeParen = text[afterMid...].firstIndex(of: ")") else {
+                searchStart = afterOpen
+                continue
+            }
+            let rawUrl = String(text[afterMid..<closeParen])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            searchStart = text.index(after: closeParen)
+
+            guard !rawLabel.isEmpty,
+                  let validated = validateOpenableWebURL(rawUrl),
+                  seen.insert(validated.absoluteString).inserted
+            else { continue }
+            links.append(ChatWebLink(label: rawLabel, url: validated))
+        }
+        return links
+    }
+
+    public static func validateOpenableWebURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
+              trimmed.rangeOfCharacter(from: .controlCharacters) == nil,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              (scheme == "https" || scheme == "http"),
+              let host = url.host,
+              !host.isEmpty
+        else { return nil }
+        return url
+    }
+}
+
 public struct ChatDetailView: View {
     @Bindable var store: AppStore
     public let botId: String
     @Environment(\.eignaPalette) private var palette
+    @Environment(\.openURL) private var openURL
 
     @State private var draftText = ""
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
@@ -569,6 +633,34 @@ public struct ChatDetailView: View {
                                     .padding(.vertical, 6)
                                     .background(palette.elevated.swiftUIColor, in: RoundedRectangle(cornerRadius: 10))
                                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border.swiftUIColor, lineWidth: 1))
+                                    .foregroundStyle(palette.ink.swiftUIColor)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+
+                let webLinks = isUser ? [] : ChatLinkExtractor.extractWebLinks(from: cleaned.content)
+                if !webLinks.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(webLinks) { link in
+                                Button {
+                                    openURL(link.url)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "arrow.up.right.square")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(palette.muted.swiftUIColor)
+                                        Text(link.label)
+                                            .font(.caption.weight(.medium))
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(palette.elevated.swiftUIColor, in: Capsule())
+                                    .overlay(Capsule().stroke(palette.border.swiftUIColor, lineWidth: 1))
                                     .foregroundStyle(palette.ink.swiftUIColor)
                                 }
                                 .buttonStyle(.plain)

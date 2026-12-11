@@ -612,4 +612,39 @@ final class APIContractDecodingTests: XCTestCase {
         XCTAssertEqual(account.memberships[0].orgLogoUrl, "https://cdn.eigna.ai/logos/acme-mark.png")
         XCTAssertNil(account.memberships[1].orgLogoUrl)
     }
+
+    func testChatLinkExtractorAndTransientErrorHistoryFiltering() throws {
+        let md = """
+        See [docs](https://docs.eigna.ai/start), [GitHub](http://github.com/EignaLabs), \
+        [bad](javascript:alert(1)), [data](data:text/html,hi), and duplicate [docs](https://docs.eigna.ai/start).
+        """
+        let links = ChatLinkExtractor.extractWebLinks(from: md)
+        XCTAssertEqual(links.count, 2)
+        XCTAssertEqual(links[0].label, "docs")
+        XCTAssertEqual(links[0].url.absoluteString, "https://docs.eigna.ai/start")
+        XCTAssertEqual(links[1].label, "GitHub")
+        XCTAssertEqual(links[1].url.absoluteString, "http://github.com/EignaLabs")
+
+        let history = [
+            ChatMessage(id: "m1", role: "user", content: "Hi", timestamp: "12:00"),
+            ChatMessage(id: "m2", role: "assistant", content: "Error: HTTP 403 Forbidden", timestamp: "12:00"),
+            ChatMessage(id: "m3", role: "assistant", content: "Error: timeout", timestamp: "12:01"),
+            ChatMessage(id: "m4", role: "assistant", content: "Real reply", timestamp: "12:02"),
+            ChatMessage(id: "m5", role: "user", content: "Error: why did it fail?", timestamp: "12:03"),
+        ]
+        let data = try EignaAPIClient.buildChatCompletionPayload(
+            modelId: "eigna-base",
+            systemPrompt: nil,
+            history: history,
+            reasoningEffort: .medium,
+            stream: false
+        )
+        let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        let wireMsgs = try XCTUnwrap(obj?["messages"] as? [[String: Any]])
+        XCTAssertEqual(wireMsgs.compactMap { $0["content"] as? String }, [
+            "Hi",
+            "Real reply",
+            "Error: why did it fail?",
+        ])
+    }
 }

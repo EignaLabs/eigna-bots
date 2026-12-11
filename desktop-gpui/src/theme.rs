@@ -56,6 +56,7 @@ const ICON_VOLUME_X_SVG: &[u8] = include_bytes!("../assets/icons/volume-x.svg");
 const ICON_AUDIO_LINES_SVG: &[u8] = include_bytes!("../assets/icons/audio-lines.svg");
 const ICON_MIC_SVG: &[u8] = include_bytes!("../assets/icons/mic.svg");
 const ICON_PAPERCLIP_SVG: &[u8] = include_bytes!("../assets/icons/paperclip.svg");
+const ICON_EXTERNAL_LINK_SVG: &[u8] = include_bytes!("../assets/icons/external-link.svg");
 const ICON_PENCIL_SVG: &[u8] = include_bytes!("../assets/icons/pencil.svg");
 const ICON_MAXIMIZE_2_SVG: &[u8] = include_bytes!("../assets/icons/maximize-2.svg");
 const ICON_MINIMIZE_2_SVG: &[u8] = include_bytes!("../assets/icons/minimize-2.svg");
@@ -159,7 +160,7 @@ pub const EMBEDDED_MEDIA_ASSETS: [(&str, &[u8]); 8] = [
 ];
 
 /// Embedded vector SVG icons served to GPUI `svg().path(...)` without filesystem dependencies.
-pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 81] = [
+pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 82] = [
     ("icons/settings.svg", ICON_SETTINGS_SVG),
     ("icons/laptop.svg", ICON_LAPTOP_SVG),
     ("icons/refresh-cw.svg", ICON_REFRESH_CW_SVG),
@@ -190,6 +191,7 @@ pub const EMBEDDED_SVG_ICONS: [(&str, &[u8]); 81] = [
     ("icons/audio-lines.svg", ICON_AUDIO_LINES_SVG),
     ("icons/mic.svg", ICON_MIC_SVG),
     ("icons/paperclip.svg", ICON_PAPERCLIP_SVG),
+    ("icons/external-link.svg", ICON_EXTERNAL_LINK_SVG),
     ("icons/pencil.svg", ICON_PENCIL_SVG),
     ("icons/maximize-2.svg", ICON_MAXIMIZE_2_SVG),
     ("icons/minimize-2.svg", ICON_MINIMIZE_2_SVG),
@@ -1320,6 +1322,7 @@ mod tests {
             "icons/audio-lines.svg",
             "icons/mic.svg",
             "icons/paperclip.svg",
+            "icons/external-link.svg",
             "icons/pencil.svg",
             "icons/maximize-2.svg",
             "icons/minimize-2.svg",

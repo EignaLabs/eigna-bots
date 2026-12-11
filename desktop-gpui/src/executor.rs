@@ -1138,6 +1138,17 @@ pub fn build_user_message_content(text: &str, attached_image_paths: &[String]) -
     Value::Array(parts)
 }
 
+/// Returns `true` when an assistant message is a failed-turn error placeholder
+/// (e.g. `"Error: HTTP 403 ..."` or `"Error: ..."`), so transient errors are omitted
+/// from outbound gateway history and never poison subsequent turns.
+pub fn is_transient_error_assistant_turn(msg: &ChatMessage) -> bool {
+    if msg.role != "assistant" {
+        return false;
+    }
+    let trimmed = msg.content.trim_start();
+    trimmed.starts_with("Error: HTTP ") || trimmed.starts_with("Error: ")
+}
+
 pub fn build_openai_payload(
     model_id: &str,
     system_prompt: Option<&str>,
@@ -1155,6 +1166,9 @@ pub fn build_openai_payload(
         .into_iter()
         .rev()
     {
+        if is_transient_error_assistant_turn(msg) {
+            continue;
+        }
         let role = match msg.role.as_str() {
             "user" => "user",
             "assistant" => "assistant",
@@ -1195,6 +1209,9 @@ pub fn build_openai_payload_folded_system(
         .into_iter()
         .rev()
     {
+        if is_transient_error_assistant_turn(msg) {
+            continue;
+        }
         let role = match msg.role.as_str() {
             "user" => "user",
             "assistant" => "assistant",
@@ -1287,6 +1304,9 @@ pub fn build_anthropic_payload(
         .into_iter()
         .rev()
     {
+        if is_transient_error_assistant_turn(msg) {
+            continue;
+        }
         let role = match msg.role.as_str() {
             "user" => "user",
             "assistant" => "assistant",
@@ -1317,6 +1337,9 @@ pub fn build_gemini_payload(system_prompt: Option<&str>, history: &[ChatMessage]
         .into_iter()
         .rev()
     {
+        if is_transient_error_assistant_turn(msg) {
+            continue;
+        }
         let role = match msg.role.as_str() {
             "user" => "user",
             "assistant" => "model",
@@ -1837,7 +1860,11 @@ pub fn build_cli_prompt(system_prompt: Option<&str>, history: &[ChatMessage]) ->
     }
     let recent: Vec<&ChatMessage> = history
         .iter()
-        .filter(|m| matches!(m.role.as_str(), "user" | "assistant") && !m.content.trim().is_empty())
+        .filter(|m| {
+            matches!(m.role.as_str(), "user" | "assistant")
+                && !m.content.trim().is_empty()
+                && !is_transient_error_assistant_turn(m)
+        })
         .rev()
         .take(12)
         .collect::<Vec<_>>()
@@ -9330,5 +9357,68 @@ mod tests {
         assert_eq!(folded_parts[1]["image_url"]["url"], expected_uri);
 
         let _ = std::fs::remove_file(&png_path);
+    }
+
+    #[test]
+    fn outbound_payloads_skip_transient_error_assistant_turns() {
+        let make_msg = |id: &str, role: &str, content: &str| ChatMessage {
+            id: id.to_string(),
+            role: role.to_string(),
+            content: content.to_string(),
+            reasoning_content: None,
+            timestamp: "12:00".to_string(),
+            engine_label: None,
+            attached_image_paths: Vec::new(),
+            generated_media: None,
+            handoffs: Vec::new(),
+            routing_receipt: None,
+            sender_bot_id: None,
+            reply_to: None,
+        };
+
+        let history = vec![
+            make_msg("m1", "user", "First question"),
+            make_msg("m2", "assistant", "Error: HTTP 403 Forbidden"),
+            make_msg("m3", "user", "Error: why did my build fail?"),
+            make_msg("m4", "assistant", "  Error: upstream timeout"),
+            make_msg("m5", "assistant", "Here is the real answer."),
+            make_msg("m6", "user", "Follow up"),
+        ];
+
+        let eigna = build_eigna_payload("eigna-code-v1", None, &history, ReasoningEffort::Medium);
+        let msgs = eigna["messages"].as_array().unwrap();
+        let contents: Vec<&str> = msgs
+            .iter()
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            contents,
+            vec![
+                "First question",
+                "Error: why did my build fail?",
+                "Here is the real answer.",
+                "Follow up",
+            ]
+        );
+
+        let folded = build_eigna_payload_folded_system(
+            "eigna-code-v1",
+            Some("Be concise."),
+            &history,
+            ReasoningEffort::Medium,
+        );
+        assert_eq!(folded["messages"].as_array().unwrap().len(), 4);
+
+        let anthropic = build_anthropic_payload("claude-sonnet-4", None, &history);
+        assert_eq!(anthropic["messages"].as_array().unwrap().len(), 4);
+
+        let gemini = build_gemini_payload(None, &history);
+        assert_eq!(gemini["contents"].as_array().unwrap().len(), 4);
+
+        let cli = build_cli_prompt(None, &history);
+        assert!(!cli.contains("Error: HTTP 403 Forbidden"));
+        assert!(!cli.contains("upstream timeout"));
+        assert!(cli.contains("Error: why did my build fail?"));
+        assert!(cli.contains("Here is the real answer."));
     }
 }

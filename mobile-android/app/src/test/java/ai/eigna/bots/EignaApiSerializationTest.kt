@@ -584,4 +584,19 @@ class EignaApiSerializationTest {
         assertEquals("https://cdn.eigna.ai/logos/acme-mark.png", account.memberships[0].orgLogoUrl)
         assertEquals(null, account.memberships[1].orgLogoUrl)
     }
+
+    @Test
+    fun chatLinkExtractor_extractsSafeWebLinksAndRejectsUnsafeSchemes() {
+        val md = "See [docs](https://docs.eigna.ai/start), [GitHub](http://github.com/EignaLabs), " +
+            "[bad](javascript:alert(1)), [data](data:text/html,hi), and duplicate [docs](https://docs.eigna.ai/start)."
+        val links = ai.eigna.bots.ui.screens.ChatLinkExtractor.extractWebLinks(md)
+        assertEquals(2, links.size)
+        assertEquals("docs", links[0].label)
+        assertEquals("https://docs.eigna.ai/start", links[0].url)
+        assertEquals("GitHub", links[1].label)
+        assertEquals("http://github.com/EignaLabs", links[1].url)
+        assertEquals(null, ai.eigna.bots.ui.screens.ChatLinkExtractor.validateOpenableWebUrl("javascript:alert(1)"))
+        assertEquals(null, ai.eigna.bots.ui.screens.ChatLinkExtractor.validateOpenableWebUrl("data:text/html,hi"))
+        assertEquals(null, ai.eigna.bots.ui.screens.ChatLinkExtractor.validateOpenableWebUrl("https://example.com/with space"))
+    }
 }

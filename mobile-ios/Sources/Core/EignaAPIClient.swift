@@ -570,6 +570,10 @@ public final class EignaAPIClient: Sendable {
         }
         for msg in history.suffix(24) {
             if msg.role == "system" { continue }
+            if msg.role == "assistant" {
+                let trimmed = msg.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.hasPrefix("Error: HTTP ") || trimmed.hasPrefix("Error: ") { continue }
+            }
             if msg.role == "user", !msg.attachments.isEmpty {
                 var parts: [[String: Any]] = []
                 let text = msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
